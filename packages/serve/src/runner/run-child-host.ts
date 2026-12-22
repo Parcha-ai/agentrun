@@ -174,6 +174,8 @@ import { BROWSER_NO_PERSON_KEY } from "../browser-no-person.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
+/** runas/main.go exitIPC: during a reap, only the IPC check failed. */
+const EXIT_IPC = 3;
 /** `same`: every run runs as the runner's own user, the helper unused, said in the runner's log. */
 export const RUN_USER_ENV = "AGENTRUN_RUN_USER";
 /** The first of this runner's slots (0 by default): two runners on one data directory take ranges of their own. */
@@ -261,7 +263,7 @@ export async function runIsolationOf(env: NodeJS.ProcessEnv, loops: number | und
   }
   const checked = await execText(helper, ["check", "--check-ipc"], 10_000);
   // An older helper rejects --check-ipc (exitUsage). A matching one reports unreadable tables with exitIPC.
-  if (checked.code === 2 || checked.code === 3) {
+  if (checked.code === 2 || checked.code === EXIT_IPC) {
     throw new RunIsolationRefused(
       `This runner will not claim runs: it cannot check System V IPC for per-run users (${checked.stderr.trim() || "helper usage error"}). ` +
         "Use the matching agentrun-runas helper and keep /proc/sysvipc/shm, sem and msg readable.",
@@ -445,12 +447,16 @@ export async function takeBackRunFolders(isolation: Extract<RunIsolation, { kind
   if (taken.code !== 0) throw new Error(`the run's folders could not be taken back from the slot an earlier claim left them to: ${taken.stderr.trim() || `${isolation.helper} own exited ${taken.code}`}`);
 }
 
-/** After the run's process ended: every process of the slot's uid killed, its files in the shared temporary folders
- *  removed, and its top folders with everything in them given back to the server's user (the helper's `own runner`:
- *  the server's uid and group, folders 2770), which the slot's next run cannot enter. Whether the reap held: the helper
- *  found no remaining process or SysV IPC object of the uid and the folders were given back. A failed check retires
- *  the slot, including on the first reap after a restart. */
+/** Before handing a slot to a run or pane, and when returning a pane's slot, only reuse matters. */
 export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slot: number, tops: readonly string[], log: (line: string) => void): Promise<boolean> {
+  return (await cleanupSlot(isolation, slot, tops, log)).reusable;
+}
+
+type SlotCleanup = { reusable: boolean; sweepScratch: boolean };
+
+/** A full reap ends the slot's processes, sweeps shared folders and checks IPC. An IPC failure retires the slot
+ *  but leaves scratch safe to sweep if the runner got its folders back. */
+async function cleanupSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slot: number, tops: readonly string[], log: (line: string) => void): Promise<SlotCleanup> {
   const reaped = await execText(isolation.helper, ["reap", String(slot), "--check-ipc", ...SWEPT.flatMap((dir) => ["--sweep", dir])], 120_000);
   if (reaped.code !== 0) log(`slot ${slot}'s reap said: ${reaped.stderr.trim()}`);
   // Given back whether or not the reap held: a process of the slot's uid still alive then reaches its folders no more.
@@ -462,7 +468,7 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
       back = false;
     }
   }
-  return reaped.code === 0 && back;
+  return { reusable: back && reaped.code === 0, sweepScratch: back && (reaped.code === 0 || reaped.code === EXIT_IPC) };
 }
 
 /** One account per pane claim. The runner keeps the journal and workspace and gives
@@ -552,7 +558,7 @@ async function layRunScratch(data: string, store: Pick<Store, "runs">, agentId: 
   await sweepAtStart(harnesses, claim.epoch, () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
 }
 
-/** After the run's process ended (on a slot, after a reap that held): its scratch folder swept as a claim's end in the
+/** After the run's process ended (on a slot, after process and file cleanup and folder return): its scratch folder swept as a claim's end in the
  *  runner's own process sweeps it (cli-run-spec.ts sweepScratch), the temporary folder the runner laid for its process
  *  (its TMPDIR) with it. The agent's folder above it stays: another run's start may be laying it (0711) at this moment,
  *  and the start sweep takes it once empty. Logged, never thrown. */
@@ -2421,7 +2427,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   };
   /** Ends the run's process: what it left under it killed while it is alive (killBelow), its channel closed (its loop
    *  ended), a grace to exit, then everything left killed and, on a slot, the slot reaped. */
-  const end = async (slot: number | undefined, tops: readonly string[]): Promise<boolean> => {
+  const end = async (slot: number | undefined, tops: readonly string[]): Promise<SlotCleanup> => {
     if (isolation.kind !== "uid") await killBelow();
     let timer: NodeJS.Timeout | undefined;
     const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
@@ -2429,11 +2435,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     channel?.close();
     await gone;
     clearTimeout(timer);
-    let reaped = true;
-    if (isolation.kind === "uid" && slot !== undefined) reaped = await reapSlot(isolation, slot, tops, log);
+    let cleanup = { reusable: true, sweepScratch: true };
+    if (isolation.kind === "uid" && slot !== undefined) cleanup = await cleanupSlot(isolation, slot, tops, log);
     else await kill();
     await exited?.catch(() => undefined);
-    return reaped;
+    return cleanup;
   };
   /** Gives the slot back where its reap held, else retires it (Slots.retire), said on the log. */
   const letGo = async (slot: number | undefined, reaped: boolean, runId: string): Promise<void> => {
@@ -2982,19 +2988,19 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           } else await posts?.end(traceFailed);
           try {
             await heldSide.projectEnd?.();
-            const reaped = await end(slot, tops).catch((error: unknown) => {
+            const cleanup = await end(slot, tops).catch((error: unknown) => {
               log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
-              return false;
+              return { reusable: false, sweepScratch: false };
             });
             outputEnded?.abort();
             await heldSide.release();
             // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here
             // once the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's
             // own process sweeps it.
-            if (reaped) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
+            if (cleanup.sweepScratch) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
             // No kill of this run reaps the slot once it is given back: those still reaping end first.
             await hold?.settle();
-            await letGo(slot, reaped, claim.runId);
+            await letGo(slot, cleanup.reusable, claim.runId);
           } finally {
             if (posts && leftToRunner && !decided) {
               fallback = setTimeout(() => void posts.end("run-error"), options.traceDecisionMs ?? TRACE_DECISION_MS);

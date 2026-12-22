@@ -161,7 +161,7 @@ test("uid isolation checks IPC support and a failed IPC check blocks reuse while
 echo "$1 $2" >> "$0.calls"
 case "$1" in
   check) [ "$2" = --check-ipc ] ;;
-  reap) if [ "$3" = --check-ipc ]; then echo "SysV IPC still present" >&2; exit 1; fi ;;
+  reap) if [ "$3" = --check-ipc ]; then echo "SysV IPC still present" >&2; exit 3; fi ;;
 esac
 `, { mode: 0o755 });
   const said = [];

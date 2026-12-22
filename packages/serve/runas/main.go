@@ -361,13 +361,15 @@ func cmdReap(args []string, s sys, stderr io.Writer) int {
 			ok = false
 		}
 	}
-	if ipc {
-		if err := checkIPC(s, id); err != nil {
-			return fail(stderr, 1, "%v", err)
-		}
-	}
 	if !ok {
 		return 1
+	}
+	// exitIPC tells the runner that process and file cleanup both succeeded.
+	// Only this failure still permits a scratch sweep after folder return.
+	if ipc {
+		if err := checkIPC(s, id); err != nil {
+			return fail(stderr, exitIPC, "%v", err)
+		}
 	}
 	return 0
 }

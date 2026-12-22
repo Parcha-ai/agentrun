@@ -552,7 +552,7 @@ func TestReapChecksIPCBeforeReuse(t *testing.T) {
 		f := newFake(0)
 		f.ipc = map[string]string{tc.table: tc.contents}
 		code, stderr := run(t, f, "reap", "2", "--check-ipc", "--sweep", t.TempDir())
-		if code != 1 || !strings.Contains(stderr, tc.table) || !has(f.calls, "kill") {
+		if code != 3 || !strings.Contains(stderr, tc.table) || !has(f.calls, "kill") {
 			t.Errorf("%s: code %d stderr %q calls %v", tc.table, code, stderr, f.calls)
 		}
 	}
@@ -566,10 +566,23 @@ func TestReapChecksIPCBeforeReuse(t *testing.T) {
 	}
 }
 
+func TestReapSweepFailureTakesPrecedenceOverIPC(t *testing.T) {
+	// A regular file in place of a sweep directory fails even as root.
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := newFake(0)
+	f.failAt = "ipc sem"
+	if code, stderr := run(t, f, "reap", "0", "--check-ipc", "--sweep", file); code != 1 || !strings.Contains(stderr, "sweep") {
+		t.Errorf("reap: code %d stderr %q", code, stderr)
+	}
+}
+
 func TestIPCUnavailable(t *testing.T) {
 	f := newFake(0)
 	f.failAt = "ipc sem"
-	if code, stderr := run(t, f, "reap", "0", "--check-ipc"); code != 1 || !strings.Contains(stderr, "injected") {
+	if code, stderr := run(t, f, "reap", "0", "--check-ipc"); code != 3 || !strings.Contains(stderr, "injected") {
 		t.Errorf("reap: code %d stderr %q", code, stderr)
 	}
 	f = newFake(0)

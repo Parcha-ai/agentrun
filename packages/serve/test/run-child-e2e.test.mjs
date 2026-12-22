@@ -140,6 +140,37 @@ test("a slot whose reap does not end every process of its user is retired before
   assert.notEqual((await server.api("GET", `/runs/${runId}`)).body.state, "completed");
 });
 
+for (const [reason, reap, giveBack, sweep] of [
+  ["IPC only", 3, 0, true],
+  ["process or file cleanup", 1, 0, false],
+  ["IPC and folder return", 3, 1, false],
+]) {
+  test(`a retired slot after ${reason} failure leaves scratch ${sweep ? "swept" : "untouched"}`, { timeout: 90_000 }, async (t) => {
+    const { scratchFolder } = await import("../dist/workspace/paths.js");
+    const helper = join(scratchDir("runas-end-"), "helper");
+    // Inject failures only after the run starts. Record that scratch existed at give-back.
+    writeFileSync(helper, `#!/bin/sh
+case "$1" in
+  run) touch "$0.ran"; shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
+  reap) if [ -f "$0.ran" ]; then exit ${reap}; fi ;;
+  own) if [ "$2" = runner ] && [ -f "$0.ran" ]; then
+    [ -d "$4/tmp" ] && touch "$0.returned"
+    exit ${giveBack}
+  fi ;;
+esac
+`, { mode: 0o755 });
+    const lines = [];
+    const server = await serve(t, { childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, log: (line) => lines.push(line) } });
+    const runId = await started(server.api, "cleanup", {}, { input: { content: "Hello." } });
+    await follow(server.api, runId, ["completed"], { deadlineMs: 60_000 });
+    for (const end = Date.now() + 10_000; !lines.some((line) => line.includes("slot 0 is retired")); await sleep(50)) {
+      assert.ok(Date.now() < end, lines.join("\n"));
+    }
+    assert.ok(existsSync(`${helper}.returned`), "the runner attempted to take back the scratch folder");
+    assert.equal(existsSync(scratchFolder(server.data, "cleanup", runId)), !sweep, lines.join("\n"));
+  });
+}
+
 test("a claim that finds the run's folders shut by its last slot (a runner that ended before giving them back) takes them back before it lays anything, and the run completes", { timeout: 90_000 }, async (t) => {
   const { FAUX, startInProcessRunner } = await import("./support.mjs");
   const { runTops } = await import("../dist/runner/run-child-host.js");
