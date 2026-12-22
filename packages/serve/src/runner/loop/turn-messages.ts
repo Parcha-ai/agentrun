@@ -40,6 +40,8 @@ export function createTurnMessages(live: {
   readonly gate: Gate | undefined;
   readonly context: Context;
   readonly turnsOver: boolean;
+  /** The run was stopped, or its claim is over: no turn starts from here. */
+  readonly stopped: boolean;
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
     message(text: string, origin?: MessageOrigin): Promise<void>;
@@ -121,8 +123,9 @@ export function createTurnMessages(live: {
     const steer = cliSteers.get(steerId);
     if (!steer) return theSession.turnEnd();
     if (!takenIds.has(steerId)) await theSession.steer!(steer.text, steerId, "steer", steer.origin ? { origin: steer.origin } : undefined);
-    // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then.
-    const leftUnread = () => !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
+    // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then. So does one
+    // whose run was stopped while it was placed.
+    const leftUnread = () => !live.stopped && !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
     if (leftUnread()) await theSession.recover();
     const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
     if (end !== undefined && !takenIds.has(steerId)) {

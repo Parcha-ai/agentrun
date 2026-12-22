@@ -155,6 +155,19 @@ for (const [name, by, has, want] of [
   });
 }
 
+test("a run stopped while its unread message is placed again starts no turn for it", async () => {
+  const live = { stopped: false };
+  const claim = createTurnMessages(live);
+  await place(claim, async () => {});
+  const calls = [];
+  const stopped = { status: "interrupted" };
+  const on = { state: "open_turn", async steer() { calls.push("placed"); live.stopped = true; }, async recover() { calls.push("recovered"); }, turnEnd: async () => stopped };
+  assert.equal(claim.steerAfterStop(), id);
+  assert.equal(await claim.cliSteerAnswered(on, id), stopped);
+  assert.deepEqual(calls, ["placed"]);
+  assert.equal(claim.steerAfterStop(), undefined);
+});
+
 for (const [name, by, state, again] of [
   ["a person's message is given back, to be the next turn", undefined, "open_turn", id],
   ["the runner's own text is not", { kind: "server" }, "open_turn", undefined],
