@@ -6680,6 +6680,29 @@ The server, the store's relay and the runner carry ciphertext alone.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
+8. **Network.** `AGENTRUN_LOGIN_EGRESS=required` (Linux) holds the network of the run's Claude Code CLI to
+   `api.anthropic.com:443`. Unset or `off` (the default) leaves the CLI on the runner's network. Set it on every runner
+   and on the server; any other value is refused as one that can't be held.
+   - **How.** The CLI starts in the network-only jail (`agentrun-jail`, the binary scripts run in;
+     `AGENTRUN_SCRIPT_JAIL_PATH` names another). The kernel lets it open TCP to one loopback port and nothing else: no
+     other host, no UDP, so no DNS. That port is a forwarder in the run's own process, on a key made for that CLI alone.
+     It takes a connection only from the CLI's process, only for that host, and only to a public address. It opens no TLS
+     and sees no token. A new CLI (a new turn, a restart, a refused token) gets a new jail, forwarder and key.
+   - **Needs.** Landlock's network rules (ABI 4, Linux 6.7) and a runner that is not root. A runner that can't hold the
+     network never starts the CLI on the forwarder alone, or on the open network: it refuses such a run at its claim
+     (`claim-refused`, cause `refused`, code `model_login_egress`).
+   - **At the start.** `features.model_login` is false, and a start with `model_access` is `503 unavailable` with
+     `details.reason` `model_login_egress`, while a runner that claims says it can't hold the network, or while the
+     server is set `required` and a runner that claims has not said that it does. A runner of an earlier build, or one
+     without the setting, never says so: move the runners first, then set the server.
+   - **During a turn.** The CLI's own retries can't pass a refusal, so the turn ends with `model_login_egress` as the
+     first word of the run's error (cause `harness_error`) when the forwarder's key is used by another process, the CLI
+     asks for another host, the name resolves to an address that is not public, or the forwarder ends. A caller without
+     the key, or of another user, is refused and the turn goes on.
+   - **Not used.** The runner's own outbound proxy (`HTTPS_PROXY`): the forwarder connects to Anthropic directly, as the
+     CLI does with the setting off.
+
+   What it does not hold is in [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md#what-is-not-covered).
 
 #### A sealed model login kept on the workspace's disk
 

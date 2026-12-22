@@ -20,6 +20,7 @@ import { delimiter, join } from "node:path";
 import type { ModelPort, ModelUsage } from "@parcha/agentrun-kernel";
 import type { TurnBudget, TurnSpan } from "@parcha/agentrun-kernel/process";
 import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import type { LoginEgress } from "./host/egress.js";
 import { loginUser } from "./login-user.js";
 
 /** Where the pinned CLI keeps a login: its credentials file's directory (`CLAUDE_SECURESTORAGE_CONFIG_DIR`) and its
@@ -59,6 +60,9 @@ export interface ClaudeAgentLogin {
 export interface ClaudeLoginToken {
   /** A loopback fake under node --test only. */
   readonly testBaseUrl?: string;
+  /** Hold the CLI's network to its provider: it starts in this jail or not at all (host/egress.ts). None: its network is
+   *  this process's. */
+  readonly egress?: LoginEgress;
   token(): Promise<string>;
   /** Told, before `token()` is asked again, that Anthropic refused `sent` (the CLI's 401): a host that renews the login
    *  renews it at that ask unless it already holds another token. */

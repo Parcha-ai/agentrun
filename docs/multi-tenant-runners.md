@@ -30,6 +30,7 @@ that. Runs that must be kept from each other even then need servers and stores o
 | Run ↔ operator's network, by URL | `web_fetch` and `web_save` refuse loopback, private ranges, carrier-grade NAT (100.64/10), link-local (169.254/16, cloud metadata), unique-local and multicast addresses, by name (`localhost`, `*.local`, `*.internal`) and by every address a name resolves to; each redirect hop is checked again and the connection is dialled at the address checked, so a second DNS answer is never used. Ports 80 and 443 only. | `pi-browser/src/core/public-fetch.ts`; `pi-browser/test/public_fetch.test.mjs`; `serve/test/runner-web-guard.test.mjs` (on a runner apart from its server) |
 | Run ↔ operator's network, by MCP server or calendar | Same address check, https only. An owner may allow named private-network hosts (Settings → MCP servers). **On a shared runner set `AGENTRUN_PRIVATE_HOSTS=none`**: no owner's list is then read or saved, so an owner cannot point an MCP server or a calendar at the operator's private network. A range list (`10.20.0.0/16`) narrows the allowance instead. Loopback, link-local and the machine's own addresses stay refused either way. | `serve/src/mcp-private-hosts.ts`, `serve/test/mcp-private-hosts.test.mjs` |
 | Session's model key ↔ another process of the same user | The model proxy checks who holds the client's socket, read from `/proc`: only the exact process the session's machine spawned (its pid and start time), never its children or the host. A child of that process holds a copy of its socket from fork until exec closes it, so while every other holder is such a child, still running that process's own program (not exec'd yet), the check looks again for about a second; a child that still holds it then, or one that has exec'd, is refused. It refuses such a process with a 403 and logs it (with the session and the reason, never a key). `AGENTRUN_MODEL_PROXY_PEER_CHECK=log` admits it and only logs what it would refuse (`would_refuse`); `off` checks nothing. On Linux, a host whose `/proc` can't be read starts no proxy unless one of those is set. A connection it can't attribute (no holder readable, and another process of the user hides its files too) is admitted under either `enforce` or `log` and logged `unattributed`. | `run-adapters/src/host/peer.ts`, `run-adapters/test/proxy-peer.test.mjs` |
+| Claude CLI on its host's model login ↔ network | Off unless `AGENTRUN_LOGIN_EGRESS=required`. The CLI holds the login's token and calls Anthropic itself. With the setting, the kernel (Landlock and seccomp, through `agentrun-jail`) holds the CLI and what it starts to one loopback TCP port: no other connection, no UDP or DNS, nothing listening. That port is a forwarder in the run's own process, on a key made for that CLI alone. It takes a connection only from the CLI's process (read from `/proc`), only for `api.anthropic.com:443`, and only to a public address it looked up itself. The key used by another process, another host, a private address or the forwarder's end ends the turn. A runner that can't hold this refuses the run; none starts the CLI on the forwarder alone. | `run-adapters-claude-agent/src/host/egress.ts`, `serve/runas/jail/pane_network.go`; `run-adapters-claude-agent/test/login-egress.test.mjs`, `serve/test/login-egress.test.mjs` |
 | Box ↔ operator's network | The box's own egress policy: Daytona's network policy, or `AGENTRUN_BOX_ALLOW` for a Docker box. The URL guard above does not apply to code in a box. | The box provider; the operator's network policy |
 | Run ↔ computer account keys | Computer, browser and Archil account keys stay with the server and the runner. The runner issues the Archil mount credential for the run. | `serve/src/run-secrets.ts` (`SERVER_ONLY`) |
 | Runs on a shared vendor account | Each run computer and browser session carries the server ID and run start. The runner uses both when attaching or cleaning up resources. Render and Orgo use the same scope in provider names. Cleanup of computers from another server allows 15 minutes of clock skew after the deadline. | `serve/src/workspace/computer-for-claim.ts`, `serve/src/browser-computer.ts`, `serve/src/workspace/computer-janitor.ts`, `computer/src/render.ts` |
@@ -66,6 +67,17 @@ that. Runs that must be kept from each other even then need servers and stores o
   `unattributed`, under `enforce` too. There the check adds little: a process that is not dumpable already keeps every
   other process of the user out of its environment, where the key is. Where the harness's programs are readable, the
   check reads the holders and `enforce` refuses on them.
+- **What `AGENTRUN_LOGIN_EGRESS` leaves open.** It holds the network of the login's CLI, not its files: the CLI reads what
+  its user can read. Below Landlock ABI 6 (Linux 6.12) it can also signal other processes of its user.
+  - The CLI starts `git` for itself, in its working folder and with the token in its environment, to read the remote and
+    whether a settings file is tracked (hooks, `fsmonitor` and the `ext` transport off). What it starts is held to the
+    same port, where the forwarder refuses it.
+  - The jail's own process carries the forwarder's key in its environment, which another process of the run's user may
+    read. The key reaches Anthropic's host alone, and its use by any process but the CLI is refused and ends the turn.
+  - Where the CLI's binary may be run and not read (the server's image), the forwarder can't see which process holds a
+    socket. It then takes the connection as the CLI's only when every other process of the user that hides its files was
+    started by the run's own process. Any other ends the turn.
+  - The run's own process, which holds the token, the forwarder and the run's web tools, is not in the jail.
 - **Spend the runner does not meter itself.** A browser session the runner opens on its keys is booked by the run's
   process alone. A computer's time past the cap is refused a further hold and booked on the runner's ledger, but the
   pause that follows is the run's process's: the runner does not stop the computer itself.
@@ -80,7 +92,10 @@ that. Runs that must be kept from each other even then need servers and stores o
 3. Set `AGENTRUN_PRIVATE_HOSTS=none` on the server and on every runner. Each process reads its own environment.
 4. Leave `AGENTRUN_MCP_ALLOW_LOOPBACK` and `AGENTRUN_WEBHOOK_PRIVATE_TARGETS` unset.
 5. Run agents in a sandbox place on a remote folder (Mode 2), not in Docker boxes beside the runner.
-6. Give the runner a network policy that reaches only its real destinations: the store, the model gateway, the box
+6. Where a host supplies model logins (`model_access`), set `AGENTRUN_LOGIN_EGRESS=required` and
+   `AGENTRUN_SCRIPT_JAIL=required` on every runner, then `AGENTRUN_LOGIN_EGRESS=required` on the server. It needs Linux
+   6.7 or newer.
+7. Give the runner a network policy that reaches only its real destinations: the store, the model gateway, the box
    provider and the remote folder.
 
 `GET /v2/capabilities` lists the switches the server started with under `switches`, and says `run_isolation: "uid"` when

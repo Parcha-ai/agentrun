@@ -65,6 +65,7 @@ export const MODEL_ACCESS_CODES = {
   paidTool: "model_access_paid_tool",
   webModel: "model_access_web_model",
   noSource: "model_login_unavailable",
+  egress: "model_login_egress",
 } as const;
 
 /** Why a turn on its host's login got no token (runner/host-model-login.ts, learning-judge.ts modelLoginOf): each a
@@ -98,6 +99,10 @@ export const MODEL_LOGIN_FAILURES = {
 /** Whether a turn's error is one of a host's login (MODEL_LOGIN_FAILURES, its first word): this server's own words, which
  *  the run's error keeps at its start and whose cause is `harness_signin`, mid-turn as before its CLI starts. */
 export const endedOnModelLogin = (error: string | undefined): boolean => error !== undefined && Object.values(MODEL_LOGIN_FAILURES).some((code) => error.startsWith(`${code}: `));
+
+/** Whether a turn's error is the held network's of its login's CLI (the adapter's EgressRefused): kept at the start of
+ *  the run's error too, but no sign-in's fault, so its cause is the harness's. */
+export const endedOnLoginEgress = (error: string): boolean => error.startsWith(`${MODEL_ACCESS_CODES.egress}: `);
 
 /** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
 export function modelAccessOf(value: unknown): ModelAccess | undefined {
@@ -212,6 +217,8 @@ export interface ModelAccessClaim {
   readonly modelKey: boolean;
   /** This runner can fetch the run's login from its host: its server has a launch hook (its learning_judge row's relay). */
   readonly source: boolean;
+  /** Why this runner can't hold the CLI's network to its provider, where it is set to (login-egress.ts). */
+  readonly egress?: string | undefined;
 }
 
 /** Why a claim of a run on its host's login is refused, in words, or undefined where it may run. Checked in this order, so
@@ -225,6 +232,7 @@ export function claimRefusal(claim: ModelAccessClaim): { readonly code: string; 
   if (claim.learns) return refuse(MODEL_ACCESS_CODES.learning, "it learns, which spends on a key.");
   if (claim.subagents) return refuse(MODEL_ACCESS_CODES.subagents, "it starts sub-agents.");
   if (!hostLoginModel(claim.model)) return refuse(MODEL_ACCESS_CODES.model, "its model is not Anthropic's own Claude model.");
+  if (claim.egress !== undefined) return refuse(MODEL_ACCESS_CODES.egress, `its Claude CLI runs only where its network is held to Anthropic alone: ${claim.egress}.`);
   if (!claim.source) return refuse(MODEL_ACCESS_CODES.noSource, "its server has no launch hook to fetch it from.");
   return undefined;
 }

@@ -533,6 +533,34 @@ for (const [connection, refuses, code, answered] of [
   });
 }
 
+const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
+test("under AGENTRUN_LOGIN_EGRESS=required the run's CLI starts in the network-only jail, and a provider on this machine's loopback hears nothing from it", { timeout: 120_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
+  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required" });
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
+  let heard = 0;
+  const gate = createServer((_req, res) => res.writeHead(500).end()).on("connection", () => heard++);
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}` } });
+  t.after(() => close());
+  const argvOf = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return []; } };
+  // The CLI alone, its parent the jail that names it: never one of another run on this machine (its config is this test's).
+  const jailed = () => readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).map((pid) => ({ pid, argv: argvOf(pid) })).find(({ pid, argv }) => {
+    if (argv[0] !== JAIL || argv[2] !== "--network-only") return false;
+    try { return readFileSync(`/proc/${pid}/environ`, "utf8").includes(runnerData); } catch { return false; }
+  });
+  let found;
+  for (const end = Date.now() + 60_000; !found && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) found = jailed();
+  assert.ok(found, "the CLI started in the jail");
+  assert.match(found.argv[found.argv.indexOf("--") + 1], /\/claude$/);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.equal(heard, 0, "its own way to a loopback address is refused");
+  assert.equal(host.asks[0].answered, "sealed A", "it holds the token its host gave");
+  assert.ok((await api("POST", `/runs/${runId}/cancel`)).status < 300);
+  await follow(api, runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
+});
+
 for (const connection of ["conn-ok", "conn-revoked"]) {
   test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {
     const { api, runId, data, runnerData, host, markers, rows, dir } = await loginRun(t, connection);
@@ -807,7 +835,6 @@ test("on a runner that jails no script, a run on its host's login runs none in e
   for (const answer of await scriptedRun(t)) assert.match(answer, /can't run here.*AGENTRUN_SCRIPT_JAIL.*Nothing was run\./s);
 });
 
-const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
 test("on a runner that jails its scripts, a run on its host's login runs them in either language, jailed as any run's", { timeout: 240_000, skip: skipNoCli || (!JAIL && "needs AGENTRUN_SCRIPT_JAIL_PATH, a built agentrun-jail (CI's runas job sets it)") }, async (t) => {
   withEnv(t, { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: JAIL });
   for (const answer of await scriptedRun(t)) assert.match(answer, /\b42\b/);

@@ -16,6 +16,7 @@ import { ApiError, invalid } from "../errors.js";
 import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
+import { LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
 
 /** How often a runner says again that it is there. */
 export const PRESENCE_RENEW_MS = 10_000;
@@ -111,20 +112,29 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   };
   // The probe must never delay claims, the relay, or renewal of an ordinary runner.
   const media = new AbortController();
-  let probe: Promise<boolean> | undefined;
+  let probe: Promise<[boolean, string | false]> | undefined;
   let announcing: Promise<void> | undefined;
   let published = false;
   const announce = (replaced: boolean) => {
     if (!settings || said !== null || media.signal.aborted || announcing || (published && !replaced)) return;
-    if (env.AGENTRUN_SCRIPT_JAIL?.trim() !== "required") return;
+    const scripts = env.AGENTRUN_SCRIPT_JAIL?.trim() === "required";
+    const logins = loginEgressOf(env).mode !== "off";
+    if (!scripts && !logins) return;
     // Probe once per process. Retry a failed store write at the next renewal.
-    probe ??= checkMediaHost(env, media.signal).catch(() => {
-      if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
-      return false;
-    });
+    probe ??= Promise.all([
+      scripts && checkMediaHost(env, media.signal).catch(() => {
+        if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
+        return false;
+      }),
+      logins && loginEgressProblem(env).then((problem) => {
+        if (problem !== undefined) warn(`Runs on a model login their host supplies are refused here: ${problem}.`);
+        return problem === undefined ? EGRESS_HELD : EGRESS_CANNOT;
+      }),
+    ]);
     published = false;
-    announcing = probe.then(async ready => {
+    announcing = probe.then(async ([ready, egress]) => {
       if (ready && !media.signal.aborted) await announceMark(runners, settings, MEDIA_PREFIX, incarnation, runner);
+      if (egress && !media.signal.aborted) await announceMark(runners, settings, EGRESS_PREFIX, incarnation, egress);
       published = true;
     }).catch(failed).finally(() => { announcing = undefined; });
   };
@@ -169,7 +179,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       if (settings && isolation) await settings.removeIf(ISOLATION_PREFIX + incarnation, isolation).catch(() => undefined);
       if (probe && settings) {
         await announcing;
-        await settings.removeIf(MEDIA_PREFIX + incarnation, runner).catch(() => undefined);
+        for (const [prefix, value] of [[MEDIA_PREFIX, runner], [EGRESS_PREFIX, EGRESS_HELD], [EGRESS_PREFIX, EGRESS_CANNOT]] as const) await settings.removeIf(prefix + incarnation, value).catch(() => undefined);
       }
     },
     stop() {
@@ -325,6 +335,11 @@ const MEDIA_PREFIX = "runner.media.v1.";
 /** How a runner keeps its runs apart, in its own words (`uid` or `process`): a server with no runner of its own has no
  *  other way to know. */
 const ISOLATION_PREFIX = "runner.run_isolation.v1.";
+/** What a runner set to hold a login's CLI to its provider (login-egress.ts) found: its jail holds it, or it can't. A
+ *  runner that is not set so, or of a build before the setting, says nothing. */
+const EGRESS_PREFIX = "runner.login_egress.v1.";
+const EGRESS_HELD = "held";
+const EGRESS_CANNOT = "cannot";
 
 async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
   const { scriptChild, scriptJailOf } = await import("./script-jail.js");
@@ -459,6 +474,31 @@ export async function refuseModelLoginWhileShared(runners: Pick<Runners, "live">
   if (kept.kind === "unsaid") {
     throw new ApiError("unavailable", `model_access needs each run to run as a user of its own, and a runner here has not said that its runs do (${kept.named}): one that is starting says so within seconds, one of an earlier build never does. Send it again once every runner runs this server's build.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.isolation, field: "model_access" } });
   }
+}
+
+/** Why a run on its host's model login would not have its CLI's network held here as it is set to be (login-egress.ts), or
+ *  undefined: a runner that claims says it can't hold it, or this server is set to `required` and a runner has not said
+ *  that it does, one of a build before the setting among them, which would run the CLI on its open network. Half of
+ *  features.model_login. */
+export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const asked = loginEgressOf(env);
+  if (asked.mode === "misset") return missetEgress(asked.value);
+  const live = (await runners.live(RUNNER_STALE_MS)).filter((row) => row.refused === null);
+  if (live.length === 0) return undefined;
+  const marks = new Map((await settings.all({ prefix: EGRESS_PREFIX })).map((row) => [row.key, row.value]));
+  const named = (rows: typeof live) => rows.map((row) => row.runner).join(", ");
+  const cannot = live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) === EGRESS_CANNOT);
+  if (cannot.length > 0) return `a runner's jail can't hold its network (${named(cannot)}; its log says why)`;
+  const silent = asked.mode === "required" ? live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) !== EGRESS_HELD) : [];
+  if (silent.length > 0) return `${LOGIN_EGRESS_ENV} is required here and a runner has not said that it holds it (${named(silent)}): one that is starting says so within seconds, one of an earlier build or without the setting never does`;
+  return undefined;
+}
+
+/** Refuses a start with `model_access` while its CLI's network would not be held as set (loginEgressUnkept). 503
+ *  `unavailable`, retryable: nothing is written. */
+export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<void> {
+  const why = await loginEgressUnkept(runners, settings, env);
+  if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs its Claude CLI only where its network is held to Anthropic alone, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
 }
 
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";

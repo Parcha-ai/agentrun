@@ -92,7 +92,8 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
-import { endedOnModelLogin, withHostModelLogin } from "../model-access.js";
+import { loginEgressOf, missetEgress } from "./login-egress.js";
+import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
@@ -536,11 +537,14 @@ const computerLines = new WeakMap<Claim, ReturnType<typeof onceNotice>>();
 /** The claim's model login its host supplies, asked of its runner (held.ts modelLogin) from this process alone: a run's
  *  own process, a user of its own (claimRefusal refused it anywhere else). A runner that reached here with its seal key
  *  holds the claim itself, where its private key would sit beside every other run's secrets: refused, never asked. */
-function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "testModelLoginBaseUrl">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
+function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLoginBaseUrl">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
   const seam = deps.sealKey === undefined ? runnerSeam() : undefined;
   if (!seam) throw new ClaimRefused("This run is on a model login its host supplies, which only a run's own process asks for and opens, and this claim runs in its runner.", { failure: "harness_signin" });
+  // Read again here, where the CLI starts: a value the claim's check never saw starts none.
+  const egress = loginEgressOf(deps.env ?? {});
+  if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
   const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
-  return deps.testModelLoginBaseUrl ? { ...login, testBaseUrl: deps.testModelLoginBaseUrl } : login;
+  return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
 }
 
 /**
@@ -1093,8 +1097,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         turnEnd: async () => {
           const end = await turnEnd();
           // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
-          // mid-turn, its code first.
-          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && endedOnModelLogin(end.error)) ? { ...end, error: `${name}: ${end.error}` } : end;
+          // mid-turn, and its CLI's held network, their code first.
+          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
         },
         close: async () => {
           await closeFront?.();

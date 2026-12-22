@@ -1,0 +1,8 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-harness-claude, @parcha/agentrun-kernel
+kind: feature
+---
+`AGENTRUN_LOGIN_EGRESS=required` (Linux 6.7 or newer; default `off`) holds the network of the Claude CLI of a run on its host's model login (`model_access`) to `api.anthropic.com:443`. The CLI starts in `agentrun-jail`'s network-only jail, whose one way out is a forwarder in the run's own process, on a key made for that CLI. A runner that can't hold this refuses the run and never starts the CLI on the forwarder alone.
+- Set it on every runner first, then on the server. While a runner that claims has not said that it holds the network, a server set `required` answers `features.model_login: false` and refuses a start with `model_access` (503, `details.reason` `model_login_egress`). With the setting off, nothing changes.
+- A refusal during a turn (another host, an address that is not public, the forwarder's key used by another process, the forwarder's end) ends the turn at once, with `model_login_egress` as the first word of the run's error.
+- `@parcha/agentrun-harness-claude`: a `login` that hands a token takes `egress: { jail }`. `@parcha/agentrun-kernel/host` also exports `childRunning`, `peerOf`, `pinOf`, `socketInodeNow`, `holderNote` and `peerCheckable`.
