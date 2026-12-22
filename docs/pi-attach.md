@@ -35,8 +35,9 @@ reaches a client once its entry is committed.
 - `prompt`, `steer` and `follow_up`, each with an ack, are the run's next message through the console's own way in
   (`attachMessage`), with its checks, as the person the attach named. The run decides when it goes in: between turns it
   is the next turn, during one it steers it. One client's turns go one after another, in its order.
-- `abort` stops the run's turn. Any attached client may stop it. For now the run ends with that turn, failed, as any pi
-  run whose turn gives no answer does; it does not hold for its clients yet, as a Codex run's stop is to.
+- `abort`, which Esc in the terminal sends, stops the run's turn. Any attached client may send it. For now Esc ends the
+  run: it fails with that turn, as any pi run whose turn gives no answer does, and does not hold for its clients yet. To
+  stop a run and go on with it later, use `POST /v2/runs/{run_id}/stop` and send it a message.
 - A sandbox pi run may start blank: it waits for its first terminal (120 s), and that terminal's first message is its
   first turn. Between turns it holds while a client is attached, and 30 s past the last one.
 

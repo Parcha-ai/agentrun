@@ -74,8 +74,7 @@ function take(event: Frame, ack: string | undefined): FrameIn {
  *  role, a tool call's id and its tool's name, a content part's id, its stop reason and whether it is an error. */
 export const PI_SCREEN: ScreenRules = {
   name: "pi-run-front",
-  kind: "role",
-  past: ROLES,
+  past: (message) => ROLES.has(message.role as string),
   live,
   kept: new Set(["type", "role", "toolCallId", "toolName", "id", "stopReason", "isError"]),
   frameMax: CLAUDE_FRAME_MAX,

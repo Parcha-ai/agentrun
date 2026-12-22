@@ -8,12 +8,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { isUnreleased, withLocalModels } from "../dist/local-models.js";
+import { isUnreleased, VERTEX_GEMINI_WRITES_FROM, withLocalModels } from "../dist/local-models.js";
 import { pickerCandidates } from "../dist/model-form.js";
 import { MODEL_KEYS, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { freePort } from "./fixtures/ports.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const ID = "gemini-helium";
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
@@ -29,7 +34,8 @@ const VERTEX = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 /** The id as a run names it: bare (the host's AGENT_MODEL), and under the gateway's prefix (a revision's model). */
 const FORMS = [{ env: { AGENT_MODEL: ID }, ref: undefined }, { env: {}, ref: `${MODEL_PROVIDER}/${ID}` }];
 
-test("Gemini Helium through the gateway, bare and under agent-model/, is priced at Vertex's non-global price, the higher of its two, and nothing calls it unpriced", async () => {
+test("Gemini Helium through the gateway, bare and under agent-model/, is priced at Vertex's non-global price, the higher of its two, and nothing calls it unpriced", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   for (const { env, ref } of FORMS) {
     const what = ref ?? ID;
     const { models, model, unpriced } = await runModels({ ...GATEWAY, ...env }, ref);
@@ -41,7 +47,8 @@ test("Gemini Helium through the gateway, bare and under agent-model/, is priced 
   }
 });
 
-test("on Google's providers and OpenRouter's, Gemini Helium has Google's price and limits and takes Gemini 4 Hydrogen's wire and thinking levels", () => {
+test("on Google's providers and OpenRouter's, Gemini Helium has Google's price and limits and takes Gemini 4 Hydrogen's wire and thinking levels", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const models = withLocalModels(builtinModels());
   const shape = (m) => [m?.api, m?.baseUrl, m?.reasoning, m?.input, m?.thinkingLevelMap, m?.compat];
   for (const [provider, id, sibling, price] of [

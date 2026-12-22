@@ -411,6 +411,9 @@ export interface RunView {
   finishing?: Status;
   cancel: boolean;
   working: boolean;
+  /** A runner holds the run's claim now (a running run's live claim): its loop still has the run, between turns too (a
+   *  session it holds for its attached clients). */
+  held?: boolean;
   submitted: number;
   updatedAt: string;
   rows: readonly TimelineEvent[];
@@ -424,6 +427,8 @@ export interface RunView {
    *  the run's row and claim. "live": a runner holds it; "parked": nothing used it, an attach wakes it; "waiting": for a
    *  runner's claim. */
   pane?: "live" | "parked" | "waiting";
+  /** Parked with nothing to do (idle-pause.ts): a message wakes it. */
+  idlePaused?: boolean;
   /** A live pane whose session works now: a turn its loop told begun (runner/journal-kinds.ts PANE_TURN) and not yet ended. */
   paneBusy?: boolean;
   meta: RunViewMeta;
@@ -597,6 +602,10 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
   if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
+  // Paused with nothing to do (idle-pause.ts): between turns, as it read held for its clients. Never input_required, which
+  // a host reads as a run waiting for input it cannot give; `idle_paused` on the run says no runner holds it. A person's stop
+  // of it reads as one from its request on, with no runner there yet to end it.
+  if (run.idlePaused && run.submitted === 0) return stopped(run) ? { status: "input_required", state: "idle" } : { status: "working", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
   // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no
@@ -612,8 +621,10 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // An active agentrun.budget park makes the run wait for a raise.
   if (facts.budgetWaiting()) return { status: "input_required", state: "waiting" };
   // Every message's turn is over and the newest one's ended interrupted, with no stop of the person's saying so (the
-  // harness ended it on its own): the run waits for the person, as after a stop, never working for good.
-  if (run.kind === "agentic" && run.submitted === 0 && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
+  // harness ended it on its own): the run waits for the person, as after a stop, never working for good. Not while a
+  // runner still holds it: a client's interrupt (an attached TUI's Esc) ends the turn alone, and the loop holds the run
+  // for its clients as after a completed turn, so it reads as that does, between turns (adapter-loop.ts holdForClients).
+  if (run.kind === "agentic" && run.submitted === 0 && !run.held && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
   // A cap refusal recorded only in the turn's end also makes the run wait for a raise.
   if (pausedAt(run) !== undefined) return { status: "input_required", state: "waiting" };
   // Its agent asked for the person in its browser (browser-person.ts): its turn is still open, the tool call waiting for
@@ -659,7 +670,7 @@ export interface RunMoment {
    *  the same run, under its cap: by this claim, or by the run's next claim when this one is released without the run
    *  ending. It never opens the run
    *  again (reopens: false), so one the run ends before taking is refused. A run no runner holds now (released, live
-   *  false) is not held: it takes no steer. */
+   *  false) is not held and takes no steer, unless it paused with nothing to do (idle-pause.ts): a steer wakes that one. */
   readonly heldIdle?: boolean;
   /** The run waits on a person's answer to a question it asked (input_required and waiting on ask_person): a message
    *  answers it. */
@@ -739,7 +750,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
-    heldIdle: run.kind === "agentic" && !run.pane && live && status === "working" && state === "idle" && !facts.holdFinishing?.(),
+    heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1

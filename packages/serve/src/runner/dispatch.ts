@@ -222,6 +222,9 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     keepsComputer(reason) {
       return inner?.keepsComputer?.(reason) ?? false;
     },
+    heldForClients() {
+      return inner?.heldForClients?.() ?? false;
+    },
     // The chosen loop's own processes and its end for the machine's cause (memory-pressure.ts memoryEnder): none before
     // it is chosen, or from a loop in the runner's own process.
     processes() {

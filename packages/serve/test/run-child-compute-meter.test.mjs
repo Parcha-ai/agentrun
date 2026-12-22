@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
-import { storeOn } from "./store-helpers.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
 
 const host = await import("../dist/runner/run-child-host.js");
 const { childDeps } = await import("../dist/runner/run-child-deps.js");
@@ -19,6 +19,9 @@ const { Channel } = await import("../dist/runner/run-channel.js");
 const { withinCarried } = await import("../dist/paid-calls.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
+const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+const { computerForClaim } = await import("../dist/workspace/computer-for-claim.js");
+const { Fenced } = await import("../dist/store/store.js");
 
 const KEY = randomBytes(32);
 /** The runner's settings price Daytona's vCPU and memory; the run's process's environment prices nothing. */
@@ -28,12 +31,12 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 /** A runner and a run's process on one channel: the runner's held side (heldFor) over a computerForClaim that keeps what
  *  it was handed, and the process's deps (childDeps) asking it. */
-async function pairOn(t) {
+async function pairOn(t, computerForClaim = async () => ({ release: async () => {} })) {
   const { store } = await storeOn(t);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "child-compute-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const handed = [];
-  const deps = { store, sealKey: KEY, env: { ...PRICES }, data, computerForClaim: async (_launch, _store, given) => (handed.push(given), { release: async () => {} }) };
+  const deps = { store, sealKey: KEY, env: { ...PRICES }, data, computerForClaim: async (launch, asked, given) => (handed.push(given), computerForClaim(launch, asked, given)) };
   const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
   const side = host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
   const [a, b] = duplexPair();
@@ -42,7 +45,7 @@ async function pairOn(t) {
   t.after(() => (runner.close(), child.close()));
   runner.expose("held", (method, args) => side.held[method](...args));
   const runProcess = childDeps({ claim: reads.claim, data, signal: new AbortController().signal }, {}, {}, child.remote("held"), child);
-  return { handed, runProcess };
+  return { store, handed, runProcess };
 }
 
 /** The run's ledger as the run's process holds it (RunLedger's paid, pause, judges and judged), each call kept. Its admit
@@ -182,4 +185,40 @@ test("the runner's side of the ledger takes only what reads as one: a process th
   assert.equal(host.heldComputeLedger({ paid: { admit: () => {} } }), undefined, "no settle");
   assert.equal(host.heldComputeLedger({ paid: { admit: () => {}, settle: () => {} } }), undefined, "no judged");
   assert.equal(typeof host.heldComputeLedger({ paid: { admit: async () => {}, settle: async () => {} }, judged: async () => {} })?.judges, "function");
+});
+
+test("a run's own process that only ends the computer a park kept (turnedOff, no ledger) books none of the time an earlier claim left owed: the claim's real ask books it, on the run's ledger", async (t) => {
+  // The runner's own computerForClaim, over no provider: its booking of owed time starts before one is chosen.
+  const { store, handed, runProcess } = await pairOn(t, (launch, store, given) => computerForClaim({ ...launch, runId: "run-1", epoch: 2, place: { mode: "runner" } }, store, { ...given, providers: {}, kinds: { PROVIDERS: [], providerEntry: () => undefined, keyNames: () => [] }, keyOf: async () => undefined }));
+  await queued(store);
+  const T0 = Date.UTC(2026, 11, 8, 22, 40);
+  const clock = { at: T0 };
+  await store.computerIntervals.opened({ runId: "run-1", provider: "daytona", providerId: "sb-1", kind: "linux", ...FIGURES, startedAt: T0 });
+  // The earlier claim lost the run: its ledger refuses its step, and the time is kept as owed.
+  const written = intervalWrites(store, () => {}, () => clock.at);
+  const ticks = [];
+  const lost = { paid: { admit: async () => { throw new Fenced("run-1", 1); }, settle: async () => {}, spentUsd: () => 0, heldUsd: () => 0 }, judges: () => true, judged: async () => {} };
+  const meter = computeMeter({ env: PRICES, ledger: lost, runId: "run-1", booked: written.booked, owed: written.owed, now: () => clock.at, every: (tick) => (ticks.push(tick), () => {}), log: () => {} });
+  meter.start("daytona", "sb-1", FIGURES);
+  clock.at += 300_000;
+  for (const tick of ticks) tick();
+  const owed = async () => (await store.computerIntervals.owedForRun("run-1")).length;
+  const until = async (check, what) => {
+    for (let look = 0; look < 200; look++) {
+      if (await check()) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.fail(`never: ${what}`);
+  };
+  await until(async () => (await owed()) === 1, "the lost claim's time is owed");
+  const run = ledgerOf();
+  run.build();
+  const off = await runProcess.computerForClaim({}, {}, { hadComputer: async () => true, turnedOff: "computer" });
+  assert.equal(off.off, true, "the kept computer is ended, and none is started");
+  assert.equal(handed[0].compute, undefined, "computerForClaim was handed no ledger to book on");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(await owed(), 1, "the time stays owed");
+  await runProcess.computerForClaim({}, {}, { hadComputer: async () => true, compute: { ledger: run.ledger, env: {} } }).catch(() => {});
+  await until(async () => (await owed()) === 0, "the claim's real ask books the owed time");
+  assert.deepEqual(run.admitted.filter((one) => !one.hold).map((one) => one.tag).sort(), ["memory", "vcpu"], "on the run's own ledger, once for each resource");
 });

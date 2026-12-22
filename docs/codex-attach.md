@@ -61,6 +61,15 @@ app-server.
 
 ## The host: serve and `agentrun codex` (step 2)
 
+- **Idle pause.** A held run with nothing to do for 10 minutes (no turn, no `!command` or background command running,
+  no message waiting) parks and releases its claim, terminal open or not (`idle-pause.ts`): it holds no runner's slot,
+  its computer is kept as for any park, and it still reads `working`/`idle`, with `idle_paused: true` and no
+  `claim`. A host that ends a run no runner holds must read `idle_paused` first. Its clients' sockets close (1000, "the run is
+  paused"). A message wakes it, and so does an attach that sends `AgentRun-Wake: 1`, which the CLI sends only for a
+  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A run
+  whose agent uses `checkout: pull_request` does not pause, since that checkout is fetched anew by each claim. Claude
+  Code's TUI is held and paused the same way ([claude-attach.md](claude-attach.md)).
+
 - **The front.** For a Codex-harness run, the runner makes the adapter with `attach` and opens a WebSocket front for
   the session (`runner/codex-run-front.ts`): a token of 32 random bytes, checked in constant time, handed over sealed
   under the run's claim (`store.agentAttaches`), as a pane's is. A runner that runs each run in a process of its own
@@ -80,6 +89,10 @@ app-server.
   as before, and so does a pane run while panes (`AGENTRUN_EXPERIMENTAL_CODEX_TUI`) are off. The route serves
   Codex-harness runs with no experiment flag. An open attach is checked again every 2 s: once the caller's key is
   revoked, or the run is over, the socket closes.
+- **A long thread.** All of a thread's answer is redacted before the client sees any, so it is kept short: in it, the
+  output of a command or a tool call past 4,000 characters is given as its size, and so are the oldest once 32 KB of
+  outputs are shown. The thread itself, what the model reads and what is sent live stay whole. A frame over 16,384
+  characters is redacted in a worker, and what follows it to that client waits, in order.
 - **Streamed text.** A client is sent the pieces of an item (its deltas, a terminal's stdin) only when it was sent the
   item's start; one that joins in the middle of an item, a TUI that reconnects, gets that item whole at its end,
   redacted whole. Each piece is joined to what came before it and redacted on the joined text, less a tail as long as

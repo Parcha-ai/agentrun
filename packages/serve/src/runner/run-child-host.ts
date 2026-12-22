@@ -48,12 +48,13 @@ import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
+import { SERVER_PAYS_JEV_ENV, serverPaysJev } from "../absorbed.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried, paidCallId, paidLedger } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
@@ -79,6 +80,7 @@ import { scratchHold } from "../store/scratch-hold.js";
 import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
+import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
@@ -101,7 +103,7 @@ import { compareEndOfRun } from "./compare-end.js";
 import type { Compared } from "../learn/promote.js";
 import { fastModelOf, learnedFirst, type LearnedFirst } from "./learned-first.js";
 import { workflowsAt } from "./learning-seed.js";
-import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
+import { claimMetering, heldMcpOf, mcpForClaim, resultGuardForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
@@ -1328,9 +1330,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       body.toolSettings?.[tool]?.permission !== "deny" && !launch.toolSettings?.[tool] && !isUnavailable(launch.plane?.[tool]);
     if (kind === "decision") return allowed("web_fetch") || allowed("web_search");
     if (kind !== "page") return allowed(kind);
-    // Search ranks hits but never checks a page. Browser computers also supply reads without a browser grant.
+    // A search's results are checked as pages are. Browser computers also supply reads without a browser grant.
     return pageGuardFrom(deps.env).mode !== "off" && ((revision.kind === "agentic" && body.computer?.kind === "browser") ||
-      allowed("web_fetch") || allowed("browser"));
+      allowed("web_fetch") || allowed("web_search") || allowed("browser"));
   }, reads.signal);
   /** The claim's one learned first choice: its promotion's writes are made once, however often the process asks. */
   let chosen: Promise<LearnedFirst> | undefined;
@@ -1510,7 +1512,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const args = dataOnly(input);
       if (!isObject(args)) throw refusedSpend();
       return cutDeep(await webFor("web_search", args, web =>
-        web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
+        web.search(searchArgs(args), { redactGuard: cut, ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
     webFetch: async (input, signal, workflow) => {
       const args = dataOnly(input);
@@ -1529,7 +1531,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // cut by the runner's redactor. A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
-      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
+      const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid,
+        { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store, sealKey, data: deps.data, media: { env: bindJev(copyEnv(deps.env), jev.host) } }), redact: cut }))());
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       // Held to the run's tool settings here, as each MCP call is (held-mcp-gate.ts): a deny refuses it unsent, and an
@@ -1662,7 +1665,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // made: the process names the token alone.
     codexAttachPut: async (token) => {
       if (!reads.front || !frontCli || typeof token !== "string") return false;
-      cut.hold([token]);
+      // Carried for the claim's run, which holds it too: what the process writes to the run's record is kept as
+      // written, so a token the run prints is cut from it here (journalTarget's carried cut), as from the lines the
+      // process writes.
+      cut.carry(claim.runId, [token]);
       return putAgentAttach(store, sealKey, claim, { cli: frontCli, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
     },
     codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, frontCli))),
@@ -1716,7 +1722,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const noExec = noExecRegionOf(made);
       const workspace = await runWorkspace();
       const say = typeof ask.say === "function" ? ask.say : undefined;
-      const computeLedgers = heldComputeLedgers(ask.compute, ledger);
+      // An ask that only ends the kept computer (kept-folder.ts) hands no ledger of the run's: given the runner's alone,
+      // computerForClaim would book the time an earlier claim left owed there, past the run's own ledger and its cap. It
+      // stays owed, and the claim's real ask, right after, books it.
+      const computeLedgers = typeof ask.turnedOff === "string" && ask.compute === undefined ? undefined : heldComputeLedgers(ask.compute, ledger);
       const at = stepNow();
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
@@ -1727,7 +1736,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
           // on the run's ledger in its process beside it (heldComputeLedgers).
-          compute: { ...computeLedgers, env: deps.env ?? {} },
+          ...(computeLedgers ? { compute: { ...computeLedgers, env: deps.env ?? {} } } : {}),
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
@@ -1865,8 +1874,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
-      // A computer held with no agent has none: nothing is written in its Workspace.
-      const copied = agentless ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
+      // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
+      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
@@ -2315,6 +2325,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
+  /** Whether a client is attached to the front of the run's process (a TUI's session), as that process last said. */
+  let attached = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -2714,11 +2726,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // Nothing is awaited from here to the spawn: a claim still held now is held when its process starts.
           if (startLetGo(loopDeps.signal, claim.runId, "its process was spawned", log)) return settled({ state: "interrupted" });
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
+          // Whether the server pays for the run's Jev, which its cap asks (absorbed.ts serverPaysJev).
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
           // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
           const score = runScoreOf(options);
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), [SERVER_PAYS_JEV_ENV]: serverPaysJev(claimEnv) ? "1" : "0", ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }) }, log);
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
@@ -2799,6 +2812,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
                 // it a second margin.
                 return void (await endWaits.settled());
+              case "clients":
+                return void (attached = args[0] === true);
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
@@ -3037,6 +3052,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    heldForClients(): boolean {
+      return attached;
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once

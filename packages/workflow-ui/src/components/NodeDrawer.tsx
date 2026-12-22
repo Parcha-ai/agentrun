@@ -473,7 +473,7 @@ function Definition({ workflow, path, kind }: { workflow: unknown; path: string;
   return (
     <details className="group border">
       <summary className="caps flex cursor-pointer list-none items-center gap-1.5 px-4 py-2.5 text-label text-muted-foreground hover:text-foreground">
-        <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden /> {words.definition} <span className="normal-case tracking-normal">{path}</span>
+        <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden /> {words.definition}
       </summary>
       <Pre value={own} />
     </details>

@@ -42,7 +42,7 @@ import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, type BarrierTimers } from './store.js';
 import { MCP_SERVER, TranscriptBuilder, type TurnEnd } from './transcript.js';
-import type { AttachTap } from './attach.js';
+import { NOTE, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
@@ -233,6 +233,8 @@ export interface ClaudeCodeHarnessOptions {
   /** How long the CLI waits on a silent streamed answer before it gives the stream up (durableEnv's `streamIdleMs`).
    *  Default the CLI's own, 5 minutes. */
   streamIdleMs?: number;
+  /** The model's context window, in tokens: the CLI compacts before it is full (durableEnv's `contextWindow`). */
+  contextWindow?: number;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
   /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
@@ -826,6 +828,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           toolDescriptionMax: Math.max(0, ...bridge.tools.map((t) => t.description.length)),
           // A host tool's result within the host's bound reaches the model whole (each tool is listed with it, too).
           mcpOutputTokens: MCP_OUTPUT_TOKENS,
+          ...(options.contextWindow ? { contextWindow: options.contextWindow } : {}),
         });
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';
@@ -900,8 +903,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // A skill's inline !`cmd`, and a command hook a skill or plugin declares, would run in the CLI's own process on the
           // host, outside the tools: the CLI puts a placeholder for the one and runs none of the other. The `hooks` above are
           // the SDK's callbacks, which these settings leave on.
+          // includeCoAuthoredBy off: the CLI adds no co-author or generated-with line of its own to a commit or pull request.
           // Under confineReads, the CLI's own reads of its host's files (a skill's `@path`) are denied (CLAUDE_READS_OFF).
-          settings: { disableSkillShellExecution: true, disableAllHooks: true, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
+          settings: { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
           persistSession: true,
           sessionStore: store,
           sessionStoreFlush: 'eager',
@@ -972,7 +976,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           outstanding.add(uuid);
           input.push(cliUserMessage(text, uuid, how.priority));
           // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
-          options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first);
+          options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined));
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
         };
@@ -1005,7 +1009,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             return new Error(`${CLI_OOM_KILLED}${tail ? ` (${tail})` : ''}`);
           }
           const message = `claude exited mid-turn: ${why}${machine.signal.aborted ? ' (the link to the VM was lost)' : ''}${tail ? ` (${tail})` : ''}`;
-          if (ctx.attempt < CLI_RESTARTS && deadline - Date.now() > RESTART_MIN_LEFT_MS) {
+          // A host that gave no deadline has none to run out: its turn goes on however long it has run (a platform's stop signal
+          // ends the CLI while its host drains).
+          if (ctx.attempt < CLI_RESTARTS && (ctx.deadline === undefined || deadline - Date.now() > RESTART_MIN_LEFT_MS)) {
             log('claude-agent: the CLI exited mid-turn; the drive is rebuilt from the log', { why: why.slice(0, 200), linkLost: machine.signal.aborted, attempt: ctx.attempt });
             return new Restart(message);
           }

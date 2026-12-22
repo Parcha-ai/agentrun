@@ -438,6 +438,25 @@ for (const [where, more] of MODES) {
   });
 }
 
+// A deployment closes the runner mid-turn: a pi run its terminal is attached to is drained, never handed on with its turn
+// cut (adapter-run-spec.ts, no onClients), which its next claim would end failed.
+test("a runner closing during a pi run's turn with a terminal attached lets the turn finish: the terminal hears its answer, and the run completes", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const events = [];
+  const { api, url, token, store, closeRunner } = await sandboxServe(t, { childRuns: {}, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => void events.push(event) });
+  const id = await blankRun(api, store);
+  const tui = await attachPi(t, url, token, id);
+  tui.send({ event: { type: "prompt", message: "Answer soon" }, ack: "a1" });
+  await until(() => transcript(tui).includes("user: Answer soon"), "the turn going", 60_000);
+  assert.ok(!answered(tui, "Soon."), "its answer still to come");
+  const closed = closeRunner();
+  await until(() => answered(tui, "Soon."), "the turn's answer, the runner closing", 60_000);
+  await tui.close();
+  await closed;
+  assert.equal(events.filter((event) => event.type === "drained").length, 1, JSON.stringify(events.map((event) => event.type)));
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 30_000 });
+  assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 1, "the turn asked its model once");
+});
+
 test("the value a run holds is cut from every frame a terminal is sent, live and in its history", { timeout: 300_000 }, async (t) => {
   const { api, url, token, store } = await sandboxServe(t);
   const id = await blankRun(api, store);

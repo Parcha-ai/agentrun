@@ -62,7 +62,9 @@ test("a person's long text whose count the worker refused leaves the run's cut n
   t.after(() => { firstReadBudget.ms = budget; });
   const key = stripe();
   const password = `Copper${randomBytes(4).toString("hex")}Lumen`;
-  const text = `${"the notes say the order shipped on time. ".repeat(Math.ceil(FIRST_READ_CHARS / 40))} STRIPE_KEY=${key} and password: ${password} then`;
+  // The random body is letters alone about once in 2,560 runs, so such a password is pinned beside it.
+  const letters = "CoppercccebacbLumen";
+  const text = `${"the notes say the order shipped on time. ".repeat(Math.ceil(FIRST_READ_CHARS / 40))} STRIPE_KEY=${key} and password: ${password} then password: ${letters} then`;
   assert.ok(text.length >= FIRST_READ_CHARS);
   // personSaid alone: the refusal is thrown on, never the whole text held in place of its finds.
   const bare = { origin: {}, runs: {} };
@@ -80,6 +82,7 @@ test("a person's long text whose count the worker refused leaves the run's cut n
   assert.notEqual(cut, "unreadable");
   assert.ok(cut.values.includes(key), "the next read counts it: the key is held");
   assert.ok(cut.values.some((value) => value.includes(password)), "and the password");
+  assert.ok(cut.values.includes(letters), "and the password of letters alone");
 });
 
 test("overlapping first reads of one run's long input send it to the worker once", async (t) => {

@@ -18,6 +18,7 @@
 // app-server's notifications go to every client; its requests (a tool call, an approval) are the harness's to answer.
 import { randomUUID } from 'node:crypto';
 import { RpcError } from './app-server.js';
+import { abortedOutcome } from '@parcha/agentrun-kernel/kernel';
 
 export type RpcMessage = Record<string, unknown>;
 
@@ -57,12 +58,18 @@ export interface AttachPoint {
   /** Called when that may have changed; returns the unsubscribe. */
   onChange(listener: () => void): () => void;
   link(link: AttachLink): void;
-  unlink(link: AttachLink): void;
+  /** `drive`: the drive's signal, which says why one that was halted was. */
+  unlink(link: AttachLink, drive?: AbortSignal): void;
   /** app-server's notification, for every client. */
   notify(notification: { method: string; params?: unknown }): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
   started(id: string, answer: unknown): void;
 }
+
+/** The message ids the runner and the harness give their own words (a recovery note, "agentrun:continue", a background
+ *  process's end, a retry's note), which app-server says back as the user message's `clientId`. Not "agentrun:input" and
+ *  "agentrun:command:N": a person's words go in under those. */
+export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
 
 /** How long a session holds app-server after its last client left. */
 export const ATTACH_GRACE_MS = 30_000;
@@ -82,6 +89,41 @@ export const NEW_RUN = 'agentrun: a new conversation is a new run: start one wit
 const PASS = new Set(['model/list', 'account/read', 'account/rateLimits/read', 'config/read', 'configRequirements/read', 'collaborationMode/list', 'experimentalFeature/list', 'permissionProfile/list', 'mcpServerStatus/list', 'skills/list', 'thread/loaded/list', 'thread/turns/list', 'thread/items/list']);
 /** Every method a client may ask: PASS, and those the hub answers itself. */
 export const CLIENT_METHODS: readonly string[] = ['initialize', 'thread/start', 'thread/fork', 'thread/resume', 'thread/read', 'thread/list', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/unsubscribe', 'hooks/list', 'plugin/installed', ...PASS];
+
+/** The longest output of one command or tool call a thread's answer holds, and the most it holds of them in all (the
+ *  newest kept), in characters of their JSON: past either, an output is said as its size (shortOutputs). */
+export const THREAD_OUTPUT_MAX = 4_000;
+export const THREAD_OUTPUTS_MAX = 32 << 10;
+
+/** Where each kind of item keeps its output, and how the words that say its size stand there. */
+const OUTPUTS = new Map<unknown, readonly [string, (text: string, output: unknown) => unknown]>([
+  ['commandExecution', ['aggregatedOutput', (text) => text]],
+  ['dynamicToolCall', ['contentItems', (text) => [{ type: 'inputText', text }]]],
+  ['mcpToolCall', ['result', (text, output) => ({ ...(output as object), content: [{ type: 'text', text }], structuredContent: null })]],
+]);
+
+/** The thread as a client that joins is shown it: `answer` with its long and its oldest outputs as their size. The host
+ *  redacts all of an answer before the client sees any, so a long thread's is held to what that takes seconds for. An
+ *  output is never cut, so no piece of a value the host's redaction looks for is left. The thread itself, what the model
+ *  reads and what is said live stay whole. */
+export function shortOutputs(answer: unknown): unknown {
+  let left = THREAD_OUTPUTS_MAX;
+  const short = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') return value;
+    // From the last on: the newest are the ones kept.
+    if (Array.isArray(value)) return value.map((_, at) => value.length - 1 - at).map((at) => short(value[at])).reverse();
+    const item = value as Record<string, unknown>;
+    const [field, said] = OUTPUTS.get(item.type) ?? [];
+    if (field === undefined || said === undefined) return Object.fromEntries(Object.entries(item).map(([key, one]) => [key, short(one)]));
+    const output = item[field];
+    if (output === undefined || output === null) return item;
+    const size = JSON.stringify(output).length;
+    if (size > THREAD_OUTPUT_MAX || size > left) return { ...item, [field]: said(`[${size} characters, not shown again here: read them in the console]`, output) };
+    left -= size;
+    return item;
+  };
+  return short(answer);
+}
 
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
@@ -131,7 +173,8 @@ export class CodexAttachHub implements AttachPoint {
    * `used`: whether the session already holds a submission with this id (one an earlier turn took): a client's
    * repeated id is replaced, as the session would replace it, before its start is waited on.
    */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  /** `host`: the session's host signal, whose abort is a stop. */
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -168,11 +211,19 @@ export class CodexAttachHub implements AttachPoint {
     this.changed();
   }
 
-  unlink(link: AttachLink): void {
+  unlink(link: AttachLink, drive?: AbortSignal): void {
     if (this.live !== link) return;
     this.live = undefined;
-    // That app-server's turn went with it: a recovered one is announced anew.
+    // That app-server's turn went with it (a halted drive, or its death): its clients are told it ended, so none waits on a
+    // turn no one will end. A halt that is no stop (abortedOutcome) failed it, with why; anything else is interrupted, as
+    // Codex tells them of a turn it stops. A recovered one is announced anew.
+    const turn = this.turnId;
     this.turnId = undefined;
+    if (turn !== undefined) {
+      const halted = drive?.aborted ? abortedOutcome(drive, this.options.host) : undefined;
+      const error = halted?.error === undefined ? null : { message: halted.error, codexErrorInfo: null, additionalDetails: null };
+      this.notify({ method: 'turn/completed', params: { threadId: link.threadId, turn: { id: turn, status: error ? 'failed' : 'interrupted', error, items: [] } } });
+    }
     this.linked = this.waiting();
     // Clients still here: the next drive is wanted now, not at their next request.
     if (this.clients.size) this.options.wake?.();
@@ -187,7 +238,22 @@ export class CodexAttachHub implements AttachPoint {
     waited.reject(new Refused(INVALID_REQUEST, reason));
   }
 
-  notify(notification: { method: string; params?: unknown }): void {
+  /** `notification`, or for the runner's own user message (RUNNER_ID) a `warning` (its client draws a notice, never a typed
+   *  prompt), or none: its start is not sent, its end is the notice. app-server's own `warning`s are not sent, so one a
+   *  client gets is always agentrun's. */
+  private shown(notification: { method: string; params?: unknown }): { method: string; params?: unknown } | undefined {
+    const params = notification.params as { threadId?: unknown; item?: { type?: unknown; clientId?: unknown; content?: unknown } } | undefined;
+    const item = params?.item;
+    if (notification.method === 'warning') return undefined;
+    if ((notification.method !== 'item/started' && notification.method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string' || !RUNNER_ID.test(item.clientId)) return notification;
+    if (notification.method === 'item/started') return undefined;
+    const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];
+    return { method: 'warning', params: { threadId: params?.threadId, message: content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n') } };
+  }
+
+  notify(sent: { method: string; params?: unknown }): void {
+    const notification = this.shown(sent);
+    if (!notification) return;
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
     if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
@@ -387,13 +453,13 @@ export class CodexAttachHub implements AttachPoint {
       case 'thread/resume':
         // The run's thread as the session's app-server holds it: a client's own model, folder, policy or config are not
         // the run's to change. What it asks of the answer's shape (turns left out, its first page) it keeps.
-        return link.request('thread/resume', {
+        return shortOutputs(await link.request('thread/resume', {
           ...(params.excludeTurns === true ? { excludeTurns: true } : {}),
           ...(params.initialTurnsPage && typeof params.initialTurnsPage === 'object' ? { initialTurnsPage: params.initialTurnsPage } : {}),
           threadId: link.threadId,
-        });
+        }));
       case 'thread/read':
-        return link.request('thread/read', { ...withoutPaths(params), threadId: link.threadId });
+        return shortOutputs(await link.request('thread/read', { ...withoutPaths(params), threadId: link.threadId }));
       case 'thread/list': {
         // The run's thread, whatever the client filters on: a TUI's `resume --last` asks app-server's index only, for its
         // own sources and account, and the harness's thread is in neither. Read from the thread itself. A list of
@@ -407,7 +473,7 @@ export class CodexAttachHub implements AttachPoint {
       }
       case 'thread/turns/list':
       case 'thread/items/list':
-        return link.request(method, { ...withoutPaths(params), threadId: link.threadId });
+        return shortOutputs(await link.request(method, { ...withoutPaths(params), threadId: link.threadId }));
       default:
         // A folder a client names is on the runner, not in the run's computer: the session's own are used.
         return link.request(method, withoutPaths(params));

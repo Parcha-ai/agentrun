@@ -69,7 +69,7 @@ model needs nothing here: the server lists the models of the Ollama on this mach
 `--tailscale`), or more than one API token, lists Ollama only where `OLLAMA_HOST` names it, the default address too. For
 that, or an Ollama off its default address, `agentrun service install --env OLLAMA_HOST=<host:port>` writes it into the
 service and restarts it, and `--env OLLAMA_CONTEXT_LENGTH=<tokens>` does the same for a lower context than
-65,536; a model gateway's variables (`AGENT_MODEL_BASE_URL`, `AGENT_MODEL_GATEWAY_IDS`, `AGENT_MODEL`, `AGENT_MODEL_PRICE`) go in
+65,536; a model gateway's variables (`AGENT_MODEL_BASE_URL`, `AGENT_MODEL_GATEWAY_IDS`, `AGENT_MODEL`, `AGENT_MODEL_PRICE`, and `AGENT_MODEL_PRICES`, a JSON object of each gateway model's id to its price) go in
 the same way, its key in the console. They stay through restarts, upgrades and later installs, and `--env KEY=` removes one. A service that reached Ollama through a model gateway (`AGENT_MODEL_BASE_URL` with `AGENT_MODEL_API_KEY=none`) takes the gateway off with `agentrun service install --env AGENT_MODEL_BASE_URL= --env AGENT_MODEL_GATEWAY_IDS= --env AGENT_MODEL= --env AGENT_MODEL_PRICE=` and picks the model as `ollama/<tag>`; `--env` takes no `AGENT_MODEL_API_KEY`. On a machine
 you alone use, `--env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` turns on the two start-time
 switches the same way (a switch takes `1` alone). `--env` takes the names `agentrun service install --help` lists, and

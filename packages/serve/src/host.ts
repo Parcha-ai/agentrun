@@ -64,11 +64,14 @@ export function neverFits(harness: string, memory: number, env: NodeJS.ProcessEn
   return `This server has ${sizeOf(memory / MiB)} of memory and keeps ${sizeOf(SERVER_MIB)} for itself; ${aRun(harness)} needs about ${sizeOf(runMibOf(harness, env))} more, so it can't start here. ${listed(fit)} runs fit.`;
 }
 
+/** The most runs at once a runner may hold: its slot count must fit Postgres's 32-bit `runners.slots`. */
+export const MAX_RUNS_LIMIT = 2_147_483_647;
+
 /** The cap on how many runs at once: `given`, else `AGENTRUN_MAX_RUNS`, else the default for this host's memory. A runner
  *  holds at most this many; a run past it waits queued, never refused for a place. */
 export function maxRunsOf(env: NodeJS.ProcessEnv, given?: number): number {
   const value = given ?? (env.AGENTRUN_MAX_RUNS ? Number(env.AGENTRUN_MAX_RUNS) : defaultMaxRuns(hostMemory()));
-  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`max runs is a positive integer (--max-runs, AGENTRUN_MAX_RUNS), not ${given ?? env.AGENTRUN_MAX_RUNS}`);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_RUNS_LIMIT) throw new Error(`max runs is a positive integer up to ${MAX_RUNS_LIMIT} (--max-runs, AGENTRUN_MAX_RUNS), not ${given ?? env.AGENTRUN_MAX_RUNS}`);
   return value;
 }
 

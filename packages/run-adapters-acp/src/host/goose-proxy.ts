@@ -183,7 +183,11 @@ function eventData(event: string): Record<string, unknown> | undefined {
 
 /** The bytes of a delta's piece in one stream event: of thinking alone (`thinking`), or of text, thinking and tool input. */
 function deltaBytes(event: string, thinkingOnly: boolean): number {
-  const parsed = eventData(event);
+  return deltaBytesOf(eventData(event), thinkingOnly);
+}
+
+/** deltaBytes of an event's data, parsed. */
+export function deltaBytesOf(parsed: Record<string, unknown> | undefined, thinkingOnly: boolean): number {
   const delta = parsed?.type === "content_block_delta" && isPlain(parsed.delta) ? parsed.delta : undefined;
   if (!delta) return 0;
   const piece = delta.type === "thinking_delta" ? delta.thinking : thinkingOnly ? undefined : delta.type === "text_delta" ? delta.text : delta.type === "input_json_delta" ? delta.partial_json : undefined;
@@ -204,7 +208,8 @@ function bookedUsage(usage: unknown): ProxyUsage | undefined {
 /** The data lines of a stream, parsed; each on its own, one that does not parse skipped (the proxy keeps only the head
  *  and tail of a long answer). Undefined for a whole JSON body. */
 function streamEvents(text: string): Record<string, unknown>[] | undefined {
-  const lines = text.split(/\r?\n/);
+  // A line ends at CRLF, a bare CR or LF, as the format has them and the proxy frames them.
+  const lines = text.split(/\r\n|\r|\n/);
   if (!lines.some((line) => line.startsWith("data:") || line.startsWith("event:"))) return undefined;
   const events: Record<string, unknown>[] = [];
   for (const line of lines) {

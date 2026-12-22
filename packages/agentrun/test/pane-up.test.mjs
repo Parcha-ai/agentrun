@@ -100,3 +100,20 @@ test("a refusal past 16 KiB is cut at the bound, never waited out, and says the 
   await assert.rejects(paneUp({ cli: bare, target: { base, token: TOKEN }, io: quiet, runId: "r", path: "/p", name: "codex", label: "Codex session" }), /refused \(403\)/);
   assert.ok(Date.now() - started < 1_900, `took ${Date.now() - started} ms`);
 });
+
+test("a wait for a session says once why the run's read says it waits, and goes on until the session is up", { timeout: 30_000 }, async (t) => {
+  let reads = 0;
+  const server = createServer((req, res) => {
+    reads += 1;
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", phase: "starting", waiting: { message: "waiting for a free runner" } }));
+  });
+  server.on("upgrade", (_req, socket) => socket.end(reads > 1 ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { env } = scratch("pane-up-waiting");
+  const said = [];
+  const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  const code = await runLocal(wait(false), ["wait", "--base-url", `http://127.0.0.1:${server.address().port}/v2`], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+  assert.equal(code, 0, said.join(""));
+  assert.equal(said.join("").split("waiting for a free runner").length, 2, said.join(""));
+});

@@ -111,10 +111,19 @@ test('a closed empty alternative keeps the control flags optional', () => {
   }
 });
 
-function optionalClient(schema, extra = [], config = map) {
-  const ops = operationsOf({ paths: { '/things/{id}': { post: {
+test('flags for the nonempty alternative fill only its required constants', () => {
+  const control = object({ version: { const: 1 }, label: { type: 'string' }, mode: { const: 'fast' } }, ['version', 'label']);
+  for (const oneOf of [[object({}), control], [control, object({})]]) {
+    const result = command({ oneOf });
+    assert.deepEqual(result.bodyFill, { version: 1 });
+    assert.deepEqual(result.bodyFlags.map(({ name, required }) => [name, required]), [['label', false]]);
+  }
+});
+
+function optionalClient(schema, { extra = [], config = map, pathParam = 'id' } = {}) {
+  const ops = operationsOf({ paths: { [`/things/{${pathParam}}`]: { post: {
     operationId: 'updateThing', tags: ['things'], 'x-agentrun-options-second': 'legacy',
-    parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+    parameters: [{ name: pathParam, in: 'path', required: true, schema: { type: 'string' } },
       { name: 'Idempotency-Key', in: 'header', schema: { type: 'string' } }],
     requestBody: { content: { 'application/json': { schema } } },
     responses: {},
@@ -133,12 +142,30 @@ test('dispatch by field name refuses open optional bodies, including open altern
   }
 });
 
-test('the generated optional body overload type-checks both legacy calls and explicit bodies', () => {
+function assertTypeChecks(code) {
   // Compile in place of the generated module so its imports resolve to the real transport types.
   const file = fileURLToPath(new URL('../packages/client/src/operations.generated.ts', import.meta.url));
   const options = { strict: true, noEmit: true, skipLibCheck: true, types: [], target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.NodeNext };
   const host = ts.createCompilerHost(options);
   const read = host.readFile;
+  host.readFile = path => path === file ? code : read(path);
+  const program = ts.createProgram([file], options, host);
+  assert.equal(program.getSourceFile(file)?.text, code);
+  assert.equal(ts.formatDiagnostics(ts.getPreEmitDiagnostics(program), host), '');
+}
+
+test('the optional body overload rejects path parameters that collide with its bindings', () => {
+  for (const pathParam of ['first', 'args', 'second', 'third', 'defined', 'FIRST']) {
+    assert.throws(() => optionalClient(labeled, { pathParam }), new RegExp(`updateThing.*path parameter ${pathParam}.*collides`));
+  }
+  const extra = operationsOf({ paths: { '/things/{first}/{args}': { get: {
+    operationId: 'getThing', tags: ['things'], responses: {},
+    parameters: ['first', 'args'].map(name => ({ name, in: 'path', required: true, schema: { type: 'string' } })),
+  } } } });
+  assertTypeChecks(optionalClient(labeled, { extra, pathParam: 'first_id' }));
+});
+
+test('the generated optional body overload type-checks both legacy calls and explicit bodies', () => {
   const code = optionalClient({ oneOf: [object({}), labeled] }) + `
     declare const client: Resources;
     const params = { 'Idempotency-Key': 'once' }, options = { timeoutMs: 200 };
@@ -151,10 +178,7 @@ test('the generated optional body overload type-checks both legacy calls and exp
     client.things.updateThing('a', {}, params, options);
     client.things.updateThing('a', { label: 'blue' }, params, options);
   `;
-  host.readFile = path => path === file ? code : read(path);
-  const program = ts.createProgram([file], options, host);
-  assert.equal(program.getSourceFile(file)?.text, code);
-  assert.equal(ts.formatDiagnostics(ts.getPreEmitDiagnostics(program), host), '');
+  assertTypeChecks(code);
 });
 
 test('an optional body preserves both previous call forms and explicit empty bodies', async () => {
@@ -192,7 +216,7 @@ test('adding a body overload leaves the existing template delete method and argu
   } } } });
   const config = { ...map, commands: { deleteTemplate: ['template', 'delete'] } };
   const legacy = clientText(ops, config, commandOf);
-  const combined = optionalClient(labeled, ops, config);
+  const combined = optionalClient(labeled, { extra: ops, config });
   for (const part of [/function paramsOrOptions[^]*?\n}/, /.*call\("deleteTemplate".*/]) {
     assert.match(legacy, part);
     assert.equal(combined.match(part)?.[0], legacy.match(part)[0]);

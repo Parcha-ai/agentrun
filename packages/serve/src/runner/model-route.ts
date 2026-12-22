@@ -366,10 +366,13 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     const tap = piOnOpenRouter(target) || particle ? tapped(network) : undefined;
     const sendWith = tap?.fetch ?? network;
     const level = levelOf(body);
+    // A caller that sizes its own requests (Claude Code) does not know a gateway model's ceiling: its ask is held to it
+    // (model.ts gatewayOutputCeiling), as the cap's hold is, so no provider behind the gateway is asked for more.
+    const maxTokens = body.max_tokens && target.provider === MODEL_PROVIDER && target.maxTokens ? Math.min(body.max_tokens, target.maxTokens) : body.max_tokens;
     // Particle's cache affinity: the session's id (the Messages hop's metadata.user_id), else this route's own; an
     // empty id is a caller that asked for no cache hint.
     const affinity = !particle ? {} : body.metadata?.user_id === "" ? { cacheRetention: "none" } : { sessionId: body.metadata?.user_id || cacheSession };
-    const streamOptions = { ...affinity, ...(body.max_tokens ? { maxTokens: body.max_tokens } : {}), ...(level ? { reasoning: level } : {}), ...(ollama && init.edgeAsks ? ollamaAsks(init.edgeAsks) : {}), ...(ollama ? { timeoutMs: LOCAL_HEADERS_MS } : {}), ...(init.signal ? { signal: init.signal } : {}), ...(sendWith ? { fetch: sendWith } : {}), ...(Object.keys(attribution).length ? { headers: attribution } : {}) };
+    const streamOptions = { ...affinity, ...(maxTokens ? { maxTokens } : {}), ...(level ? { reasoning: level } : {}), ...(ollama && init.edgeAsks ? ollamaAsks(init.edgeAsks) : {}), ...(ollama ? { timeoutMs: LOCAL_HEADERS_MS } : {}), ...(init.signal ? { signal: init.signal } : {}), ...(sendWith ? { fetch: sendWith } : {}), ...(Object.keys(attribution).length ? { headers: attribution } : {}) };
     const events = models.streamSimple(target as never, context as never, streamOptions as never);
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -546,7 +549,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             const used: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number } = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
             // The provider's cost of every try, summed while each stated one; unknown once one did not.
             let reported: number | undefined = 0;
-            const outputHeld = body.max_tokens ?? target.maxTokens;
+            const outputHeld = maxTokens ?? target.maxTokens;
             let heldUsd = 0;
             let spentUsd = 0;
             let replies = events;

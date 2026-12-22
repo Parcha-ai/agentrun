@@ -392,9 +392,10 @@ export async function messageCheckKnown(runners: Pick<Runners, "live">, build: s
  *  host for the login (the `model_login` kind, runner/host-model-login.ts). A runner before the field reads the launch
  *  without it and would run the run on a key; one with the field but before the ask refuses every such claim
  *  (harness_signin). Even with the ask, a runner must expect the pinned SDK's OAuth refresh marker or it refuses
- *  to start the CLI. By RUN_TOOL_DENIES_FLOOR's rule, two past the newest release tag (v0.1.0-beta.1124) until
- *  the first release that can start the CLI on the token is known. */
-export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1126";
+ *  to start the CLI, and must keep `billing: "plan"` on the run's usage lines (run-usage.ts) or its host reads plan
+ *  tokens as key-paid ones. v0.1.0-beta.1127 is the first release tag that carries all of it: v0.1.0-beta.1126 was
+ *  cut before the last two landed. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1127";
 
 /** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
 export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
@@ -480,11 +481,17 @@ export async function refuseSaidWhileEarlierRunner(runners: Pick<Runners, "live"
 }
 
 /** The first release whose runners run each harness added since runners said their build (runners.version), by the id
- *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604). A runner of an earlier build
+ *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604); Muse from
+ *  0.1.0-beta.1180, a few releases past the latest as it was added, so none without it counts; Grok
+ *  Build from the release that carries it. A runner of an earlier build
  *  refuses its claim of one, and the run fails for good (harness_not_allowed): in a deploy that rolls the server before
  *  its runners, the server offers the harness while they cannot run it. A harness added later is named here, by the
  *  release that carries it, before that release is tagged. A harness not named here runs on every runner. */
-export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([["agy", "0.1.0-beta.105"]]);
+export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([
+  ["agy", "0.1.0-beta.105"],
+  ["muse", "0.1.0-beta.1180"],
+  ["grok", "0.1.0-beta.1200"],
+]);
 
 /** Whether a runner whose row says `version` runs `harness` on a server of build `server` (RUNNER_VERSION): one with no
  *  floor (HARNESS_FLOORS), on any runner; else on a runner of the server's own build, or one that knows the floor by

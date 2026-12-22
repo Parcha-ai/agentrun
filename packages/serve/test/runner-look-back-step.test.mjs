@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { format } from "node:util";
 import { Harness } from "@earendil-works/pi-durable";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -42,7 +43,7 @@ async function drive(t, { pi, asks, close, cut, fail } = {}) {
   const stop = cut && await store.command(runId, { kind: "stop", body: {} });
   const journal = store.journal(claim);
   const events = [], writes = [], wakes = [], ticks = [], sends = [], requests = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   const stage = t.mock.method(journal, "stage");
   const log = (cut || fail || close) && t.mock.method(console, "warn", () => {});
   // Replace only the close notification between the job end and the

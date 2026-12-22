@@ -157,6 +157,21 @@ for (const cause of ["approval", "answer", "cap", "refusal", "workflow"]) {
   });
 }
 
+test("a pass stopped first for its runner's shutdown releases as a park for the shutdown, keeping its computer for the next claim; a park's own cause wins, and a pass not shut down keeps none", async () => {
+  const live = { parked: undefined, shutDown: false, clearParked() { live.parked = undefined; } };
+  const window = createReleaseWindow({}, live);
+  const calls = [];
+  window.bindPass(async (how) => { calls.push(how); });
+  await window.releasePass(said);
+  live.shutDown = true;
+  window.bindPass(async (how) => { calls.push(how); });
+  await window.releasePass(said);
+  live.parked = "approval";
+  window.bindPass(async (how) => { calls.push(how); });
+  await window.releasePass(said);
+  assert.deepEqual(calls, [{}, { parked: "shutdown" }, { parked: "approval" }]);
+});
+
 test("a refused keep commit clears a previous cause", async () => {
   const window = pass();
   const calls = [];

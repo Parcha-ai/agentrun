@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import { WAKE_HEADER } from "../idle-pause.js";
 import type { Duplex } from "node:stream";
 import type { AttachHandover, attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
@@ -24,7 +25,7 @@ interface AttachUpgradeDeps {
   authFailed(route: string, reason: string): void;
   workspaceRequired(req: IncomingMessage): boolean;
   canNameWorkspace(req: IncomingMessage): boolean;
-  pane(runId: string, cli: PanePath[2], signal: AbortSignal): Promise<AttachHandover | undefined>;
+  pane(runId: string, cli: PanePath[2], signal: AbortSignal, wake?: boolean): Promise<AttachHandover | undefined>;
   /** Whether the run is a Codex-harness run with no pane, whose own session takes the TUI (agent-attach.ts harnessAttach). */
   harnessRun(runId: string, cli: PanePath[2]): Promise<boolean>;
   /** Whether panes are on (the experiment, AGENTRUN_EXPERIMENTAL_CODEX_TUI): off, a pane run is answered as a missing one. */
@@ -108,7 +109,7 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         // A run whose harness this server no longer offers takes no turn, as it takes no message (409 harness_not_allowed).
         if (await deps.harnessOff(cli)) return deny("409 Conflict");
         if (signal.aborted) return void socket.destroy();
-        const handover = await pane(runId, cli, signal);
+        const handover = await pane(runId, cli, signal, req.headers[WAKE_HEADER] !== undefined);
         if (!handover) return deny("404 Not Found");
         if (socket.destroyed || deps.closing) return void socket.destroy();
         // Held while the caller's credential still opens this server (a key revoked, a session signed out: closed within
