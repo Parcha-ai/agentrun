@@ -146,14 +146,23 @@ export interface ViewDeps {
  *  review; a stopped run is a cancellation), as runs.ts's STATUS_OF mapped them. A running run reads its status from the
  *  journal, and so does an agentic run a person stopped, which reads running (runReadState). */
 const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed: "completed", failed: "failed", escalated: "completed", stopped: "cancelled" };
+type HoldEntry = { readonly kind: string; readonly conversationId?: unknown; readonly data?: unknown };
+/** Whether an entry of `kind` starts a turn: a CLI's turn start, or the message pi opens each of its turns with (a
+ *  trigger's under the host's kind, KINDS.input). */
+const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
+/** Whether the newest hold `isHold` finds is still in force: no entry `ends` it later in its own conversation, the
+ *  root's. A run's entries come a conversation at a time, so a subagent's come after every one of the root's. */
+const holdStands = (entries: readonly HoldEntry[], isHold: (entry: HoldEntry) => boolean, ends: (kind: string) => boolean): boolean => {
+  const at = entries.findLastIndex(isHold);
+  return at >= 0 && !entries.slice(at + 1).some((entry) => entry.conversationId === entries[at]!.conversationId && ends(entry.kind));
+};
 /** A settled run's v2 status from its row alone (STATUS_OF), the status its view reads (statusOf returns the outcome
  *  first); undefined for a run still going, whose status only its journal says. */
 /** Whether the run's loop holds it for its attached clients after its newest turn (adapter-loop.ts HELD_FOR_CLIENTS, written
- *  just before that turn's end): a live claim alone is no hold (the loop ending an unattached run's interrupted turn). */
-export const heldForClients = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): boolean => {
-  const held = entries.findLastIndex((entry) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS);
-  return held >= 0 && held > entries.findLastIndex((entry) => entry.kind === KINDS.turnStart);
-};
+ *  just before that turn's end): a live claim alone is no hold (the loop ending an unattached run's interrupted turn). A
+ *  turn after it ends it (startsTurn). */
+export const heldForClients = (entries: readonly HoldEntry[]): boolean =>
+  holdStands(entries, (entry) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS, startsTurn);
 export const settledStatusOf = (state: RunReadState): Status | undefined => (state === "running" ? undefined : STATUS_OF[state]);
 /** How long to wait before rebuilding a listing after an unreadable sign-in or tool report
  *  (listingOverStore), or a failed build (run-listing.ts). */
@@ -856,7 +865,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const holdFinishing = heldIn(holdEntries)?.state === "ended" || holdFinishingIn(holdEntries);
   // A turn's hold lasts until the next turn starts or the run ends: a message that reopens an ended run is not answered by
   // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
-  const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && records.entries.findLast(({ kind }) => kind === HOLD_TURN || kind === KINDS.turnStart || kind === KINDS.end)?.kind === HOLD_TURN;
+  const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
   return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
