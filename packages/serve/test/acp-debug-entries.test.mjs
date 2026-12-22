@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -47,6 +48,14 @@ const AGENT = new URL("./fixtures/model-acp-agent.mjs", import.meta.url).pathnam
 const PLATFORM = archivePlatform();
 const URL_OF = "https://releases.example.invalid/model-agent-1.0.0.tar.bz2";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** A gateway on loopback that lists `ids` at GET /v1/models. */
+async function gateway(t, ids) {
+  const server = createServer((req, res) => res.end(JSON.stringify(req.url === "/v1/models" ? { data: ids.map((id) => ({ id })) } : {})));
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
 
 /** The stand-in agent's release (harness-recipe.test.mjs's): `./agent`, a script that runs it, in a .tar.bz2. */
 async function release(t) {
@@ -173,21 +182,26 @@ test("Muse on a gateway of other models: its proxy is given the model's own outp
     assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens]), [["museAdapter", maxTokens]]);
   }
   const { harnessOffers } = await import("../dist/harness.js");
-  const offer = (await harnessOffers(env)).find((one) => one.id === "muse");
   const runs = ["agent-model/muse-spark-1.3", "agent-model/muse-ember-1.1", "agent-model/muse-ember-1.0"];
-  assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
+  const offered = async (listed) => {
+    const offer = (await harnessOffers({ ...env, AGENT_MODEL_BASE_URL: await gateway(t, listed) })).find((one) => one.id === "muse");
+    return [offer?.available, offer?.default_model, offer?.models, offer?.ready_models];
+  };
+  assert.deepEqual(await offered(["muse-spark-1.3", "muse-ember-1.1", "muse-ember-1.0", "gpt-6-luna"]), [true, runs[0], runs, runs]);
+  // A gateway that serves one of the three: that one alone is offered, and Spark, its default, is none here.
+  assert.deepEqual(await offered(["muse-ember-1.1", "gpt-6-luna"]), [true, null, [runs[1]], [runs[1]]]);
 });
 
 test("on serve's gateway, Goose's, agy's and Muse's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
-  const { gatewayHeadersOf, REQUEST_METADATA_ENV } = await import("../dist/request-metadata.js");
+  const { attemptTag, gatewayHeadersOf, REQUEST_METADATA_ENV, REQUEST_TAGS_HEADER, requestMetadataOf } = await import("../dist/request-metadata.js");
   const data = join(await scratch(t), "agents");
   await standIn(data, "goose", recording.GOOSE_PIN, "goose");
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
   await standIn(data, "muse", recording.MUSE_PIN, "muse");
-  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", ANTHROPIC_API_KEY: "fake-test-key", [REQUEST_METADATA_ENV]: JSON.stringify({ run_id: "run_1", turn: 1, attempt: 2 }) };
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", ANTHROPIC_API_KEY: "fake-test-key", [REQUEST_METADATA_ENV]: JSON.stringify(requestMetadataOf({ runId: "run_1", turn: 1, attempt: 2 })) };
   const headers = gatewayHeadersOf(env);
-  assert.ok(headers && Object.keys(headers).length > 0);
+  assert.equal(headers?.[REQUEST_TAGS_HEADER], attemptTag(2));
   const calls = (globalThis[RECORDS] ??= []);
   const given = async (id, model) => {
     calls.length = 0;
@@ -198,6 +212,27 @@ test("on serve's gateway, Goose's, agy's and Muse's proxies are given the header
   assert.deepEqual(await given("agy", GEMINI), [headers]);
   assert.deepEqual(await given("goose", { provider: "agent-model", modelId: MODEL }), [headers]);
   assert.deepEqual(await given("goose", { provider: "anthropic", modelId: MODEL }), [undefined]);
+});
+
+test("a held run whose model was refused at its create still gets its adapter, so its claim holds the computer: agy's and Muse's are given a model of their own; a run that is not held is refused the same model", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  // No gateway and no key: what refused the model at the create.
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data };
+  const calls = (globalThis[RECORDS] ??= []);
+  const models = { getModel: () => undefined };
+  for (const [id, factory, own] of [["agy", "agyAdapter", recording.AGY_MODELS[0]], ["muse", "museAdapter", recording.MUSE_MODELS[0]]]) {
+    // As its claim names it (heldModelOf): a revision that names no model, and one that names another harness's.
+    for (const model of [{ provider: "none", modelId: "none" }, { provider: "openai", modelId: "gpt-6.1-sol" }]) {
+      calls.length = 0;
+      await harnessTable(env)[id].adapter(env, { model, models, heldRefusal: "No model here." });
+      assert.deepEqual(calls.map((call) => [call.factory, call.model]), [[factory, own]]);
+    }
+    const gated = { ...env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key" };
+    await assert.rejects(harnessTable(gated)[id].adapter(gated, { model: { provider: "agent-model", modelId: "none" }, models }), /"none" is not one/);
+  }
 });
 
 test("a stand-in whose files no longer match its pin is refused by serve's own check before any adapter is made: Goose's binary changed after its sha256 was pinned, a file of Cursor's tree changed after its digest was pinned", { timeout: 60_000 }, async (t) => {

@@ -18,7 +18,7 @@ import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, MUSE_FACTS } from "./adapter-facts.js";
 import { agyHidden, agyMissing, agyModel, agyOwnedLook } from "./harness-agy.js";
-import { museHidden, museMissing, museModel, museModels, museOwnedLook } from "./harness-muse.js";
+import { museHidden, museMissing, museModel, museModels, museOwnedLook, museServed } from "./harness-muse.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
@@ -148,6 +148,9 @@ export interface ModuleLaunch {
   readonly price: (model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }) => number | null;
   readonly log: (message: string, fields?: Record<string, unknown>) => void;
   readonly confine?: AdapterNeeds["confine"];
+  /** Set for a held run its model kept from running (AdapterNeeds.heldRefusal): its agent never starts, and `model` may
+   *  be one the harness does not run, or none (`none`). A package that refuses such a model is given one of its own. */
+  readonly held?: true;
   /** The run's skills its skillCheck accepted, taken out of the prompt for the harness to load itself; only with a
    *  skillCheck (adapterEntry's), and only when the run has some. */
   readonly skills?: AdapterNeeds["skills"];
@@ -329,6 +332,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
         price: priceOf({ ...needs, model: provider.priceModel }),
         log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
+        ...(needs.heldRefusal !== undefined ? { held: true as const } : {}),
         ...(needs.skills?.length ? { skills: needs.skills } : {}),
         env,
       });
@@ -549,8 +553,9 @@ async function gooseLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
 async function agyLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   const found = await agyMissing(launch.env);
   if ("missing" in found) throw ownerRefused(found.missing);
-  return acpPackage()!.agyAdapter!({
-    binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+  const acp = acpPackage()!;
+  return acp.agyAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.held ? acp.AGY_MODELS![0]! : launch.model, provider: launch.provider, price: launch.price, log: launch.log,
     ...(launch.confine ? { confine: launch.confine } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
   });
@@ -593,8 +598,9 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
 async function museLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   const found = await museMissing(launch.env);
   if ("missing" in found) throw ownerRefused(found.missing);
-  return acpPackage()!.museAdapter!({
-    binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+  const acp = acpPackage()!;
+  return acp.museAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.held ? acp.MUSE_MODELS![0]! : launch.model, provider: launch.provider, price: launch.price, log: launch.log,
     ...(launch.gatewayCeiling ? { maxOutputTokens: launch.gatewayCeiling } : {}),
     ...(launch.confine ? { confine: launch.confine } : {}),
   });
@@ -615,9 +621,10 @@ function museEntryOf(facts: AdapterFacts): HarnessEntry {
   });
   return Object.freeze({
     ...base,
+    // Whether the gateway lists the model is asked where the model is chosen (museServed), never here.
     runs: (env: NodeJS.ProcessEnv, model: string) => "model" in museModel(env, model),
     offers: () => museModels().map((id) => `${MODEL_PROVIDER}/${id}`),
-    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? museModel(env, ref) : undefined),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? museServed(env, ref) : undefined),
     refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
       const chosen = given ? undefined : museModel(env, undefined);
       return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);

@@ -189,8 +189,8 @@ const CLI_HARNESSES = {
   cursor: { model: { provider: "cursor", modelId: "default" }, env: () => ({ CURSOR_API_KEY: fake("cursor") }) },
   // agy runs a Gemini model of serve's gateway here (harness-agy.ts agyModel).
   agy: { model: { provider: "agent-model", modelId: "gemini-4-neon" }, env: GATEWAY.env },
-  // Muse runs a Meta model of serve's gateway here (harness-muse.ts museModel).
-  muse: { model: { provider: "agent-model", modelId: "muse-spark-1.3" }, env: GATEWAY.env },
+  // Muse runs a Meta model serve's gateway lists (harness-muse.ts museServed): this gateway lists it.
+  muse: { model: { provider: "agent-model", modelId: "muse-spark-1.3" }, env: GATEWAY.env, models: ["muse-spark-1.3"] },
 };
 const CLI = Object.keys(CLI_HARNESSES);
 
@@ -201,9 +201,9 @@ const CLI = Object.keys(CLI_HARNESSES);
  *  computer; `plane`, the launch's tool plane; `env`, more of the runner's env; `keys`, more keys saved sealed; `body`,
  *  more of the agent's body. */
 async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snapshot the browser and click its Add button.", table = fauxTable(FAUX_HARNESS), options = {}) {
-  const gw = await startFauxGateway();
+  const { model, env: gatewayEnv, models } = CLI_HARNESSES[harness];
+  const gw = await startFauxGateway(models ? { models } : {});
   t.after(() => gw.close());
-  const { model, env: gatewayEnv } = CLI_HARNESSES[harness];
   const computer = options.computer === null ? {} : { computer: options.computer ?? BROWSER_COMPUTER };
   const opened = await storeWith(t, { harness, instructions, tools, ...computer, ...options.body }, { ...PI_LAUNCH, harness, model, ...(options.plane ? { plane: options.plane } : {}) }, options.keys);
   const handed = join(opened.dir, "handed.jsonl");
