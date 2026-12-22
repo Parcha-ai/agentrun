@@ -3440,10 +3440,10 @@ chunks, in successive windows of up to 16,000 characters. A clean verdict covers
 A new offset or selection gets its own check. A positive score withholds the entire cached page.
 
 `web_search` asks the same question of each result's web URL, title and snippet, and of any prose the provider wrote,
-one request each, at the same time as the result check below. It logs `page_guard` with `tool=web_search`. In `gate`, a
-result with a positive or missing score shows only its URL's origin, with the withheld line in place of its title and
-snippet, and the other results stand. A result's URL that is not a web URL is cut to its scheme, and one over 4,096
-characters to its origin; an origin or scheme over 300 characters is not shown. With no score for any
+one request each, at the same time as the result check below. It logs `page_guard` with `tool=web_search`, and for
+every checked search, clean ones too, one such line counting `checks`, `requests`, `unjudged` and `marked`. In `gate`, a
+result with a positive or missing score shows only the withheld line, with no URL or title, and the other results stand.
+A result's URL that is not a web URL, or is over 4,096 characters, is left out. With no score for any
 of them, the search answers one line and can be retried. A result's published date is written again as `YYYY-MM-DD`,
 and left out where it names no day. `warn` puts
 the warning before a marked snippet. `shadow` logs after the results are delivered. Each request is priced and booked

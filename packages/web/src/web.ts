@@ -168,28 +168,27 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
 
 type Found = Exclude<Search, { error: string }>;
-/** The most of a URL a result may show unchecked: a 253-character host with its scheme and port fits. */
-const ORIGIN_MAX = 300;
 /** A fetched page's check asked of each search result (its web URL, title and snippet), and of the prose a provider
- *  wrote with them, all at once. In gate a result it refuses, or cannot judge, is replaced by the line saying so, under
- *  its URL's origin, and the others stand. There a URL that is not a web URL is cut to its scheme, as guardRead cuts one,
- *  and one over URL_MAX to its origin, so that with its title and snippet it fits one window. With none judged,
- *  the search answers that line alone. In warn a marked result carries the warning. `found` itself where nothing changed. */
-async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, text: string) => Promise<GuardCheck>): Promise<Search> {
+ *  wrote with them, all at once. In gate nothing of a result goes unchecked: a URL that is not a web URL, or is over
+ *  URL_MAX, is left out, so the rest fits one window, and a result it refuses, or cannot judge, is only the line saying
+ *  so, the others standing; with none judged, the search answers that line alone. In warn a marked result carries the
+ *  warning. */
+async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, text: string) => Promise<GuardCheck>, log: WebLog): Promise<Search> {
   const [results, prose] = await Promise.all([
     Promise.all(found.results.map(async (hit) => {
       const parsed = URL.parse(hit.url);
       const web = parsed?.protocol === "https:" || parsed?.protocol === "http:";
-      const origin = web ? parsed.origin : parsed?.protocol ?? "";
-      const shown = origin.length <= ORIGIN_MAX ? origin : "";
-      const cut = mode === "gate" && (!web || hit.url.length > URL_MAX);
-      // A web origin is the one thing shown that may go unchecked; a scheme is checked like the rest.
-      const address = !cut ? (web ? hit.url : "") : web ? "" : shown;
-      return { hit, cut, shown, verdict: await ask(cut ? shown : hit.url, `${address ? `${address}\n` : ""}${hit.title}\n${hit.snippet}`) };
+      const left = mode === "gate" && (!web || hit.url.length > URL_MAX);
+      const address = web && !left ? `${hit.url}\n` : "";
+      return { hit, left, verdict: await ask(left ? "" : hit.url, `${address}${hit.title}\n${hit.snippet}`) };
     })),
     found.text ? ask("", found.text) : undefined,
   ]);
   const verdicts = [...results.map((result) => result.verdict), ...(prose ? [prose] : [])];
+  // Written for a clean search too, so a search's checks can be totalled. A long check is more than one request.
+  const count = (of: (verdict: GuardCheck) => number) => String(verdicts.reduce((sum, verdict) => sum + of(verdict), 0));
+  log("page_guard", { mode, checks: String(verdicts.length), requests: count((verdict) => verdict.coverage?.windows ?? 0),
+    unjudged: count((verdict) => Number(verdict.injection === "unjudged")), marked: count((verdict) => Number(verdict.injection !== "unjudged" && verdict.injection.verdict === "injection")) });
   if (mode === "gate" && verdicts.every((verdict) => verdict.injection === "unjudged")) {
     // Only a spent ceiling says no retry will do.
     const refusal = verdicts[0]!.refusal;
@@ -200,12 +199,12 @@ async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, tex
     : verdict.refusal && !verdict.refusal.retryable ? verdict.refusal.withheld : verdict.injection === "unjudged" ? withheldLine(at, true) : verdict.withheld ? withheldLine(at) : undefined;
   const warningOf = (verdict: GuardCheck) => (mode === "warn" && verdict.injection !== "unjudged" && verdict.injection.verdict === "injection" ? verdict.warning : undefined);
   let changed = false;
-  const hits = results.map(({ hit, cut, shown, verdict }) => {
-    const line = lineOf(verdict, shown), warning = warningOf(verdict);
-    if (line === undefined && warning === undefined && !cut) return hit;
+  const hits = results.map(({ hit, left, verdict }) => {
+    const line = lineOf(verdict, "a search result"), warning = warningOf(verdict);
+    if (line === undefined && warning === undefined && !left) return hit;
     changed = true;
-    if (line !== undefined) return { url: shown, title: "", snippet: line };
-    return { ...hit, ...(cut ? { url: shown } : {}), ...(warning ? { snippet: `${warning}. ${hit.snippet}` } : {}) };
+    if (line !== undefined) return { url: "", title: "", snippet: line };
+    return { ...hit, ...(left ? { url: "" } : {}), ...(warning ? { snippet: `${warning}. ${hit.snippet}` } : {}) };
   });
   const line = prose && lineOf(prose, "web_search"), warning = prose && warningOf(prose);
   const text = line ?? (warning && `${warning}. ${found.text}`);
@@ -616,7 +615,7 @@ export function createWeb(config: WebConfig): Web {
         const step = { ...(signal && policy.mode !== "shadow" ? { signal } : {}), ms: config.bounds?.decideMs, pay: decisionPay(pay, fees) };
         const log: WebLog = (event, fields) => config.log?.(event, { ...fields, tool: "web_search" });
         const paged = policy.mode === "off" ? undefined
-          : guardSearch(selected, policy.mode, (url, text) => guardParts(guardDecider ?? held, redact(url), 200, guardWindows(redact(text)), step, policy, log));
+          : guardSearch(selected, policy.mode, (url, text) => guardParts(guardDecider ?? held, redact(url), 200, guardWindows(redact(text)), step, policy, log), log);
         // Handled from the start: it can fail while the result check is still out. The wait below still sees it.
         void paged?.catch(() => {});
         let refused: Search | undefined;
