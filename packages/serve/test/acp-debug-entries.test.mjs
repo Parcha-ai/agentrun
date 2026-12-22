@@ -190,6 +190,9 @@ test("Muse on a gateway of other models: its proxy is given the model's own outp
   assert.deepEqual(await offered(["muse-spark-1.3", "muse-ember-1.1", "muse-ember-1.0", "gpt-6-luna"]), [true, runs[0], runs, runs]);
   // A gateway that serves one of the three: that one alone is offered, and Spark, its default, is none here.
   assert.deepEqual(await offered(["muse-ember-1.1", "gpt-6-luna"]), [true, null, [runs[1]], [runs[1]]]);
+  // One whose list can't be read as the offers are made (nothing answers there): all three stay offered.
+  const unread = (await harnessOffers({ ...env })).find((one) => one.id === "muse");
+  assert.deepEqual([unread?.default_model, unread?.models, unread?.ready_models], [runs[0], runs, runs]);
 });
 
 test("on serve's gateway, Goose's, agy's and Muse's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
