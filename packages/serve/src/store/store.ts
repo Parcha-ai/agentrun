@@ -268,6 +268,8 @@ export interface LastWorkingRun {
   readonly behind: boolean;
   /** A runner holds the run now. */
   readonly held: boolean;
+  /** Paused with nothing to do (idle-pause.ts), read from its row: current whatever `behind` says. */
+  readonly idlePaused: boolean;
 }
 /** A run as a list reads it (Runs.listed): its row, its agent's archive time, and its listing as kept (null: none built). */
 export interface ListedRun {

@@ -243,7 +243,7 @@ const MODEL_PARAMETER: Json = {
 /** runslight/1: GET /runs' light view, for a host that polls which runs still work. */
 const VIEW_PARAMETER: Json = {
   name: "view", in: "query", required: false,
-  description: "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
+  description: "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it; a run paused with nothing to do is, from the moment it pauses, with `idle_paused`. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
   schema: { type: "string", enum: ["light"] },
   "x-agentrun-serve": "runslight/1",
 };
@@ -5623,6 +5623,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           cost: { type: "object", additionalProperties: false, required: ["usd", "cap_usd"], properties: { usd: { type: ["number", "null"], description: "The run's `cost.usd` as last listed; null while unknown." }, cap_usd: { type: ["number", "null"], description: "The run's `cost.cap_usd` as last listed; null for none." } } },
           behind: { type: "boolean", description: "The run moved since it was last listed: its status, state and cost may read otherwise now." },
           held: { type: "boolean", description: "A runner holds the run now. False between runners, and for a run no runner is left to take." },
+          idle_paused: { ...(IDLE_PAUSED as object), description: "`true` for a run paused with nothing to do (the run's `idle_paused`), read from its row: current whatever `behind` says, and listed from the moment it pauses. Absent otherwise." },
         },
       },
       description: "Present only with `view=light`: the runs last listed working, newest first.",

@@ -80,6 +80,7 @@ import { workflowCallsIn } from "../../learning-cost.js";
 import { readProjectCheckpoints } from "./project-checkpoints.js";
 import { aadOf, sealedAt } from "../seal.js";
 import type { PauseRequest } from "../../run-pause-state.js";
+import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
 
 /** Registry writers UPDATE/DELETE this same row, so a prepared cutover and a credential/catalog edit serialize. */
 async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly McpGuard[] = []): Promise<void> {
@@ -2210,21 +2211,25 @@ class SqliteStore implements Store, LeaseStore {
         const behind = listingBehind(n.sql);
         const listing = readableJson(d, "runs.listing"); // its title is a run's own text
         const item = (...path: string[]) => ["item", ...path];
-        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number }>(
+        // Paused with nothing to do, from the row alone (idle-pause.ts), so it is listed from the moment it parks, before
+        // any list builds its listing again. A message waiting for a runner has woken it.
+        const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind = 'steer'
+                AND commands.taken_at IS NULL AND commands.refused IS NULL AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])}))`;
+        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number; paused: number }>(
           `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
                   ${d.jsonNumber(listing, item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
-                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held
+                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held, CASE WHEN ${paused} THEN 1 ELSE 0 END AS paused
              FROM runs JOIN agents ON agents.id = runs.agent_id
             WHERE runs.state IN ('queued', 'running', 'parked') AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
               AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}
-              AND ${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
+              AND (${paused} OR (${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})))
             ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
-          ...behind.params(n.params), ...n.params, ...(workspace === undefined ? [] : [workspace]), ...behind.params(n.params), ...n.params, limit + 1, offset,
+          ...behind.params(n.params), ...n.params, IDLE_PAUSED_WORDS, ...(workspace === undefined ? [] : [workspace]), IDLE_PAUSED_WORDS, ...behind.params(n.params), ...n.params, limit + 1, offset,
         );
         // Postgres answers a JSON number as numeric, which its driver reads as text.
         const usd = (value: number | string | null) => (value === null ? null : Number(value));
         return {
-          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)) })),
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: Number(row.paused) ? "idle" : String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)), idlePaused: Boolean(Number(row.paused)) })),
           more: rows.length > limit,
         };
       },

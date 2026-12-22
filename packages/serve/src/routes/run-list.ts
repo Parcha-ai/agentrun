@@ -185,7 +185,7 @@ export function runListRoutes({
     }
     const { limit, offset } = pageOf(url);
     const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
-    const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held }));
+    const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held, ...(run.idlePaused ? { idle_paused: true } : {}) }));
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 

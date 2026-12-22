@@ -1717,6 +1717,7 @@ export interface components {
       };
       behind: boolean;
       held: boolean;
+      idle_paused?: true;
     }[];
   };
   RunResult: {

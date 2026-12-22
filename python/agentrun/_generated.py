@@ -4413,7 +4413,7 @@ class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=Fa
     draft: Literal[True]
 
 
-class RunListWorkingItem(TypedDict):
+class _RunListWorkingItemRequired(TypedDict):
     run_id: str
     agent_id: str
     status: Literal["working"]
@@ -4421,6 +4421,10 @@ class RunListWorkingItem(TypedDict):
     cost: RunListWorkingItemCost
     behind: bool
     held: bool
+
+
+class RunListWorkingItem(_RunListWorkingItemRequired, total=False):
+    idle_paused: Literal[True]
 
 
 class RunListWorkingItemCost(TypedDict):

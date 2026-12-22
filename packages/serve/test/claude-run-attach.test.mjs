@@ -542,6 +542,23 @@ const releasedRunners = async ({ data }) => {
   await db.close();
 };
 
+/** The reads a host makes of a paused run, over and over: each says it is paused (the light list from the moment it
+ *  parks, before any list has built its listing again), and none of them wakes it. */
+async function readPaused({ api, store }, id) {
+  const { epoch } = await store.runs.get(id);
+  for (let i = 0; i < 3; i++) {
+    const light = (await api("GET", "/runs?status=working&view=light")).body.working.find((one) => one.run_id === id);
+    assert.deepEqual([light?.status, light?.state, light?.held, light?.idle_paused], ["working", "idle", false, true], `the light list: ${JSON.stringify(light)}`);
+    const run = (await api("GET", `/runs/${id}`)).body;
+    assert.deepEqual([run.status, run.idle_paused, run.claim], ["working", true, null]);
+    assert.equal((await api("GET", `/runs/${id}/timeline`)).status, 200);
+    assert.equal((await api("GET", "/runs")).body.runs.find((one) => one.run_id === id).idle_paused, true, "the list");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+  }
+  const after = await store.runs.get(id);
+  assert.deepEqual([after.state, after.epoch], ["parked", epoch], "a plain read woke it");
+}
+
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
 async function idleClaude(t) {
@@ -583,7 +600,7 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   await run.paused();
   const paused = (await api("GET", `/runs/${id}`)).body;
   assert.deepEqual([paused.status, paused.state, paused.idle_paused, paused.claim], ["working", "idle", true, null], JSON.stringify(paused));
-  assert.equal((await api("GET", "/runs")).body.runs.find((one) => one.run_id === id).idle_paused, true, "and in the list");
+  await readPaused(run, id);
   const boxes = run.boxes.length;
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them", expect_mode: "steer" })).status, 202);
   await until(() => existsSync(join(run.folder, "read-back.txt")), "the woken turn's command", 120_000);

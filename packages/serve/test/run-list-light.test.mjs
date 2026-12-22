@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { openStore } from "../dist/store/index.js";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -162,4 +163,21 @@ test("a workspace's light list holds its own runs alone", { timeout: 120_000 }, 
   assert.deepEqual(ids(await read(scoped, "org:none")), []);
   assert.deepEqual(ids(await read(operator)).sort(), ["run-one", "run-two"]);
   assert.notEqual((await read(scoped)).status, 200, "a workspace token names its workspace");
+});
+
+test("a run paused idle is in the light list from the moment it parks, idle_paused, until a message waits for it", { timeout: 120_000 }, async (t) => {
+  const { api, store, seen, listingSettled } = await lightServer(t);
+  const { claim } = await working(store, "idle", 1);
+  await listingSettled();
+  await store.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
+  await store.release(claim);
+  seen.on = true;
+  const paused = await api("GET", LIGHT);
+  seen.on = false;
+  assert.deepEqual(paused.body.working.map((run) => [run.run_id, run.status, run.state, run.held, run.idle_paused]), [["idle", "working", "idle", false, true]], JSON.stringify(paused.body));
+  assert.deepEqual([seen.gets, seen.puts], [[], []], "the light list built a run's view");
+  const { body: doc } = await api("GET", "/openapi.json");
+  assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/RunList" }, paused.body), []);
+  await store.command("idle", { kind: "steer", body: { content: "go on" } });
+  assert.deepEqual((await api("GET", LIGHT)).body.working.filter((run) => run.idle_paused), [], "a message waiting has woken it");
 });

@@ -397,6 +397,7 @@ export type RunList = {
     };
     behind: boolean;
     held: boolean;
+    idle_paused?: true;
   }>;
 };
 
