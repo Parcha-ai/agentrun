@@ -122,7 +122,7 @@ export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTAC
       if (signal?.aborted) throw new Error("the TUI has exited.");
       const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true, wake });
       if (socket) return (attached = true), socketOf(socket, rest);
-      if (refusal(status)) throw new Error(attachRefusal(status, message));
+      if (refusal(status)) throw Object.assign(new Error(attachRefusal(status, message)), { status });
       if (!attached && n >= tries) throw new Error(`the server did not take the run's connection after ${tries} tries${status ? ` (its last answer HTTP ${status})` : ""}.`);
       await sleep(Math.min(backoffMs * 2 ** (n - 1), Math.max(backoffMs, ATTACH_WAIT_MS)), undefined, signal ? { signal } : {}).catch(() => {});
     }

@@ -653,7 +653,8 @@ test("a run that paused while the connection was lost: the refused dial is told 
   let paused = false;
   hub.attach = async (options) => {
     asked.push(options.wake);
-    if (paused && !options.wake) throw new Error("the server refused the run's connection (HTTP 404)");
+    const status = hub.refuse ?? (paused && !options.wake ? 404 : undefined);
+    if (status) throw Object.assign(new Error("refused"), { status });
     return attach();
   };
   const { shim, post, events } = await shimOf(t, hub, { quietMs: 5_000, idlePaused: async () => paused });
@@ -668,11 +669,17 @@ test("a run that paused while the connection was lost: the refused dial is told 
   hub.send({ ack: hub.got[0].ack });
   assert.equal((await answered).status, 200);
   assert.deepEqual(asked, [false, false, true]);
-  // Refused with the run not paused: final, in the refusal's words.
-  paused = false;
-  await until(() => !shim.paused);
-  const refused = standIn();
-  const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(new Error("no session")) : refused.attach(options)), idlePaused: async () => false });
-  refused.drop(1006);
-  assert.equal((await other.closed).error.message, "no session");
+  // Final, in the refusal's words: no session with the run not paused, and access taken away though it is.
+  for (const [status, idle] of [[404, false], [403, true]]) {
+    const refused = standIn();
+    const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(Object.assign(new Error("refused"), { status })) : refused.attach(options)), idlePaused: async () => idle });
+    refused.drop(1006);
+    assert.equal((await other.closed).error.message, "refused", `${status}`);
+  }
+  // Access taken away while it is paused: the turn that asks to wake it learns so.
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  hub.refuse = 403;
+  void post({ type: "user", uuid: "typed-2", message: { role: "user", content: "again" } }).catch(() => {});
+  assert.equal((await shim.closed).error.message, "refused");
 });

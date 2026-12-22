@@ -209,8 +209,9 @@ const MAX_BODY = 16 * 1024 * 1024;
  * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
  * empty conversation, nor wait on one that never comes. `started` is the model the run was started on, where the caller
  * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
- * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection is refused,
- * which a run that paused meanwhile does (a laptop asleep through the pause never hears it said).
+ * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection finds
+ * no session (the throw's `status` 404), as one of a run that paused meanwhile does (a laptop asleep through the pause never
+ * hears it said). Any other refusal (access taken away) is final, paused or not.
  */
 export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false }) {
   const sessionId = sessionIdOf(runId);
@@ -325,13 +326,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         ws = await attach({ wake: asked });
       } catch (error) {
         clearTimeout(lost);
-        if (paused && !shut) {
+        const noSession = error.status === 404;
+        if (paused && noSession && !shut) {
           // Not up yet (a woken run still waiting for a runner): paused still, and tried again when asked.
           note(error.message);
           asked = await untilWoken();
           continue;
         }
-        if (started && !shut && (await idlePaused().catch(() => false)) && !shut) {
+        if (started && noSession && !shut && (await idlePaused().catch(() => false)) && !shut) {
           asked = await pausedHere();
           continue;
         }

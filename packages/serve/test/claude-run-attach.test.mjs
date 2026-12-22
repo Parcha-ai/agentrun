@@ -912,8 +912,10 @@ for (const late of [false, true]) {
     // The thread itself, as a client that attaches afterwards is given it.
     const again = await attachClaude(t, url, token, id);
     await until(() => again.got.some((frame) => Array.isArray(frame.history)), "the history", 40_000);
-    const inThread = again.got.find((frame) => Array.isArray(frame.history)).history.filter((entry) => entry.type === "user").map((entry) => JSON.stringify(entry.message));
-    assert.equal(inThread.join("").split("no room words").length - 1, 1, JSON.stringify(inThread));
+    // Its own message, or one sent with the run's note of the raise, which is shown as a notice.
+    const { history } = again.got.find((frame) => Array.isArray(frame.history));
+    const inThread = history.filter((entry) => entry.type === "user" || entry.subtype === "informational").map((entry) => JSON.stringify(entry.message ?? entry.content));
+    assert.equal(inThread.join("").split("no room words").length - 1, 1, JSON.stringify(history));
     assert.ok((await read()).cost.usd < 5);
   });
 }
