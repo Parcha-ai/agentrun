@@ -33,7 +33,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID } from "./attach.js";
 
 /** A name app-server accepts for a dynamic tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -617,8 +617,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // each turn is tracked on its own.
           const admitted = admitting.then(async () => {
             await ready();
-            // A session with clients keeps the host's id, which a client's turn/start waits on (attach.ts); one placed before is new.
-            const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((s) => s.id === sent.id) ? sent.id : randomUUID();
+            // A session with clients keeps the host's id: a client's turn/start waits on its own, and the runner's says the text
+            // is no person's (attach.ts). One placed before is new, the runner's still told as its.
+            const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
+            const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+            const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
+            const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
             await drive.submit({ id, kind: "prompt", text });
             void run();
           });

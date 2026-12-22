@@ -73,8 +73,9 @@ test("a session that reads idle once its turn is sent: the run waits for the tur
   assert.deepEqual(ran, ["lookup"], "the turn's call ran before the run ended");
 });
 
-test("a client that attaches, or a person's !command that starts, while the loop asks what still runs is held for: no pause, the command ends with its output, and the run pauses once idle again", { timeout: 60_000 }, async (t) => {
-  const IDLE_MS = 600;
+test("a client that attaches, or a person's !command that starts, shortly before the pause is held for: no pause, the command ends with its output, and the run pauses once idle again", { timeout: 60_000 }, async (t) => {
+  const IDLE_MS = 2_000;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   let commandEnds;
   let commandSignal;
   const shell = {
@@ -99,8 +100,7 @@ test("a client that attaches, or a person's !command that starts, while the loop
 
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
-  /** Each time the loop asks what still runs: the test answers when it says. */
-  const asks = [];
+  let sent = false;
   const adapter = {
     id: "done-at-once",
     check: () => [],
@@ -108,7 +108,7 @@ test("a client that attaches, or a person's !command that starts, while the loop
       let state = "new";
       return {
         get state() { return state; },
-        async send() { state = "idle"; },
+        async send() { state = "idle"; sent = true; },
         async recover() {},
         async settleOpenTurn() {},
         turnEnd: async () => ({ status: "completed" }),
@@ -124,29 +124,27 @@ test("a client that attaches, or a person's !command that starts, while the loop
     input: "Find it.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
     hooks: quiet,
-    attached: { held: () => front.held(), used: () => front.used(), idle: () => front.idle(), busy: () => new Promise((resolve) => asks.push(resolve)) },
+    attached: { held: () => front.held(), used: () => front.used(), idle: () => front.idle() },
   }));
   const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
   const state = async () => (await opened.server.runs.get("run-1")).state;
-  const asked = (n) => until(() => asks.length === n, `asked ${n} times what still runs (the run is ${asks.length} asks in)`, 10_000);
 
-  await asked(1);
+  await until(() => sent, "the run's turn", 10_000);
+  await wait(IDLE_MS * 0.5);
   await join();
-  asks[0](false);
-  await asked(2);
-  assert.equal(await state(), "running", "a client that attached meanwhile is held for");
+  await wait(IDLE_MS * 0.6);
+  assert.equal(await state(), "running", "the bound counts from the client that attached");
 
   tui.send(JSON.stringify({ id: 1, method: "thread/shellCommand", params: { threadId: "th-1", command: "echo bang-out" } }));
   await until(() => commandEnds !== undefined, "the command runs", 10_000);
-  asks[1](false);
-  await new Promise((resolve) => setTimeout(resolve, IDLE_MS * 2));
+  await wait(IDLE_MS * 2);
   assert.deepEqual([await state(), commandSignal.aborted], ["running", false], "no pause under a person's command");
+  const ended = Date.now();
   commandEnds();
   await until(() => got.some((m) => m.method === "item/completed"), "the command's item ends", 10_000);
   assert.equal(got.find((m) => m.method === "item/completed").params.item.aggregatedOutput, "bang-out\n");
 
-  await asked(3);
-  asks[2](false);
-  await until(async () => (await state()) === "parked", "the run pauses once idle again", 10_000);
+  await until(async () => (await state()) === "parked", "the run pauses once idle again", 20_000);
+  assert.ok(Date.now() - ended >= IDLE_MS, "the bound counts from the command's end");
 });

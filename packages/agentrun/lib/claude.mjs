@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -280,7 +280,7 @@ export const CLAUDE = {
       io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n`);
+    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n  ${backgroundLine(runId, values)}\n`);
     return left || code === 0 ? 0 : 1;
   },
 };

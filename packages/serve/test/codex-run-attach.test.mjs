@@ -18,12 +18,14 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
-import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
+import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { runFolder } from "../dist/workspace/index.js";
+import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 
 // The pinned Codex, for the one row that runs it: without it here that row skips; with AGENTRUN_CODEX_REQUIRE_BINARY=1
@@ -402,6 +404,78 @@ test("a held value split across streamed deltas (two, three) never reaches a cli
   }
 });
 
+/** A front whose session sends what `say` is given, its large frames cut by `ahead`: the client's socket, and what it got. */
+async function frontSaying(t, ahead, more = {}) {
+  let say;
+  let left = 0;
+  const front = await startRunFront({
+    session: { attach: (client) => ((say = (m) => client.send(m)), { receive: (m) => client.send({ id: m.id, result: { data: [], ...(m.method === "thread/read" ? { thread: LONG } : {}) } }), close: () => void (left += 1) }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text.replaceAll("hold-me", "[redacted]"),
+    held: () => ["hold-me"],
+    ahead,
+    ...more,
+  });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const got = [];
+  ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  return { ws, got, say: (m) => say(m), left: () => left };
+}
+const LONG = `${"a long thread ".repeat(2_000)}hold-me`;
+/** What each frame is, in order: an answer's id, or a notification's method. */
+const kinds = (got) => got.map((m) => m.id ?? m.method);
+const named = (method, params = {}) => ({ method, params: { threadId: "th", turnId: "tu", ...params } });
+
+test("a long answer is redacted off the event loop, and all that comes after it, the front's own answers too, reaches the terminal after it, in order", async (t) => {
+  const cuts = [];
+  const { ws, got, say } = await frontSaying(t, (make) => new Promise((resolve) => cuts.push(() => resolve(make((text) => text.replaceAll("hold-me", "[redacted]"))))));
+  ws.send(JSON.stringify({ id: 1, method: "thread/read", params: {} }));
+  await until(() => cuts.length === 1, "the long answer handed over");
+  // An item that starts, streams and ends behind it; then two requests, one the front answers itself.
+  say(named("item/started", { item: { id: "i1", type: "agentMessage", text: "" } }));
+  for (const delta of ["it says hold", "-me and more"]) say(named("item/agentMessage/delta", { itemId: "i1", delta }));
+  say(named("item/completed", { item: { id: "i1", type: "agentMessage", text: "it says hold-me and more" } }));
+  ws.send(JSON.stringify({ id: 2, method: "account/read", params: {} }));
+  ws.send(JSON.stringify({ id: 3, method: "model/list", params: {} }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(got, [], "nothing passes the answer that waits");
+  // Each frame behind it is cut in its turn, too.
+  const cutting = setInterval(() => cuts.shift()?.(), 1);
+  t.after(() => clearInterval(cutting));
+  await until(() => got.some((m) => m.id === 3), "all of them");
+  assert.deepEqual([kinds(got)[0], kinds(got)[1], ...kinds(got).slice(-3)], [1, "item/started", "item/completed", 2, 3]);
+  assert.equal(got[0].result.thread, LONG.replace("hold-me", "[redacted]"));
+  assert.equal(got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join(""), "it says [redacted] and more", "its pieces stream, as its start was sent first");
+  assert.doesNotMatch(JSON.stringify(got), /hold-me/);
+});
+
+test("a long answer whose cut fails is an error under its id, a turn's end goes with its words withheld, and neither is sent uncut", async (t) => {
+  const { ws, got, say } = await frontSaying(t, async () => { throw new Error("the worker stopped"); });
+  ws.send(JSON.stringify({ id: 1, method: "thread/read", params: {} }));
+  await until(() => got.length === 1, "the answer");
+  assert.deepEqual(got[0], { id: 1, error: { code: -32603, message: WITHHELD_ANSWER } });
+  say(named("turn/completed", { turn: { id: "tu", status: "completed", said: LONG } }));
+  await until(() => got.length === 2, "the turn's end");
+  assert.deepEqual(got[1], named("turn/completed", { turn: { id: "tu", status: "completed", said: "[redacted]" } }));
+});
+
+test("a terminal that closes while its answer is cut is sent no more, and one with more waiting than it may leave unread is dropped", async (t) => {
+  const cuts = [];
+  const { ws, got, say, left } = await frontSaying(t, (make) => new Promise((resolve) => cuts.push(() => resolve(make((text) => text)))), { liveness: { heartbeatMs: 1_000, silentMs: 60_000, sendMax: 100_000 } });
+  ws.send(JSON.stringify({ id: 1, method: "thread/read", params: {} }));
+  await until(() => cuts.length === 1, "the answer handed over");
+  say(named("item/started", { item: { id: "i1", type: "agentMessage", text: "" } }));
+  for (let at = 0; at < 2; at += 1) say(named("turn/completed", { turn: { id: "tu", status: "completed", said: LONG } }));
+  assert.equal(left(), 0, "under the limit it stays");
+  say(named("turn/completed", { turn: { id: "tu", status: "completed", said: LONG } }));
+  await until(() => left() === 1 && ws.readyState === WebSocket.CLOSED, "the drop");
+  cuts[0]();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual([cuts.length, got.length], [1, 0], "nothing after it was cut, nothing was sent");
+});
+
 test("a request id still unanswered is refused when sent again, so the first answer is still screened as what it asked", async (t) => {
   const front = await startRunFront({
     session: { attach: (client) => ({ receive: (m) => {
@@ -447,7 +521,7 @@ async function screenedFront(t, more = {}, heard = () => {}) {
   const { ws } = await dialFront(t, front, front.token);
   const replies = [];
   ws.on("message", (raw) => replies.push(String(raw)));
-  return { front, ws, replies };
+  return { front, ws, replies, hub };
 }
 
 test("a client's config/read says the folder it asks about is trusted, so a Codex TUI opens on no folder-trust dialog; it names no other folder", async (t) => {
@@ -481,6 +555,18 @@ test("a client's config/read says the folder it asks about is trusted, so a Code
   // What the session is asked is unchanged: its own folder, never the client's.
   assert.ok(asked.filter((a) => a.method === "config/read").every((a) => !JSON.stringify(a.params ?? {}).includes("/srv/elsewhere/repo")), JSON.stringify(asked));
   assert.deepEqual([...new Set(asked.map((a) => a.method))], ["config/read"], "the session is asked config/read alone");
+});
+
+test("the runner's own words (a background process's end) reach a client's socket as a warning, redacted; app-server's own warnings do not", async (t) => {
+  const { ws, replies, hub } = await screenedFront(t, { redact: (text) => text.replaceAll("hold-me", "[redacted]") });
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "th-1" } }));
+  await until(() => replies.length === 1, "the resume's answer");
+  const said = (method, id, clientId, text) => hub.notify({ method, params: { threadId: "th-1", item: { type: "userMessage", id, clientId, content: [{ type: "text", text }] } } });
+  hub.notify({ method: "warning", params: { threadId: "th-1", message: "app-server's own" } });
+  for (const method of ["item/started", "item/completed"]) said(method, "i1", "agentrun:background-ended:1@10", "Background process 1 ended: hold-me");
+  for (const method of ["item/started", "item/completed"]) said(method, "i2", "tui-1", "typed");
+  await until(() => replies.some((raw) => raw.includes("item/completed")), "the person's message");
+  assert.deepEqual(replies.slice(1).map((raw) => JSON.parse(raw)).map(({ method, params }) => [method, params.item?.id ?? params.message]), [["warning", "Background process 1 ended: [redacted]"], ["item/started", "i2"], ["item/completed", "i2"]]);
 });
 
 test("a client's config/batchWrite (the folder-trust dialog's \"Trust\") is refused and never reaches the session: no client rewrites the run's Codex config", async (t) => {
@@ -778,7 +864,8 @@ async function gateway(t, said = "Codex answered.", inputTokens = () => 1000) {
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push({ path: req.url, auth: req.headers.authorization, body: JSON.parse(body || "{}") });
-    const events = [{ type: "response.output_text.delta", delta: await (typeof said === "function" ? said() : said) }, { type: "response.completed", response: { usage: { input_tokens: inputTokens(), output_tokens: 100 } } }];
+    const out = await (typeof said === "function" ? said(seen.at(-1).body) : said);
+    const events = [typeof out === "string" ? { type: "response.output_text.delta", delta: out } : { type: "response.output_item.done", item: { type: "function_call", call_id: `call-${seen.length}`, ...out } }, { type: "response.completed", response: { usage: { input_tokens: inputTokens(), output_tokens: 100 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
@@ -1032,6 +1119,17 @@ test("a client's stop-like frames, and a turn whose answer says the run was stop
   assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status), "the stop taken");
   const [code, reason] = await closed;
   assert.deepEqual([code, String(reason)], [1000, "the run ended"]);
+});
+
+test("a message sent while a run with no input still starts is its first turn, once, in the same claim", { timeout: 180_000 }, async (t) => {
+  const { api, gw, store } = await codexServe(t, {}, { attachFirstMs: 8_000 });
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
+  assert.equal(gw.seen.length, 1);
+  assert.match(JSON.stringify(gw.seen[0].body.input), /very first/);
+  assert.doesNotMatch(JSON.stringify(rows), /No message came while the run waited/, "the hold for a first client saw it");
+  assert.equal((await store.runs.get(id)).epoch, 2, "one claim, given back once");
 });
 
 test("a run started with no input whose TUI never comes stops once its first wait lapses (idle, waiting on a message), with no turn; a message starts it then", { timeout: 180_000 }, async (t) => {
@@ -1382,6 +1480,50 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   await again.close();
 });
 
+test("a background command still running holds the run past the grace, up to its own bound; with none, the grace alone", async (t) => {
+  let alive = true;
+  const { front } = await echoFront(t, { graceMs: 100, backgroundMs: 600, alive: () => alive });
+  const { ws } = await dialFront(t, front, front.token);
+  ws.close();
+  await once(ws, "close");
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(front.held(), true, "past the grace, a command runs");
+  alive = false;
+  assert.equal(front.held(), false, "it ended: the grace alone");
+  alive = true;
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(front.held(), false, "past the bound, as with none");
+  const again = await dialFront(t, front, front.token);
+  assert.equal(again.status, 101);
+  assert.equal(front.held(), true, "a terminal that attaches again holds it");
+});
+
+test("a background command still running keeps the run from pausing: a terminal there, closed, or none yet in the claim that woke it", async (t) => {
+  let alive;
+  const bounds = { graceMs: 100, idleMs: 200, backgroundMs: 1_000, alive: () => alive };
+  const reads = (front, ms, runs) => ((alive = runs), { held: front.held(Date.now() + ms), idle: front.idle(Date.now() + ms) });
+  const [on, pause, over] = [{ held: true, idle: false }, { held: false, idle: true }, { held: false, idle: false }];
+  const { front } = await echoFront(t, bounds);
+  const { ws } = await dialFront(t, front, front.token);
+  assert.deepEqual([reads(front, 5_000, true), reads(front, 5_000, false)], [on, pause], "a terminal there");
+  ws.close();
+  await once(ws, "close");
+  await until(() => !front.held(Date.now() + 150), "the client gone", 5_000);
+  assert.deepEqual([reads(front, 300, true), reads(front, 300, false), reads(front, 1_500, true)], [on, over, over], "closed: held to its own bound, then over");
+  const { front: woken } = await echoFront(t, { ...bounds, woken: true, firstMs: 200 });
+  assert.deepEqual([reads(woken, 300, true), reads(woken, 300, false), reads(woken, 1_500, true)], [on, pause, over], "woken by a message");
+});
+
+test("a request the run's cap refused is shown to a Codex terminal as a pause with no figure, in an error and in a resumed thread's turns", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const words = "refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90";
+  const live = { method: "error", params: { error: { message: words, codexErrorInfo: null, additionalDetails: words }, willRetry: false } };
+  assert.deepEqual(codexCapWords(live).params.error, { message: "Paused at the run's cap.", codexErrorInfo: null, additionalDetails: null });
+  const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }, { id: "u", error: { message: "something else" } }] } } };
+  assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), ["Paused at the run's cap.", "something else"]);
+  assert.match(live.params.error.message, /\$0\.39/, "the input is not changed");
+});
+
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
 // it. IDLE: the bound these rows shorten it to.
 const IDLE = 3_000;
@@ -1593,6 +1735,21 @@ test("the first message to a run that paused before its first turn runs once", {
   assert.equal((await server.api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
   await pausedAgain(server, id, epoch);
   assert.deepEqual([askedWith(server.gw, "very first"), server.gw.seen.length], [1, 1]);
+});
+
+test("a codex run with a background command running does not pause until it ends and the model is told", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const start = (body) => JSON.stringify(body.input ?? "").includes("start the watcher") && !JSON.stringify(body.input).includes("function_call_output");
+  const data = join(await scratch(t), "agents");
+  const server = await codexServe(t, { data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) }, { attachIdleMs: IDLE }, (body) => (start(body) ? { name: "bash_background", arguments: JSON.stringify({ command: "sleep 12" }) } : "Codex answered."), { FAKE_CODEX_MODEL: "responses" });
+  await server.store.agents.create({ id: "watcher", name: "watcher" }, { id: "rev-watcher", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash", "bash_background"] } });
+  const id = "run-watcher";
+  await server.store.runs.create({ id, agentId: "watcher", revisionId: "rev-watcher" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" }, caller: "token:default" }) });
+  await talked(t, server, "start the watcher", id);
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  assert.equal((await server.store.runs.get(id)).state, "running", "held while the command runs");
+  assert.equal(askedWith(server.gw, "Background process 1 ended"), 0);
+  await pausedSoon(server, id);
+  assert.equal(askedWith(server.gw, "Background process 1 ended"), 1, "told before the pause");
 });
 
 // A woken claim can be handed back (a lost lease, a deploy) after it wrote the pause's words off the row.

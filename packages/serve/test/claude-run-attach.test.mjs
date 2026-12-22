@@ -24,7 +24,9 @@ import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
-import { CLAUDE_FRAME_MAX, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
+import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
+import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
+import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -71,6 +73,63 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.deepEqual(JSON.parse(claudeFrameOut({ ack: "a1", error: { message: "agentrun: no hold-me", data: { error: { code: "conflict" } } } }, redact, WITHHELD_ANSWER)), { ack: "a1", error: { message: "agentrun: no [redacted]", data: { error: { code: "conflict" } } } });
   assert.deepEqual(JSON.parse(claudeFrameOut({ ack: "a2", error: { message: "a hold-me" } }, broken, WITHHELD_ANSWER)), { ack: "a2", error: { message: WITHHELD_ANSWER } });
   assert.equal(claudeFrameOut({ ack: "a b" }, redact, WITHHELD_ANSWER), undefined);
+});
+
+/** A Claude client whose frames are cut by `ahead`: what it was sent, and the hub's side of it. */
+function screened(redact, ahead) {
+  const sent = [];
+  const dropped = { count: 0 };
+  let hub;
+  const client = claudeClient({ session: { attach: (one) => ((hub = one), { receive() {}, close() {} }) }, door: {}, redact, ahead, sendMax: 200_000, over: () => (dropped.count += 1), askedMax: 4, withheld: WITHHELD_ANSWER, send: (text) => (sent.push(text), true), used() {} });
+  return { sent, hub, client, dropped };
+}
+const line = (text) => ({ type: "assistant", uuid: randomUUID(), message: { role: "assistant", content: [{ type: "text", text }] } });
+
+test("out: a long history is redacted off the event loop, so the run's process still answers while it is; what comes after waits its turn, and each is as the redactor leaves it", { timeout: 120_000 }, async () => {
+  const [first, second] = [secret(), secret()];
+  const layers = [heldRedactor(secretRedactor([first])), heldRedactor(secretRedactor([]))];
+  layers[1].hold([second]);
+  assert.ok(runProcessRedactor("run", {}).redact.layers?.().base, "a run's own redactor can be made again in the worker");
+  const redact = (text) => layers[1](layers[0](text));
+  const { sent, hub } = screened(redact, (make) => cutAhead(layers, make));
+  const words = "some words of a file ".repeat(1_500);
+  const history = { history: [line(`${words}${first}`), line(words), line(`${second} ${words}`)], open: true };
+  const pooled = runCuts.pooled;
+  hub.send(history);
+  hub.send({ message: line(`after ${first}`) });
+  assert.equal(sent.length, 0, "nothing was cut before the hub's send came back");
+  await until(() => sent.length === 2, "both frames");
+  assert.ok(runCuts.pooled > pooled, "cut in the worker");
+  assert.deepEqual(JSON.parse(sent[0]), JSON.parse(claudeFrameOut(history, redact, WITHHELD_ANSWER)), "as the cut made here");
+  assert.equal(JSON.parse(sent[1]).message.message.content[0].text, "after [redacted]");
+  assert.ok(![first, second].some((value) => sent.join().includes(value)));
+  hub.send({ message: line("short") });
+  assert.equal(sent.length, 3, "a short one with none before it goes at once");
+});
+
+test("out: a frame whose cut fails is withheld, never sent uncut, and its ack is still answered; a client that left is cut for no more", async () => {
+  let asked = 0;
+  const { sent, hub, client, dropped } = screened((text) => text, async () => { asked += 1; throw new Error("the worker stopped"); });
+  const long = "do not show this ".repeat(2_000);
+  const [one, short] = [line(long), line("short")];
+  hub.send({ history: [one, short], open: false });
+  const end = { type: "result", subtype: "success", uuid: "u-1", result: long };
+  hub.send({ message: end });
+  hub.send({ ack: "a1" });
+  await until(() => sent.length === 3, "the history, the turn's end and the ack");
+  assert.deepEqual(sent.map((text) => JSON.parse(text)), [{ history: [{ ...one, message: line("[redacted]").message }, short], open: false }, { message: { ...end, result: "[redacted]" } }, { ack: "a1" }]);
+  hub.send({ message: line(long) });
+  client.close();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([asked, sent.length, dropped.count], [3, 3, 0]);
+});
+
+test("out: a client with more waiting than one may leave unread is dropped", async () => {
+  const { hub, dropped } = screened((text) => text, () => new Promise(() => {}));
+  for (let at = 0; at < 4; at += 1) hub.send({ message: line("x".repeat(60_000)) });
+  assert.equal(dropped.count, 1, "the fourth, with three waiting");
+  hub.send({ message: line("after") });
+  assert.equal(dropped.count, 1, "once");
 });
 
 test("in: a client's {event, ack} alone, its event a turn with an ack or a control request; any other event is answered under its ack, anything else dropped", () => {
@@ -403,7 +462,8 @@ const said = (client, type, words) => client.got.some((f) => f.message?.type ===
 
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
   test(`${where}: a claude-agent run started with no input waits for its TUI, whose turn is the run's own; a console message streams to it; a second terminal reads both; it ends past the grace once they leave`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-    const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
+    // Long enough that its redaction, live and in the history, is made in the worker (INLINE_CUT_CHARS).
+    const fake = await fakeAnthropic({ reply: () => ({ text: `Claude answered. ${"At length. ".repeat(2_000)}` }) });
     t.after(() => fake.close());
     withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
@@ -586,6 +646,33 @@ test("a claude-agent run with a computer and bash granted gives its clients no !
   assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
 });
 
+test("the list of background commands reaches a client rebuilt from its fields, each description redacted; a stop_task request is refused in words", async () => {
+  const redact = (text) => text.replaceAll("hunter2", "[redacted]");
+  const out = claudeFrameOut({ message: { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "1", task_type: "x", description: "run --token hunter2", extra: 1 }] } }, redact, "withheld");
+  assert.deepEqual(JSON.parse(out), { message: { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "1", task_type: "local_bash", description: "run --token [redacted]" }] } });
+  assert.equal(claudeFrameOut({ message: { type: "system", subtype: "init" } }, redact, "withheld"), undefined, "no other system message");
+  assert.deepEqual(claudeFrameIn(JSON.stringify({ ack: "a", event: { type: "control_request", request_id: "r1", request: { subtype: "stop_task", task_id: "1" } } }), false).event.request, { subtype: "stop_task", task_id: "1" });
+});
+
+test("the runner's own words reach a client as a notice, live and in the history, redacted as any message is", () => {
+  const redact = (text) => text.replaceAll("hunter2", "[redacted]");
+  const said = { type: "system", subtype: "informational", level: "info", content: "Background process 1 ended: hunter2", uuid: "n1", session_id: "s" };
+  const shown = { ...said, content: "Background process 1 ended: [redacted]" };
+  assert.deepEqual(JSON.parse(claudeFrameOut({ message: said }, redact, "withheld")), { message: shown });
+  assert.deepEqual(JSON.parse(claudeFrameOut({ history: [said, { type: "system", subtype: "init" }], open: false }, redact, "withheld")).history, [shown]);
+});
+
+test("a request the run's cap refused is shown to a Claude terminal as a pause with no figure, live and in the history; the model's own text is left alone", () => {
+  const redact = (text) => text;
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90" }] } };
+  const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: "I mention spend_cap_reached and $0.39." }] } };
+  const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
+  assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "Paused at the run's cap.");
+  const forGood = { ...refusal, message: { ...refusal.message, content: [{ type: "text", text: "API Error: 400 spend_cap_reached: Not sent: the next model request's model has no price here, so the run's cap of $0.53 cannot be kept: the run is out of budget." }] } };
+  assert.equal(text(claudeFrameOut({ message: forGood }, redact, "w")), "The run's cap stopped this request.", "no pause is said where none waits");
+  assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
+});
+
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
@@ -759,11 +846,25 @@ test("a claude-agent run with a background command running does not pause until 
   assert.equal((await run.row()).state, "running", "held while the command runs");
   await until(() => existsSync(join(run.folder, "watcher-done")), "the command ends", 60_000);
   await run.paused();
+  assert.equal(run.askedWith("Background process 1 ended"), 1, "told before the pause");
+});
+
+test("a claude-agent run whose TUI closed on a running background command stays until it ends, tells the model, then ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t);
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "start the watcher");
+  await until(() => results(tui) >= 1, "its turn", 120_000);
+  tui.ws.close();
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  assert.equal((await run.row()).state, "running", "held while the command runs");
+  await until(async () => (await run.row()).state === "ended", "the run ends", 90_000);
+  assert.ok(existsSync(join(run.folder, "watcher-done")), "the command ran to its end");
+  assert.equal(run.askedWith("Background process 1 ended"), 1);
 });
 
 for (const late of [false, true]) {
   test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-    const usage = { input: 1000, output: 119_500 }; // the first turn takes all but a few tenths of a cent of the $1.20, at $10 a million out
+    const usage = { input: 1000, output: 59_500 }; // the first turn takes all but a few tenths of a cent of the $0.60, at $10 a million out, and leaves the window room
     const gw = await startFauxGateway({ usage, text: "Claude answered." });
     t.after(() => gw.close());
     withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "claude-sonnet-5-5", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, attachGraceMs: 2_000, attachIdleMs: IDLE }) }, ["AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
@@ -772,7 +873,7 @@ for (const late of [false, true]) {
     const { api, url, token, store } = server;
     assert.equal((await api("POST", "/agents", agent("claude-gw", { harness: "claude-agent" }))).status, 201);
     const [first, second] = [`not-a-secret-${"first"}`, `not-a-secret-${"second"}`];
-    const made = await api("POST", "/agents/claude-gw/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never", model_key: first });
+    const made = await api("POST", "/agents/claude-gw/runs", { input: { content: "" }, max_cost_usd: 0.6, raises: "never", model_key: first });
     assert.equal(made.status, 202, JSON.stringify(made.body));
     const id = made.body.run_id;
     const read = async () => (await api("GET", `/runs/${id}`)).body;

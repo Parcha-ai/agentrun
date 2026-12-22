@@ -261,7 +261,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
     if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
-    if (message.type === "system") {
+    // Of the system messages, the list of background commands goes to the header and a notice from the run (its own words,
+    // never the person's) is drawn as one. No other is.
+    if (message.type === "system" && message.subtype !== "informational") {
       if (message.subtype !== "background_tasks_changed" || !Array.isArray(message.tasks)) return;
       tasks = message.tasks;
       return header && background();
