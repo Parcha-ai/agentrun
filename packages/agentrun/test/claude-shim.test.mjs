@@ -252,7 +252,7 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(call("mcp__hands__bash", { command: "npm test" }), { type: "tool_use", id: "toolu_mcp__hands__bash", name: "Bash", input: { command: "npm test" } });
   assert.deepEqual(call("mcp__hands__read", { path: "a.ts" }).input, { path: "a.ts", file_path: "a.ts" });
   assert.equal(call("mcp__hands__write", { path: "b.md", content: "x" }).name, "Write");
-  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }], file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" });
+  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" }, "only the fields Edit knows: the TUI draws nothing for a call with another");
   assert.deepEqual(call("mcp__hands__web_fetch", { url: "https://example.org" }), { type: "tool_use", id: "toolu_mcp__hands__web_fetch", name: "WebFetch", input: { prompt: "", url: "https://example.org" } });
   for (const [host, native] of [["glob", "Glob"], ["grep", "Grep"], ["web_search", "WebSearch"]]) assert.equal(call(`mcp__hands__${host}`, {}).name, native);
   assert.deepEqual(call("mcp__hands__browser_click", { ref: "e12", why: 1 }), { type: "text", text: 'browser_click(ref: "e12", why: 1)' });
@@ -435,6 +435,14 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   t.after(launch.cleanup);
   assert.deepEqual(launch.args, ["--cloud", SESSION]);
   const env = launch.env;
+  // The model: the run's own, as its history names it, else the one it was started on; a name that is no name is left out.
+  const { shim: fresh } = await shimOf(t, standIn({ history: [], open: false }));
+  const modelOf = (on, model) => {
+    const made = claudeLaunch(on, { env: { ...given, ANTHROPIC_MODEL: "claude-x-9" }, model });
+    made.cleanup();
+    return made.env.ANTHROPIC_MODEL;
+  };
+  assert.deepEqual([modelOf(shim, "gateway/claude-x-1"), modelOf(fresh, "gateway/claude-x-1"), modelOf(fresh, "claude-x-1"), modelOf(fresh), modelOf(fresh, "\u001b]0;title\u0007")], ["claude-opus-5-5", "claude-x-1", "claude-x-1", undefined, undefined]);
   assert.deepEqual([env.PATH, env.HOME], ["/usr/bin", "/home/user"]);
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "Anthropic_Api_Key", "Bun_Options", "agentrun_token"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
@@ -510,6 +518,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
   assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
+  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);

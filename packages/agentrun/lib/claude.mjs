@@ -168,8 +168,9 @@ export const CLAUDE = {
     let runId = values.run;
     if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
     let agent;
+    let model;
     let made = false;
-    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
+    if (runId === undefined) ({ runId, made, agent, model } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
     // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as
@@ -208,7 +209,7 @@ export const CLAUDE = {
     // waits, so no signal comes between; one that lands meanwhile goes to the TUI (startingSignals' handlers stay till off).
     if (starting && !starting.go()) return await starting.stopping;
     // Every file the TUI writes is in the launch folder (claudeLaunch), removed once the TUI has exited.
-    const launch = claudeLaunch(shim, { env });
+    const launch = claudeLaunch(shim, { env, model });
     // The terminal as the TUI found it, put back when a signal ends the TUI.
     const terminal = keptTerminal(io.stdout);
     const tui = spawn(program, launch.args, { stdio: "inherit", cwd: launch.cwd, env: launch.env });

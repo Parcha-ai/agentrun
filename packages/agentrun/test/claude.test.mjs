@@ -157,17 +157,21 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
   const { ownModel } = await import("../lib/claude.mjs");
   const { ownAgentId, ownInstructions } = await import("../lib/pane.mjs");
-  const { dir, claude, env } = setUp("claude-model");
+  const { dir, claude, env, saw } = setUp("claude-model");
   const own = ownAgentId("claude", "team-1", TOKEN);
-  const { seen, base } = await standIn(t, { cloud: { own }, agents: { [own]: { name: "claude", harness: "claude-agent", instructions: ownInstructions("claude", "Claude Code") } } });
+  const { seen, base } = await standIn(t, { cloud: { own }, agents: { [own]: { name: "claude", harness: "claude-agent", instructions: ownInstructions("claude", "Claude Code") }, coder: { harness: "claude-agent", model: "gateway/claude-y-1" }, plain: { harness: "claude-agent" } } });
   mkdirSync(join(dir, ".claude"));
   writeFileSync(join(dir, ".claude", "settings.json"), JSON.stringify({ model: "claude-x-1[1m]" }));
-  for (const more of [{}, {}, { ANTHROPIC_MODEL: "claude-x-2" }]) {
-    const out = await cli({ ...env, ...more }, ["claude", "--base-url", base, "--claude", claude], { cwd: dir });
+  // Each with the model the TUI is launched on: the run's, so its header names it before any reply.
+  const start = async (more, ...flags) => {
+    const out = await cli({ ...env, ...more }, ["claude", ...flags, "--base-url", base, "--claude", claude], { cwd: dir });
     assert.equal(out.code, 0, out.err);
-  }
+    return saw().env.ANTHROPIC_MODEL;
+  };
+  assert.deepEqual([await start({}), await start({}), await start({ ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-1", "claude-x-1", "claude-x-2"]);
   assert.deepEqual(seen.puts, ["gateway/claude-x-1", "gateway/claude-x-2"], "the second start had nothing to save");
   assert.equal(seen.creates.length, 3);
+  assert.deepEqual([await start({}, "--agent", "coder"), await start({}, "--agent", "plain"), await start({}, "--run", "run-7")], ["claude-y-1", undefined, undefined], "an agent the person names: its own model, and none said where none is known");
   const at = (settings) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir }));
   assert.deepEqual([at('{"model":"opus[1m]"}'), at('{"model":"default"}'), at('{"model":7}'), at("{}"), at("null"), at("not json"), ownModel({ CLAUDE_CONFIG_DIR: join(dir, "none") })], ["opus", undefined, undefined, undefined, undefined, undefined, undefined]);
   const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));

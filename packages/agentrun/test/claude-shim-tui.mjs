@@ -17,6 +17,15 @@ execFileSync("ip", ["link", "set", "lo", "up"]);
 const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const history = fixture("history.jsonl");
 const live = fixture("live.jsonl");
+// Before the recorded last words, a file edit as the run's box tool takes it: the recorded bash call and result, renamed.
+history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
+  const message = structuredClone(recorded);
+  message.uuid = randomUUID();
+  const [block] = message.message.content;
+  if (block.type === "tool_use") Object.assign(block, { id: "toolu_edit1", name: "mcp__hands__edit", input: { path: "/workspace/a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] } }), (message.message.id = "msg_edit1");
+  else Object.assign(block, { tool_use_id: "toolu_edit1" });
+  return message;
+}));
 const got = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

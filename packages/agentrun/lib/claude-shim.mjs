@@ -26,16 +26,16 @@ const served = (host) => CA_DOMAINS.some((domain) => host === domain || host.end
 export const CLEAR_REFUSAL = "agentrun: a new conversation is a new run: start one with `agentrun claude`";
 
 /** A host tool's call as the TUI draws it natively: its native name, and the input fields that native tool's line reads
- *  (it draws nothing for a call it can't read: an Edit with no old_string, a WebFetch with no prompt). A host tool
- *  reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode. Display only: the journal and
- *  the console keep the real calls. */
+ *  (it draws nothing for a call it can't read: an Edit with no old_string or with a field it doesn't know, a WebFetch
+ *  with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode.
+ *  Display only: the journal and the console keep the real calls. */
 const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.path });
 const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
 export const NATIVE_TOOLS = {
   bash: ["Bash"],
   read: ["Read", filePath],
   write: ["Write", filePath],
-  edit: ["Edit", (input) => ({ ...filePath(input), old_string: edited(input, "old"), new_string: edited(input, "new") })],
+  edit: ["Edit", (input) => ({ file_path: filePath(input).file_path, old_string: edited(input, "old"), new_string: edited(input, "new") })],
   glob: ["Glob"],
   grep: ["Grep"],
   web_fetch: ["WebFetch", (input) => ({ prompt: "", ...input })],
@@ -193,9 +193,9 @@ const MAX_BODY = 16 * 1024 * 1024;
 /**
  * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
  * WebSocket (anything with send, close, readyState and addEventListener), called again after a lost connection; it retries
- * a passing failure itself, since a throw is final. Resolves
- * once the run's first `history` frame is in: `{ sessionId, proxyUrl, caPem, port, close(), closed }`, `closed` a promise
- * of the final close `{ code, reason }` (or `{ error }` when a redial fails). Rejects when that first frame says the
+ * a passing failure itself, since a throw is final. Resolves once the run's first `history` frame is in: `{ sessionId,
+ * proxyUrl, caPem, port, model, close(), closed }`, `model` the one that history's last reply names, if any, and `closed` a
+ * promise of the final close `{ code, reason }` (or `{ error }` when a redial fails). Rejects when that first frame says the
  * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
  * empty conversation, nor wait on one that never comes.
  */
@@ -462,7 +462,7 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, close, closed };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
@@ -476,8 +476,10 @@ const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EX
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
- *  ANTHROPIC_* and CLAUDE_* go. Its files are written new ("wx"), never over one already there. */
-export function claudeLaunch(shim, { env = process.env } = {}) {
+ *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model, so the header is right as first drawn, before the
+ *  shim's init: the one the run's history names, else `model`, the one it was started on (its provider's prefix off). Its
+ *  files are written new ("wx"), never over one already there. */
+export function claudeLaunch(shim, { env = process.env, model } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
   const config = join(dir, "config");
   mkdirSync(config, { mode: 0o700 });
@@ -495,6 +497,7 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   writeFileSync(caPath, shim.caPem, own);
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !STRIPPED.test(key)));
   const proxy = { HTTPS_PROXY: shim.proxyUrl, https_proxy: shim.proxyUrl, HTTP_PROXY: shim.proxyUrl, http_proxy: shim.proxyUrl, NO_PROXY: "", no_proxy: "" };
+  const shown = shim.model ?? model?.split("/").at(-1);
   // What the TUI keeps for itself besides its config (its data, state and cache, ~/.local and ~/.cache by default, and
   // its temporary files) stays in this folder too, never in the person's home or their own Claude Code's temp folder.
   const tmp = join(dir, "tmp");
@@ -503,7 +506,7 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   return {
     args: ["--cloud", shim.sessionId],
-    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath },
+    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(MODEL_NAME.test(shown ?? "") ? { ANTHROPIC_MODEL: shown } : {}) },
     cwd: work,
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
