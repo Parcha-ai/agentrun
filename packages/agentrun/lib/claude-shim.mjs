@@ -200,6 +200,8 @@ const LATE = Symbol("late");
 const LEFT_MS = 200;
 /** The largest request body read. */
 const MAX_BODY = 16 * 1024 * 1024;
+/** Between the header's two names: sent together, the TUI draws neither change. */
+const RENAME_MS = 50;
 
 /**
  * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
@@ -258,15 +260,18 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // on or as its assistant messages name it. Two of them, since the TUI draws the header again only when the model's name
   // changes, and takes a folder only once it has looked the path up on this machine's disk: named together, a slow lookup
   // left this machine's folder there for good. The folder on the TUI's first stream, the model `folderMs` later, or at the
-  // first one seen after that when none was known.
+  // first one seen after that when none was known. A plain name goes RENAME_MS before the model's: 2.1.355 shows the
+  // model's 1M spelling (claudeLaunch) and its plain one alike, so the model alone would change no name.
   let header; // undefined before the TUI's first stream, then { settled: the folder has had its time, named: the model is sent }
   const init = (said) => push({ type: "system", subtype: "init", ...said, uuid: randomUUID() });
+  let settling;
+  let naming;
   const nameModel = () => {
     if (!header?.settled || header.named || !model) return;
     header.named = true;
-    init({ model });
+    init({ model: "Claude" });
+    naming = setTimeout(() => init({ model }), RENAME_MS);
   };
-  let settling;
   const startHeader = () => {
     header = { settled: false, named: false };
     init({ cwd: "/workspace" });
@@ -548,6 +553,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     shut = true;
     clearTimeout(lost);
     clearTimeout(settling);
+    clearTimeout(naming);
     wake?.(false);
     for (const resolve of live.splice(0)) resolve();
     for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });
