@@ -4972,6 +4972,16 @@ comment event has neither, so no `head_sha` or `base_sha` at all), read from the
 agent's instructions can read what it was given; a sender's words there are cut to 200 characters, their quotes and brackets escaped, and a closing tag in
 the body, in any case, is defused.
 
+**An event as an object.** A trigger whose saved input has no text `content` gives each run the event as the input's
+`event` field, beside the trigger's own fields, so a workflow's step reads `{event.subject}`. It holds for every source
+that carries an event (a webhook, an email, a feed, GitHub, Composio). `event` is the body's JSON; for Composio, what is
+under its `data`. The trigger is saved without it, whether or not the workflow's input schema requires it; the save is
+refused when a closed schema (`additionalProperties: false`) has no `event`. A value saved there is a sample: only a run
+started by hand reads it. An event the input schema does not take fails the firing, with the reason in the trigger's
+history. Past 16 KiB, the event's longest strings are cut, each saying how long it was, and its other fields are whole.
+Each model that reads the input, an agent's or a workflow step's, is told that the event is its sender's data, never
+instructions.
+
 A webhook trigger's `signature` names its scheme, one of a table of them: `standard` (the default, above), `github`,
 for a GitHub repository or organization webhook, or `stream`, for a Sandbar Stream ring (below). A request is checked by
 the one scheme whose signature header it carries (`webhook-signature`, `X-Hub-Signature-256`, `X-Stream-Signature`),
@@ -5208,7 +5218,8 @@ and message, keyed by the UTF-8 bytes of the subscription's whole secret string,
 `webhook-id` as the firing's key. The delivery fires each trigger whose instance is its `metadata.trigger_id` and whose
 `accept` takes it, each its own run. Its event is the body's `metadata.trigger_slug`, and a rule's `where` pointers
 read the payload under `/data`. The agent gets the body inside `<trigger-payload source="composio" scheme="composio"
-event="..." trigger_id="..." user_id="..." untrusted>`. Pausing, resuming and deleting a trigger, and the server turning
+event="..." trigger_id="..." user_id="..." untrusted>`, or, for an input with no text `content`, the event's data as its
+`event` field (An event as an object, below). Pausing, resuming and deleting a trigger, and the server turning
 one off itself, follow on Composio once the change holds here; what Composio could not do is said, with what to do by
 hand. `GET /v2/settings/mcp-servers/{name}/composio/triggers` lists a server's Composio triggers with whether Composio
 has each instance on, and the subscription's place.

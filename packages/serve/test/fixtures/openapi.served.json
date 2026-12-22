@@ -41966,7 +41966,7 @@
                                   },
                                   "input": {
                                     "type": "object",
-                                    "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                                    "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                                   },
                                   "limits": {
                                     "type": "object",
@@ -43336,7 +43336,7 @@
                           },
                           "input": {
                             "type": "object",
-                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                           },
                           "limits": {
                             "type": "object",
@@ -44368,7 +44368,7 @@
                             },
                             "input": {
                               "type": "object",
-                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                             },
                             "limits": {
                               "type": "object",
@@ -45745,7 +45745,7 @@
                             },
                             "input": {
                               "type": "object",
-                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                             },
                             "limits": {
                               "type": "object",
@@ -47116,7 +47116,7 @@
                           },
                           "input": {
                             "type": "object",
-                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                           },
                           "limits": {
                             "type": "object",
@@ -48129,7 +48129,7 @@
                             },
                             "input": {
                               "type": "object",
-                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                             },
                             "limits": {
                               "type": "object",
