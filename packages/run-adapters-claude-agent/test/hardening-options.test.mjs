@@ -27,6 +27,7 @@ import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing'
 /** `sdk` with each user message the harness puts on the CLI's input recorded in `sent`. */
 const teed = (sdk, sent) => ({ ...sdk, query: (args) => sdk.query({ ...args, prompt: (async function* () { for await (const m of args.prompt) { sent.push(m); yield m; } })() }) });
 import { CLAUDE_BUILTINS, CLAUDE_BUILTINS_OFF } from '../dist/harness.js';
+import { durableEnv } from '../dist/env.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-pin-'));
@@ -204,4 +205,11 @@ test('on a login handed as its token, the CLI runs no built-in tool, no command 
   assert.equal(options.settings?.disableSkillShellExecution, true);
   assert.equal(options.plugins.length, 1, "the session's own skills, and no other plugin");
   assert.equal(skillMd, '---\nname: "probe"\ndescription: "A probe."\n---\nBody.\n');
+});
+
+test('a run on Opus 5.6 asks for 32K output, however its id is written, unless the app sets its own; no other model is held', () => {
+  const asked = (model, extra) => durableEnv({ home: '/h', configDir: '/h/c', tmpDir: '/t', cacheDir: '/h/x', baseUrl: 'http://127.0.0.1:1', token: 'k', model, ...(extra ? { extra } : {}) }).CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+  for (const model of ['claude-opus-5-6', 'claude-opus-5-6[1m]', 'anthropic/claude-opus-5.6']) assert.equal(asked(model), '32000', model);
+  for (const model of ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-opus-5']) assert.equal(asked(model), undefined, model);
+  assert.equal(asked('claude-opus-5-6', { CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000' }), '8000');
 });

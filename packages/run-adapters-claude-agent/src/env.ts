@@ -182,6 +182,9 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   if (options.streamIdleMs !== undefined) env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(Math.max(1, Math.floor(options.streamIdleMs)));
   if (options.mcpOutputTokens !== undefined) env.MAX_MCP_OUTPUT_TOKENS = String(Math.max(1, Math.floor(options.mcpOutputTokens)));
   if (options.contextWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(options.contextWindow)));
+  // A run's cap may have to hold a request's whole output before it is sent: at the CLI's own 128K for this model, a small
+  // balance could not start a run. Held at 32K, unless the app sets its own.
+  if (/\bclaude-opus-5[.-]6\b/.test(model)) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ??= '32000';
   if (options.bashTimeoutMs !== undefined) {
     const max = Math.max(1_000, Math.floor(options.bashTimeoutMs));
     env.BASH_MAX_TIMEOUT_MS = String(max);
