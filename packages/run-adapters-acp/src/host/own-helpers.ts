@@ -5,13 +5,14 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
-import { endedSince, readAgain, type FileId, type Origin, type OwnProcess } from "./own-processes.js";
+import { endedSince, environOf, readAgain, type FileId, type Origin, type OwnProcess } from "./own-processes.js";
 
 /** One of a helper's arguments, in order:
  *  - a string: matched as written but for its holes, each in braces, a brace never anything else: `{home}` the private
  *    HOME of the agent's start, `{agent}` the agent's own pid, `{int}` a whole number (1 to 10 digits), `{hex:N}` exactly
- *    N lowercase hex digits (N from 1 to 128). None of them holds a `/` or a `.`, so a path written with them stays where
- *    it is written;
+ *    N lowercase hex digits (N from 1 to 128), none of which holds a `/` or a `.`, so a path written with them stays
+ *    where it is written; and `{env:NAME}` the value the session's model proxy gave this start in that variable
+ *    (AcpProxy's `env`), exactly: with none given, or an empty one, nothing matches;
  *  - `{ sha256 }`: an argument whose UTF-8 bytes have this sha256 (a script the helper runs, pinned with its release);
  *  - `{ rest }`: the last one, at most one, never the first: the arguments left are those of the helper it names, which
  *    this one starts with them ("$@"). They are matched against that helper's here, and again when that process shows. */
@@ -28,7 +29,17 @@ export interface AcpHelper {
   readonly program: string;
   /** Its arguments, the first among them, each matched as AcpHelperArg says. Every one is there, none more. */
   readonly argv: readonly AcpHelperArg[];
+  /** The loader variables (LOADER_VARIABLES) the agent starts it with, each by its exact value. One in its environment
+   *  that the agent was not started with, or was with another value, and that is not named here with that value, makes
+   *  the process no helper. */
+  readonly env?: Readonly<Record<string, string>>;
 }
+
+/** The environment variables that make a program load or run code other than its file's: a preload, a library or module
+ *  path, a script a shell sources, git config, an OpenSSL config or module folder (Node reads OPENSSL_CONF). The same program with the same arguments runs other code under one, so a
+ *  helper is matched by its environment too. A trailing `*` names every variable whose name starts so. */
+export const LOADER_VARIABLES = ["NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "LD_*", "GIT_CONFIG*", "GIT_EXEC_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH"] as const;
+const isLoader = (name: string) => LOADER_VARIABLES.some((each) => (each.endsWith("*") ? name.startsWith(each.slice(0, -1)) : name === each));
 
 /** A helper with its program resolved on this host: `exe` its real path and `file` that file, both undefined when it is
  *  not there (no process is then that helper). */
@@ -40,7 +51,7 @@ const ARGS_MOST = 128;
 const ARG_CHARS = 4096;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 /** A hole in a string argument. */
-const HOLE = /\{(home|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?))\}/g;
+const HOLE = /\{(home|agent|int|hex:(?:12[0-8]|1[01][0-9]|[1-9][0-9]?)|env:[A-Z][A-Z0-9_]{0,63})\}/g;
 const SHA256 = /^[0-9a-f]{64}$/;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -63,7 +74,9 @@ export function helperProblems(helpers: unknown, ownTools: unknown): string[] {
   for (const helper of helpers as Record<string, unknown>[]) {
     if (!isObject(helper)) continue;
     const at = `the helper ${JSON.stringify(String(helper.name).slice(0, 40))}`;
-    if (!Object.keys(helper).every((key) => ["name", "parent", "program", "argv"].includes(key))) problems.push(`${at} has fields other than name, parent, program and argv`);
+    if (!Object.keys(helper).every((key) => ["name", "parent", "program", "argv", "env"].includes(key))) problems.push(`${at} has fields other than name, parent, program, argv and env`);
+    const env = helper.env;
+    if (env !== undefined && (!isObject(env) || !Object.entries(env).every(([name, value]) => isLoader(name) && typeof value === "string" && value.length <= ARG_CHARS))) problems.push(`${at}'s env is not loader variables (${LOADER_VARIABLES.join(", ")}) each with its exact value`);
     // Up its parents to the agent, never round: a helper whose parents loop could be started by nothing the watch knows.
     let up: unknown = helper.parent;
     for (let steps = 0; typeof up === "string" && up !== "agent" && steps <= helpers.length; steps += 1) up = parents.get(up);
@@ -78,7 +91,7 @@ export function helperProblems(helpers: unknown, ownTools: unknown): string[] {
     argv.forEach((arg: unknown, i: number) => {
       if (typeof arg === "string") {
         if (arg.length > ARG_CHARS) problems.push(`${at}'s argument ${i} is longer than ${ARG_CHARS} characters`);
-        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {agent}, {int}, {hex:N})`);
+        else if (/[{}]/.test(arg.replace(HOLE, ""))) problems.push(`${at}'s argument ${i} holds a brace that is no hole ({home}, {agent}, {int}, {hex:N}, {env:NAME})`);
         else if (/(?:^|\/)\.\.(?:\/|$)/.test(arg)) problems.push(`${at}'s argument ${i} holds a .. path segment`);
       } else if (isObject(arg) && only(arg, "sha256")) {
         if (typeof arg.sha256 !== "string" || !SHA256.test(arg.sha256)) problems.push(`${at}'s argument ${i} is a sha256 that is not 64 lowercase hex digits`);
@@ -109,8 +122,9 @@ export function resolveHelpers(helpers: readonly AcpHelper[], log: (message: str
 
 const escaped = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
-/** `template` (a string argument) as a pattern, its holes filled for this start: `home`, the agent's `agent` pid. */
-function patternOf(template: string, home: string, agent: number): RegExp {
+/** `template` (a string argument) as a pattern, its holes filled for this start: `home`, the agent's `agent` pid, and
+ *  what its proxy gave it (`given`). */
+function patternOf(template: string, home: string, agent: number, given: Readonly<Record<string, string>>): RegExp {
   const parts = template.split(HOLE);
   // split with the hole's one group: text, a hole's word, text, and so on.
   const source = parts.map((part, i) => {
@@ -118,6 +132,11 @@ function patternOf(template: string, home: string, agent: number): RegExp {
     if (part === "home") return escaped(home);
     if (part === "agent") return String(agent);
     if (part === "int") return "[0-9]{1,10}";
+    if (part!.startsWith("env:")) {
+      const name = part!.slice("env:".length);
+      // No value for it: a pattern nothing meets.
+      return Object.hasOwn(given, name) && given[name] ? escaped(given[name]) : "(?!)";
+    }
     return `[0-9a-f]{${Number(part.slice("hex:".length))}}`;
   });
   return new RegExp(`^${source.join("")}$`);
@@ -141,21 +160,35 @@ function argsMatch(argv: readonly string[], want: readonly AcpHelperArg[], named
 }
 
 /** What the watch reads of a process as it judges it, beyond its walk: what it runs, read again now if it is still the
- *  process the walk read (readAgain), and whether it has ended since its walk read it (endedSince). */
+ *  process the walk read (readAgain), whether it has ended since its walk read it (endedSince), and the agent's own
+ *  environment (environOf). */
 export interface ProcessReads {
-  again(pid: number, start: number | undefined): { readonly exe: string | undefined; readonly file: FileId | undefined; readonly argv: readonly string[] } | undefined;
+  again(pid: number, start: number | undefined): { readonly exe: string | undefined; readonly file: FileId | undefined; readonly environ: readonly string[] | undefined; readonly argv: readonly string[] } | undefined;
   ended(pid: number, start: number | undefined): boolean;
+  environ(pid: number): readonly string[] | undefined;
 }
 
-const PROC_READS: ProcessReads = { again: (pid, start) => readAgain(pid, start), ended: (pid, start) => endedSince(pid, start) };
+const PROC_READS: ProcessReads = { again: (pid, start) => readAgain(pid, start), ended: (pid, start) => endedSince(pid, start), environ: (pid) => environOf(pid) };
 
 /** What one read of a process holds that a helper is matched by. */
-type Read = Pick<OwnProcess, "pid" | "start" | "exe" | "file" | "argv">;
+type Read = Pick<OwnProcess, "pid" | "start" | "exe" | "file" | "environ" | "argv">;
+
+/** Whether a process's environment (`entries`, environOf) holds no loader variable but one the agent was started with,
+ *  with the same value (`agent`, its entries), or one its helper's entry names with that value (`pinned`). */
+function loadsNothingElse(entries: readonly string[], agent: ReadonlySet<string>, pinned: Readonly<Record<string, string>> = {}): boolean {
+  return entries.every((entry) => {
+    const at = entry.indexOf("=");
+    const name = at < 0 ? entry : entry.slice(0, at);
+    return !isLoader(name) || agent.has(entry) || (at >= 0 && Object.hasOwn(pinned, name) && pinned[name] === entry.slice(at + 1));
+  });
+}
 
 /** The processes below the launch that are the agent's helpers, by pid, each with the names of every helper it is. A
  *  process is a helper when what started it is a process its entry names as parent (the agent, at pid `agent`, or a
  *  process that is that helper), it runs the entry's file (its real path, and the device and inode it had when the
- *  adapter was made), and its arguments are the entry's, each as the walk read them in one pass (ownProcesses). One on
+ *  adapter was made), its arguments are the entry's (`given`: what the start's proxy gave it, for {env:NAME}), and its
+ *  environment holds no loader variable the agent was not started with but those its entry names (loadsNothingElse),
+ *  each as the walk read them in one pass (ownProcesses). The agent's own environment is read at most once a call. One on
  *  the launch's way (`way`), or whose program cannot be read yet (pending: forked, not exec'd), is never one: a pending
  *  one has its grace (strayOf), and what it starts no helper's parent. `below` lists a parent before its children, as
  *  ownProcesses does. A process may exec while the walk reads it or its children (env into the shell it runs, in the
@@ -163,14 +196,15 @@ type Read = Pick<OwnProcess, "pid" | "start" | "exe" | "file" | "argv">;
  *  parent of a child that is no helper under what it was read as. What started each is kept in `origins` while it runs:
  *  a process whose parent ended (the system gives it another) is judged as what started it, and one whose start by a
  *  helper or the agent was never read is no helper, unless what holds it now starts it. */
-export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<number>, agent: number, helpers: readonly ResolvedHelper[], home: string, reads: ProcessReads = PROC_READS, origins: Map<number, Origin> = new Map()): Map<number, string[]> {
+export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<number>, agent: number, helpers: readonly ResolvedHelper[], home: string, reads: ProcessReads = PROC_READS, origins: Map<number, Origin> = new Map(), given: Readonly<Record<string, string>> = {}): Map<number, string[]> {
   const found = new Map<number, string[]>();
   if (helpers.length === 0) return found;
+  let agentEnv: ReadonlySet<string> | undefined;
   const named = new Map(helpers.map((helper) => [helper.name, helper]));
   const patterns = new Map<string, RegExp>();
   const matches = (arg: string, template: string) => {
     let pattern = patterns.get(template);
-    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent)));
+    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent, given)));
     return pattern.test(arg);
   };
   /** The helpers started by one of `parents` that the process read as `p` is. One whose file is not its shape's
@@ -178,12 +212,16 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
   const helpersOf = (p: Read, parents: readonly string[], again = true): string[] => {
     const shaped = helpers.filter((h) => parents.includes(h.parent) && h.exe !== undefined && h.exe === p.exe && argsMatch(p.argv, h.argv, named, matches));
     if (shaped.length === 0) return [];
-    // A file the walk could not stat is no helper's, unless the process ended while the walk read it (gone, its pid
-    // another's, or a zombie, by its start): it runs no more, and is judged without it. Best effort for a process that
-    // lives under a few ms; one that still runs and cannot be read is no helper.
-    const file = p.file;
+    // A file or an environment the walk could not read is no helper's, unless the process ended while the walk read it
+    // (gone, its pid another's, or a zombie, by its start): it runs no more, and is judged without it. Best effort for a
+    // process that lives under a few ms; one that still runs and cannot be read is no helper.
+    const { file, environ } = p;
+    const gone = (file === undefined || environ === undefined) && reads.ended(p.pid, p.start);
     const resolved = shaped.filter((h) => h.file !== undefined);
-    const names = file === undefined ? (reads.ended(p.pid, p.start) ? resolved : []) : resolved.filter((h) => h.file!.dev === file.dev && h.file!.ino === file.ino);
+    const same = file === undefined ? (gone ? resolved : []) : resolved.filter((h) => h.file!.dev === file.dev && h.file!.ino === file.ino);
+    // Its file and arguments are not all it is: NODE_OPTIONS=--require, LD_PRELOAD or BASH_ENV runs other code in it.
+    if (environ !== undefined && same.length > 0) agentEnv ??= new Set(reads.environ(agent) ?? []);
+    const names = environ === undefined ? (gone ? same : []) : same.filter((h) => loadsNothingElse(environ, agentEnv!, h.env));
     const now = names.length === 0 && again ? reads.again(p.pid, p.start) : undefined;
     return now ? helpersOf({ ...p, ...now }, parents, false) : names.map((h) => h.name);
   };

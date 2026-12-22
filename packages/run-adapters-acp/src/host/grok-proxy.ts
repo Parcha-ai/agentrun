@@ -11,7 +11,9 @@
 //    taken out here, so its model never sees them. Any other tool is refused, never trimmed, so a Grok that starts
 //    offering a new one is seen before it is trusted;
 //  - three side calls of its own (GROK_SIDE_CALLS): a session title, a one-line summary of each answer, and a later
-//    title. Each is answered here with a 400, never forwarded or booked: Grok asks none of them again, and goes on.
+//    title. Each is answered here with a 400, never forwarded or booked: Grok asks none of them again, and goes on;
+//  - its summary of a turn near the model's window (GROK_COMPACTION): one user message, no tools. It goes to the model,
+//    booked as any step: refused, Grok goes on from a cut of its own.
 // No anthropic-beta value was seen, so any is refused. A body may carry only the keys Grok sends and the API's own
 // sampling ones; its model is the session's, it streams, and `max_tokens` is clamped.
 //
@@ -24,6 +26,7 @@
 // The proxy asks the session's booking before each paid request and books it once it answers, priced by the host's
 // `price`, as Goose's does (goosePolicy, whose reading of usage, limits and notes this policy keeps).
 import { randomBytes } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
 import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
@@ -43,32 +46,43 @@ export const GROK_SIDE_CALLS: readonly { readonly name: string; readonly tools: 
   { name: "later title", tools: [], system: "Generate a session title for the conversation in <conversation></conversation>." },
 ]);
 
+/** How the system prompt of Grok's summary of a conversation near its model's window starts, as recorded. */
+export const GROK_COMPACTION = "You are an intelligent assistant, tasked with summarizing the following conversation.";
+
 /** The name a refused tool call reaches Grok under: no tool of Grok's. */
 export const GROK_REFUSED_TOOL = "agentrun_refused_call";
 
-/** The variables Grok's model table reads (`base_url = "${AGENTRUN_PROXY_URL}"`, `env_key = "AGENTRUN_PROXY_KEY"`): the
- *  proxy's base, with the API's `/v1`, and the session's key. Grok expands a variable in its config. */
-export const GROK_PROXY_ENV = Object.freeze({ url: "AGENTRUN_PROXY_URL", key: "AGENTRUN_PROXY_KEY" });
+/** The variables each Grok start gets from its proxy: the two its model table reads (`base_url = "${AGENTRUN_PROXY_URL}"`,
+ *  `env_key = "AGENTRUN_PROXY_KEY"`), the proxy's base, with the API's `/v1`, and the session's key (Grok expands a
+ *  variable in its config); and the socket its agent host listens on, which Grok takes as written. */
+export const GROK_PROXY_ENV = Object.freeze({ url: "AGENTRUN_PROXY_URL", key: "AGENTRUN_PROXY_KEY", socket: "GROK_AGENT_HOST_SOCKET" });
+
+/** The folder of a Grok start's agent host socket is this and 16 hex digits, the socket `daemon.sock` in it. */
+export const GROK_SOCKETS = "/tmp/agentrun-grok-";
 
 /** The keys a request may carry: exactly those Grok 2.0.25 was recorded sending. */
 const KEYS: ReadonlySet<string> = new Set(["model", "messages", "system", "max_tokens", "stream", "tools", "tool_choice"]);
-/** The content blocks a Grok session sends, each by the keys it may carry: text, tool calls and their results, and a
- *  model's thinking it was given. */
-const BLOCKS: Readonly<Record<string, ReadonlySet<string>>> = {
-  text: new Set(["type", "text", "cache_control"]),
-  tool_use: new Set(["type", "id", "name", "input"]),
-  tool_result: new Set(["type", "tool_use_id", "content", "cache_control", "is_error"]),
+type Blocks = Readonly<Record<string, ReadonlySet<string>>>;
+/** The content blocks Grok 2.0.25 was recorded sending (turns of up to eight tool steps, a picture, an error, a refused
+ *  call, calls side by side, a second turn), by where each sits and the keys it may carry. A cache mark goes only where
+ *  Grok puts one: on the system prompt's text, and on the last block of each of the last two user messages. */
+const SYSTEM_BLOCKS: Blocks = { text: new Set(["type", "text", "cache_control"]) };
+const USER_BLOCKS: Blocks = { text: new Set(["type", "text", "cache_control"]), tool_result: new Set(["type", "tool_use_id", "content", "cache_control"]) };
+const ASSISTANT_BLOCKS: Blocks = {
   thinking: new Set(["type", "thinking", "signature"]),
   redacted_thinking: new Set(["type", "data"]),
+  text: new Set(["type", "text"]),
+  tool_use: new Set(["type", "id", "name", "input"]),
 };
+/** A tool result's content, when it is a list: text, and an image inline. */
+const RESULT_BLOCKS: Blocks = { text: new Set(["type", "text"]), image: new Set(["type", "source"]) };
 const IMAGE_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
-/** The keys of a tool Grok offers, of a message and of a tool choice. */
-const TOOL_KEYS: ReadonlySet<string> = new Set(["name", "description", "input_schema", "type"]);
+/** The keys of a tool Grok offers (no `type`: a provider-hosted tool has one), of a message and of its tool choice. */
+const TOOL_KEYS: ReadonlySet<string> = new Set(["name", "description", "input_schema"]);
 const MESSAGE_KEYS: ReadonlySet<string> = new Set(["role", "content"]);
-const CHOICE_KEYS: ReadonlySet<string> = new Set(["type", "name"]);
+const CHOICE_KEYS: ReadonlySet<string> = new Set(["type"]);
 /** The Messages API version Grok sends. */
 const API_VERSION = "2023-06-01";
-const IMAGE_KEYS: ReadonlySet<string> = new Set(["type", "source"]);
 const SOURCE_KEYS: ReadonlySet<string> = new Set(["type", "media_type", "data"]);
 const CACHE_KEYS: ReadonlySet<string> = new Set(["type"]);
 /** The events of a Messages stream: any other is dropped. */
@@ -97,23 +111,22 @@ const refuse = (status: number, message: string): never => {
 const only = (value: unknown, keys: ReadonlySet<string>): value is Record<string, unknown> => isPlain(value) && Object.keys(value).every((key) => keys.has(key));
 const textOf = (content: unknown): string => (typeof content === "string" ? content : Array.isArray(content) ? content.map((b) => (isPlain(b) && typeof b.text === "string" ? b.text : "")).join("") : "");
 
-/** A content list: only the blocks a Grok session sends, and an image only inline inside a tool result. */
-function blocks(content: unknown, where: string, inResult = false): void {
-  if (content === undefined || typeof content === "string") return;
-  if (!Array.isArray(content)) return refuse(400, `${where} must be a string or a list of blocks`);
+/** A content list: a list of the blocks Grok sends at `where` (`allowed`), each with its own keys alone. */
+function blocks(content: unknown, where: string, allowed: Blocks): void {
+  if (!Array.isArray(content)) return refuse(403, `${where} is not a list of blocks, as Grok sends it`);
   for (const block of content as unknown[]) {
     if (!isPlain(block) || typeof block.type !== "string") return refuse(400, `a block in ${where} must be an object with a type`);
-    if (inResult && block.type === "image") {
-      const source = block.source;
-      if (!only(block, IMAGE_KEYS) || !only(source, SOURCE_KEYS) || source.type !== "base64" || typeof source.media_type !== "string" || !IMAGE_TYPES.has(source.media_type) || typeof source.data !== "string") refuse(403, `${where} holds a block of a type this session does not send`);
-      continue;
-    }
     const type = block.type;
-    const keys = Object.hasOwn(BLOCKS, type) ? BLOCKS[type] : undefined;
-    if (!keys) return refuse(403, `${where} holds a block of a type this session does not send`);
+    const keys = Object.hasOwn(allowed, type) ? allowed[type] : undefined;
+    if (!keys) return refuse(403, `${where} holds a block of a type this session does not send there`);
     if (!only(block, keys)) refuse(403, `${where} holds a ${type} block with a key Grok does not send`);
     if (block.cache_control !== undefined && !(only(block.cache_control, CACHE_KEYS) && block.cache_control.type === "ephemeral")) refuse(403, `${where} holds a cache mark Grok does not send`);
-    if (block.type === "tool_result") blocks(block.content, "a tool result's content", true);
+    if (type === "image") {
+      const source = block.source;
+      if (!only(source, SOURCE_KEYS) || source.type !== "base64" || typeof source.media_type !== "string" || !IMAGE_TYPES.has(source.media_type) || typeof source.data !== "string") refuse(403, `${where} holds an image Grok does not send`);
+    }
+    // A result's content is a list, or its text alone (Grok's own "Tool not found").
+    if (type === "tool_result" && typeof block.content !== "string") blocks(block.content, "a tool result's content", RESULT_BLOCKS);
   }
 }
 
@@ -124,10 +137,14 @@ export function grokSideCall(body: Record<string, unknown>): string | undefined 
   return GROK_SIDE_CALLS.find((call) => system.startsWith(call.system) && tools.length === call.tools.length && call.tools.every((name, i) => tools[i] === name))?.name;
 }
 
-/** The body the provider gets: a turn's step with Grok's built-ins taken out, its model the session's, `max_tokens`
- *  clamped. A side call is answered with a 400; anything else Grok does not send is refused. */
-export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<string, unknown> {
-  if (!isPlain(body)) return refuse(400, "the body is not an object");
+/** The body the provider gets: a turn's step with Grok's built-ins taken out, or Grok's summary of the conversation, its
+ *  model the session's, `max_tokens` clamped. A side call is answered with a 400; anything else Grok does not send is refused. */
+export function applyGrok(sent: unknown, options: GrokPolicyOptions): Record<string, unknown> {
+  if (!isPlain(sent)) return refuse(400, "the body is not an object");
+  // Grok's summary offers no tools and names a temperature, the API's own default: left out here.
+  const { temperature, ...rest } = sent;
+  const summing = temperature === 1 && sent.tools === undefined && sent.tool_choice === undefined && Array.isArray(sent.messages) && sent.messages.length === 1 && sent.messages[0]?.role === "user" && textOf(sent.system).startsWith(GROK_COMPACTION);
+  const body = summing ? rest : sent;
   const side = grokSideCall(body);
   if (side) refuse(400, `Grok's ${side} side call is not sent to the model`);
   for (const key of Object.keys(body)) if (!KEYS.has(key)) refuse(403, "messages: a key Grok does not send is not allowed");
@@ -136,25 +153,25 @@ export function applyGrok(body: unknown, options: GrokPolicyOptions): Record<str
   if (!Array.isArray(body.messages)) refuse(400, "messages must be a list");
   for (const message of body.messages as unknown[]) {
     if (!only(message, MESSAGE_KEYS) || (message.role !== "user" && message.role !== "assistant")) return refuse(403, "a message holds a key or a role Grok does not send");
-    blocks(message.content, "a message's content");
+    blocks(message.content, `a${message.role === "user" ? " user" : "n assistant"} message's content`, message.role === "user" ? USER_BLOCKS : ASSISTANT_BLOCKS);
   }
-  blocks(body.system, "system");
+  blocks(body.system, "system", SYSTEM_BLOCKS);
+  const most = options.maxOutputTokens ?? 128_000;
+  const asked = typeof body.max_tokens === "number" && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : most;
+  const max_tokens = Math.min(asked, most);
+  if (summing) return { ...body, max_tokens };
   if (!Array.isArray(body.tools)) return refuse(403, "a request with no tools is not one the pinned Grok sends");
   const kept: Record<string, unknown>[] = [];
   for (const tool of body.tools as unknown[]) {
     if (!isPlain(tool) || typeof tool.name !== "string") return refuse(400, "a tool must be an object with a name");
-    if (tool.type !== undefined && tool.type !== "custom") refuse(403, "a provider-hosted tool is not offered to this session's model");
-    if (!only(tool, TOOL_KEYS)) refuse(403, "a tool holds a key Grok does not send");
+    if (!only(tool, TOOL_KEYS)) refuse(403, "a tool holds a key Grok does not send (a provider-hosted tool has a type)");
     if (!GROK_BUILTINS.has(tool.name)) kept.push(tool);
   }
   const names = kept.map((t) => t.name);
   if (names.length !== GROK_MCP_TOOLS.length || !GROK_MCP_TOOLS.every((name) => names.includes(name))) refuse(403, "the tools offered are not Grok's MCP tools alone: a tool this session does not have is offered");
   const choice = body.tool_choice;
-  if (choice !== undefined && !only(choice, CHOICE_KEYS)) refuse(403, "tool_choice holds a key Grok does not send");
-  if (isPlain(choice) && choice.type === "tool" && !(typeof choice.name === "string" && GROK_MCP_TOOLS.includes(choice.name))) refuse(403, "tool_choice names a tool this session does not have");
-  const most = options.maxOutputTokens ?? 128_000;
-  const asked = typeof body.max_tokens === "number" && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : most;
-  return { ...body, tools: kept, max_tokens: Math.min(asked, most) };
+  if (choice !== undefined && !(only(choice, CHOICE_KEYS) && choice.type === "auto")) refuse(403, "tool_choice is not the one Grok sends, {\"type\":\"auto\"}");
+  return { ...body, tools: kept, max_tokens };
 }
 
 /** What an answer may ask Grok to run: CallMcpTool on `server`, for one of `tools`. */
@@ -542,6 +559,8 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
       if (context?.host === undefined && context?.headers?.["anthropic-version"] !== API_VERSION) refuse(403, `the pinned Grok sends anthropic-version ${API_VERSION}`);
       return applyGrok(body, options);
     },
+    // Grok's summary offers no tools: no step of the turn, so the host's one-time note waits for the next step.
+    answers: (body) => body.tools !== undefined,
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),
@@ -572,18 +591,28 @@ export interface GrokProxyOptions {
   /** The fetch the proxy forwards with (a test's recorder); absent, the network. */
   fetch?: typeof fetch;
   /** The process that sends Grok's model requests, from the agent's pid: its agent host, which Grok starts below itself.
-   *  Settles once it is found, or with undefined. Absent, the agent's own process. */
-  caller?: (agent: number) => Promise<number | undefined>;
+   *  Settles once it is found, or with undefined, which admits none. Required: the agent's own process sends none of
+   *  Grok's requests, so a proxy that admitted it would refuse every one. */
+  caller: (agent: number) => Promise<number | undefined>;
 }
 
 /** The proxy option for a Grok adapter (`acpAdapter`'s `proxy`): each Grok process gets a model proxy of its own, on the
  *  session's booking, and is pointed at it with GROK_PROXY_ENV (plain http on loopback), its key the proxy's own for the
- *  session, never the provider's. A provider stop on its content filter ends the drive. */
+ *  session, never the provider's. A provider stop on its content filter ends the drive.
+ *
+ *  Each process also gets the socket its agent host listens on, in a folder made for that start (GROK_SOCKETS, 0700, never
+ *  one that was there) and removed when the proxy closes: short whatever the session's HOME is. Left to itself, Grok puts
+ *  the socket in HOME, or, where that path is too long for a socket, in `/run/user/<uid>` or `/tmp/grok-<uid>`, as the
+ *  host has them; the helper list names this place alone (grokHelpers). */
 export function grokProxy(options: GrokProxyOptions): AcpProxy {
   return async (session) => {
     const server = session.server ?? MCP_SERVER;
     const refused = (call: GrokRefusedCall) => options.log?.("model proxy (grok-anthropic): the model's answer held a call or a block this session does not have; Grok never gets it as written", { ...call });
-    const proxy = await startModelProxy({
+    const sockets = `${GROK_SOCKETS}${randomBytes(8).toString("hex")}`;
+    await mkdir(sockets, { mode: 0o700 });
+    const unmade = () => rm(sockets, { recursive: true, force: true });
+    // A proxy that does not start takes its folder with it, whether it throws at once or once listening.
+    const start = async () => startModelProxy({
       policy: grokPolicy({ model: options.model, tools: session.tools, server, ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }),
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
@@ -602,10 +631,14 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
       // for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
+    const proxy = await start().catch(async (error: unknown) => {
+      await unmade();
+      throw error;
+    });
     return {
-      env: { [GROK_PROXY_ENV.url]: `${proxy.url}/v1`, [GROK_PROXY_ENV.key]: proxy.key },
-      close: () => proxy.close(),
-      admit: (pid) => proxy.admitProcess(options.caller ? options.caller(pid) : pid),
+      env: { [GROK_PROXY_ENV.url]: `${proxy.url}/v1`, [GROK_PROXY_ENV.key]: proxy.key, [GROK_PROXY_ENV.socket]: `${sockets}/daemon.sock` },
+      close: () => proxy.close().finally(unmade),
+      admit: (pid) => proxy.admitProcess(options.caller(pid)),
     };
   };
 }

@@ -1,14 +1,14 @@
 // serve's one debug switch for the ACP adapter, AGENTRUN_LOG=debug, reaches the adapter every ACP entry of the harness
 // table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter), agy's (agyLaunch,
-// agyAdapter) and Muse's (museLaunch, museAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its
-// proxy branch). Unset, it reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it
-// until it is walked too.
+// agyAdapter), Muse's (museLaunch, museAdapter) and Grok's (grokLaunch, grokAdapter), the built-in Cursor's and a
+// plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its proxy branch). Unset, it reaches none.
+// The test walks the table: an entry it does not know (a new ACP entry) fails it until it is walked too.
 // What reached each adapter is read from the package itself: a hook hands serve's loader (acp-package.ts) the package
 // with each adapter factory recording its options (fixtures/acp-recording.mjs), before serve loads it.
-// No real release is needed, so it runs anywhere: Goose, Cursor, agy and Muse are built on stand-ins installed where
-// their installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN, AGY_PIN and MUSE_PIN).
-// Serve's checks run unchanged on them: Goose's, agy's and Muse's binary sha256 and Cursor's tree digest against the pin,
-// before their launches reach a factory.
+// No real release is needed, so it runs anywhere: Goose, Cursor, agy, Muse and Grok are built on stand-ins installed
+// where their installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN, AGY_PIN, MUSE_PIN and
+// GROK_PIN). Serve's checks run unchanged on them: Goose's, agy's, Muse's and Grok's binary sha256, Grok's runtime digest
+// and Cursor's tree digest against the pin, before their launches reach a factory.
 // A stand-in changed after it was pinned is refused by them before any factory is called: the injected pins let no
 // stand-in through by themselves.
 import assert from "node:assert/strict";
@@ -44,6 +44,8 @@ const MODEL = "claude-sonnet-5-5";
 const GEMINI = { provider: "agent-model", modelId: "gemini-4-neon" };
 /** Muse's: a Meta model of serve's gateway, on the Responses API (harness-muse.ts museModel). */
 const META = { provider: "agent-model", modelId: "muse-spark-1.3" };
+/** Grok's: a model serve's gateway serves (harness-grok.ts grokModel). */
+const GROK = { provider: "agent-model", modelId: "grok-4.7" };
 const AGENT = new URL("./fixtures/model-acp-agent.mjs", import.meta.url).pathname;
 const PLATFORM = archivePlatform();
 const URL_OF = "https://releases.example.invalid/model-agent-1.0.0.tar.bz2";
@@ -112,6 +114,17 @@ async function standIn(data, id, pin, cmd, tree = false, files = {}) {
   return { root, binary };
 }
 
+/** A stand-in Grok install in `data`, as installGrok lays one: its binary and a runtime folder beside it, pinned in the
+ *  recording package's GROK_PIN by the binary's sha256 and the runtime's digest. */
+async function grokStandIn(data) {
+  const runtime = join(data, "harnesses", "grok", "runtime", "stand-in");
+  mkdirSync(runtime, { recursive: true });
+  writeFileSync(join(runtime, ".unpacked"), "");
+  writeFileSync(join(runtime, "..", "..", "grok"), "#!/bin/sh\nexit 0\n");
+  const runtimePin = { hash: "stand-in", treeSha256: await recording.grokRuntimeDigest(runtime), nodeSha256: "0".repeat(64) };
+  recording.GROK_PIN.releases[recording.acpPlatform()] = { url: "https://releases.example.invalid/grok", size: 18, sha256: sha256(readFileSync(join(runtime, "..", "..", "grok"))), runtime: runtimePin };
+}
+
 /** For each ACP entry of `env`'s table, built under AGENTRUN_LOG as `value` says (undefined: unset): each adapter
  *  factory it called and whether `debug: true` reached it. */
 async function walk(env, value) {
@@ -123,7 +136,7 @@ async function walk(env, value) {
   for (const id of Object.keys(table).filter((one) => !NATIVE.includes(one)).sort()) {
     calls.length = 0;
     const wire = table[id].facts?.wire;
-    const model = wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : wire === "openai-responses" ? META : { provider: id, modelId: "default" };
+    const model = id === "grok" ? GROK : wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : wire === "openai-responses" ? META : { provider: id, modelId: "default" };
     try {
       await table[id].adapter(env, { model, models: { getModel: () => undefined } });
     } catch (error) {
@@ -143,6 +156,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
   await standIn(data, "cursor", recording.CURSOR_PIN, "dist-package/cursor-agent", true);
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
   await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  await grokStandIn(data);
   const built = await release(t);
   const proxy = await installed(t, data, built, recipeOf(built));
   const plan = await installed(t, data, built, recipeOf(built, {
@@ -160,6 +174,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
     agy: [["agyAdapter", debug]],
     cursor: [["acpAdapter", debug]],
     goose: [["gooseAdapter", debug]],
+    grok: [["grokAdapter", debug]],
     "model-agent": [["acpAdapter", debug]],
     muse: [["museAdapter", debug]],
     "plan-agent": [["acpAdapter", debug]],
@@ -201,13 +216,14 @@ test("Muse on a gateway of other models: its proxy is given the model's own outp
   assert.deepEqual([unread?.default_model, unread?.models, unread?.ready_models], [runs[0], runs, runs]);
 });
 
-test("on serve's gateway, Goose's, agy's and Muse's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
+test("on serve's gateway, Goose's, agy's, Muse's and Grok's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
   const { attemptTag, gatewayHeadersOf, REQUEST_METADATA_ENV, REQUEST_TAGS_HEADER, requestMetadataOf } = await import("../dist/request-metadata.js");
   const data = join(await scratch(t), "agents");
   await standIn(data, "goose", recording.GOOSE_PIN, "goose");
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
   await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  await grokStandIn(data);
   const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", ANTHROPIC_API_KEY: "fake-test-key", [REQUEST_METADATA_ENV]: JSON.stringify(requestMetadataOf({ runId: "run_1", turn: 1, attempt: 2 })) };
   const headers = gatewayHeadersOf(env);
   assert.equal(headers?.[REQUEST_TAGS_HEADER], attemptTag(2));
@@ -219,28 +235,56 @@ test("on serve's gateway, Goose's, agy's and Muse's proxies are given the header
   };
   assert.deepEqual(await given("muse", META), [headers]);
   assert.deepEqual(await given("agy", GEMINI), [headers]);
+  assert.deepEqual(await given("grok", GROK), [headers]);
   assert.deepEqual(await given("goose", { provider: "agent-model", modelId: MODEL }), [headers]);
   assert.deepEqual(await given("goose", { provider: "anthropic", modelId: MODEL }), [undefined]);
 });
 
-test("a held run whose model was refused at its create still gets its adapter, so its claim holds the computer: agy's and Muse's are given a model of their own; a run that is not held is refused the same model", { timeout: 60_000 }, async (t) => {
+test("Grok on the gateway: its proxy is given the model's own output ceiling here, Grok its window, and a person is offered its default and the host's models the gateway lists", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const data = join(await scratch(t), "agents");
+  await grokStandIn(data);
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: await gateway(t, ["grok-4.7", "openai/gpt-6.1-sol"]), AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-sol", AGENT_MODEL_FAST: "openai/not-listed" };
+  const calls = (globalThis[RECORDS] ??= []);
+  for (const [maxTokens, contextWindow] of [[16_384, 128_000], [32_000, 262_144], [64_000, undefined], [undefined, 128_000]]) {
+    calls.length = 0;
+    await harnessTable(env).grok.adapter(env, { model: GROK, models: { getModel: () => ({ maxTokens, contextWindow }) } });
+    assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens, call.contextWindow]), [["grokAdapter", maxTokens, contextWindow]]);
+  }
+  const { harnessOffers } = await import("../dist/harness.js");
+  const offer = (await harnessOffers(env)).find((one) => one.id === "grok");
+  const runs = ["agent-model/grok-4.7", "agent-model/openai/gpt-6.1-sol"];
+  assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
+});
+
+test("a held run whose model was refused at its create still gets its adapter, so its claim holds the computer: agy's, Muse's and Grok's are given a model of their own; a run that is not held keeps the model it names", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
   const data = join(await scratch(t), "agents");
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
   await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  await grokStandIn(data);
   // No gateway and no key: what refused the model at the create.
   const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data };
   const calls = (globalThis[RECORDS] ??= []);
   const models = { getModel: () => undefined };
-  for (const [id, factory, own] of [["agy", "agyAdapter", recording.AGY_MODELS[0]], ["muse", "museAdapter", recording.MUSE_MODELS[0]]]) {
+  for (const [id, factory, own] of [["agy", "agyAdapter", recording.AGY_MODELS[0]], ["muse", "museAdapter", recording.MUSE_MODELS[0]], ["grok", "grokAdapter", recording.GROK_DEFAULT_MODEL]]) {
     // As its claim names it (heldModelOf): a revision that names no model, and one that names another harness's.
-    for (const model of [{ provider: "none", modelId: "none" }, { provider: "openai", modelId: "gpt-6.1-sol" }]) {
+    for (const model of [{ provider: "none", modelId: "none" }, { provider: "openai", modelId: "a name no config holds" }]) {
       calls.length = 0;
       await harnessTable(env)[id].adapter(env, { model, models, heldRefusal: "No model here." });
       assert.deepEqual(calls.map((call) => [call.factory, call.model]), [[factory, own]]);
     }
     const gated = { ...env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key" };
-    await assert.rejects(harnessTable(gated)[id].adapter(gated, { model: { provider: "agent-model", modelId: "none" }, models }), /"none" is not one/);
+    const refused = { model: { provider: "agent-model", modelId: "not a model" }, models };
+    if (id !== "grok") {
+      await assert.rejects(harnessTable(gated)[id].adapter(gated, refused), /"not a model" is not one/);
+      continue;
+    }
+    // The recording package's Grok makes no adapter, so it refuses no name: it is handed the run's own.
+    calls.length = 0;
+    await harnessTable(gated).grok.adapter(gated, refused);
+    assert.deepEqual(calls.map((call) => call.model), ["not a model"]);
+    await assert.rejects(harnessTable(env).grok.adapter(env, refused), /AGENT_MODEL_BASE_URL/, "not held, no gateway: refused");
   }
 });
 

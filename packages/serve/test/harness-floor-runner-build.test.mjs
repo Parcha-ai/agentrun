@@ -25,6 +25,7 @@ function runnersOf(rows) {
 test("agy's floor is the first release whose image bakes it in", () => {
   assert.equal(HARNESS_FLOORS.get("agy"), FLOOR);
   assert.match(HARNESS_FLOORS.get("muse") ?? "", /^0\.1\.0-beta\.\d+$/, "Muse's, the release that carries it");
+  assert.match(HARNESS_FLOORS.get("grok") ?? "", /^0\.1\.0-beta\.\d+$/, "Grok's, the release that carries it");
   assert.equal(HARNESS_FLOORS.get("pi"), undefined);
 });
 

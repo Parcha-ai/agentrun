@@ -106,7 +106,7 @@ export function formOf(env: NodeJS.ProcessEnv, vendor: string, id: string): stri
 /** The models offered for `harness` on this server, each in the form it takes, before the harness's own catalog is asked
  *  (harness.ts harnessOffers drops those it does not run). Behind serve's gateway every id is the gateway's own string, so
  *  the host's tier models, and the harness's own default (harnessModelOf), stand for what it runs, but for a harness that
- *  runs a list of its own (its entry's `offers`: Muse's), which is offered that; with the faux model none is offered. */
+ *  names its own (its entry's `offers`: Muse's, Grok's), which is offered those; with the faux model none is offered. */
 export async function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): Promise<string[]> {
   // A harness billed to its own plan (Cursor) runs its vendor's models, listed by its vendor for its owner's key alone: its
   // entry's default is offered (harness.ts harnessOffers' default_model), and none of ours.

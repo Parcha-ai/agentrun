@@ -8,7 +8,7 @@
 // these by id: what a test stands in for is an entry, never a branch here or anywhere else. The server sets the variable
 // from its options alone (model.ts withoutFaux), so an operator's environment never loads a module.
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { AdapterFacts, AgentAdapter } from "@parcha/agentrun-kernel";
 import type { ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 // Types only: serve loads the ACP package by name at run time (acp-package.ts), and a serve without it still runs.
@@ -16,8 +16,9 @@ import type { AcpProxy, AcpRecipe } from "@parcha/agentrun-harness-acp";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, MUSE_FACTS } from "./adapter-facts.js";
+import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, GROK_FACTS, MUSE_FACTS } from "./adapter-facts.js";
 import { agyHidden, agyMissing, agyModel, agyOwnedLook } from "./harness-agy.js";
+import { GROK_NO_GATEWAY, grokCard, grokDefault, grokGatewayId, grokHidden, grokMissing, grokModel, grokOffers, grokOwnedLook } from "./harness-grok.js";
 import { museHidden, museMissing, museModel, museModels, museOwnedLook, museServed } from "./harness-muse.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
@@ -89,7 +90,7 @@ export interface HarnessEntry {
    *  does not run here (`available` false): the harness says why. */
   model(env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean): Promise<ModelChoice | undefined>;
   /** The models a person may pick for it (model-form.ts pickerCandidates), as `provider/model-id`, for a harness that runs
-   *  a list of its own (Muse's) whatever models this host names. Absent: those this host's keys and settings give it. */
+   *  models of its own (Muse's), or takes them in a form of its own (Grok's). Absent: those this host's keys and settings give it. */
   offers?(env: NodeJS.ProcessEnv): readonly string[];
   /** The catalog entry a run of `model` is capped and priced by. */
   priceModel(env: NodeJS.ProcessEnv, model: AdapterNeeds["model"]): AdapterNeeds["model"];
@@ -145,6 +146,9 @@ export interface ModuleLaunch {
    *  is: for a harness that asks more than 32,000 of its own, whose model proxy holds each request to it. Absent for a
    *  model that is not the gateway's. */
   readonly gatewayCeiling?: number;
+  /** The context window of a gateway model as this server takes it (model.ts catalogWindow), for a harness that sums up a
+   *  conversation near it. Absent for a model that is not the gateway's. */
+  readonly gatewayWindow?: number;
   readonly price: (model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }) => number | null;
   readonly log: (message: string, fields?: Record<string, unknown>) => void;
   readonly confine?: AdapterNeeds["confine"];
@@ -178,8 +182,10 @@ export interface ModuleChecks {
   /** Why it cannot run on `env` whatever key is saved (its binary is not where its setting says, say), in words that end
    *  with what to do; undefined when nothing is missing. Its offer then says this and names no key, where without it a
    *  harness that lacks both would be offered as one a key runs. An error it throws whose `code` is one its facts'
-   *  `install.codes` name is refused with that fix (install, pins), so the start's reason says to restart once fixed. */
-  missing?(env: NodeJS.ProcessEnv): string | undefined | Promise<string | undefined>;
+   *  `install.codes` name is refused with that fix (install, pins), so the start's reason says to restart once fixed.
+   *  `held`: the run is held, its model kept from running (AdapterNeeds.heldRefusal), so its agent never starts: what only
+   *  its model needs (a gateway) is not asked, its install still is. */
+  missing?(env: NodeJS.ProcessEnv, launch?: { readonly held: boolean }): string | undefined | Promise<string | undefined>;
 }
 
 /** What serve hands a harness module beside the built-ins (HarnessTableModule.entries' second argument): the builders the
@@ -312,7 +318,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     // What no key fixes is said first (a binary): a refusal for it names no key.
     let lacks: string | undefined;
     try {
-      lacks = await missing?.(env);
+      lacks = await missing?.(env, { held: needs.heldRefusal !== undefined });
     } catch (error) {
       throw unavailable(error);
     }
@@ -322,6 +328,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     // its wire's vendor's, or OpenRouter's, runs it.
     if (provider.login) throw new HarnessUnavailable(`${facts.label} runs on a model key: Claude Code's login on this machine is its CLI's alone.`, undefined, [wireOf(facts.wire)!.key, "OPENROUTER_API_KEY"]);
     const ceiling = routedLimits({}, needs).maxOutputTokens;
+    const window = needs.model.provider === MODEL_PROVIDER ? needs.models.getModel(MODEL_PROVIDER, needs.model.modelId)?.contextWindow : undefined;
     try {
       return await build({
         model: provider.modelId,
@@ -329,6 +336,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...loweredCeiling(needs),
         ...(ceiling ? { gatewayCeiling: ceiling } : {}),
+        ...(window ? { gatewayWindow: window } : {}),
         price: priceOf({ ...needs, model: provider.priceModel }),
         log: host.log ?? harnessLog(facts.id, env, undefined, needs.redact),
         ...(needs.confine ? { confine: needs.confine } : {}),
@@ -527,7 +535,7 @@ const MODULE_KIT: HarnessModuleKit = Object.freeze<HarnessModuleKit>({
   acpEntry: (options) => acpProxyEntryOf(options),
 });
 
-/** Why an owner-installed harness (Goose, agy, Muse) cannot run here (harness-owned.ts `missing`: not installed, or not the
+/** Why an owner-installed harness (Goose, agy, Muse, Grok) cannot run here (harness-owned.ts `missing`: not installed, or not the
  *  pinned binary) as an error of its code, so moduleAdapter refuses it with the install fix its facts name. */
 const ownerRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
 
@@ -633,6 +641,48 @@ function museEntryOf(facts: AdapterFacts): HarnessEntry {
   });
 }
 
+/** Grok's adapter for one run: as agy's (agyLaunch), its package's grokAdapter on the binary its owner installed
+ *  (`agentrun harness install grok`) and the runtime beside it, looked up and verified again. Its model goes to serve's
+ *  gateway on Messages (providerFor), through a model proxy of its own that admits Grok's agent host and holds
+ *  each request to the model's ceiling here (Grok asks 128,000 tokens of a model). */
+async function grokLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
+  const found = await grokMissing(launch.env);
+  if ("missing" in found) throw ownerRefused(found.missing);
+  return acpPackage()!.grokAdapter!({
+    binary: found.binary, runtime: join(dirname(found.binary), "runtime"), model: launch.held ? grokDefault() : launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.gatewayCeiling ? { maxOutputTokens: launch.gatewayCeiling } : {}),
+    ...(launch.gatewayWindow ? { contextWindow: launch.gatewayWindow } : {}),
+    ...(launch.confine ? { confine: launch.confine } : {}),
+    ...(launch.fetch ? { fetch: launch.fetch } : {}),
+  });
+}
+
+/** Grok's entry: as agy's (agyEntryOf), on serve's gateway alone, any model the gateway lists, its package's default when
+ *  the agent names none (harness-grok.ts grokModel); its start's probe asks of that default. */
+function grokEntryOf(facts: AdapterFacts): HarnessEntry {
+  const base = moduleEntryOf(facts, grokLaunch, {
+    missing: async (env, launch) => {
+      const found = await grokMissing(env);
+      if ("missing" in found) throw ownerRefused(found.missing);
+      return launch?.held || env.AGENT_MODEL_BASE_URL ? undefined : GROK_NO_GATEWAY;
+    },
+    promises: ACP_PROMISES,
+    // Read when called, as agy's: harness-grok's import of model.js reaches this table while it is still loading.
+    hidden: (env) => grokHidden(env),
+  });
+  return Object.freeze({
+    ...base,
+    // Whether the gateway lists the model is asked where the model is chosen (grokModel), never here.
+    runs: (env: NodeJS.ProcessEnv, model: string) => Boolean(env.AGENT_MODEL_BASE_URL) && grokGatewayId(model) !== undefined,
+    offers: (env: NodeJS.ProcessEnv) => grokOffers(env),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? grokModel(env, ref) : undefined),
+    refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) =>
+      base.refusal(env, given ?? { model: { provider: MODEL_PROVIDER, modelId: grokDefault() }, models: { getModel: () => undefined } }, options),
+    ownedLook: (env: NodeJS.ProcessEnv) => grokOwnedLook(env),
+    card: () => grokCard(),
+  });
+}
+
 /** What Cursor gives acpEntryOf for its plan-billed entry: billed to its owner's Cursor plan on the owner's Cursor API key
  *  (`ownKeys`), its model one Cursor lists for that key (`cursor/<model-id>`, `cursor/default` for Cursor's own). Listed
  *  only once its owner has installed it (`agentrun harness install cursor`): `missing` is its release, looked up and
@@ -728,6 +778,9 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   // Muse Code, over ACP, where the same package has it: as agy, installed by its owner (`agentrun harness install
   // muse`, harness-muse.ts), listed once installed and verified, its model only a Meta model of serve's gateway.
   ...(MUSE_FACTS ? { [MUSE_FACTS.id]: museEntryOf(MUSE_FACTS) } : {}),
+  // Grok Build, over ACP, where the same package has it: as agy, installed by its owner (`agentrun harness install
+  // grok`, harness-grok.ts), listed once installed and verified, its model any one serve's gateway lists.
+  ...(GROK_FACTS ? { [GROK_FACTS.id]: grokEntryOf(GROK_FACTS) } : {}),
 } as Record<HarnessId, HarnessEntry>);
 
 /** The ids of the harnesses this server has built in (Goose and Cursor where their package is beside it, as a recipe
