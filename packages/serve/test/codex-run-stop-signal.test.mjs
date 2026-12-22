@@ -52,7 +52,7 @@ test("a command under way when a stop signals every process of the runner's stil
     },
   });
   t.after(() => gw.close());
-  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: "not-a-secret-gateway", AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: randomBytes(8).toString("hex"), AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
   const data = join(dir, "agents");
   const server = await serve(t, { faux: undefined, data, runner: false });
   const close = await startInProcessRunner(data, { faux: undefined, childRuns: {}, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), mcpOwn: server.own, serverFacts: server.serverFacts, runnerTiming: { drainMs: 90_000 } });
