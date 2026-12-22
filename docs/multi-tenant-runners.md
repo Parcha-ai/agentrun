@@ -50,7 +50,10 @@ holds: nothing below defends against that.
   Docker boxes beside the runner.
 - **Skills are read on the runner.** Claude's `Skill` tool and `read_skill_file` read the run's own copy of its agent's
   skills on the runner, read-only and by the names the skill lists.
-- **SysV IPC objects** a run leaves are not removed at its end.
+- **System V IPC objects** remain in the runner's IPC namespace. Before and after each run or pane, the helper reads
+  `/proc/sysvipc/{shm,sem,msg}`. If the slot's uid owns or created a remaining object, or the check fails, the runner
+  retires the slot. A restart checks the slot again. This check does not isolate concurrent users in separate IPC
+  namespaces.
 - **A same-user process can drive the session's own process.** The model proxy's peer check refuses a key used from
   any other process, but a process of the same user can trace a dumpable session process (when Yama's
   `ptrace_scope` is 0) or write into a pipe it reads (`/proc/<pid>/fd`), and make it ask. Only a session process that is
