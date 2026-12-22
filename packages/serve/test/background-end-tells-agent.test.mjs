@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { armBackground, createRegistry } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundWatched, createRegistry } from "@parcha/agentrun-kernel/kernel";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { backgroundIn, backgroundRequest, backgroundWords } from "../dist/runner/loop/background-ended.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -46,7 +46,7 @@ function computer() {
 
 /** A CLI session that is idle between turns (or has its first turn open, `open`), and the run's loop over it, a client
  *  attached until `state.release()`. */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on }) {
+async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -86,7 +86,8 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
     session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
     runCap: { capUsd: () => cap, modelOf() {} },
-    attached: { held: () => state.held, used: () => {} },
+    // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run.
+    attached: { held: () => (nobody ? state.held && backgroundWatched(box.hands) : state.held), used: () => {} },
     hands: box.hands, backgroundLookMs: LOOK_MS,
     endPatch: async () => ({ costUsd: 0, metrics: {} }),
   }), { now: () => clock.now })({
@@ -94,6 +95,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     flush: () => store.flush(), redact: heldRedactor(redact),
   });
   t.mock.method(console, "warn", () => {});
+  state.loop = loop;
   state.ended = loop.start(claim);
   state.release = async () => { state.held = false; await state.ended; };
   state.entries = async () => (await journalRecords(store.journal(claim), BACKGROUND_CONTEXT)).entries;
@@ -272,4 +274,35 @@ test("the words mark the output as data, and a log that holds the closing mark c
   assert.match(words, /^Background process 2 ended: ended by signal TERM \(exit code 143\)\.\nCommand: make\. It ran 1 h 2 min\./);
   assert.equal(words.split("--- end of output ---").length, 2, "only the real closing line");
   assert.ok(words.endsWith("--- end of output ---"));
+});
+
+test("with no terminal attached, a live command holds the run; its end is told as one turn, then the run ends", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, nobody: true });
+  await until(() => run.sends.length === 1, "the job's turn");
+  await quiet(LOOK_MS * 10);
+  assert.equal((await run.store.runs.get("run-1")).state, "running", "held while the command runs, nobody attached");
+  box.end("1", 1, "failed\n");
+  await until(() => run.sends.length === 2, "the wake-up turn");
+  assert.match(run.sends[1].text, /^Background process 1 ended: exited with code 1\./);
+  await run.ended;
+  assert.equal(run.sends.length, 2, "one turn, then it ended");
+  assert.equal((await run.store.runs.get("run-1")).state, "ended");
+});
+
+test("a stop while the run is held for a live command ends it stopped", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  armBackground(box.hands);
+  const loop = await scenario(t, { box, nobody: true });
+  await until(() => loop.sends.length === 1, "the job's turn");
+  await quiet(LOOK_MS * 5);
+  const { id } = await loop.store.command("run-1", { kind: "stop", body: {} });
+  await loop.loop.stop({ kind: "command", commandId: id });
+  await loop.ended;
+  assert.equal(loop.sends.length, 1, "nothing more was sent");
+  const row = await loop.store.runs.get("run-1");
+  assert.notEqual(row.status, "completed", `${row.state}/${row.status}`);
 });

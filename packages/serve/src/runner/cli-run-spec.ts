@@ -25,7 +25,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
-import { exitCodeOf } from "@parcha/agentrun-kernel/kernel";
+import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
@@ -993,6 +993,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
           : {}),
         ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
         ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+        // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
+        alive: () => backgroundWatched(tools.hands),
+        ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
         ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
       },
       log,

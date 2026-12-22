@@ -83,6 +83,9 @@ export const attachable = (session: unknown): session is AttachableSession => ty
 
 /** How long the run holds between turns after its last client left: a TUI that reconnects finds the same session. */
 export const ATTACH_HOLD_GRACE_MS = 30_000;
+/** How long the run holds after its last client left while a background command it started still runs (`alive`): the
+ *  command goes on, and a client that attaches again finds it. Past it the run ends as it does with none. */
+export const ATTACH_BACKGROUND_HOLD_MS = 60 * 60_000;
 /** How long a run started with no input waits for its first client (`agentrun codex`: the run, then its TUI). */
 export const ATTACH_FIRST_MS = 120_000;
 
@@ -112,6 +115,10 @@ export interface RunFrontOptions {
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
+  /** Whether a background command still runs (the loop's look, no look of its own): the run then holds `backgroundMs` past
+   *  the last client, not `graceMs`. */
+  readonly alive?: () => boolean;
+  readonly backgroundMs?: number;
   /** None by default: a caller (a test) that names one ends the hold that long after a turn, clients attached or not. */
   readonly idleMs?: number;
   /** A client's liveness (a test's): pinged every `heartbeatMs`, dropped after `silentMs` with nothing heard, or with
@@ -503,7 +510,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   return {
     port: (http.address() as AddressInfo).port,
     token,
-    held: (now = Date.now()) => now - usedAt < idleMs && (clients.size > 0 || now - leftAt < graceMs || (!joined && now - openedAt < (opts.firstMs ?? 0))),
+    held: (now = Date.now()) => now - usedAt < idleMs && (clients.size > 0 || now - leftAt < graceMs || (now - leftAt < (opts.backgroundMs ?? ATTACH_BACKGROUND_HOLD_MS) && opts.alive?.() === true) || (!joined && now - openedAt < (opts.firstMs ?? 0))),
     used: (now = Date.now()) => void (usedAt = now),
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);

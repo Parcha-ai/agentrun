@@ -342,6 +342,12 @@ export async function liveBackground(hands: Hands): Promise<boolean> {
   return hands.processes !== undefined && (await backgrounds(hands.processes)).some((info) => info.running);
 }
 
+/** Whether the runner's look has reason to think a background process still runs or an end is untold: set by a start, kept
+ *  by each look while one runs or an end waits to be told. Costs no look; false before any start. */
+export function backgroundWatched(hands: Hands): boolean {
+  return hands.processes !== undefined && watched.get(hands.processes)?.armed === true;
+}
+
 /** The run's record shows a background start, so a look is due once (a runner that took the run over): what a start in this
  *  runner's own tool call does by itself. */
 export function armBackground(hands: Hands): void {

@@ -26,7 +26,7 @@ export interface RunFrontOpen {
    *  session stopped and they may attach again (SESSION_GONE). */
   readonly endedByPerson: () => boolean;
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs">;
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "alive" | "backgroundMs">;
   readonly log: (line: string) => void;
 }
 

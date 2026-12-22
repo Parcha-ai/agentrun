@@ -16,7 +16,7 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
-import { ATTACH_ASKED_MAX, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, ATTACH_BACKGROUND_HOLD_MS, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
@@ -1350,4 +1350,23 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   assert.equal(steerFrames.length, 1, "sent Codex once");
   assert.equal(steerFrames[0].params.clientUserMessageId, "tui-steer-1", "under the TUI's own message id");
   await again.close();
+});
+
+test("a background command still running holds the run past the grace, up to its own bound; with none, the grace alone", async (t) => {
+  assert.equal(ATTACH_BACKGROUND_HOLD_MS, 60 * 60_000);
+  let alive = true;
+  const { front } = await echoFront(t, { graceMs: 100, backgroundMs: 600, alive: () => alive });
+  const { ws } = await dialFront(t, front, front.token);
+  ws.close();
+  await once(ws, "close");
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(front.held(), true, "past the grace, a command runs");
+  alive = false;
+  assert.equal(front.held(), false, "it ended: the grace alone");
+  alive = true;
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(front.held(), false, "past the bound, as with none");
+  const again = await dialFront(t, front, front.token);
+  assert.equal(again.status, 101);
+  assert.equal(front.held(), true, "a terminal that attaches again holds it");
 });

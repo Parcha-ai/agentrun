@@ -54,7 +54,7 @@
 // left. Not said, said wrong or a throw is not swept.
 import type { Context } from "@earendil-works/chord/context";
 import type { HostTool } from "@parcha/agentrun-kernel";
-import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, WASM_RUN_TOOL, withoutOps } from "@parcha/agentrun-kernel/kernel";
+import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, liveBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, WASM_RUN_TOOL, withoutOps } from "@parcha/agentrun-kernel/kernel";
 import { enableFalVoices } from "./fal-voices.js";
 import { deviceOffer } from "./kind-skills.js";
 import type { ComputerClient, HelloResult, Result } from "@parcha/agentrun-computer";
@@ -664,6 +664,8 @@ export type RunTools = {
    *  as at the end: only where `sweep`, asked once the processes are ended, answers true (a claim lost during their end
    *  may share the run's folder with a later claim). Not given, an answer other than true or a throw: nothing is swept. */
   settleProject(options?: { readonly sweep?: () => boolean | Promise<boolean> }): Promise<readonly string[]>;
+  /** Whether a background command the run started still runs. */
+  background(): Promise<boolean>;
 };
 
 /** Whether a sweep's `sweep` (RunTools.end, settleProject) answers true, asked now, once the run's background processes
@@ -704,6 +706,10 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     hostTools(names, options) {
       const search = grep && names.includes("read") && !names.includes("grep");
       return bindTools(run, registry, search ? [...names, "grep"] : names, options);
+    },
+    async background() {
+      // A list the computer does not answer counts as running: the run stays held.
+      return liveBackground(run.hands).catch(() => true);
     },
     async settleProject(settleOptions) {
       const before = await run.hands.processes?.list() ?? [];

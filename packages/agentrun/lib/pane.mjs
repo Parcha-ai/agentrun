@@ -18,6 +18,12 @@ export const REFUSED = 2;
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** An agent's id as the server takes one: a copy of packages/serve/src/validate.ts's ID (a letter or digit, then up to
  *  127 letters, digits, dots, underscores and dashes). Run ids keep ID. */
+/** How long a run stays held for a background command still running after its last terminal left (serve's
+ *  ATTACH_BACKGROUND_HOLD_MS), in minutes. */
+export const BACKGROUND_HOLD_MINUTES = 60;
+/** The line both tools say when they leave a run open: a command still running in the background goes on, then stops. */
+export const backgroundLine = (runId, values) => `A command still running in the background goes on for up to ${BACKGROUND_HOLD_MINUTES} minutes, then stops. To stop it now: agentrun runs stop ${runId}${targetFlags(values)}`;
+
 export const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** How long the run's session may take to come up: the run's claim, or its wake from parked. */
 export const READY_MS = 10 * 60_000;
