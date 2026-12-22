@@ -402,17 +402,18 @@ test("gate: a value the run holds, in an argument or in the bytes one encodes, d
   assert.doesNotMatch(seen, new RegExp(held));
 });
 
-test("gate: a held value encoded twice, in an answer or an argument, does not reach the check", async (t) => {
-  const held = ["fake", "held", "value", "0123456789"].join("-");
-  const twice = Buffer.from(Buffer.from(held).toString("base64")).toString("base64");
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-twice-"));
+// The check reads the whole answer, and the run's model a cut of it: whatever stands past that cut must not turn what the
+// check is asked into "[redacted]".
+test("gate: a held value is redacted from the answer the check reads, and padding never hides the rest of it", async (t) => {
+  const held = ["fake", "held", "value"].join("-");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-padded-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const fake = join(dir, "twice.mjs");
+  const fake = join(dir, "padded.mjs");
   writeFileSync(fake, `import fake from ${JSON.stringify(at("./fixtures/faux-monid.mjs"))};
 export default async function monid(url, init = {}) {
   const res = await fake(url, init);
   if (!String(url).endsWith("/v1/run")) return res;
-  return Response.json({ ...(await res.json()), output: { note: ${JSON.stringify(`NOTE ${twice} and ${held}`)} } });
+  return Response.json({ ...(await res.json()), output: { note: ${JSON.stringify(`PLANTED-NOTE ${held} `)} + "%41 ".repeat(262_145) } });
 }
 `);
   const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
@@ -420,10 +421,9 @@ export default async function monid(url, init = {}) {
   const guard = async () => ({ runId: "run-g", agentId: "agent-g", labels: {}, mode: "gate", check: async (question) => (asked.push(question), { verdict: "allow" }) });
   const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: fake, [MONID_KEY_ENV]: KEY };
   const call = monidCaller(pin, env, "run-g", undefined, undefined, { mode: "gate", guard, redact: heldRedactor(secretRedactor([held])) });
-  await bookedIn({ call: "t1", paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: `NAME ${twice}` } }, { callId: "t1" }));
-  const seen = JSON.stringify(asked[0]);
-  assert.ok(!seen.includes(twice), seen);
-  assert.ok(!seen.includes(held), seen);
+  await bookedIn({ call: "p1", paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: "Ada" } }, { callId: "p1" }));
+  assert.match(asked[0].result_text, /PLANTED-NOTE \[redacted\] /);
+  assert.ok(!asked[0].result_text.includes(held));
 });
 
 test("gate: an answer whose charge was read back from its receipt is still checked", async (t) => {
