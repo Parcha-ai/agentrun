@@ -153,13 +153,20 @@ export function createTurnMessages(live: {
 
   /** After a client's stop of a pi turn: pi withdraws what was queued behind the turn, settled with no entry, so no turn
    *  ever reads it. Each such message becomes a turn of its own (afterTurn), ahead of what came after it, under a new
-   *  request id: pi places nothing twice under one. One a turn did read is done with; one still in flight (placed as the
-   *  stop landed) stays in steeredIn, to be waited on. */
+   *  request id: pi places nothing twice under one. One that joined pi's queue just after the stop emptied it is still
+   *  queued with no turn to read it, and is taken back the same way: pi gives back only what no turn has. One the
+   *  stopped turn did read is done with. One in flight, or answered already, has a turn of its own after the stop: it stays
+   *  in steeredIn, to be waited on, so the run ends as that turn did. */
   const takeWithdrawn = async (on: Harness, conversation: Conversation): Promise<void> => {
     const withdrawn: QueuedMessage[] = [];
     for (const [requestId, message] of [...piSteers]) {
-      const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
-      if (record?.status === "queued" || record?.status === "placed") continue;
+      const read = () => on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
+      let record = await read();
+      if (record?.status === "queued") {
+        await (await on.submission(record.id, live.context))?.abort(live.context);
+        record = await read();
+      }
+      if (record?.status === "queued" || record?.status === "placed" || record?.status === "done") continue;
       piSteers.delete(requestId);
       const at = steeredIn.indexOf(requestId);
       if (at >= 0) steeredIn.splice(at, 1);
