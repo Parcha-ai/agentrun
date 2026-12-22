@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { merge, openShop, prompt, propose } from "./backlog.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const HOST = "127.0.0.1"; // key-gate: loopback-rule the board listens on this machine only
 const TRIES = 3;
 const SETTLE_MS = 4_000; // after a message, a run's old end is not a new one
 
@@ -257,9 +258,9 @@ async function main() {
       return said.id === undefined ? send(202) : send(200, await mcp(board, said));
     } catch (error) { return send(400, { error: error.message }); }
   });
-  await new Promise((resolve, reject) => server.once("error", reject).listen(Number(port), "127.0.0.1", resolve));
+  await new Promise((resolve, reject) => server.once("error", reject).listen(Number(port), HOST, resolve));
 
-  const url = `http://127.0.0.1:${port}`;
+  const url = `http://${HOST}:${port}`;
   await api("PUT", "/settings/mcp-servers/backlog", { url: `${url}/mcp`, auth: { type: "per_run", headers: { authorization: secret } } });
   for (const definition of agents) await api("POST", "/agents", { definition }).catch((error) => {
     if (error.status !== 409) throw error;
