@@ -700,9 +700,62 @@ describe("NodeForm, choices from the server", () => {
     await typed("extra", '{"kind": ');
     expect(errorOf(host, "args")).toBe("extra takes a JSON object.");
     drop(host);
+    // Null is a value of its own where the schema allows it, apart from an argument not set.
+    const onNull = vi.fn<Edit>();
+    const nulls = mount(next, CALL, { onDoc: onNull, options: { capabilities: served } });
+    await type(labelled(nulls, "Copy to argument, typed") as HTMLInputElement, "null");
+    await enter(labelled(nulls, "Copy to argument, typed")!);
+    expect(errorOf(nulls, "args")).toBeNull();
+    const unset = onNull.mock.calls.at(-1)![0];
+    expect(unset).toEqual(setField(next, CALL, "args", { labels: ["INBOX", "{topic}"], extra: { kind: "{topic}" }, cc: null }).doc);
+    await type(labelled(nulls, "labels argument, typed") as HTMLInputElement, "null");
+    await enter(labelled(nulls, "labels argument, typed")!);
+    expect(errorOf(nulls, "args")).toBe("labels takes a JSON array.");
+    drop(nulls);
+    const drawn = mount(unset, CALL, { options: { capabilities: served } });
+    expect((labelled(drawn, "Copy to argument, typed") as HTMLInputElement).value).toBe("null");
+    drop(drawn);
     const again = mount(next, CALL, { options: { capabilities: served } });
     expect(fieldOf(again, "args").getAttribute("data-choice")).toBe("args");
     expect((labelled(again, "labels argument, typed") as HTMLInputElement).value).toBe('["INBOX","{topic}"]');
+  });
+  it("keeps text as text where an argument takes a list too, and types the list as JSON", async () => {
+    const TO_IN = { type: "object", properties: { to: { anyOf: [{ type: "string" }, { type: "array" }] }, note: { type: "string" } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: TO_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    let doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const argsNow = () => at(doc, CALL).args;
+    const step = async (act: (host: HTMLElement, onDoc: ReturnType<typeof vi.fn>) => Promise<void>) => {
+      const onDoc = vi.fn<Edit>();
+      const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+      await act(host, onDoc);
+      doc = onDoc.mock.calls.at(-1)?.[0] ?? doc;
+      const said = errorOf(host, "args");
+      drop(host);
+      return said;
+    };
+    const write = (choice: string, label: string, text: string) => step(async (host) => {
+      await pick(picker(fieldOf(host, "args"), "to argument")!, choice);
+      await type(labelled(host, label) as HTMLInputElement, text);
+      await enter(labelled(host, label)!);
+    });
+    await write("*", "to argument, typed", '["a"]');
+    expect(argsNow()).toEqual({ to: '["a"]' });
+    // The text drawn again is the text's, and JSON is a choice that reads it as the list it holds.
+    await step(async (host) => {
+      expect((labelled(host, "to argument, typed") as HTMLInputElement).value).toBe('["a"]');
+      await pick(picker(fieldOf(host, "args"), "to argument")!, "#");
+    });
+    expect(argsNow()).toEqual({ to: ["a"] });
+    await write("#", "to argument, JSON", '["a", "b"]');
+    expect(argsNow()).toEqual({ to: ["a", "b"] });
+    expect(await write("#", "to argument, JSON", "a and b")).toBe("to takes a JSON array.");
+    expect(argsNow()).toEqual({ to: ["a", "b"] });
+    // An argument of text alone has no such choice.
+    await step(async (host) => {
+      const values = async (name: string) => (await optionsOf(picker(fieldOf(host, "args"), `${name} argument`)!)).map((option) => option.value);
+      expect([(await values("to")).includes("#"), (await values("note")).includes("#")]).toEqual([true, false]);
+    });
   });
   it("saves a typed path argument on Enter, a stray trailing line break dropped: never `inputs/x.pdf\\n`", async () => {
     const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." } } };
