@@ -50,9 +50,13 @@
 // reach, or a park did not keep, is never left with no row to end it: a give-back the store fails, or a claim's process
 // that died mid-way, leaves the row marked taking, and it is ended at its time as any row. A machine any runner reaches
 // by its id (an exec vendor's sandbox, a phone) is not pinned, and moves.
-import { type ComputerProvider, connectOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
+import { createHash } from "node:crypto";
+import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type Settings, type Store } from "../store/index.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
+
+/** The daemon methods this server may call, as a kept row records them (Kept.methods). */
+export const KEPT_METHODS = createHash("sha256").update(Object.keys(DAEMON_METHODS).sort().join("\n")).digest("hex").slice(0, 16);
 
 /** How long a park keeps the run's computer for its resume: 10 minutes. */
 export const KEEP_MS = 10 * 60_000;
@@ -153,6 +157,12 @@ export type Kept = {
   readonly disk?: string;
   /** The Archil box or mount's region. Older rows use the server's default account. */
   readonly region?: string;
+  /** A sandbox's: the daemon version the runner that made it put in it, and the daemon methods that server called
+   *  (KEPT_METHODS), written by the server, never read from the box. A later version's claim takes it back expecting
+   *  exactly that version, where it calls the same methods (computer-for-claim.ts recordedDaemon). Absent: only this
+   *  server's own version. */
+  readonly daemon?: string;
+  readonly methods?: string;
   /** The runner that kept it and that runner's process (its presence incarnation), where only that runner can reach it
    *  again (pinnedOf): both or neither. Absent: any runner takes it back. */
   readonly runner?: string;
@@ -226,19 +236,20 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, region, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, started, taking, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
   if (disk !== undefined && typeof disk !== "string") return undefined;
   if (region !== undefined && (typeof region !== "string" || !region.trim())) return undefined;
+  if ((daemon !== undefined && typeof daemon !== "string") || (methods !== undefined && typeof methods !== "string")) return undefined;
   // Its runner and incarnation together, or neither.
   if ((runner === undefined) !== (incarnation === undefined)) return undefined;
   if (runner !== undefined && (typeof runner !== "string" || typeof incarnation !== "string")) return undefined;
   if (taking !== undefined && (typeof taking !== "number" || !Number.isSafeInteger(taking))) return undefined;
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
+  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}) };
@@ -252,6 +263,8 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
   ...(kept.region === undefined ? {} : { region: kept.region }),
+  ...(kept.daemon === undefined ? {} : { daemon: kept.daemon }),
+  ...(kept.methods === undefined ? {} : { methods: kept.methods }),
   ...(kept.runner === undefined || kept.incarnation === undefined ? {} : { runner: kept.runner, incarnation: kept.incarnation }),
   ...(state === undefined && kept.taking !== undefined ? { taking: kept.taking } : {}),
   ...(state === "ending" ? { ending: true as const } : state === "ended" ? { ended: true as const } : {}),
