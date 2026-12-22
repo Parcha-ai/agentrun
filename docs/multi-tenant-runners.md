@@ -69,6 +69,8 @@ that. Runs that must be kept from each other even then need servers and stores o
   check reads the holders and `enforce` refuses on them.
 - **What `AGENTRUN_LOGIN_EGRESS` leaves open.** It holds the network of the login's CLI, not its files: the CLI reads what
   its user can read. Below Landlock ABI 6 (Linux 6.12) it can also signal other processes of its user.
+  - It limits where the CLI connects, not what it sends there. The CLI can still send anything it can read to
+    `api.anthropic.com`, and the forwarder can't see it: it passes the CLI's TLS on unopened.
   - The CLI starts `git` for itself, in its working folder and with the token in its environment, to read the remote and
     whether a settings file is tracked (hooks, `fsmonitor` and the `ext` transport off). What it starts is held to the
     same port, where the forwarder refuses it.
