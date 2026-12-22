@@ -41,7 +41,7 @@ import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, type BarrierTimers } from './store.js';
-import { MCP_SERVER, TranscriptBuilder, type TurnEnd } from './transcript.js';
+import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
 import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
@@ -1088,7 +1088,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                   throw error;
                 }
                 refusedWords = error.message;
-              } else if (m.type === 'stream_event') refusedToken = undefined;
+              }
+              // The model answered on this token, streamed or whole (the CLI's own words are no answer of its).
+              if (m.type === 'stream_event' || (m.type === 'assistant' && (m as { message?: { model?: unknown } }).message?.model !== SYNTHETIC_MODEL)) refusedToken = undefined;
             }
             if (byToken && m.type === 'assistant' && m.error === 'authentication_failed') refusal = m;
             else {

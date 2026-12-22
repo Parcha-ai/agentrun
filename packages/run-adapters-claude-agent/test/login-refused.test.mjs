@@ -26,9 +26,9 @@ const calls = (request) => request.messages.flatMap((m) => (Array.isArray(m.cont
  * A session on a login whose host hands `tokens` in turn, the next only once it was told the one before was refused.
  * `answer(token, n)` is the status of the token's `n`th model request (200: the fake answers it). The model calls `act`
  * `acts` times, then says "all done". `cutFirst`: the first answer ends at the model's output limit. `noRetry`: the
- * provider tells the CLI not to try again.
+ * provider tells the CLI not to try again. `noStream`: each stream ends empty, so the CLI asks again without one.
  */
-async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attach, reply, cutFirst = false, noRetry = false }) {
+async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attach, reply, cutFirst = false, noRetry = false, noStream = false }) {
   const model = await fakeAnthropic({ reply: reply ?? ((request) => (calls(request) < acts ? { text: `Step ${calls(request) + 1}.`, tool: { name: 'mcp__hands__act', input: {} } } : { text: 'all done' })) });
   t.after(() => model.close());
   const asked = {};
@@ -40,6 +40,14 @@ async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attac
       req.resume();
       res.writeHead(status, { 'content-type': 'application/json', ...(noRetry ? { 'x-should-retry': 'false' } : {}) });
       return res.end(JSON.stringify({ type: 'error', error: { type: ERRORS[status], message: 'made up' } }));
+    }
+    if (noStream && messages) {
+      const chunks = [];
+      return void req.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
+        const sent = Buffer.concat(chunks);
+        if (JSON.parse(sent).stream === true) return res.writeHead(200, { 'content-type': 'text/event-stream' }).end();
+        forward(new URL(req.url, model.url), { method: req.method, headers: req.headers }, (answered) => answered.pipe(res.writeHead(answered.statusCode, answered.headers))).end(sent);
+      });
     }
     req.pipe(forward(new URL(req.url, model.url), { method: req.method, headers: req.headers }, (answered) => {
       res.writeHead(answered.statusCode, answered.headers);
@@ -163,6 +171,16 @@ test('a client on the session sees one turn that goes on, and no refusal', async
   assert.deepEqual(results.map((frame) => frame.message.is_error), [false], 'one result, the turn\'s');
   assert.match(JSON.stringify(frames), /all done/);
   assert.doesNotMatch(JSON.stringify(frames), /Failed to authenticate/);
+});
+
+test('an answer that came without a stream counts as one on the new token: the next refusal gets another', async (t) => {
+  let s;
+  s = await session(t, { noStream: true, tokens: [A, B, C], acts: 1, answer: (token) => (token === A || (token === B && s.answered().length > 0) ? 401 : 200) });
+  await s.opened.send('Do it.');
+  assert.deepEqual(await s.opened.turnEnd(), { status: 'completed' });
+  assert.ok(s.answered().every((request) => request.body.stream !== true), 'no answer streamed');
+  assert.deepEqual([s.refused, s.handed], [[A, B], [A, B, C]]);
+  assert.equal(s.ran(), 1);
 });
 
 test('a second refusal ends the turn: one new token per refusal, never a third ask', async (t) => {
