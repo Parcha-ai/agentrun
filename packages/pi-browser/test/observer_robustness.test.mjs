@@ -33,7 +33,7 @@ test("a frame that is not JSON, or has a shape no handler expects, never ends th
         sendRaw("this is not json{");
         send({ method: "Target.detachedFromTarget" });
         send({ method: "Fetch.requestPaused", sessionId: "S1" });
-        // An attachment with no params, and one whose targetInfo is missing: setup is async, so its rejection is not caught by the listener's try.
+        // An attachment with no params, and one whose targetInfo is missing.
         send({ method: "Target.attachedToTarget" });
         send({ method: "Target.attachedToTarget", params: { sessionId: "S9", waitingForDebugger: false } });
         sendRaw("42");
@@ -55,6 +55,19 @@ test("a setup that fails after the socket opened closes the socket", async (t) =
   assert.equal(closed, true, "the observer's socket is closed after its setup failed");
 });
 
+test("cancelling while interception is pending ends a recording host's attach", { timeout: 5000 }, async (t) => {
+  const controller = new AbortController();
+  const fake = await startFakeCdp({ answer: m => {
+    if (m.method !== "Fetch.enable") return false;
+    controller.abort();
+    return true;
+  } });
+  t.after(() => fake.close());
+  await assert.rejects(EffectObserver.open({ sdkCdpUrl: fake.url }, effectDecider("deny"), 60_000,
+    { requireRecording: true, signal: controller.signal }), { name: "AbortError" });
+  await fake.closed;
+});
+
 async function requestObserver(t, decisions, answer) {
   const fake = await startFakeCdp({ answer });
   const observer = await EffectObserver.open({ sdkCdpUrl: fake.url }, effectDecider("ask", decisions));
@@ -64,6 +77,20 @@ async function requestObserver(t, decisions, answer) {
   const answers = () => fake.commands.filter(c => c.params.requestId).map(c => [c.method, c.params.requestId]);
   return { fake, observer, request, pause, answers };
 }
+
+test("a standalone observer can approve or refuse a held request without a recorder", { timeout: 5000 }, async (t) => {
+  const asked = [];
+  const { observer, pause, answers } = await requestObserver(t, { approveEffect: async request => {
+    asked.push(request.path);
+    return asked.length === 1;
+  } });
+  pause("first");
+  await observer.flush(undefined, 100);
+  pause("second");
+  await observer.flush(undefined, 100);
+  assert.deepEqual(asked, ["/save", "/save"]);
+  assert.deepEqual(answers(), [["Fetch.continueRequest", "first"], ["Fetch.failRequest", "second"]]);
+});
 
 test("only a target with interception enabled can ask for approval", { timeout: 5000 }, async (t) => {
   let asked = 0;

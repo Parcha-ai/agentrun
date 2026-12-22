@@ -139,7 +139,7 @@ const PASSED = Symbol("calls that passed the fence");
 /** How many calls a fenced driver has let through; null for a driver that is not fenced. */
 export const passedThrough = (driver: object): number | null => (driver as { [PASSED]?: number })[PASSED] ?? null;
 
-export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: () => FenceMark | undefined): D {
+export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: () => FenceMark | undefined, refusal?: () => BrowserFailure | undefined): D {
   let passed = 0;
   return new Proxy(driver, {
     get(target, key) {
@@ -149,6 +149,8 @@ export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: 
       return (...args: unknown[]) => {
         const moved = mark();
         if (moved && moved.fence > fence) return Promise.reject(new FenceRefusal(moved.failure));
+        const refused = refusal?.();
+        if (refused) return Promise.reject(new FenceRefusal(refused));
         passed += 1;
         return value.apply(target, args);
       };

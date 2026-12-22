@@ -21,16 +21,10 @@ try {
   const ask = effectDecider("ask", { approveEffect: async (request) => { console.log(`held ${request.method} ${request.path}: refused`); return false; } });
   const observer = await EffectObserver.open(target, ask);
   const driver = await stagehandDriver()(target, signal);
-  const stop = observer.record(row => console.log(`journal: ${row.method} ${row.path} ${row.held}`));
-  try {
-    await driver.run({ code: `await page.goto("http://127.0.0.1:${server.address().port}/"); await page.getByRole("button", { name: "Delete my account" }).click();` });
-    await observer.flush();
-    console.log(`posts that reached the server: ${posts}`);
-  } finally {
-    stop();
-    observer.close();
-    await driver.close();
-  }
+  await driver.run({ code: `await page.goto("http://127.0.0.1:${server.address().port}/"); await page.getByRole("button", { name: "Delete my account" }).click();` });
+  await observer.flush();
+  console.log(`posts that reached the server: ${posts}`);
+  observer.close(); await driver.close();
 } finally {
   if (session) await provider.release(session);
   server.close(); await rm(root, { recursive: true, force: true });

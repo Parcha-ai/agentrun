@@ -16,6 +16,7 @@ import { sessionSpec } from "../dist/core/custody.js";
 import { pageDriver } from "../dist/driver/page-driver.js";
 import { fakeStagehand, nameOf, png, unanswered } from "./fixtures/fake-stagehand.mjs";
 import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
+import { startFakeCdp } from "./fixtures/fake-cdp-wire.mjs";
 import { BrowserFailureError, browserFailure, pageTools as pageToolsOf } from "@parcha/pi-browser";
 
 const START = "https://example.test/start";
@@ -626,6 +627,115 @@ test("an action policy that holds requests never browses without its observer: o
   const quiet = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
   const open = await session(t, [["snapshot"]], { backend: quiet, provider: { ...quiet.provider, attach: async (ref) => ({ sdkCdpUrl: `ws://127.0.0.1:9/?sessionId=${ref.id}` }) }, policy: { actions: "allow" } });
   assert.match(open.texts[0], /Acme Corp/, "observing only, a missing observer is no reason to stop");
+});
+
+async function interceptedBrowser(t, answer) {
+  const wire = await startFakeCdp({ answer });
+  t.after(() => wire.close());
+  const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
+  const provider = { ...backend.provider, attach: async (ref, signal) => {
+    await backend.provider.attach(ref, signal);
+    return { sdkCdpUrl: `${wire.url}?sessionId=${ref.id}` };
+  } };
+  return { wire, backend, provider };
+}
+
+for (const actions of ["ask", "deny"]) {
+  test(`durable ${actions} refuses dispatch when the browser declines interception`, { timeout: 10000 }, async (t) => {
+    const { backend, provider, wire } = await interceptedBrowser(t, (m, { send }) => {
+      if (m.method !== "Fetch.enable") return false;
+      send({ id: m.id, error: { message: "interception unavailable" } });
+      return true;
+    });
+    const { texts, sessions } = await session(t, [["run", { code: "return 1" }]], { backend, provider, policy: { actions } });
+    assert.equal(failure(texts[0]).code, "browser_unavailable", texts[0]);
+    assert.deepEqual(backend.dispatched.map(row => row.op), ["close"]);
+    assert.equal(sessions.sessions[0].pendingEffect, null);
+    await wire.closed;
+  });
+}
+
+test("durable ask refuses pauses before the first recording and approves during a recorded run", { timeout: 10000 }, async (t) => {
+  const answered = Promise.withResolvers();
+  const { backend, provider, wire } = await interceptedBrowser(t, m => {
+    if (m.params.requestId === "before") answered.resolve(m.method);
+    return false;
+  });
+  const pause = requestId => wire.send({ sessionId: "S1", method: "Fetch.requestPaused", params: {
+    requestId, request: { method: "POST", url: "https://example.test/save" },
+  } });
+  let asked = 0;
+  const driver = async target => {
+    const page = await fakeDriver(backend)(target);
+    return { ...page, run: async input => { pause("during"); return page.run(input); } };
+  };
+  const { seen, sessions } = await session(t, [["snapshot"], ["run", { code: "return 1" }]], {
+    backend, provider, driver, policy: { actions: "ask" },
+    decisions: { approveEffect: async () => { asked++; return true; } },
+    between: { 1: async () => { pause("before"); await answered.promise; } },
+  });
+  assert.equal(await answered.promise, "Fetch.failRequest");
+  assert.equal(asked, 1);
+  assert.equal(seen[1].isError, false);
+  assert.deepEqual(wire.commands.filter(m => m.method === "Fetch.continueRequest").map(m => m.params.requestId), ["during"]);
+  assert.deepEqual(sessions.sessions[0].pendingEffect.sent.map(row => row.held), ["allowed"]);
+});
+
+async function browserLosingInterception(t) {
+  const declined = Promise.withResolvers();
+  let unavailable = false;
+  const { backend, provider, wire } = await interceptedBrowser(t, (m, { send }) => {
+    if (m.method !== "Fetch.enable" || (!unavailable && m.sessionId !== "S2")) return false;
+    unavailable = true;
+    send({ id: m.id, error: { message: "interception unavailable" } });
+    declined.resolve();
+    return true;
+  });
+  const attachFrame = async () => {
+    wire.send({ method: "Target.attachedToTarget", params: {
+      sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+    } });
+    await declined.promise;
+  };
+  return { backend, provider, attachFrame };
+}
+
+test("durable ask refuses a run if a new target loses coverage before dispatch", { timeout: 10000 }, async (t) => {
+  const { backend, provider, attachFrame } = await browserLosingInterception(t);
+  const run = (args, port, call) => pageTools().run(args, {
+    ...port,
+    dispatching: async effect => {
+      await port.dispatching(effect);
+      await attachFrame();
+    },
+  }, call);
+  const { texts, sessions } = await session(t, [["snapshot"], ["run", { code: "return 1" }]], {
+    backend, provider, policy: { actions: "ask" }, tools: { run },
+  });
+  assert.match(texts[0], /Acme Corp/);
+  assert.equal(failure(texts[1]).code, "browser_unavailable", texts[1]);
+  assert.equal(backend.dispatched.some(row => row.op === "run"), false);
+  assert.equal(sessions.sessions[0].pendingEffect, null);
+});
+
+test("durable ask marks a run uncertain if interception fails after dispatch and checks again on reuse", { timeout: 10000 }, async (t) => {
+  const { backend, provider, attachFrame } = await browserLosingInterception(t);
+  const run = (args, port, call) => pageTools().run(args, {
+    ...port,
+    mark: async (step, ...rest) => {
+      if (step === "finished") await attachFrame();
+      await port.mark(step, ...rest);
+    },
+  }, call);
+  const { seen, texts, sessions } = await session(t, [["run", { code: "return 1" }], ["snapshot"]], {
+    backend, provider, policy: { actions: "ask" }, tools: { run },
+  });
+  assert.equal(seen[0].isError, false);
+  assert.equal(sessions.sessions[0].pendingEffect.finished, true);
+  assert.equal(sessions.sessions[0].pendingEffect.observed, false);
+  assert.equal(failure(texts[1]).code, "browser_unavailable", texts[1]);
+  assert.equal(backend.tally().attaches, 2);
+  assert.equal(backend.dispatched.some(row => row.op === "snapshot"), false);
 });
 
 test("a relaunch asking for a place under a policy without proxies is refused before anything is released or created", async (t) => {

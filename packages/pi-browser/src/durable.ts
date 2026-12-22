@@ -323,20 +323,24 @@ async function stateOf<D extends PageDriver>(c: Custody<D>, scope: Scope): Promi
 const failure = (error: unknown, scope: Scope, redact: Redact) =>
   error instanceof BrowserFailureError ? error : new BrowserFailureError(classifyBrowserError(error, false, { aborted: scope.signal.aborted, redact }));
 
+const needsHold = (policy: BrowserConfig["policy"]["actions"]) => policy === "ask" || policy === "deny";
+const noHold = browserFailure("browser_unavailable", "The browser's request observer could not hold requests as required by this run's action policy.", { retryable: true });
+
 /** `bound`, when given, limits the attach beside the call's own signal (a reconnect's budget); the check for a session the
  *  provider ended keeps the call's own. */
 async function attachLive<D extends PageDriver>(c: Custody<D>, scope: Scope, record: SessionRecord, bound?: AbortSignal): Promise<D | null> {
   // A live session reused, resumed by another process or kept across a change of policy, meets the navigation check a new one
   // meets at create: a policy its provider cannot enforce is refused, and so is an allow list the session was not started under,
   // never browsed under because the session already existed.
-  const navigation = (await scopeConfig(c, scope)).policy.navigation;
+  const { navigation, actions } = (await scopeConfig(c, scope)).policy;
   if (navigation) {
     const refusal = navigationRefusal({ navigation }, await scopeProvider(c, scope), { applied: record.settings.navigationAllow });
     if (refusal) throw new BrowserFailureError(refusal);
   }
   const held = c.held.driver(record.tag);
-  // An observer whose socket closed holds nothing: driver and observer are attached again together.
-  if (held && !c.held.observer(record.tag)?.closed && !c.held.watch(record.tag)?.closed) return held;
+  // A live socket alone is insufficient if a target failed interception since the previous call.
+  const observer = c.held.observer(record.tag);
+  if (held && !observer?.closed && !c.held.watch(record.tag)?.closed && (!needsHold(actions) || observer?.holding)) return held;
   if (held) await c.held.detach(record.tag);
   const provider = await scopeProvider(c, scope);
   const ref: LeaseRef = { id: record.resourceId!, tag: record.tag };
@@ -375,12 +379,15 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   // A healthy observer that outlived its driver's connection is kept, not opened a second time.
   const kept = c.held.observer(ref.tag);
   const open = c.options.openObserver ?? EffectObserver.open.bind(EffectObserver);
-  const observer = kept && !kept.closed ? kept : policy ? await open(target, policy === "allow" ? null : effectDecider(policy, c.options.decisions), batchTimeoutMs).catch((error) => { unattached = error; return null; }) : null;
+  const observer = kept && !kept.closed ? kept : policy ? await open(target, policy === "allow" ? null : effectDecider(policy, c.options.decisions), batchTimeoutMs,
+    { requireRecording: needsHold(policy), signal: scope.signal }).catch((error) => { unattached = error; return null; }) : null;
   // A policy that holds requests never degrades to browsing without the hold.
-  if (policy && policy !== "allow" && !observer) {
+  if (needsHold(policy) && (!observer?.holding || observer.closed)) {
+    observer?.close();
     dropWatch();
     await closeDriver(driver);
-    throw new BrowserFailureError(browserFailure("browser_unavailable", "The browser's request observer could not attach, and this run's action policy needs it to hold requests; the browser is not used without it.", { retryable: true }));
+    scope.signal.throwIfAborted();
+    throw new BrowserFailureError(noHold);
   }
   // The capture reads the conversation's CURRENT vault target when it runs, not the one at create: a host may set it mid-run, once it knows the site, and may take it away
   // (a read that succeeds and finds none means "do not keep this session"). Only a read that fails falls back to the target the session was created with.
@@ -495,9 +502,14 @@ async function attached<D extends PageDriver>(c: Custody<D>, scope: Scope, recor
   const fresh = state.sessions.find((r) => r.tag === record.tag) ?? record;
   const cuts = await cutsOf(c, scope, journalOf(state, scope.plane));
   const interrupted = cutOf(cuts);
-  const provider = await scopeProvider(c, scope);
+  const config = await scopeConfig(c, scope);
+  const provider = await c.options.provider({ conversationId: scope.cid, plane: scope.plane, config });
   const fence = fresh.fence ?? 0;
-  return { driver: fenced(driver, fence, () => c.fences.get(record.tag)), tag: record.tag, sessionId: fresh.resourceId!, record: fresh, notice: notice || null, interrupted, cuts, recorded: Boolean(provider.recordings), effects: c.held.observer(record.tag) ?? null, sends: c.held.watch(record.tag) ?? null, fence, downloads: provider.downloads ?? null, replaced: replacedOf(state, scope.plane, fresh) };
+  const effects = c.held.observer(record.tag) ?? null;
+  // Interception can change while a call waits for the driver or commits its journal. Check at the driver boundary too.
+  const requireHold = needsHold(config.policy.actions);
+  const guarded = fenced(driver, fence, () => c.fences.get(record.tag), () => requireHold && (!effects?.holding || effects.closed) ? noHold : undefined);
+  return { driver: guarded, tag: record.tag, sessionId: fresh.resourceId!, record: fresh, notice: notice || null, interrupted, cuts, recorded: Boolean(provider.recordings), effects, sends: c.held.watch(record.tag) ?? null, fence, downloads: provider.downloads ?? null, replaced: replacedOf(state, scope.plane, fresh) };
 }
 
 /** The session the current one replaced after a release the model did not ask for, while the current one has loaded no
@@ -634,7 +646,7 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
         const pending = state.sessions.filter((r) => r.plane === scope.plane).map((r) => inChain(r.pendingEffect, callId)).find(Boolean);
         if (!pending) return;
         // A lost hold or an outstanding write makes an empty journal inconclusive on recovery.
-        if (step === "finished" && (observer?.closed || unrecorded.size > 0)) pending.observed = false;
+        if (step === "finished" && (observer?.closed || !observer?.holding || unrecorded.size > 0)) pending.observed = false;
         pending[step] = true;
         found.pending = true;
         if (step === "told" && by) pending.toldBy = by;

@@ -89,7 +89,8 @@ export class EffectObserver {
     seenPauses: Set<string>; deciding: Map<string, () => void>;
   }>();
   private readonly rows = new Map<string, EffectRow>();
-  private listener: ((row: EffectRow) => unknown) | null = null;
+  /** Undefined for standalone use. Null between recordings, when no request may be approved. */
+  private listener: ((row: EffectRow) => unknown) | null | undefined;
   private readonly inflight = new Set<Promise<unknown>>();
   /** Announced by `Network.requestWillBeSent` (in order with page commands) but not yet paused by `Fetch.requestPaused`
    *  (which can lag). A holding session journals only at the pause, so `flush` waits for these. */
@@ -149,37 +150,52 @@ export class EffectObserver {
     this.arm();
   }
 
-  /** True when every effect waits for its journal row to be committed before it may leave. */
+  /** True when every target that requires interception has confirmed it. */
   get holding(): boolean {
     if (this.closed || !this.decide) return false;
     const targets = [...this.sessions.values()].filter(s => s.holds !== undefined);
     return targets.length > 0 && targets.every(s => s.holds === true);
   }
 
-  /** `decide` null observes without holding; a decision not made within `decideMs` is a refusal. */
-  static async open(target: AttachTarget, decide: EffectDecider | null, decideMs = 60_000): Promise<EffectObserver> {
+  /** `decide` null observes without holding. Decisions expire after `decideMs`. Standalone decisions need no recorder. A host that requires a
+   *  recording waits for interception at attach and refuses pauses until its first record(). */
+  static async open(target: AttachTarget, decide: EffectDecider | null, decideMs = 60_000, options: { requireRecording?: boolean; signal?: AbortSignal } = {}): Promise<EffectObserver> {
+    options.signal?.throwIfAborted();
     const ws = openDial(target);
     await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(failed("attach_refused", "the effect observer could not reach the browser")); });
     // Where the browser's own DevTools endpoint is: the extension's connection to it is not a socket anyone chose.
     const endpoints = [target.sdkCdpUrl, target.dial?.url].flatMap((u) => { try { return [new URL(u!).href]; } catch { return []; } });
     const observer = new EffectObserver(ws, decide, decideMs, endpoints);
+    if (options.requireRecording) observer.listener = null;
     // A throw in a socket listener is an uncaught exception that ends the process: a frame the observer cannot read is dropped.
     ws.onmessage = (event) => { try { observer.receive(JSON.parse(String(event.data))); } catch {} };
-    ws.onclose = () => { observer.closed = true; observer.cut(); for (const p of observer.pending.values()) p.reject(failed("cdp_closed", "the effect observer's socket closed")); observer.pending.clear(); };
+    ws.onclose = () => observer.disconnected();
+    const abort = () => observer.close();
+    options.signal?.addEventListener("abort", abort, { once: true });
     try {
+      options.signal?.throwIfAborted();
       // New targets start paused, so nothing they send escapes before their Network and Fetch domains are on.
       await observer.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
       await new Promise((r) => setTimeout(r, 150));
       const attached = new Set([...observer.sessions.values()].map((s) => s.targetId));
       for (const t of (await observer.send("Target.getTargets")).targetInfos) {
-        if (t.type === "page" && !attached.has(t.targetId)) await observer.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
+        if (t.type !== "page" || attached.has(t.targetId)) continue;
+        const attachedPage = await observer.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
+        // The attach response can precede attachedToTarget. Start setup once, whichever arrives first.
+        if (options.requireRecording) {
+          const sessionId = attachedPage?.sessionId;
+          if (!sessionId) throw failed("attach_refused", "the browser returned no session for the page");
+          if (!observer.sessions.has(sessionId)) observer.setup({ sessionId, targetInfo: t, waitingForDebugger: false });
+        }
       }
+      if (options.requireRecording) await Promise.all([...observer.sessions.values()].map(s => s.enabling));
+      options.signal?.throwIfAborted();
       return observer;
     } catch (error) {
       // An observer that failed its setup is never returned, so nothing else would close its socket.
       observer.close();
       throw error;
-    }
+    } finally { options.signal?.removeEventListener("abort", abort); }
   }
 
   /** Journal every effect from now on (a held one before it is sent); returns the stop. Lifts the previous call's cut.
@@ -207,7 +223,14 @@ export class EffectObserver {
     } finally { signal?.removeEventListener("abort", cut); }
   }
 
-  close(): void { this.closed = true; this.cut(); try { this.ws.close(); } catch {} }
+  close(): void { this.disconnected(); try { this.ws.close(); } catch {} }
+
+  private disconnected(): void {
+    this.closed = true;
+    this.cut();
+    for (const p of this.pending.values()) p.reject(failed("cdp_closed", "the effect observer's socket closed"));
+    this.pending.clear();
+  }
 
   private arm(): void { this.isCut = false; this.cutoff = new Promise((resolve) => { this.cut = () => resolve(REFUSED); }); }
 
@@ -222,6 +245,7 @@ export class EffectObserver {
   }
 
   private send(method: string, params: object = {}, sessionId?: string): Promise<any> {
+    if (this.closed) return Promise.reject(failed("cdp_closed", "the effect observer's socket closed"));
     const id = this.next++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -236,7 +260,9 @@ export class EffectObserver {
       if (m.error) p?.reject(failed("cdp_error", m.error.message)); else p?.resolve(m.result);
       return;
     }
-    if (m.method === "Target.attachedToTarget") this.setup(m.params).catch(() => {});
+    if (m.method === "Target.attachedToTarget") {
+      if (!this.sessions.has(m.params.sessionId)) this.setup(m.params);
+    }
     else if (m.method === "Target.detachedFromTarget") {
       const session = this.sessions.get(m.params.sessionId);
       this.sessions.delete(m.params.sessionId);
@@ -497,7 +523,7 @@ export class EffectObserver {
 
   /** Every command is sent before any answer is awaited, and the resume goes last: a paused target answers
    *  renderer-side commands only after it resumes. */
-  private async setup({ sessionId, targetInfo, waitingForDebugger }: { sessionId: string; targetInfo: { targetId: string; type: string; url: string }; waitingForDebugger: boolean }): Promise<void> {
+  private setup({ sessionId, targetInfo, waitingForDebugger }: { sessionId: string; targetInfo: { targetId: string; type: string; url: string }; waitingForDebugger: boolean }): void {
     const { targetId, type, url } = targetInfo;
     const holds = this.decide !== null && SESSIONS.has(type) && type !== "worker" && !ownsExtensionPage(type, url);
     this.sessions.set(sessionId, { targetId, type, url, seenPauses: new Set(), deciding: new Map() });
@@ -513,7 +539,7 @@ export class EffectObserver {
     if (holds && (type === "page" || type === "iframe")) steps.push(this.send("Page.enable", {}, sessionId));
     if (SESSIONS.has(type) || type === "tab") steps.push(this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId));
     if (waitingForDebugger) steps.push(this.send("Runtime.runIfWaitingForDebugger", {}, sessionId));
-    await Promise.allSettled(steps);
+    void Promise.allSettled(steps);
   }
 
   private track(work: Promise<unknown>): void {

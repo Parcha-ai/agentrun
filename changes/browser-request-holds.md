@@ -2,4 +2,4 @@
 packages: @parcha/pi-browser
 kind: fix
 ---
-Browser approvals apply only while the request is held and its call is recording. If the browser refuses interception, the observer reports that it is not holding requests and records that target's network activity as unheld.
+Browser approvals apply only while the request is held. Standalone observers can still ask without a recorder. Once recording stops, approvals stay disabled until the next recording. Under `ask` or `deny`, the durable adapter refuses browser calls when interception is unavailable.
