@@ -66,7 +66,7 @@ function M.row(f, x, y, w, bg, left, right)
   f:print(x, y, (table.unpack or unpack)(spans))
 end
 
--- "claude-opus-5-6" reads Opus 5.6, "gpt-6.2-astra" GPT-6.2 Astra, "gemini-4-neon" Gemini 4 Neon.
+-- "claude-opus-5-6" reads Opus 5.6, "gpt-6.3-astra" GPT-6.3 Astra, "gemini-4-neon" Gemini 4 Neon.
 function M.model(id)
   if not id then return "" end
   id = id:match("[^/]+$")
