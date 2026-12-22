@@ -26,9 +26,9 @@ const calls = (request) => request.messages.flatMap((m) => (Array.isArray(m.cont
  * A session on a login whose host hands `tokens` in turn, the next only once it was told the one before was refused.
  * `answer(token, n)` is the status of the token's `n`th model request (200: the fake answers it). The model calls `act`
  * `acts` times, then says "all done". `cutFirst`: the first answer ends at the model's output limit. `noRetry`: the
- * provider tells the CLI not to try again. `noStream`: each stream ends empty, so the CLI asks again without one.
+ * provider tells the CLI not to try again. `webSearch`: the CLI's own WebSearch is on. `noStream`: each stream ends empty, so the CLI asks again without one.
  */
-async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attach, reply, cutFirst = false, noRetry = false, noStream = false }) {
+async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attach, reply, cutFirst = false, noRetry = false, noStream = false, webSearch = false }) {
   const model = await fakeAnthropic({ reply: reply ?? ((request) => (calls(request) < acts ? { text: `Step ${calls(request) + 1}.`, tool: { name: 'mcp__hands__act', input: {} } } : { text: 'all done' })) });
   t.after(() => model.close());
   const asked = {};
@@ -70,6 +70,7 @@ async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attac
   const adapter = claudeAgentAdapter({
     model: 'claude-haiku-4-5', sessionsDir: join(ROOT, `s${Math.random().toString(36).slice(2)}`),
     ...(attach ? { attach: true } : {}),
+    ...(webSearch ? { webSearch: true } : {}),
     login: {
       testBaseUrl: `http://127.0.0.1:${gate.address().port}`,
       token: async () => (handed.push(tokens[refused.length] ?? tokens.at(-1)), handed.at(-1)),
@@ -181,6 +182,24 @@ test('an answer that came without a stream counts as one on the new token: the n
   assert.ok(s.answered().every((request) => request.body.stream !== true), 'no answer streamed');
   assert.deepEqual([s.refused, s.handed], [[A, B], [A, B, C]]);
   assert.equal(s.ran(), 1);
+});
+
+test("a token refused on the CLI's own web search: that search fails, and the turn goes on on the new token, where the next one runs", async (t) => {
+  // The CLI makes each search as a model request of its own, inside the turn's WebSearch call.
+  const searching = (request) => request.text.includes('Perform a web search for the query');
+  const s = await session(t, {
+    webSearch: true, answer: (token, n) => (token === A && n > 1 ? 401 : 200),
+    reply: (request) => (searching(request) ? { text: 'made-up finding' } : calls(request) < 2 ? { tool: { name: 'WebSearch', input: { query: 'agentrun' } } } : { text: 'all done' }),
+  });
+  await s.opened.send('Do it.');
+  assert.deepEqual(await s.opened.turnEnd(), { status: 'completed' });
+  assert.deepEqual([s.refused, s.handed], [[A], [A, B]]);
+  const searches = s.events.filter((e) => e.type === 'tool_end');
+  assert.deepEqual(searches.map((e) => [e.name, e.isError]), [['WebSearch', true], ['WebSearch', false]]);
+  assert.match(searches[1].result, /made-up finding/);
+  assert.equal(s.answered().filter(searching).length, 1, 'one search reached the model');
+  assert.equal(s.said(), 'all done');
+  assert.equal(s.events.filter((e) => e.type === 'turn_end').length, 1);
 });
 
 test('a second refusal ends the turn: one new token per refusal, never a third ask', async (t) => {
