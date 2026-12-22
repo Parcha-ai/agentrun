@@ -1,6 +1,7 @@
 // GET /runs?status=working&view=light&spend=true (runslight/2): what each working run has booked so far on paid tools and
 // computer time, written here by the writers a runner books with.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -11,6 +12,7 @@ import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { receiptDigest } from "../dist/runner/runner-ledger.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { openStore } from "../dist/store/index.js";
+import { sealRunLaunch } from "../dist/store/seal.js";
 import { PgConnection } from "../dist/store/postgres/connection.js";
 import { Connection } from "../dist/store/sqlite/connection.js";
 import { workingSpend } from "../dist/working-spend.js";
@@ -37,8 +39,8 @@ async function server(t) {
 }
 
 /** A working run with a long enough transcript to tell apart, and `book`: paid steps written under its current claim. */
-async function working(store, id, startedAt = 1, launch = {}) {
-  await store.runs.create({ id, agentId: "mine", revisionId: "rev-mine", startedAt }, { body: { input: { content: "Research widgets." }, title: "Research widgets.", place: { mode: "runner" }, ...launch } });
+async function working(store, id, startedAt = 1, launch = {}, sealed = null) {
+  await store.runs.create({ id, agentId: "mine", revisionId: "rev-mine", startedAt }, { body: { input: { content: "Research widgets." }, title: "Research widgets.", place: { mode: "runner" }, ...launch }, sealed });
   let claim = await store.claim(id, "test-runner", LEASE);
   const journal = store.journal(claim);
   const entry = async (kind, model) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...model, timestamp: 0 }] } });
@@ -81,6 +83,9 @@ async function call(paid, id, usd, more = {}) {
 }
 
 const computer = (runId, providerId, startedAt, more = {}) => ({ runId, provider: "sample", providerId, kind: "linux", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 1024, diskGb: null, startedAt, ...more });
+
+/** A cut of nothing, for a read made straight of the store. */
+const uncut = async () => ({ values: [] });
 
 const spendOf = async (api, id) => {
   const answer = await api("GET", SPEND);
@@ -400,7 +405,7 @@ test("a learning turn's paid calls are left out while it is open and after, as /
   assert.deepEqual(warm.tools, { incomplete: false, lines: [...jobAlone.lines, { turn: 2, charged_by: "parallel", usd: "0.02" }] });
   assert.deepEqual(counts, [1, 1, 0], "entries read by each poll");
   // A process that has kept nothing reads the same.
-  const fresh = (await workingSpend(Object.create(store), ["one"], [])).get("one");
+  const fresh = (await workingSpend(Object.create(store), ["one"], uncut)).get("one");
   assert.deepEqual(fresh.tools, warm.tools);
   const both = await Promise.all([spendOf(api, "one"), spendOf(api, "one")]);
   assert.deepEqual(both.map((one) => one.tools), [warm.tools, warm.tools]);
@@ -563,10 +568,134 @@ test("two first polls at once read each run from the start once, and a read that
     return real.call(store.runs, cursors);
   });
   const usd = (spends) => ids.map((id) => spends.get(id).tools.lines.map((line) => line.usd).join());
-  assert.deepEqual(usd(await workingSpend(store, ids, [])), ids.map(() => ""));
+  assert.deepEqual(usd(await workingSpend(store, ids, uncut)), ids.map(() => ""));
   assert.equal(fromStart.length, 10);
-  const [one, other] = await Promise.all([workingSpend(store, ids, []), workingSpend(store, ids, [])]);
+  const [one, other] = await Promise.all([workingSpend(store, ids, uncut), workingSpend(store, ids, uncut)]);
   assert.deepEqual(usd(one), ids.map(() => "0.01"));
   assert.deepEqual(usd(other), ids.map(() => "0.01"));
   assert.deepEqual(fromStart.sort(), [...ids].sort());
+});
+
+/** Runs `before` ahead of each statement the store's connection sends, in a transaction or out of one: the statement it
+ *  answers, when it answers one, is sent in its place. */
+function eachRead(t, before) {
+  const connection = (PG_URL ? PgConnection : Connection).prototype;
+  const { all, transaction } = connection;
+  t.mock.method(connection, "all", async function (sql, ...params) {
+    return all.call(this, (await before(sql)) ?? sql, ...params);
+  });
+  t.mock.method(connection, "transaction", function (callback, options) {
+    return transaction.call(this, (tx) => callback(new Proxy(tx, {
+      get(target, key) {
+        if (key === "all") return async (sql, ...params) => target.all((await before(sql)) ?? sql, ...params);
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    })), options);
+  });
+}
+
+const LEDGER_READ = "AS mismatches FROM settings";
+
+/** Calls 'a' and 'b', each booked without a figure and keeping its receipt. */
+async function receipted(run, ids = ["a", "b"]) {
+  await run.book(async (paid) => {
+    for (const id of ids) {
+      await paid.admit({ id, name: "web_search", tool: "web_search", chargedBy: id, holdUsd: 1, basis: "the test's" });
+      await paid.settle(id, null, { awaitingCharge: { key: id } });
+    }
+  });
+}
+
+test("a redirected report and its mismatch landing while a poll reads drop no charge of the other call's own", { timeout: 120_000 }, async (t) => {
+  const { api, store, data, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await receipted(run);
+  await run.report("b", 0.3);
+  // The report filed on 'b' for 'a', written and then taken back, to land again during the poll.
+  await run.report("b", 0.3);
+  const mismatches = [{ intended: receiptDigest("a"), observed: receiptDigest("b"), usd: 0.3 }];
+  await store.settings.put("runner-ledger.one", { mismatches });
+  await listingSettled();
+  const place = PG_URL ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite");
+  const db = await raw(place);
+  atTestEnd(() => db.close());
+  const report = await db.get("SELECT * FROM pi_entries WHERE run_id = 'one' ORDER BY id DESC LIMIT 1");
+  await db.run("DELETE FROM pi_entries WHERE run_id = 'one' AND id = ?", report.id);
+  const ledger = await db.get("SELECT value FROM settings WHERE key = 'runner-ledger.one'");
+  await db.run("UPDATE settings SET value = ? WHERE key = 'runner-ledger.one'", JSON.stringify({ mismatches: [] }));
+  let landed = false;
+  eachRead(t, async (sql) => {
+    if (landed || !sql.includes(LEDGER_READ)) return;
+    landed = true;
+    const columns = Object.keys(report);
+    await db.run(`INSERT INTO pi_entries (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...Object.values(report));
+    await db.run("UPDATE settings SET value = ? WHERE key = 'runner-ledger.one'", ledger.value);
+  });
+
+  assert.deepEqual((await spendOf(api, "one")).tools.lines, [{ turn: 1, charged_by: "b", usd: "0.3" }]);
+  assert.ok(landed, "the ledger was never read");
+  assert.deepEqual((await spendOf(api, "one")).tools, { incomplete: false, lines: [{ turn: 1, charged_by: "a", usd: "0.3" }, { turn: 1, charged_by: "b", usd: "0.3" }] });
+});
+
+test("a ledger read the database refuses leaves the paid tools incomplete and the poll answering", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book(async (paid) => {
+    await paid.admit({ id: "a", name: "web_search", tool: "web_search", chargedBy: "parallel", holdUsd: 1, basis: "the test's" });
+    await paid.settle("a", 0.01, { awaitingCharge: { key: "a", ceilingUsd: 0.01, limitUsd: 0.01, unitLimit: 1 } });
+  });
+  await listingSettled();
+  eachRead(t, (sql) => (sql.includes(LEDGER_READ) ? "SELECT key, value AS mismatches FROM no_such_table WHERE key IN (?)" : undefined));
+  assert.deepEqual((await spendOf(api, "one")).tools, { incomplete: true, lines: [{ turn: 1, charged_by: "parallel", usd: "0.01" }] });
+});
+
+/** A server whose seal key the test holds, so it can seal a launch as a handed one is sealed. */
+async function sealing(t) {
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
+  return { ...(await server(t)), sealKey };
+}
+
+test("a name in spend is cut of what its run was handed, and a run whose cut can't be read gives no name", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled, sealKey } = await sealing(t);
+  const handed = `not-a-secret-${"handed-gpu-words"}-5c02d9`;
+  for (const [i, id] of ["handed", "unreadable", "plain"].entries()) {
+    const sealed = id === "plain" ? null : id === "handed" ? sealRunLaunch(sealKey, id, { keys: { TOOL_KEY: handed } }) : sealRunLaunch(randomBytes(32), id, { keys: { TOOL_KEY: handed } });
+    const run = await working(store, id, i + 1, {}, sealed);
+    await run.book((paid) => call(paid, "a", 0.01, { chargedBy: handed }));
+    await store.computerIntervals.opened(computer(id, `c-${id}`, Date.now() - 60_000, { provider: handed, gpuType: handed, gpuCount: 1 }));
+  }
+  await listingSettled();
+  const names = (spend) => [...spend.tools.lines.map((line) => line.charged_by), ...spend.time.lines.flatMap((line) => [line.provider, ...(line.resource === "gpu" ? [line.gpu_type] : [])])];
+  const cut = await spendOf(api, "handed");
+  assert.deepEqual([...new Set(names(cut))], ["[redacted]"]);
+  assert.deepEqual([cut.tools.incomplete, cut.time.incomplete], [false, false]);
+  assert.deepEqual(await spendOf(api, "unreadable"), { turn: 1, tools: { lines: [], incomplete: true }, time: { lines: [], incomplete: true } });
+  // A run handed nothing: the same words are no secret of its.
+  assert.deepEqual([...new Set(names(await spendOf(api, "plain")))], [handed]);
+
+  // A cut not read in time withholds its run alone, and a run with no name to serve has none read.
+  await working(store, "bare", 4);
+  const asked = [];
+  const spends = await workingSpend(store, ["handed", "plain", "bare"], async (id) => {
+    asked.push(id);
+    if (id === "handed") throw new Error("not read in time");
+    return { values: [] };
+  });
+  assert.deepEqual(asked.sort(), ["handed", "plain"]);
+  assert.deepEqual([spends.get("handed").tools, spends.get("handed").time], [{ lines: [], incomplete: true }, { lines: [], incomplete: true }]);
+  assert.equal(spends.get("plain").tools.incomplete, false);
+});
+
+test("time booked on a computer whose interval was never written marks the time incomplete, and no other run's", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  for (const [i, id] of ["written", "lost"].entries()) {
+    const run = await working(store, id, i + 1);
+    await run.book((paid) => call(paid, "stretch", 0.2, { tool: "compute", chargedBy: "sample", ref: `compute:sample:c-${id}:vcpu@1000-2000` }));
+  }
+  await store.computerIntervals.opened(computer("written", "c-written", Date.now() - 60_000));
+  await listingSettled();
+  assert.equal((await spendOf(api, "written")).time.incomplete, false);
+  assert.deepEqual((await spendOf(api, "lost")).time, { lines: [], incomplete: true });
 });

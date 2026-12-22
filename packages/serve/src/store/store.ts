@@ -1528,7 +1528,8 @@ export interface Runs {
    *  its runner was lost) may read otherwise now, and the lister builds it next. `workspace` as `listed` takes it. */
   lastWorking(filter: { limit: number; offset?: number; workspace?: string }): Promise<{ readonly rows: readonly LastWorkingRun[]; readonly more: boolean }>;
   /** Each of the runs' bookings (RunBookings), read for all of them at once. A session is found by its first entry, by
-   *  index: what is read never grows with a run's transcript. Every run asked for is in the map. */
+   *  index: what is read never grows with a run's transcript. Every run asked for is in the map. All in one snapshot, but
+   *  for a ledger read that fails, whose runs answer mismatches null beside what the snapshot had already read. */
   bookings(runIds: readonly string[]): Promise<Map<string, RunBookings>>;
   /** The runs whose root conversation may hold an end-of-run turn, each with the turn's input submissions, by index: a pi
    *  run with none is not in the map. */

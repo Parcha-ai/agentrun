@@ -2243,43 +2243,56 @@ class SqliteStore implements Store, LeaseStore {
       bookings: async (runIds) => {
         const out = new Map(runIds.map((id) => [id, { entries: [] as RunBookings["entries"][number][], operator: undefined as RunBookings["operator"], mismatches: [] as RunBookings["mismatches"] }]));
         if (runIds.length === 0) return out;
+        const { runnerLedgerKey } = await import("../../runner/runner-ledger.js");
         const marks = runIds.map(() => "?").join(", ");
         const model = d.jsonText(readableJson(d, "f.record"), ["data", "model"]);
-        // Two reads, each by index in either database (one join reads whole transcripts on one of them): first each
-        // side conversation's first entry, then the entries of the paid-tools ones. CROSS JOIN holds SQLite to that order.
-        const firsts = await db.all<{ run_id: string; record: string }>(
-          `SELECT f.run_id, f.record FROM pi_conversations c CROSS JOIN pi_entries f
-            WHERE c.run_id IN (${marks}) AND c.id <> 1
-              AND f.run_id = c.run_id AND f.id = (SELECT id FROM pi_entries WHERE run_id = c.run_id AND conversation_id = c.id ORDER BY id LIMIT 1)
-              AND (${model} LIKE 'paid:%' OR ${model} LIKE 'decision:%')`,
-          ...runIds,
-        );
-        const paid: (string | number)[] = [];
-        for (const row of firsts) {
-          const first = JSON.parse(row.record);
-          if (String(first.data.model).startsWith("paid:")) paid.push(row.run_id, first.conversationId);
-          else out.get(row.run_id)!.entries.push(first);
-        }
-        if (paid.length > 0) {
-          const pairs = Array(paid.length / 2).fill("(run_id = ? AND conversation_id = ?)").join(" OR ");
-          for (const row of await db.all<{ run_id: string; record: string }>(`SELECT run_id, record FROM pi_entries WHERE ${pairs} ORDER BY run_id, id`, ...paid)) out.get(row.run_id)!.entries.push(JSON.parse(row.record));
-        }
-        const keys = new Map(runIds.map((id) => [jevAllowanceKey(id), id]));
-        for (const row of await db.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${marks})`, ...keys.keys())) {
-          out.get(keys.get(row.key)!)!.operator = JSON.parse(row.value).decisions;
-        }
-        // A mismatch amends only a call that kept a receipt, so no other run's ledger row is read (as GET /usage does).
-        // Only the mismatches are taken from it: the rest of the row grows with the run's paid steps.
-        const { runnerLedgerKey } = await import("../../runner/runner-ledger.js");
-        const receipted = [...out].filter(([, one]) => one.entries.some((e) => (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge));
-        const ledgers = new Map(receipted.map(([id]) => [runnerLedgerKey(id), id]));
-        if (ledgers.size > 0) {
-          try {
-            const rows = await db.all<{ key: string; mismatches: string | null }>(`SELECT key, ${d.jsonText("value", ["mismatches"])} AS mismatches FROM settings WHERE key IN (${Array(ledgers.size).fill("?").join(", ")})`, ...ledgers.keys());
-            for (const row of rows) if (row.mismatches !== null) out.get(ledgers.get(row.key)!)!.mismatches = mismatchList(row.mismatches);
-          } catch {
-            for (const id of ledgers.values()) out.get(id)!.mismatches = null;
-          }
+        let unread = false;
+        // One snapshot, as GET /usage reads them: a redirected report and its mismatch land apart, and read at two moments
+        // they could drop a charge that is its call's own.
+        try {
+          await db.transaction(async (tx) => {
+            // Two reads, each by index in either database (one join reads whole transcripts on one of them): first each
+            // side conversation's first entry, then the entries of the paid-tools ones. CROSS JOIN holds SQLite to that order.
+            const firsts = await tx.all<{ run_id: string; record: string }>(
+              `SELECT f.run_id, f.record FROM pi_conversations c CROSS JOIN pi_entries f
+                WHERE c.run_id IN (${marks}) AND c.id <> 1
+                  AND f.run_id = c.run_id AND f.id = (SELECT id FROM pi_entries WHERE run_id = c.run_id AND conversation_id = c.id ORDER BY id LIMIT 1)
+                  AND (${model} LIKE 'paid:%' OR ${model} LIKE 'decision:%')`,
+              ...runIds,
+            );
+            const paid: (string | number)[] = [];
+            for (const row of firsts) {
+              const first = JSON.parse(row.record);
+              if (String(first.data.model).startsWith("paid:")) paid.push(row.run_id, first.conversationId);
+              else out.get(row.run_id)!.entries.push(first);
+            }
+            if (paid.length > 0) {
+              const pairs = Array(paid.length / 2).fill("(run_id = ? AND conversation_id = ?)").join(" OR ");
+              for (const row of await tx.all<{ run_id: string; record: string }>(`SELECT run_id, record FROM pi_entries WHERE ${pairs} ORDER BY run_id, id`, ...paid)) out.get(row.run_id)!.entries.push(JSON.parse(row.record));
+            }
+            const keys = new Map(runIds.map((id) => [jevAllowanceKey(id), id]));
+            for (const row of await tx.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${marks})`, ...keys.keys())) {
+              out.get(keys.get(row.key)!)!.operator = JSON.parse(row.value).decisions;
+            }
+            // A mismatch amends only a call that kept a receipt, so no other run's ledger row is read (as GET /usage does).
+            // Only the mismatches are taken from it: the rest of the row grows with the run's paid steps.
+            const receipted = [...out].filter(([, one]) => one.entries.some((e) => (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge));
+            const ledgers = new Map(receipted.map(([id]) => [runnerLedgerKey(id), id]));
+            if (ledgers.size > 0) {
+              try {
+                const rows = await tx.all<{ key: string; mismatches: string | null }>(`SELECT key, ${d.jsonText("value", ["mismatches"])} AS mismatches FROM settings WHERE key IN (${Array(ledgers.size).fill("?").join(", ")})`, ...ledgers.keys());
+                for (const row of rows) if (row.mismatches !== null) out.get(ledgers.get(row.key)!)!.mismatches = mismatchList(row.mismatches);
+              } catch (error) {
+                for (const id of ledgers.values()) out.get(id)!.mismatches = null;
+                unread = true;
+                throw error;
+              }
+            }
+          }, { read: true });
+        } catch (error) {
+          // The ledger's read is the last: what came before it stands. Its failure ends the transaction (on Postgres no
+          // further statement would run in it), so it is left to fail.
+          if (!unread) throw error;
         }
         return out;
       },

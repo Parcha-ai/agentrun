@@ -14,6 +14,7 @@ import { labelFilter } from "../run-labels.js";
 import { isRunStatus, STATUSES } from "../run-status.js";
 import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
+import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
 
 /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
@@ -76,13 +77,15 @@ interface RunListDeps {
   readonly lister: Pick<Lister, "build">;
   viewDepsFor(origin: string): ViewDeps;
   serverSecrets(): string[];
+  /** A run's cut (run-cut.ts runCutValues), which the names in its spend are cut by. */
+  runCut(runId: string): Promise<RunCut>;
   scopeOf(): { workspace?: string };
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
+  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin,
 }: RunListDeps) {
   /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. */
   async function runsPage(url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {
@@ -186,7 +189,7 @@ export function runListRoutes({
     }
     const { limit, offset } = pageOf(url);
     const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
-    const spends = url.searchParams.has("spend") ? await workingSpend(store, rows.map((run) => run.id), serverSecrets()) : undefined;
+    const spends = url.searchParams.has("spend") ? await workingSpend(store, rows.map((run) => run.id), runCut) : undefined;
     const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held, ...(spends && { spend: spends.get(run.id) }) }));
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
