@@ -12,7 +12,7 @@ import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durab
 import { imageSize, pageTools, workspaceFiles } from "@parcha/pi-browser";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
-import { sessionSpec } from "../dist/core/custody.js";
+import { custodyTools, sessionSpec } from "../dist/core/custody.js";
 import { pageDriver } from "../dist/driver/page-driver.js";
 import { fakeStagehand, nameOf, png, unanswered } from "./fixtures/fake-stagehand.mjs";
 import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
@@ -736,6 +736,84 @@ for (const mode of ["reuse", "reconnect", "decline", "reconnect-decline", "cance
     }
   });
 }
+
+for (const how of ["browser_release", "close release", "extension close", "close release during reconnect"]) {
+  test(`${how} interrupts reads waiting for successive child interceptions`, { timeout: 10000 }, async (t) => {
+    const children = new Map(["S2", "S3"].map(id => [id, Promise.withResolvers()]));
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || !children.has(m.sessionId)) return false;
+      children.get(m.sessionId).resolve(m.id);
+      return true;
+    });
+    const join = sessionId => {
+      wire.send({ method: "Target.attachedToTarget", params: {
+        sessionId, targetInfo: { targetId: sessionId, type: "iframe", url: START }, waitingForDebugger: false,
+      } });
+      return children.get(sessionId).promise;
+    };
+    let host, releasedFirst, results, early;
+    const snapshot = async (_args, port) => {
+      const { effects } = await port.session();
+      const first = await join("S2");
+      if (how.endsWith("reconnect")) await port.dropped();
+      const read = () => port.session().then(s => s.driver.snapshot({})).catch(error => error.failure?.code ?? error.name);
+      const pending = read();
+      await new Promise(resolve => setImmediate(resolve));
+      const second = await join("S3");
+      wire.send({ id: first, result: {} });
+      // A round trip puts the first reply behind us while the second setup is still pending.
+      await effects.flush();
+      early = backend.dispatched.some(row => row.op === "snapshot");
+      const queued = read();
+      const release = how === "browser_release" ? custodyTools.browser_release({}, port)
+        : how === "extension close" ? host.browser.close() : host.browser.release(host.root, "close", ctx);
+      let timer;
+      releasedFirst = await Promise.race([release.then(() => true), new Promise(resolve => { timer = setTimeout(() => resolve(false), 1500); })]);
+      clearTimeout(timer);
+      if (!releasedFirst) wire.send({ id: second, result: {} });
+      await release;
+      results = await Promise.all([pending, queued]);
+      return { content: [{ type: "text", text: "done" }] };
+    };
+    await session(t, [["snapshot"]], {
+      backend, provider, policy: { actions: "ask" }, tools: { snapshot }, settle: true,
+      between: { 0: (_backend, opened) => { host = opened; } },
+    });
+    assert.equal(early, false);
+    assert.equal(releasedFirst, true, "release must finish without the child's reply");
+    assert.deepEqual(results, ["session_replaced", "session_replaced"]);
+    assert.equal(backend.dispatched.some(row => row.op === "snapshot"), false);
+    assert.equal(wire.upgrades.length, 1, "no read reconnects after close");
+    assert.equal(backend.tally().releases, how === "extension close" ? 0 : 1);
+  });
+}
+
+test("closing during the first interception setup leaves the next session free to attach", { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers();
+  let first = true, host, interrupted;
+  const { backend, provider, wire } = await interceptedBrowser(t, m => {
+    if (!first || m.method !== "Fetch.enable") return false;
+    first = false;
+    started.resolve();
+    return true;
+  });
+  const snapshot = async (_args, port) => {
+    const pending = port.session().catch(error => error.failure?.code);
+    await started.promise;
+    await host.browser.release(host.root, "close", ctx);
+    interrupted = await pending;
+    await wire.closed;
+    return { content: [{ type: "text", text: "done" }] };
+  };
+  const { texts } = await session(t, [["snapshot"], ["browser_read"]], {
+    backend, provider, policy: { actions: "ask" }, tools: { snapshot }, settle: true,
+    between: { 0: (_backend, opened) => { host = opened; } },
+  });
+  assert.equal(interrupted, "session_replaced");
+  assert.match(texts[1], /Acme Corp/);
+  assert.equal(backend.tally().creates, 2);
+  assert.equal(backend.tally().releases, 1);
+});
 
 async function browserLosingInterception(t) {
   const declined = Promise.withResolvers();

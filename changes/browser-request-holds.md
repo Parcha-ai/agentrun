@@ -4,4 +4,4 @@ kind: fix
 ---
 Browser approvals apply only while the request is held. Standalone observers can still ask without a recorder. Cancelling a run or upload disables approvals immediately, even while the driver is waiting. Once recording stops, approvals stay disabled until the next recording. Under `ask` or `deny`, the durable adapter refuses browser calls when interception is unavailable.
 
-Cancelling an observer connection also stops a pending WebSocket handshake. When a child frame joins, concurrent calls wait for interception setup without interrupting an existing approval.
+Cancelling an observer connection also stops a pending WebSocket handshake. When a child frame joins, concurrent calls wait for interception setup without interrupting an existing approval. Releasing or closing the browser ends these waits without waiting for a frame to reply.
