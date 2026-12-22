@@ -144,6 +144,15 @@ export function comeBack(args) {
   return args.length === 0 ? ["resume", "--last"] : args;
 }
 
+/** What a woken run's TUI is given of `args`, the first start's: the folder and the screen they asked for, then the run's
+ *  conversation. A prompt is never sent twice, and a resume refuses a setting's override, which the thread has already. */
+export function wakeArgs(args) {
+  const end = args.indexOf("--");
+  const flags = end < 0 ? args : args.slice(0, end);
+  const kept = flags.flatMap((arg, i) => (arg === "-C" || arg === "--cd" ? flags.slice(i, i + 2) : /^(-C|--cd)=/.test(arg) || arg === "--no-alt-screen" ? [arg] : []));
+  return [...kept, ...comeBack([])];
+}
+
 /** The TUI's arguments: `args`, with the box's folder (/workspace) for the working folder each thread starts in, unless
  *  they name one (the TUI would send this machine's). No sandbox or approval flag is added: the session's own config has
  *  them (the box is the sandbox), and Codex refuses a thread's resume that carries one. As `codex` on this machine: with
@@ -482,7 +491,7 @@ export const CODEX = {
     let cancelled;
     const ownRun = made ? (said = io, why) => (cancelled ??= cancelUnattached({ cli, target, io: said, say: "agentrun codex", runId, ownMessages: values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0, ...(why ? { why } : {}) })) : undefined;
     // Stopped while it starts (Ctrl-C, a SIGTERM, a closed terminal), before Codex: a run it started goes too.
-    const starting = ownRun ? startingSignals((signal) => ownRun(signal === "SIGHUP" ? QUIET : io, "its terminal never attached")) : undefined;
+    let starting = ownRun ? startingSignals((signal) => ownRun(signal === "SIGHUP" ? QUIET : io, "its terminal never attached")) : undefined;
     await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", flags: targetFlags(values), ...(ownRun ? { refused: ownRun } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     if (over !== undefined) return await endedFirst({ cli, target, io, runId, status: over, flags: targetFlags(values) });
 
@@ -530,16 +539,15 @@ export const CODEX = {
     // The person left a paused run's terminal (Ctrl-C, a signal).
     let left = false;
     for (let again = false; ; again = true) {
-      // A restart opens the conversation: the first start's arguments may carry a prompt, never sent twice.
-      const asked = again ? comeBack([]) : args;
+      const asked = again ? wakeArgs(args) : args;
       room = leaveRoom(io.stdout, asked, sock, env.AGENTRUN_CODEX_HOME !== undefined);
       // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
       terminal = keptTerminal(io.stdout);
       // Stopped while it started (a cancel still out): no Codex, and the stop removes the folder and ends the command.
-      if (!again && starting && !starting.go()) return await starting.stopping;
+      if (starting && !starting.go()) return await starting.stopping;
       const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(comeBack(asked))], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
       signals = childSignals(codex);
-      if (!again) starting?.off();
+      starting?.off();
       paused = false;
       end = (status) => {
         if (ended) return;
@@ -570,25 +578,38 @@ export const CODEX = {
       }));
       clearInterval(watch);
       reads.abort();
-      signals.off();
       // Codex gave up on a lost connection before a watching read came: a run paused meanwhile is told as one.
       if (!paused && code !== 0 && !signals.by && !ended && refusedWith === undefined) paused = (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.idle_paused === true;
-      if (!paused || signals.by || ended || refusedWith !== undefined) break;
+      if (!paused || signals.by || ended || refusedWith !== undefined) {
+        signals.off();
+        break;
+      }
       terminal?.restore();
       io.stderr.write(`agentrun codex: run ${runId} is ${PAUSED_WORDS}\n  Press Enter to wake it, or Ctrl-C to leave it paused.\n`);
-      const next = await pausedWait({ read: async () => (await readRun(AbortSignal.timeout(WATCH_MS)))?.answer });
+      const waiting = pausedWait({ read: async () => (await readRun(AbortSignal.timeout(WATCH_MS)))?.answer });
+      // Off once the wait's own are in place: a signal that met no handler between would leave the folder behind.
+      signals.off();
+      const next = await waiting;
       if (next.over) ended = { status: next.over };
       if (next.left) left = true;
       if (!next.wake) break;
+      // Stopped while it wakes: the relay and the folder go, and the run is left as it is.
+      starting = startingSignals((by) => by !== "SIGHUP" && io.stderr.write(`agentrun codex: to attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`));
+      starting.also(() => server.close());
+      starting.also(() => rmSync(dir, { recursive: true, force: true }));
       try {
         await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", patient: true, ended: (status) => void (ended = { status }) });
       } catch (error) {
         // Not attached again (access lost, the run gone, no answer): the relay closed, or it holds the shell after the error.
+        starting.off();
         server.close();
         rmSync(dir, { recursive: true, force: true });
         throw error;
       }
-      if (ended) break;
+      if (ended) {
+        starting.off();
+        break;
+      }
     }
     server.close();
     rmSync(dir, { recursive: true, force: true });
