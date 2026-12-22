@@ -4268,7 +4268,7 @@ class SqliteStore implements Store, LeaseStore {
     return readReceipt(this.#db, key, this.#now);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, turnRaise, questionMark }: CommandWrite = {}) {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark }: CommandWrite = {}) {
     if (turnRaise && (kind !== "raise" || receipt)) throw new TurnConflict();
     const slot = turnRaise?.key ?? receipt;
     const result = await this.#db.transaction(async (tx) => {
@@ -4301,8 +4301,8 @@ class SqliteStore implements Store, LeaseStore {
         }
       }
       // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
-      // which any message wakes.
-      const unparked = receipt && kind !== "raise" && questionMark === undefined;
+      // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
+      const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).

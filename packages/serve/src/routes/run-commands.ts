@@ -213,6 +213,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const snapshot = target ? { status: "queued", state: "working" } as const
         : key && asked !== undefined && (expected === undefined || expected === "answer") ? { status: "working", state: "working" } as const
         : key && expected === "steer" ? await runStatusState(run.id) : undefined;
+      // A keyed message that names no mode keeps its acknowledgement with the command too. Its mode is known only at the
+      // write, so what a retry reads is the run as it was before it, and a run it opened again as queued.
+      const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
       const { mode, messageId, acknowledgement } = await runWrite(run.agentId, run.id, async () => {
@@ -236,6 +239,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
+          ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;

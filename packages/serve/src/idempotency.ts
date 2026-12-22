@@ -382,8 +382,8 @@ export function createIdempotency({
     return keyAtWork(req, path, start);
   }
 
-  // While other message modes use the local file, reject conflicting bodies before either
-  // path can yield to the other. Identical steers and resolution still race in the store.
+  // Reject conflicting bodies before either path can yield to the other. Identical messages
+  // and resolution still race in the store.
   const activeMessages = new Map<string, { fingerprint: string; count: number }>();
 
   // Consult the durable record before asking how a new message would be handled today. Old
@@ -409,7 +409,7 @@ export function createIdempotency({
       scope: turnAction ? turnScope(runId) : messageScope(runId),
       key: sha256Hex(scopedSlot(slotOf(path, key))),
       fingerprint: "v1:" + fingerprintOf(stable(turnAction ? { action: turnAction, input } : input)),
-      lifetimeMs: turnAction ? null : (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
+      lifetimeMs: turnAction ? null : (hosted && guarded ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
     };
     const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: answer ? "question_not_pending" : "mode_not_expected" } });
     const replay = (saved: MutationResult) => {
@@ -438,9 +438,10 @@ export function createIdempotency({
       const saved = await store.mutationReceipt(identity);
       if (saved) return replay(saved);
       try {
-        // A guarded message is entirely store-backed. The local file remains only for unconverted modes.
+        // A guarded message is entirely store-backed. Any other keeps its kept answer too, which holds what the first
+        // request was told; its receipt, written with its command, is what a retry reads when that answer was lost.
         if (guarded || turnAction) return await write(identity);
-        return await idempotent(req, path, body, () => write());
+        return await idempotent(req, path, body, () => write(identity));
       } catch (error) {
         if (error instanceof AlreadyCommitted) return replay(error.result);
         // The other request may have finished the turn before this one checked its mode.
