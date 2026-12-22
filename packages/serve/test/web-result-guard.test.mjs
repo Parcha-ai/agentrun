@@ -144,6 +144,19 @@ test("web_search asks the page check of each result, on the run's page guard swi
   assert.doesNotMatch(gate.text, /Excerpt|Widgets, Inc/);
 });
 
+test("web_search cuts run-held values before the page check is asked", async () => {
+  const env = await searchEnv("off", undefined, true);
+  Object.assign(env, { AGENTRUN_PAGE_GUARD: "gate" });
+  const before = pages.length;
+  const redact = text => text.replaceAll("Excerpt", "[cut]");
+  const reply = await bookedIn({ call: "search", paid: await toolLedger() }, () =>
+    webSearchTool(env, undefined, undefined, undefined, undefined, redact).execute({ objective: "Notes", n: 3 }, {}, {}));
+  const asked = JSON.stringify(pages.slice(before));
+  assert.match(asked, /\[cut\]/);
+  assert.doesNotMatch(asked, /Excerpt/);
+  assert.match(reply.output[0].text, /Excerpt/);
+});
+
 test("web_search shadow returns the ranked answer before the host replies", async t => {
   const expected = await search("off", undefined, true);
   assert.ok(expected.details[TOOL_VALUE].results.every(hit => typeof hit.relevance === "number"));

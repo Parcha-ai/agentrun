@@ -217,9 +217,10 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   warning for a wall or instructions aimed at an AI reader. With `"gate"`, instructions at or above the threshold
   withhold the page even if the wall question is unanswered. A wall alone remains a warning. Use
   `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
-  A search asks it of each result's title and snippet, and of the provider's prose: `"gate"` replaces the title and
-  snippet of a marked or unjudged result with the withheld line, `"warn"` puts the warning before a marked snippet,
-  and `"shadow"` delivers without waiting.
+  A search asks it of each result's web URL, title and snippet, and of the provider's prose: `"gate"` leaves a marked or
+  unjudged result its URL's origin and the withheld line, and cuts a URL that is not a web URL to its scheme. `"warn"`
+  puts the warning before a marked snippet, and `"shadow"` delivers without waiting. In every mode a result's
+  `published` is a `YYYY-MM-DD` day, or absent.
   In shadow and warn, cached fetches share a check of the URL, status and first 16,000 characters of body text.
   Gate sends the URL and status with each successive window of up to 16,000 characters of the selected answer.
   The check includes the title even for an empty body, then the requested part and its links or the ranked chunks.

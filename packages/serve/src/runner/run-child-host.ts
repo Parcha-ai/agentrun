@@ -1509,7 +1509,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const args = dataOnly(input);
       if (!isObject(args)) throw refusedSpend();
       return cutDeep(await webFor("web_search", args, web =>
-        web.search(searchArgs(args), { ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
+        web.search(searchArgs(args), { redactGuard: cut, ...(signal instanceof AbortSignal ? { signal } : {}) })), cut);
     },
     webFetch: async (input, signal, workflow) => {
       const args = dataOnly(input);
