@@ -492,14 +492,22 @@ test("a workflow step is given no answer the run's redactor cut into, and an ans
     laid_out: JSON.stringify(mail, null, 2),
     over: JSON.stringify({ ...mail, attachment: { ...mail.attachment, data: blob.repeat(4) } }),
     held: JSON.stringify({ note: `the key is ${HELD}` }),
+    // What is left of these still reads as an answer: words around the withheld run, in plain text and in a JSON string.
+    words: `Invoice from Acme.\n${blob}\nPlease pay by Friday.`,
+    a_field: JSON.stringify({ id: "m1", body: `See the attachment. ${blob} Thanks.` }),
+    held_words: `The key is ${HELD}, for Friday.`,
   };
   for (const [name, text] of Object.entries(answers)) fake.tools[name] = { description: name, input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text }] }) };
+  // The mail as an embedded file: the gateway names the file above its text, so it is not JSON as a step is given it.
+  fake.tools.embedded = { description: "embedded", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "resource", resource: { uri: "mail://m1", mimeType: "application/json", text: answers.laid_out } }] }) };
+  // Words that are no JSON, beside the structured answer a step takes in their place.
+  fake.tools.structured = { description: "structured", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: "1 mail." }], structuredContent: { id: "m1", body: `See the attachment. ${blob} Thanks.` } }) };
   const { heldRedactor } = await import("../dist/runner/redact.js");
   const redact = heldRedactor(keepText);
   redact.hold([HELD]);
-  const gateway = mcpGateway({ redact, pin: { fake: { url: fake.url, tools: Object.keys(answers).map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir() });
+  const gateway = mcpGateway({ redact, pin: { fake: { url: fake.url, tools: Object.keys(fake.tools).map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir() });
   const call = (tool, whole = true) => gateway.call("fake", tool, {}, { signal: signal(), whole });
-  for (const tool of ["compact", "laid_out"]) {
+  for (const tool of ["compact", "laid_out", "words", "a_field", "embedded", "structured"]) {
     const said = await call(tool);
     assert.equal(said.isError, true, `${tool}: ${textOf(said).slice(0, 200)}`);
     assert.match(textOf(said), new RegExp(`^mcp:fake/${tool} ran, and the run withheld its answer from the step`));
@@ -511,6 +519,8 @@ test("a workflow step is given no answer the run's redactor cut into, and an ans
   const held = await call("held");
   assert.equal(held.isError, undefined, textOf(held));
   assert.deepEqual(JSON.parse(textOf(held)), { note: "the key is [redacted]" });
+  const words = await call("held_words");
+  assert.deepEqual([words.isError, textOf(words)], [undefined, "The key is [redacted], for Friday."]);
 });
 
 test("a token refreshed while a call is out is scrubbed too: its request carries the new one, and a server that echoes it never shows it in the answer, the error or the run's files", async (t) => {

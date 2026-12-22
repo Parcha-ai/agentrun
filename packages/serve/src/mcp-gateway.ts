@@ -51,6 +51,7 @@ import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
 import { REDACTED } from "./secret-cut.js";
+import { withholdsPart } from "./key-refusal.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
 import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
@@ -349,24 +350,24 @@ const unanswered = (result: McpCallResult): McpCallResult => {
   unansweredResults.add(result);
   return result;
 };
+/** A text of an answer for a workflow's step: cut by the run's redactor (`text`), as the server sent it (`sent`), and
+ *  whether the redactor withheld a part of what the server sent. */
+type WholeText = { text: string; sent: string; withheld: () => boolean };
 /** A tool's answer as a workflow node's value (McpGateway.call's `whole`): its `text`, else, where that is no JSON, its
  *  structured content; a failed call's is its own words. Its `other` blocks (an image, a file) are no part of a value, so
  *  an answer that has some and no JSON is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. Each is
  *  read as the server sent it (`sent`) as well as cut by the run's redactor: its length is the longer of the two, and one
- *  the redactor cut into past a held value in place (all of it "[redacted]", or JSON that no longer reads as JSON) is
- *  refused too, never handed on as words. */
-function wholeAnswer(server: string, tool: string, { text, sent, other }: { text: string; sent: string; other: number }, structured: { readonly sent: string; readonly clean: () => string } | undefined, isError: boolean): McpCallResult {
-  const fromStructured = structured !== undefined && !isError && !isJson(text);
-  const value = fromStructured ? structured.clean() : text;
+ *  the redactor withheld a part of (`withheld`: more than a value or a secret cut where it stands) is refused too, never
+ *  handed on as what is left. */
+function wholeAnswer(server: string, tool: string, { text, sent, withheld, other }: WholeText & { other: number }, structured: (() => WholeText) | undefined, isError: boolean): McpCallResult {
+  const given = structured !== undefined && !isError && !isJson(text) ? structured() : { text, sent, withheld };
+  const value = given.text;
   const name = mcpToolName(server, tool);
   const tooLong = (chars: number) => said(`${name} ran, and its answer is ${chars} characters, more than the ${MCP_WHOLE_MAX} a workflow's step takes: ask it for less, a smaller page or fewer fields.`, true);
   if (!isError) {
-    const asSent = fromStructured ? structured.sent : sent;
-    const chars = Math.max(asSent.length, value.length);
+    const chars = Math.max(given.sent.length, value.length);
     if (chars > MCP_WHOLE_MAX) return tooLong(chars);
-    // The redactor shows a run it can't read through (encoded data past a piece, a held value in a form it can't cut in
-    // place) as "[redacted]" from where the run starts (key-refusal.ts redactedAnswer): what is left is not the answer.
-    if ((value === REDACTED && asSent !== REDACTED) || (isJson(asSent) && !isJson(value))) return said(`${name} ran, and the run withheld its answer from the step: it holds a value the run keeps secret, or encoded data too long to check for one. Ask it for fewer fields, without the encoded data.`, true);
+    if (value.includes(REDACTED) && given.withheld()) return said(`${name} ran, and the run withheld its answer from the step: it holds a value the run keeps secret, or encoded data too long to check for one. Ask it for fewer fields, without the encoded data.`, true);
   }
   if (other > 0 && !isError && !isJson(value)) return said(`${name} ran, and its answer is not JSON and holds ${other} block${other === 1 ? " that is" : "s that are"} not text, which a workflow's step can't read: call a tool that answers in text or JSON.`, true);
   if (value.length <= MCP_WHOLE_MAX) return said(value, isError);
@@ -782,6 +783,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // neither. The one place each of those texts passes.
     const own = back ? (text: string) => back(scrubbed(text)) : scrubbed;
     const clean = (text: string) => runCut(own(text));
+    // Whether that cut withholds a part of `text`. A redactor that names no list of its values can't say what it cut, so
+    // any change it makes counts.
+    const withheldOf = (text: string) => () => {
+      const values = runCut.heldValues?.();
+      const scrubbedText = own(text);
+      if (scrubbedText === REDACTED && text !== REDACTED) return true;
+      return values === undefined ? runCut(scrubbedText) !== scrubbedText : values.length > 0 && withholdsPart(scrubbedText, values);
+    };
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
@@ -839,6 +848,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
       const answer = answerOf(result, clean);
+      // Read of what the server sent, before a projection below puts its own bodies in place.
+      const answerWithheld = withheldOf(answer.sent);
+      const structuredWithheld = result.structuredContent === undefined ? undefined : withheldOf(JSON.stringify(result.structuredContent));
       if (moderation && moderation.mode !== "off") {
         // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer, and a workflow's
         // step may be given it in the text's place (wholeAnswer).
@@ -870,7 +882,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // A workflow node's value is its step's to read, so a file setting never puts a summary in its place.
       if (outcome.whole) {
         const structured = result.structuredContent === undefined ? undefined : JSON.stringify(result.structuredContent);
-        return wholeAnswer(server, tool.name, answer, structured === undefined ? undefined : { sent: structured, clean: () => clean(structured) }, result.isError === true);
+        return wholeAnswer(server, tool.name, { ...answer, withheld: answerWithheld },
+          structured === undefined ? undefined : () => ({ text: clean(structured), sent: structured, withheld: structuredWithheld ?? withheldOf(structured) }), result.isError === true);
       }
       if (filing) {
         // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
