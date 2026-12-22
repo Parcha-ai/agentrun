@@ -4634,7 +4634,8 @@ MCP tool asks by default, so allow each one in `definition.tool_settings` (`{"mc
 needs no allow where that server's `allow_reads` is on. A `call` node's value is the tool's
 answer read as JSON, or `{text}` where it is not JSON; an answer past 500,000 characters fails the step rather than
 reaching the next one cut. An image or a file beside the JSON is no part of the value, and an answer that has one and no
-JSON fails the step. A call the run's cap has no room for waits for a raise, unsent. A call that reads is made again after
+JSON fails the step. So does an answer the run's redactor can't show whole, such as one with a file's base64 in it: the
+step is never given what is left of it. A call the run's cap has no room for waits for a raise, unsent. A call that reads is made again after
 a restart. One that may write and got no answer is never made again: a `call` node's run fails, saying which call may have
 happened, and an `agent` node's model is told that it may have.
 

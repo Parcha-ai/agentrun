@@ -154,14 +154,14 @@ async function piFront(t, { script = [{ say: "the key is hold-me" }], submit = a
   let holding = true;
   let opened;
   const session = new Promise((resolve) => (opened = resolve));
-  // The model answers once the test says so: a client attached first sees the turn live.
+  // The run starts its turn once the test says so: a client attached first sees all of it live, its start too.
   let go;
   const going = new Promise((resolve) => (go = resolve));
   const scripted = scriptedOrigin(script);
   const createLoop = createAdapterLoop((_claim, run) => {
-    const adapter = piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: async (url, init) => (await going, scripted(url, init)), price: () => 0, attach: true });
+    const adapter = piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scripted, price: () => 0, attach: true });
     return {
-      adapter: { ...adapter, open: async (spec, io) => (await adapter.open(spec, io).then((one) => (opened(one), one))) },
+      adapter: { ...adapter, open: async (spec, io) => { const one = await adapter.open(spec, io); opened(one); await going; return one; } },
       session: { key: "root", label: "root", system: ["Follow the script."], tools: [], context: "fresh" },
       input: "List the files.",
       runCap: { capUsd: () => undefined, modelOf: () => undefined },

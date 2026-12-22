@@ -50,6 +50,8 @@ import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
+import { REDACTED } from "./secret-cut.js";
+import { withholdsPart } from "./key-refusal.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
 import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
@@ -348,14 +350,28 @@ const unanswered = (result: McpCallResult): McpCallResult => {
   unansweredResults.add(result);
   return result;
 };
+/** A text of an answer for a workflow's step: cut by the run's redactor (`text`), as the server sent it (`sent`), and
+ *  whether the redactor withheld a part of what the server sent. */
+type WholeText = { text: string; sent: string; withheld: () => boolean };
 /** A tool's answer as a workflow node's value (McpGateway.call's `whole`): its `text`, else, where that is no JSON, its
  *  structured content; a failed call's is its own words. Its `other` blocks (an image, a file) are no part of a value, so
- *  an answer that has some and no JSON is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. */
-function wholeAnswer(server: string, tool: string, { text, other }: { text: string; other: number }, structured: (() => string) | undefined, isError: boolean): McpCallResult {
-  const value = structured && !isError && !isJson(text) ? structured() : text;
-  if (other > 0 && !isError && !isJson(value)) return said(`${mcpToolName(server, tool)} ran, and its answer is not JSON and holds ${other} block${other === 1 ? " that is" : "s that are"} not text, which a workflow's step can't read: call a tool that answers in text or JSON.`, true);
+ *  an answer that has some and no JSON is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. Each is
+ *  read as the server sent it (`sent`) as well as cut by the run's redactor: its length is the longer of the two, and one
+ *  the redactor withheld a part of (`withheld`: more than a value or a secret cut where it stands), or whose JSON it cut
+ *  into no JSON (a held value of digits, in a number), is refused too, never handed on as what is left. */
+function wholeAnswer(server: string, tool: string, { text, sent, withheld, other }: WholeText & { other: number }, structured: (() => WholeText) | undefined, isError: boolean): McpCallResult {
+  const given = structured !== undefined && !isError && !isJson(text) ? structured() : { text, sent, withheld };
+  const value = given.text;
+  const name = mcpToolName(server, tool);
+  const tooLong = (chars: number) => said(`${name} ran, and its answer is ${chars} characters, more than the ${MCP_WHOLE_MAX} a workflow's step takes: ask it for less, a smaller page or fewer fields.`, true);
+  if (!isError) {
+    const chars = Math.max(given.sent.length, value.length);
+    if (chars > MCP_WHOLE_MAX) return tooLong(chars);
+    if (value.includes(REDACTED) && (given.withheld() || (isJson(given.sent) && !isJson(value)))) return said(`${name} ran, and the run withheld its answer from the step: it holds a value the run keeps secret, or encoded data too long to check for one. Ask it for fewer fields, without the encoded data.`, true);
+  }
+  if (other > 0 && !isError && !isJson(value)) return said(`${name} ran, and its answer is not JSON and holds ${other} block${other === 1 ? " that is" : "s that are"} not text, which a workflow's step can't read: call a tool that answers in text or JSON.`, true);
   if (value.length <= MCP_WHOLE_MAX) return said(value, isError);
-  return said(`${mcpToolName(server, tool)} ran, and its answer is ${value.length} characters, more than the ${MCP_WHOLE_MAX} a workflow's step takes: ask it for less, a smaller page or fewer fields.`, true);
+  return tooLong(value.length);
 }
 const isJson = (text: string): boolean => {
   try {
@@ -624,8 +640,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return upstream;
   };
 
-  /** The answer's text, as textOf reads it before any clip, scrubbed: `other`, how many blocks of it are not text. */
-  const answerOf = (result: Record<string, unknown>, clean: (text: string) => string): { text: string; other: number } => {
+  /** The answer's text, as textOf reads it before any clip, scrubbed: `sent`, the same as the server sent it; `other`, how
+   *  many blocks of it are not text. */
+  const answerOf = (result: Record<string, unknown>, clean: (text: string) => string): { text: string; sent: string; other: number } => {
     const blocks = Array.isArray(result.content) ? (result.content as { type?: unknown; text?: unknown; resource?: { uri?: unknown; mimeType?: unknown; text?: unknown } }[]) : [];
     const texts = blocks.flatMap((block) => {
       if (block?.type === "text" && typeof block.text === "string") return [block.text];
@@ -634,9 +651,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const about = [typeof resource.uri === "string" ? resource.uri : "", typeof resource.mimeType === "string" ? `(${resource.mimeType})` : ""].filter(Boolean).join(" ");
       return [`[resource${about ? ` ${about}` : ""}]\n${resource.text}`];
     });
-    let text = clean(texts.join("\n\n"));
-    if (!text && result.structuredContent !== undefined) text = clean(JSON.stringify(result.structuredContent));
-    return { text, other: blocks.length - texts.length };
+    let sent = texts.join("\n\n");
+    let text = clean(sent);
+    if (!text && result.structuredContent !== undefined) text = clean((sent = JSON.stringify(result.structuredContent)));
+    return { text, sent, other: blocks.length - texts.length };
   };
 
   /** `result` as the JSON filed for an answer with blocks that are not text, every text in it cut by `clean`. An image's
@@ -765,6 +783,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // neither. The one place each of those texts passes.
     const own = back ? (text: string) => back(scrubbed(text)) : scrubbed;
     const clean = (text: string) => runCut(own(text));
+    // Whether that cut withholds a part of `text`. A redactor that names no list of its values can't say what it cut, so
+    // any change it makes counts.
+    const withheldOf = (text: string) => () => {
+      const values = runCut.heldValues?.();
+      const scrubbedText = own(text);
+      if (scrubbedText === REDACTED && text !== REDACTED) return true;
+      return values === undefined ? runCut(scrubbedText) !== scrubbedText : values.length > 0 && withholdsPart(scrubbedText, values);
+    };
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
@@ -822,6 +848,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
       const answer = answerOf(result, clean);
+      // Read of what the server sent, before a projection below puts its own bodies in place.
+      const answerWithheld = withheldOf(answer.sent);
+      const structuredWithheld = result.structuredContent === undefined ? undefined : withheldOf(JSON.stringify(result.structuredContent));
       if (moderation && moderation.mode !== "off") {
         // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer, and a workflow's
         // step may be given it in the text's place (wholeAnswer).
@@ -840,7 +869,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const primary = parts?.primary.projected;
         const structured = extra === answer.text ? primary : parts?.secondary?.projected;
         if (primary) {
-          answer.text = JSON.stringify(primary);
+          answer.text = answer.sent = JSON.stringify(primary);
           result = { ...result, content: [{ type: "text", text: answer.text }] };
         }
         if (structured) result = { ...result, structuredContent: structured };
@@ -851,7 +880,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // UNREADABLE never gets here (unsendable refuses it unsent); never answered unfiled either way.
       if (filing === UNREADABLE) return said(unreadableFile(server, tool.name), true);
       // A workflow node's value is its step's to read, so a file setting never puts a summary in its place.
-      if (outcome.whole) return wholeAnswer(server, tool.name, answer, result.structuredContent === undefined ? undefined : () => clean(JSON.stringify(result.structuredContent)), result.isError === true);
+      if (outcome.whole) {
+        const structured = result.structuredContent === undefined ? undefined : JSON.stringify(result.structuredContent);
+        return wholeAnswer(server, tool.name, { ...answer, withheld: answerWithheld },
+          structured === undefined ? undefined : () => ({ text: clean(structured), sent: structured, withheld: structuredWithheld ?? withheldOf(structured) }), result.isError === true);
+      }
       if (filing) {
         // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
         // (answeredBy), when that names one, else one of its own fields (errorLine).
