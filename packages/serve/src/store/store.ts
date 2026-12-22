@@ -538,6 +538,8 @@ export interface CommandWrite extends LaunchSealedWrite {
   readonly questionMark?: number;
   readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
   readonly receipt?: CommandReceipt;
+  /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
+  readonly wakesParked?: true;
   readonly after?: CommandAfter | readonly CommandAfter[];
 }
 
