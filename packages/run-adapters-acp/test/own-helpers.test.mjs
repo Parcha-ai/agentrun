@@ -424,6 +424,25 @@ test('groupsSeen: a read of the host that fails (EMFILE, ENFILE), whole or for o
   assert.equal(endedSince(71, 6, proc, procAt(proc, {}).read), true, 'ENOENT');
 });
 
+test('a kept process that ended and was never reaped is neither walked nor signalled, and the end is done; one whose first thread alone ended still runs', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/bin/sleep') && 'needs /bin/sleep') }, async (t) => {
+  // The shell becomes a sleep that never reaps the child it started before.
+  const parent = spawn('/bin/sh', ['-c', 'sleep 0.1 & exec sleep 30'], { stdio: 'ignore' });
+  t.after(() => parent.kill('SIGKILL'));
+  const fields = (pid) => readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
+  const pid = await until(() => readFileSync(`/proc/${parent.pid}/task/${parent.pid}/children`, 'utf8').trim().split(' ').map(Number).find((child) => child && fields(child)[0] === 'Z'), 'a child ended and not reaped');
+  const [group, session] = fields(pid).slice(2, 4).map(Number);
+  const seen = () => seenOf({ [group]: [session, [[pid, startOf(pid)]]] }, []);
+  assert.deepEqual(ownProcesses(undefined, { also: keptIn(seen()) }), [], 'not walked');
+  const sent = [];
+  const kept = seen();
+  assert.equal(endBelow(0, undefined, kept, { kill: (...signal) => sent.push(signal) }), true, 'nothing left to end');
+  assert.deepEqual([sent, groupsIn(kept)], [[], [[group, session, []]]], 'its group kept by the parent that runs, with no member');
+  // The same entry with a second thread still running (stat's field 20): walked, and not taken for ended.
+  const threaded = (path) => readFileSync(path, 'utf8').replace(/^(.*\) Z(?: \S+){16}) 1 /s, '$1 2 ');
+  assert.deepEqual(ownProcesses(undefined, { also: keptIn(seen()), read: threaded }).map((p) => p.pid), [pid]);
+  assert.deepEqual([endedSince(pid, startOf(pid)), endedSince(pid, startOf(pid), '/proc', threaded)], [true, false]);
+});
+
 test('groupsSeen: a group read again in another session keeps the members read in it; one that left for a group of its own, its parent gone, is still ended by its pid', () => {
   const proc = scratch();
   // Group 50, in session 40 made below the launch: its leader 50 (started at 700) and 51 (started at 710) read in it.

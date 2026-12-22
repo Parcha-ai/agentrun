@@ -44,16 +44,21 @@ const USER_HZ = 100;
  *  execs, and works on its own, is found. */
 export const EXEC_GRACE_MS = 1_000;
 
-type Stat = { state: string; parent: number; forked: boolean; group: number; session: number; start: number };
+type Stat = { state: string; parent: number; forked: boolean; group: number; session: number; threads: number; start: number };
 
-/** /proc/<pid>/stat's state, parent, flags, process group, session and start time; throws what its read throws. */
+/** /proc/<pid>/stat's state, parent, flags, process group, session, count of threads and start time; throws what its
+ *  read throws. */
 const statRead = (read: (path: string) => string, proc: string, pid: number): Stat => {
   const stat = read(join(proc, String(pid), "stat"));
   // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
   const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
   const flags = Number(fields[6]);
-  return { state: fields[0] ?? "", parent: Number(fields[1]), forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), session: Number(fields[3]), start: Number(fields[19]) };
+  return { state: fields[0] ?? "", parent: Number(fields[1]), forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, group: Number(fields[2]), session: Number(fields[3]), threads: Number(fields[17]), start: Number(fields[19]) };
 };
+
+/** Whether a process has ended and only waits to be reaped (a zombie). One whose first thread has ended while another
+ *  runs reads as a zombie too, with more than one thread: it still runs. */
+const unreaped = ({ state, threads }: Stat): boolean => (state === "Z" || state === "X") && !(threads > 1);
 
 /** Whether a read of a process's /proc entry failed because the process is gone (ENOENT, ESRCH). Any other failure
  *  (EMFILE, ENFILE, ENOMEM) tells nothing about the process. */
@@ -111,7 +116,7 @@ export const endedSince = (pid: number, start: number | undefined, proc = "/proc
   } catch (error) {
     return goneBy(error);
   }
-  return now.start !== start || now.state === "Z" || now.state === "X";
+  return now.start !== start || unreaped(now);
 };
 
 /** Whether this host's /proc lists a process's children (Linux with CONFIG_PROC_CHILDREN): only then are an agent's
@@ -183,7 +188,7 @@ export interface Kept {
 }
 
 /** Every process below `pid` (its children, theirs, and so on; not `pid` itself), at most `cap` of them; then each of
- *  `also` that walk did not reach and that is still the process that started then (one whose parent ended), with
+ *  `also` that walk did not reach and that is still the process that started then and runs (one whose parent ended), with
  *  the parent it has now, and every process below it. No `pid`: those alone. One that cannot be read is left out;
  *  `strict`, a read that fails though the process may run (unseen), or a process left to read past `cap`, throws
  *  instead, so a watch never takes what it did not read for nothing there. */
@@ -213,7 +218,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     // Its flags are read before and after its file and arguments: a process that exec'd between those reads, read
     // with only one of them, would pair its parent's arguments with a cleared fork flag.
     const before = statIn(child);
-    if (was !== undefined && before?.start !== was) continue;
+    if (was !== undefined && (before?.start !== was || unreaped(before))) continue;
     const { exe, file } = filesOf(proc, child);
     let argv: string[] = [];
     try {
@@ -223,7 +228,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
       continue;
     }
     const after = statIn(child);
-    if (was !== undefined && after?.start !== was) continue;
+    if (was !== undefined && (after?.start !== was || unreaped(after))) continue;
     const parent = from ?? after?.parent ?? 0;
     const pending = Boolean(before?.forked || after?.forked) || argv.length === 0;
     const start = after?.start ?? before?.start;
@@ -394,7 +399,7 @@ export function groupsSeen(below: readonly OwnProcess[], seen: Seen, { proc = "/
         if (goneBy(error) || hidden(error)) continue;
         throw error;
       }
-      const group = stat.state === "Z" || stat.state === "X" || !emptied.has(stat.group) ? undefined : seen.groups.get(stat.group);
+      const group = unreaped(stat) || !emptied.has(stat.group) ? undefined : seen.groups.get(stat.group);
       if (group === undefined || group.session !== stat.session) continue;
       held.add(stat.group);
       if (seen.sessions.has(stat.session)) group.members.set(pid, stat.start);
