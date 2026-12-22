@@ -23,7 +23,7 @@ import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
 import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, submissionsByUuid } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
@@ -750,8 +750,12 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
-          // A session with clients keeps the host's id: a client's turn is shown to it under its own id (attach.ts).
-          const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((one) => one.id === sent.id) ? sent.id : randomUUID();
+          // A session with clients keeps the host's id: a client's turn is shown to it under its own id, and the runner's says
+          // the text is no person's (attach.ts). One placed before is new, the runner's still told as its.
+          const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
+          const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+          const placed = kept !== undefined && drive.state().submissions.some((one) => one.id === kept);
+          const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
           await drive.submit({ id, kind: "prompt", text });
           // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
           kick();

@@ -572,6 +572,30 @@ test('a session made with attach: the client\'s turn runs under its id, and a la
   assert.equal(history[0].uuid, uuid, 'read from the journal under the same id');
 });
 
+test('the runner\'s own text sent as a turn between turns is a notice to a client, live and read from the journal, the same id sent again too', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: provider.url, credential: () => 'k' }, price: () => 0, sessionsDir: mkdtempSync(join(ROOT, 's-')), standIn: { command: process.execPath }, attach: true, sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10 }) });
+  const spec = { key: 'step:notice', label: 'chat', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  const live = client();
+  session.attach(live, door());
+  await tick();
+  for (const [text, id] of [['typed', 'client-id'], ['Background process 1 ended.', 'agentrun:background-ended:1@10'], ['Continue.', 'agentrun:continue'], ['Continue.', 'agentrun:continue']]) {
+    await session.send(text, { id });
+    assert.equal((await session.turnEnd()).status, 'completed');
+  }
+  const words = (frames) => frames.filter((m) => m?.type === 'user' || m?.type === 'system').map((m) => [m.type, m.subtype ?? '', m.content ?? m.message.content]);
+  const expected = [['user', '', 'typed'], ['system', 'informational', 'Background process 1 ended.'], ['system', 'informational', 'Continue.'], ['system', 'informational', 'Continue.']];
+  assert.deepEqual(words(live.frames.map((f) => f.message)), expected);
+  const later = client();
+  session.attach(later, door());
+  for (let i = 0; i < 50 && !later.frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(words(later.frames[0].history), expected);
+});
+
 test('a turn a client stops mid-call ends for it in a result, as the CLI ends one', async (t) => {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());

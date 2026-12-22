@@ -207,6 +207,19 @@ test('detach and attach again keep the history: a client attaching to an idle se
   back.close();
 });
 
+test("a client that attaches while the last turn's app-server is being let go waits for the next one, and is answered by it", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: { FAKE_CODEX_STOP_MS: '1500' } });
+  await s.session.send('first');
+  await s.session.turnEnd();
+  // No client was here, so the drive is ending: its app-server's input is closed, and it has not gone yet.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const late = client(s.session, s.door);
+  const answer = await late.ask('thread/resume', {});
+  assert.equal(answer.error, undefined);
+  assert.deepEqual(answer.result.thread.turns.flatMap((turn) => turn.items.map((i) => i.text ?? i.content?.[0]?.text)), ['first', 'echo: first']);
+  late.close();
+});
+
 test('one run, one thread: a new or forked conversation is refused, the thread list names the run\'s thread alone, and other methods are refused', { timeout: 30_000 }, async (t) => {
   const s = await attachedSession(t);
   await s.session.send('first');

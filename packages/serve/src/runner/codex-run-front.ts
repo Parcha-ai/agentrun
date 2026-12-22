@@ -640,8 +640,9 @@ export function trustedFolder(params: unknown): string | undefined {
   return typeof cwd === "string" && cwd.length > 0 && cwd.length <= FOLDER_MAX && !/[\u0000-\u001f]/.test(cwd) ? cwd : undefined;
 }
 
-/** The notifications a client is sent: its thread's, its turns', their items', and errors. */
-const NOTICES = /^(thread|turn|item|model)\/|^error$/;
+/** The notifications a client is sent: its thread's, its turns', their items', errors, and the runner's own words (a
+ *  `warning`: the session's hub makes them, and sends none of app-server's, run-adapters-codex attach.ts). */
+const NOTICES = /^(thread|turn|item|model)\/|^(error|warning)$/;
 
 const picked = (from: unknown, keys: readonly string[]): Record<string, unknown> => {
   const source = from && typeof from === "object" && !Array.isArray(from) ? (from as Record<string, unknown>) : {};

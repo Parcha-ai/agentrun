@@ -1006,7 +1006,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             return new Error(`${CLI_OOM_KILLED}${tail ? ` (${tail})` : ''}`);
           }
           const message = `claude exited mid-turn: ${why}${machine.signal.aborted ? ' (the link to the VM was lost)' : ''}${tail ? ` (${tail})` : ''}`;
-          if (ctx.attempt < CLI_RESTARTS && deadline - Date.now() > RESTART_MIN_LEFT_MS) {
+          // A host that gave no deadline has none to run out: its turn goes on however long it has run (a platform's stop signal
+          // ends the CLI while its host drains).
+          if (ctx.attempt < CLI_RESTARTS && (ctx.deadline === undefined || deadline - Date.now() > RESTART_MIN_LEFT_MS)) {
             log('claude-agent: the CLI exited mid-turn; the drive is rebuilt from the log', { why: why.slice(0, 200), linkLost: machine.signal.aborted, attempt: ctx.attempt });
             return new Restart(message);
           }

@@ -445,7 +445,7 @@ async function screenedFront(t, more = {}, heard = () => {}) {
   const { ws } = await dialFront(t, front, front.token);
   const replies = [];
   ws.on("message", (raw) => replies.push(String(raw)));
-  return { front, ws, replies };
+  return { front, ws, replies, hub };
 }
 
 test("a client's config/read says the folder it asks about is trusted, so a Codex TUI opens on no folder-trust dialog; it names no other folder", async (t) => {
@@ -479,6 +479,18 @@ test("a client's config/read says the folder it asks about is trusted, so a Code
   // What the session is asked is unchanged: its own folder, never the client's.
   assert.ok(asked.filter((a) => a.method === "config/read").every((a) => !JSON.stringify(a.params ?? {}).includes("/srv/elsewhere/repo")), JSON.stringify(asked));
   assert.deepEqual([...new Set(asked.map((a) => a.method))], ["config/read"], "the session is asked config/read alone");
+});
+
+test("the runner's own words (a background process's end) reach a client's socket as a warning, redacted; app-server's own warnings do not", async (t) => {
+  const { ws, replies, hub } = await screenedFront(t, { redact: (text) => text.replaceAll("hold-me", "[redacted]") });
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "th-1" } }));
+  await until(() => replies.length === 1, "the resume's answer");
+  const said = (method, id, clientId, text) => hub.notify({ method, params: { threadId: "th-1", item: { type: "userMessage", id, clientId, content: [{ type: "text", text }] } } });
+  hub.notify({ method: "warning", params: { threadId: "th-1", message: "app-server's own" } });
+  for (const method of ["item/started", "item/completed"]) said(method, "i1", "agentrun:background-ended:1@10", "Background process 1 ended: hold-me");
+  for (const method of ["item/started", "item/completed"]) said(method, "i2", "tui-1", "typed");
+  await until(() => replies.some((raw) => raw.includes("item/completed")), "the person's message");
+  assert.deepEqual(replies.slice(1).map((raw) => JSON.parse(raw)).map(({ method, params }) => [method, params.item?.id ?? params.message]), [["warning", "Background process 1 ended: [redacted]"], ["item/started", "i2"], ["item/completed", "i2"]]);
 });
 
 test("a client's config/batchWrite (the folder-trust dialog's \"Trust\") is refused and never reaches the session: no client rewrites the run's Codex config", async (t) => {

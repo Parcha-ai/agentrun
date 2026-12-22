@@ -2,15 +2,23 @@
 // text, written by the runner, with its output marked as data and cut of secrets. Driven from the real adapter loop, a
 // CLI's session in the test's hand and the computer's processes a stand-in the test moves.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { armBackground, backgroundWatched, createRegistry } from "@parcha/agentrun-kernel/kernel";
+import { codexAdapter } from "@parcha/agentrun-harness-codex";
+import { WebSocket } from "ws";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { backgroundIn, backgroundRequest, backgroundWords } from "../dist/runner/loop/background-ended.js";
+import { startRunFront } from "../dist/runner/codex-run-front.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
+import { findCodex } from "../../run-adapters-codex/dist/binary.js";
+import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -52,8 +60,9 @@ async function pricedTurn(models) {
 }
 
 /** A CLI session that is idle between turns (or has its first turn open, `open`), and the run's loop over it, a client
- *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false }) {
+ *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
+ *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
+async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -61,7 +70,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   const journal = store.journal(claim);
   const lost = new AbortController();
   const state = { lists: [], sends: [], steers: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
-  const adapter = {
+  const adapter = real ? { ...real, open: async (...given) => (state.session = await real.open(...given)) } : {
     id: "held-cli", check: () => [],
     async open(_spec, io) {
       state.io = io;
@@ -357,4 +366,56 @@ test("an id a replaced box gives again, its files lost, is a new process: its en
   await until(() => run.sends.length === 3, "the second end told");
   assert.match(run.sends[2].text, /^Background process 1 ended: exited with code 2\.\nCommand: bash b\.sh\./);
   await run.release();
+});
+
+const codex = verifyCodexBinary(findCodex());
+const noCodex = codex instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" ? codex.message : false;
+
+test("the pinned Codex, idle, a terminal attached: a command that fails starts a turn by itself, and the terminal gets the end as a warning and the agent's answer", { timeout: 120_000, skip: noCodex }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-codex-background-"));
+  // The model, scripted: the job's answer, then what it says of the text it is given.
+  const asked = [];
+  const real = codexAdapter({
+    model: "gpt-test",
+    provider: { origin: "https://provider.invalid", credential: () => "k" },
+    price: () => 0,
+    sessionsDir: join(dir, "sessions"),
+    fetch: async (_url, init) => {
+      const n = asked.push(JSON.parse(init.body));
+      const item = { type: "message", role: "assistant", id: `msg_${n}`, content: [{ type: "output_text", text: JSON.stringify(asked[n - 1].input).includes("Background process 1 ended: exited with code 1.") ? "The suite failed." : "Started." }] };
+      const events = [{ type: "response.created", response: { id: `resp_${n}` } }, { type: "response.output_item.added", item: { ...item, content: [] } }, { type: "response.output_text.delta", item_id: item.id, delta: item.content[0].text }, { type: "response.output_item.done", item }, { type: "response.completed", response: { id: `resp_${n}`, usage: { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 } } }];
+      return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+    attach: { linkWaitMs: 20_000 },
+  });
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, real });
+  const after = [];
+  try {
+    await until(async () => (await run.entries()).some((entry) => entry.kind === HOLD_TURN), "the job's turn over and the run held", 60_000);
+    const front = await startRunFront({ session: run.session, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+    after.push(() => front.close());
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+    after.push(() => ws.terminate());
+    const got = [];
+    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+    await new Promise((resolve) => ws.once("open", resolve));
+    ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: { threadId: "any" } }));
+    await until(() => got.some((m) => m.id === 1 && m.result), "the thread open", 30_000);
+    assert.equal(asked.length, 1);
+    box.end("1", 1, "not ok 3 - the thing\n");
+    await until(() => got.some((m) => m.method === "turn/completed"), "a turn nobody typed", 60_000);
+    assert.equal(asked.length, 2, "one request to the model for it");
+    const warnings = got.filter((m) => m.method === "warning").map((m) => m.params.message);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /^Background process 1 ended: exited with code 1\.[\s\S]*not ok 3 - the thing/);
+    const items = got.filter((m) => m.method === "item/completed").map((m) => m.params.item);
+    assert.deepEqual(items.map((item) => [item.type, item.text]), [["agentMessage", "The suite failed."]], "the agent says so; its cue is not drawn as typed");
+  } finally {
+    for (const close of after.reverse()) await close();
+    await run.release();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

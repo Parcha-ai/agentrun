@@ -92,7 +92,7 @@ export const submissionsByUuid = (ids: readonly string[]): Map<string, string> =
 export const NOTE = 'note:';
 /** The ids the runner gives its own messages ("agentrun:continue", "agentrun:background-ended:1"). Not "agentrun:input" and
  *  "agentrun:command:N": a person's words go in under those. */
-const RUNNER_ID = /^agentrun:(?!input$|command:)/;
+export const RUNNER_ID = /^agentrun:(?!input$|command:)/;
 const fromRunner = (submission: string | undefined): boolean => submission !== undefined && (submission === NOTE || RUNNER_ID.test(submission));
 
 /** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) as a client is shown it: a

@@ -204,10 +204,12 @@ export class CodexAttachHub implements AttachPoint {
   }
 
   /** `notification`, or for the runner's own user message (RUNNER_ID) a `warning` (its client draws a notice, never a typed
-   *  prompt), or none: its start is not sent, its end is the notice. */
+   *  prompt), or none: its start is not sent, its end is the notice. app-server's own `warning`s are not sent, so one a
+   *  client gets is always agentrun's. */
   private shown(notification: { method: string; params?: unknown }): { method: string; params?: unknown } | undefined {
     const params = notification.params as { threadId?: unknown; item?: { type?: unknown; clientId?: unknown; content?: unknown } } | undefined;
     const item = params?.item;
+    if (notification.method === 'warning') return undefined;
     if ((notification.method !== 'item/started' && notification.method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string' || !RUNNER_ID.test(item.clientId)) return notification;
     if (notification.method === 'item/started') return undefined;
     const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];
