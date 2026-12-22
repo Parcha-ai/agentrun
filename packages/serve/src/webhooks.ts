@@ -361,7 +361,12 @@ export class Webhooks {
       if (isDeepStrictEqual(kept, held)) return;
       // One a 410 turned off here, which the store would not write, stays off until it is set again.
       if (held?.disabled && kept && !kept.disabled && kept.url === held.url && kept.updated_at === held.updated_at) return;
-      if (kept && kept.secret_scope !== held?.secret_scope) await this.secrets.load();
+      if (kept && kept.secret_scope !== held?.secret_scope) {
+        await this.secrets.load();
+        // A setting whose write was refused after it reached the store: its new secret is gone, and the webhook is still
+        // the one held here, whose secret is not.
+        if (this.signingSecret(kept) === undefined && held && this.signingSecret(held) !== undefined) return;
+      }
       this.config = kept;
     });
   }
@@ -849,13 +854,16 @@ export class Webhooks {
    *  next wait (`retry`), else dropped, and the log says so. A 410 turns the webhook off. A redelivery is a try of its
    *  own: it marks a message sent when it lands, and never drops one. */
   private async tryOnce(id: string, how: { retry: boolean; redelivery: boolean }): Promise<Attempt> {
-    const now = Date.now();
+    let now = Date.now();
     const post = await this.store.channels.get(id);
     const attempt: Attempt = { webhook_id: id, type: (post?.moment ?? this.outbound.testType) as MessageType, at: iso(now), status_code: null, latency_ms: 0, error: null, retry_at: null, redelivery: how.redelivery };
     if (this.closed || !post) return attempt;
     // Before the claim: a store that fails this read leaves the message as it was, tried again by its timer.
     await this.refresh();
     if (this.closed) return attempt;
+    // Read again: the claim runs from now, and a wait above behind a change being made would shorten it.
+    now = Date.now();
+    attempt.at = iso(now);
     // The try's own id: its claim's token, which fences its outcome's write (settleTry), and its row in the log, once.
     const tryId = randomBytes(12).toString("hex");
     // A message's own try claims it first (compare-and-set): a try already out, or one that settled it, holds it. The

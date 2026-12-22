@@ -224,3 +224,41 @@ test("a message queued before a server starts with no webhook is left in the que
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal((await store.channels.get("msg_kept")).state, "queued");
 });
+
+test("a new receiver whose save failed after its setting was written is not taken up: messages still go to the one set before", { timeout: 15_000 }, async (t) => {
+  const { store, server } = await shared(t);
+  const [before, refused] = [await receiver(t), await receiver(t)];
+  const one = await server({ rescanMs: 10 });
+  const { secret } = await one.save({ url: before.url });
+  const put = store.settings.put.bind(store.settings);
+  t.mock.method(store.settings, "put", async (...args) => {
+    await put(...args);
+    t.mock.method(store, "flush", async () => { throw new Error("the store is down"); }, { times: 1 });
+  }, { times: 1 });
+  await assert.rejects(one.save({ url: refused.url }), /the store is down/);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await one.emit("run.ended", notice, ended()), "queued");
+  await before.when(1);
+  assert.ok(signs(secret, before.got[0]));
+  assert.equal(refused.got.length, 0);
+});
+
+test("a message's claim runs from when it is taken, not from before a wait for a change being made", async (t) => {
+  const { store, server } = await shared(t);
+  const hook = await receiver(t);
+  const one = await server();
+  await one.save({ url: hook.url });
+  let change = 300;
+  const get = store.settings.get.bind(store.settings);
+  t.mock.method(store.settings, "get", async (...args) => {
+    const wait = change;
+    change = 0;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    return get(...args);
+  });
+  const claim = t.mock.method(store.channels, "claim");
+  const sentAt = Date.now();
+  await one.emit("run.ended", notice, ended());
+  await hook.when(1);
+  assert.ok(claim.mock.calls[0].arguments[1] - sentAt >= 290, "the claim's time is read after the wait");
+});
