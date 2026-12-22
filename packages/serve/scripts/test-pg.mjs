@@ -6,6 +6,8 @@
 // holding the job to its own limit. A file exits once its tests are done (--test-force-exit): a store a test left open
 // (its connections, which its end names: store-target.mjs) fails that test, and never holds the file open on its owner
 // lock's connection until the job's limit.
+// AGENTRUN_TEST_PG_FILES, `all` or test files separated by spaces (`test/a.test.mjs`), runs those of them alone: a pull
+// request's CI sets it to the ones nearest its changes. A name that is no such file fails.
 // Name multi-process Postgres tests *-pg.test.mjs so the splitter spreads them across CI shards.
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -16,6 +18,13 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const shardArgs = args.filter((arg) => arg.startsWith("--shard"));
 let files = pgTestFiles(root);
+const only = (process.env.AGENTRUN_TEST_PG_FILES || "all").trim();
+if (only !== "all") {
+  const wanted = only.split(/\s+/);
+  const unknown = wanted.filter((file) => !files.includes(file));
+  if (unknown.length) { console.error(`test-pg: AGENTRUN_TEST_PG_FILES names ${unknown.join(", ")}, not a test file that opens the store`); process.exit(2); }
+  files = files.filter((file) => wanted.includes(file));
+}
 if (shardArgs.length) {
   let shard;
   try {
