@@ -547,7 +547,7 @@ const PINNED = (() => {
 const has = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
 const CONTRACT_SKIP = process.platform !== "linux" ? "the netns contract runs on Linux" : !PINNED ? "no pinned Claude Code binary (the SDK's platform package)" : !has("tmux", ["-V"]) ? "no tmux on this machine" : !has("unshare", ["-rn", "true"]) ? "unshare -rn is not allowed here (no unprivileged user namespaces)" : !has("unshare", ["-rn", "ip", "link", "set", "lo", "up"]) ? "no ip command to bring loopback up" : false;
 
-test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a refusal, /clear, and Esc", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
+test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a turn typed in a pause with a slow wake, a refusal, /clear, and Esc", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
   const steps = [
     ["wait", "please run the tests", 40_000],
     ["wait", "Bash\\(npm test\\)"],
@@ -560,6 +560,14 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["wait", "All 12 tests pass[\\s\\S]*All 12 tests pass"],
     ["sleep", 1000],
     ["cap", "turn"],
+    ["pause", 4_000],
+    ["wait", "paused after 10 minutes"],
+    ["type", "hello after the pause"],
+    ["key", "Enter"],
+    ["wait", "still waking"],
+    ["wait", "still waking[\\s\\S]*All 12 tests pass"],
+    ["sleep", 1000],
+    ["cap", "woken"],
     ["type", "please refuse this one"],
     ["key", "Enter"],
     ["wait", "the run refused this turn"],
@@ -582,7 +590,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   // And a TMPDIR, where nothing of the TUI's may land outside its launch folder.
   const home = scratch();
   const tmp = scratch();
-  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ holdMs: 1_000 })], { encoding: "utf8", timeout: 110_000, env: { ...process.env, HOME: home, TMPDIR: tmp } });
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
   assert.match(out.caps.history, /❯ please run the tests/);
@@ -594,12 +602,14 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
+  assert.equal(out.caps.woken.match(/❯ hello after the pause/g).length, 1, "typed in the pause: once");
+  assert.doesNotMatch(out.caps.woken, /Couldn't send|unresponsive/);
   assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);
   // `/clear` refused in words, and the TUI's view kept (answered 200, the TUI would wipe it).
   assert.match(out.caps.end, /Couldn't send your message . agentrun: a new conversation is a new run/);
   assert.match(out.caps.end, /❯ please run the tests/);
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
-  assert.deepEqual(users, ["hello from the tui", "please refuse this one", "another turn"]);
+  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
@@ -641,6 +651,30 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   hub.send({ ack: hub.got[0].ack });
   assert.equal((await answered).status, 200);
   assert.deepEqual(asked, [false, false, true]);
+});
+
+test("a wake that takes longer than the TUI waits: the turns typed are answered before that, said to go in once the run is back, and go in once and in order; one refused then is said", async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  let back;
+  hub.attach = async ({ wake }) => (wake && (await new Promise((resolve) => (back = resolve))), attach());
+  const { shim, post, events } = await shimOf(t, hub, { holdMs: 50 });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  for (const uuid of ["typed-1", "typed-2"]) assert.equal((await post({ type: "user", uuid, message: { role: "user", content: uuid } })).status, 200);
+  assert.match(JSON.stringify(await events()), /still waking: your message goes in as soon as it is back/);
+  assert.equal(hub.got.length, 0, "nothing went in yet");
+  back();
+  await until(() => hub.got.length === 2);
+  assert.deepEqual(hub.got.map((frame) => frame.event.uuid), ["typed-1", "typed-2"]);
+  hub.send({ ack: hub.got[0].ack });
+  hub.send({ ack: hub.got[1].ack, error: { message: "agentrun: the run refused this one" } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(hub.got.length, 2, "each once");
+  // Newest first: the refusal's words, then the end of the TUI's wait for a reply.
+  const [ended, said] = (await events("limit=2&sort_order=desc")).data.map((event) => event.payload);
+  assert.equal(ended.type, "result");
+  assert.equal(said.content, "agentrun: the run refused this one");
 });
 
 test("a paused run woken straight to its cap: the cap is said once however often it is dialed, a turn typed is answered with it at once, and the raise brings the session back", async (t) => {
