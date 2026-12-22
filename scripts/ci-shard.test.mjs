@@ -279,3 +279,32 @@ test("the matrix and workers agree on a pull request's near tests, whatever root
   const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].flatMap((m) => m[1].match(/[\w/]+\.test\.mjs/g)));
   assert.deepEqual(ran.sort(), ['release/ok.test.mjs', 'test/one.test.mjs', 'test/two.test.mjs']);
 });
+
+test("a pull request's shard gets the PDF and video tools when a test its change picks, or a helper of one, names them; in the queue every shard does", { timeout: 60_000 }, async (t) => {
+  const root = join(scratch, 'tools');
+  write(join(root, 'package.json'), { name: 'tools', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
+  write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
+  write(join(root, 'release/ok.test.mjs'), "import test from 'node:test'; test('release', () => {});");
+  write(join(root, 'packages/p/package.json'), { name: 'p', scripts: { test: "node --test 'test/*.test.mjs'" } });
+  // Each source file has one test beside it: one that draws a page itself, one through two helpers, one that needs none.
+  for (const [name, line] of [['draws', "const page = 'pdf_pages';"], ['helped', "import './helper.mjs';"], ['plain', '']]) {
+    write(join(root, `packages/p/src/${name}.mjs`), 'export const one = 1;\n');
+    write(join(root, `packages/p/test/${name}.test.mjs`), `import test from 'node:test'; import { one } from '../src/${name}.mjs'; ${line} test('${name}', () => {});`);
+  }
+  write(join(root, 'packages/p/test/helper.mjs'), "import './deeper.mjs';\n");
+  write(join(root, 'packages/p/test/deeper.mjs'), "import './helper.mjs';\nexport const probe = ['ffprobe', '-version'];\n");
+  // A test every change runs, for it lists src/, only mentions a tool: it is no reason to install them.
+  write(join(root, 'packages/p/test/scan.test.mjs'), "import test from 'node:test'; import { readdirSync } from 'node:fs'; test('scan: no ffmpeg', () => { readdirSync('src'); });");
+  const merge = pullRequests(root);
+  const toolShards = async (env) => {
+    const run = await shard(t, root, '--matrix', env);
+    assert.equal(run.status, 0, run.output);
+    return JSON.parse(run.output.match(/^tool_shards=(.*)$/m)[1]);
+  };
+  for (const [name, wanted] of [['draws', ['any-1']], ['helped', ['any-1']], ['plain', []]]) {
+    merge(`packages/p/src/${name}.mjs`, 'export const one = 2;\n');
+    assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'HEAD^1' }), wanted, name);
+  }
+  assert.deepEqual(await toolShards({}), ['any-1', 'any-2'], 'the queue');
+  assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'missing' }), ['any-1', 'any-2'], 'a change that cannot be read');
+});

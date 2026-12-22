@@ -189,7 +189,10 @@ test("this repository's shards cover every test file of every suite once, and ci
   const upload = testJob.steps.find((step) => step.name === 'Keep the workflows the tests validated, for the lean job').with.path;
   assert.match(upload, /lean-sweep\/\*\.json$/m, 'a lean shard uploads its captures');
   assert.match(upload, /lean-sweep\/reached$/m, 'and the capture hook\'s marker');
-  // The any pool's shards install poppler for serve's pdf_pages.
+  // An any shard installs poppler, Ghostscript and ffmpeg when the plan says a test it runs names one (ci-shard.test.mjs).
+  assert.equal(job.outputs.tool_shards, '${{ steps.matrix.outputs.tool_shards }}');
+  const tools = testJob.steps.find((step) => /install -y --no-install-recommends poppler-utils ghostscript ffmpeg/.test(step.run ?? ''));
+  assert.equal(tools.if, "startsWith(matrix.shard, 'any-') && contains(fromJSON(needs.plan.outputs.tool_shards), matrix.shard)");
   assert.ok(Object.values(shards).some((s) => s.pool === 'any' && s.suites.some((x) => x.name === '@parcha/agentrun-serve')), 'serve is in the any pool');
 });
 

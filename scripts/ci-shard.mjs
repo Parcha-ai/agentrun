@@ -2,8 +2,8 @@
 // failed. scripts/ci-plan.mjs names the shards (`<pool>-<k>`, the pools in scripts/ci-shards.json) and assigns each suite's
 // files to them by time; every shard job plans every shard and fails unless they cover every test file once, so a new
 // package or test file is tested without editing this file. `node scripts/ci-shard.mjs --list` prints each shard's
-// commands. --matrix writes what the plan job hands on to GITHUB_OUTPUT: the test job's shard names, the any pool's plan, and
-// the Postgres job's shares with the files they share (`all`, or a pull request's picks).
+// commands. --matrix writes what the plan job hands on to GITHUB_OUTPUT: the test job's shard names, the any pool's plan, its
+// shards that need the PDF and video tools, and the Postgres job's shares with the files they share (`all`, or a pull request's picks).
 //
 // A pull request's run sets CI_AFFECTED_BASE to a commit (ci.yml: HEAD^1, the merge commit's first parent). A pool
 // scripts/ci-shards.json marks `"affected": true` then runs only the tests nearest the changes since it, shared out by time
@@ -72,7 +72,12 @@ if (matrix) {
     const every = await pgTests(root), picked = affectedPg(affected, every);
     if (picked.length < every.length) pg = { shares: pgShares({ picked, timings }), files: picked.map((file) => file.replace('packages/serve/', '')).join(' ') };
   }
-  const output = `test_shards=${JSON.stringify(testMatrix(shards, consumers))}\nany_plan=${fingerprint}\npg_shards=${JSON.stringify(pg.shares)}\npg_files=${pg.files}\n`;
+  // The any pool's shards that get the PDF and video tools: in the queue every one, on a pull request one with a test its
+  // changes picked that names them (a suite run whole is not read, so it counts as naming them). The tests every change
+  // runs need none: a few mention ffmpeg, and skip the one check that plays a file with it.
+  const { namesDocumentTools } = await import('./ci-affected.mjs');
+  const toolShards = Object.entries(shards).filter(([, shard]) => shard.pool === 'any' && (!shard.affected || shard.units.some((unit) => unit.kind !== 'file' || (affected.near.has(unit.path) && namesDocumentTools(root, unit.path))))).map(([name]) => name);
+  const output = `test_shards=${JSON.stringify(testMatrix(shards, consumers))}\nany_plan=${fingerprint}\ntool_shards=${JSON.stringify(toolShards)}\npg_shards=${JSON.stringify(pg.shares)}\npg_files=${pg.files}\n`;
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);
   process.stdout.write(output);
   process.exit(0);

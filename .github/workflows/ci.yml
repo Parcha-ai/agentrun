@@ -131,6 +131,7 @@ jobs:
       release_only: ${{ steps.classify.outputs.release_only == 'true' && 'true' || 'false' }}
       test_shards: ${{ steps.matrix.outputs.test_shards }}
       any_plan: ${{ steps.matrix.outputs.any_plan }}
+      tool_shards: ${{ steps.matrix.outputs.tool_shards }}
       pg_shards: ${{ steps.matrix.outputs.pg_shards }}
       pg_files: ${{ steps.matrix.outputs.pg_files }}
       test_exclude: ${{ steps.classify.outputs.test_exclude || '[]' }}
@@ -283,8 +284,9 @@ jobs:
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - name: Install poppler, Ghostscript and ffmpeg
         # agentrun-serve's pdf_pages draws pages with poppler, and its tests make their PDFs with Ghostscript and a wide
-        # PNG with ffmpeg: serve's suite runs in the any pool's shards.
-        if: startsWith(matrix.shard, 'any-')
+        # PNG with ffmpeg: serve's suite runs in the any pool's shards. The install takes about 30 s, so a pull request's
+        # shard has it only when a test it runs names one of them; in the merge queue every any shard has it.
+        if: startsWith(matrix.shard, 'any-') && contains(fromJSON(needs.plan.outputs.tool_shards), matrix.shard)
         # The mirror is sometimes unreachable for a moment ("Network is unreachable"): apt retries each download three
         # times, and the update and install are tried three times in all, 10 s then 30 s apart, failing after the third.
         # GitHub's runners read the first mirror list, Blacksmith's the second.

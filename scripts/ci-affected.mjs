@@ -10,11 +10,27 @@
 // - A suite CI runs whole (pi-browser's) runs for a pick of its own, not for its smoke file: whole, it is no fast check.
 // Every shard job of a run computes the same selection from the same checkout, and plans it the same way.
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { readConfig } from './ci-plan.mjs';
 import { GUARDS, SMOKE, TREE_WIDE, readPackages, readTestSets, selectNear } from './test-affected.mjs';
 
 /** A change to one of these runs every Postgres test on the pull request. */
 export const PG_ALL = [/^packages\/serve\/src\/store\/postgres\//, /^packages\/serve\/test\/pg\//, /^packages\/serve\/scripts\/test-pg/, /^packages\/serve\/test\/store-target\.mjs$/];
+
+/** What a test that draws a PDF's pages, makes a PDF or reads a video names: the tools ci.yml installs for the any pool
+ *  (poppler, Ghostscript, ffmpeg), the workflow tool that runs one, or a file only one of them reads. */
+const DOCUMENT_TOOLS = /pdftoppm|pdfinfo|pdftotext|poppler|ghostscript|\bgs\b|ffmpeg|ffprobe|pdf_?pages|\.(?:pdf|dwf)\b/i;
+
+/** Whether the test `file` (from the root) names one of those tools, itself or in a helper it imports, at any depth. A test
+ *  that needs one and names none fails on the pull request without it, or in the queue, whose every shard has them. */
+export function namesDocumentTools(root, file, seen = new Set()) {
+  if (seen.has(file) || !existsSync(join(root, file))) return false;
+  seen.add(file);
+  const text = readFileSync(join(root, file), 'utf8');
+  if (DOCUMENT_TOOLS.test(text)) return true;
+  return [...text.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}\/[^"']+\.mjs)["']/g)].some(([, path]) => namesDocumentTools(root, join(dirname(file), path), seen));
+}
 
 /** The paths that differ between the commit `base` names and HEAD, sorted; throws when either cannot be read. */
 export function changedPaths(root, base) {
@@ -24,22 +40,24 @@ export function changedPaths(root, base) {
 }
 
 /**
- * What `changed` runs: `{ files, suites, paths, slow, warnings }`: `files` the picked test files from the root, `suites` the
- * suites with one (a whole suite runs when it has one), `paths` each changed path with what it picked, `slow` the test files
+ * What `changed` runs: `{ files, near, suites, paths, slow, warnings }`: `files` the picked test files from the root, `near`
+ * those of them a changed path picked (the rest run for every change), `suites` the suites with one (a whole suite runs when it has one), `paths` each changed path with what it picked, `slow` the test files
  * left to the merge queue for their length.
  */
 export function affectedTests(root, changed, { sets = readTestSets(root), packages = readPackages(root), smoke = SMOKE, treeWide = TREE_WIDE, guards = GUARDS, seconds = readConfig(root).timings.files } = {}) {
   const result = selectNear(root, changed, { sets, packages, smoke, treeWide, guards, seconds });
-  const files = new Set(), suites = new Set();
+  const files = new Set(), near = new Set(), suites = new Set();
   for (const suite of result.suites) {
     const set = sets.find((candidate) => candidate.name === suite.name);
     for (const file of suite.files) {
-      if (set.whole && !suite.why[file].some((reason) => reason.changed !== null)) continue;
-      files.add(set.dir === '.' ? file : `${set.dir}/${file}`);
+      const path = set.dir === '.' ? file : `${set.dir}/${file}`, mine = suite.why[file].some((reason) => reason.changed !== null);
+      if (set.whole && !mine) continue;
+      files.add(path);
+      if (mine) near.add(path);
       suites.add(set.name);
     }
   }
-  return { files, suites, paths: result.paths, slow: result.slow, warnings: result.warnings };
+  return { files, near, suites, paths: result.paths, slow: result.slow, warnings: result.warnings };
 }
 
 /** The selection for the changes since `base`: affectedTests' result with `base` and `changed`, or `{ full }` when git cannot say. */
