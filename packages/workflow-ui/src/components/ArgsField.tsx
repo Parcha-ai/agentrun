@@ -59,10 +59,11 @@ const takes = (arg: ArgSchema, value: unknown): boolean => {
 const takesText = (arg: ArgSchema): boolean => allTypes(arg).length === 0 || allTypes(arg).includes("string");
 /** Whether an argument takes text and something else too, so what is typed says which it is. */
 const takesBoth = (arg: ArgSchema): boolean => takesText(arg) && (allTypes(arg).length === 0 || allTypes(arg).some((kind) => kind !== "string"));
-/** What a text of JSON holds, or undefined for any other text. */
+/** What a text of JSON holds, or undefined for any other text, one with a number too large to keep (1e400) among them: a
+ *  save would write null for it. */
 function jsonOf(text: string): { value: unknown } | undefined {
   try {
-    return { value: JSON.parse(text) };
+    return { value: JSON.parse(text, (_, one: unknown) => { if (typeof one === "number" && !Number.isFinite(one)) throw new RangeError(); return one; }) };
   } catch { return undefined; }
 }
 /** The picker's values: a name's is its placeholder, with braces; an enum's value follows a quote; a typed value is

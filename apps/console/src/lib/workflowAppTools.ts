@@ -32,9 +32,13 @@ export function appToolsOf(workflow: unknown, servers: Servers, settings: ToolSe
 }
 
 /** `settings` with `name` let to run without asking, or made to ask again; one equal to what applies anyway is no setting.
- *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. */
-export const allowAppTool = (settings: ToolSettings, name: string, allowed: boolean, servers: Servers, approvals?: string): ToolSettings =>
-  withPermission(settings, name, allowed ? "allow" : approvals === "never" ? "deny" : "ask", fallbackOf(name, settings, servers));
+ *  With `approvals` "never", a tool that would ask runs: one not allowed is refused, and one allowed goes back to that
+ *  ask, so an agent that asks again asks for it too. */
+export function allowAppTool(settings: ToolSettings, name: string, allowed: boolean, servers: Servers, approvals?: string): ToolSettings {
+  const fallback = fallbackOf(name, settings, servers);
+  const unasked = approvals === "never";
+  return withPermission(settings, name, allowed ? (unasked && fallback === "ask" ? "ask" : "allow") : unasked ? "deny" : "ask", fallback);
+}
 
 /** The server's check of a workflow, asked with the agent's own tool settings and approvals, so it warns only of a tool
  *  this agent does not allow. */

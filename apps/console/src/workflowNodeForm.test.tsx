@@ -774,6 +774,13 @@ describe("NodeForm, choices from the server", () => {
     expect(["free", "mixed", "either"].map((name) => (labelled(host, `${name} argument, typed`) as HTMLInputElement).value)).toEqual(["x", "2", "y"]);
     expect(fieldOf(host, "args").textContent).not.toContain("null");
     await pick(picker(fieldOf(host, "args"), "free argument")!, "#");
+    // A number no save can keep is no value, on its own or in a list.
+    for (const large of ["1e400", "[1, -1e400]"]) {
+      await type(labelled(host, "free argument, JSON") as HTMLInputElement, large);
+      await enter(labelled(host, "free argument, JSON")!);
+      expect(errorOf(host, "args")).toBe("Write free as JSON or remove it.");
+    }
+    expect(onDoc).not.toHaveBeenCalled();
     await type(labelled(host, "free argument, JSON") as HTMLInputElement, "-1");
     await enter(labelled(host, "free argument, JSON")!);
     expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ free: -1, mixed: 2, either: "y" });
