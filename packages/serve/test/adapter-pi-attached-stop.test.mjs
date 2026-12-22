@@ -33,17 +33,19 @@ const ANSWER_USD = 0.002;
 const CLIENT_ID = "11111111-2222-4333-8444-555555555555";
 
 /** An Anthropic origin whose first request streams "Half of one.md", resolves `streamed`, and stays open until it is
- *  aborted; every later one answers the newest person message back. `failing`: the first request is refused instead, a
- *  model's failure. */
-function firstStalls(sent, failing) {
+ *  aborted; every later one answers the newest person message back, but for one whose newest message says STALL, which stalls as
+ *  the first does, and one that says WAIT, which is answered once `answerable` resolves. `failing`: the first request is refused instead, a model's failure; a promise: once it resolves. */
+function firstStalls(sent, failing, answerable) {
   let said = () => {};
   const streamed = new Promise((resolve) => (said = resolve));
   const echo = scriptedOrigin(Array.from({ length: 8 }, () => ({})));
   const fetch = async (url, init = {}) => {
     const body = JSON.parse(String(init.body ?? "{}"));
     sent.push(body);
-    if (sent.length > 1) return echo(url, init);
+    if (/WAIT/.test(lastPerson(body))) await answerable;
+    if (sent.length > 1 && !/STALL/.test(lastPerson(body))) return echo(url, init);
     said();
+    if (failing instanceof Promise) await failing;
     if (failing) return new Response(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }), { status: 401, headers: { "content-type": "application/json" } });
     const encoder = new TextEncoder();
     const frame = (event) => encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
@@ -73,17 +75,19 @@ function clients(here = true) {
  *  request streamed, `during(server, session, harness)` cuts it. Gives the run's row and its end entry, each request the
  *  provider got, the turn ends its session said (its turn_end events, which the run's trace reads), what its usage bills,
  *  and its commands. */
-async function piRun(t, { attached, failing = false, during }) {
+async function piRun(t, { attached, failing = false, answerable, wrap = (run) => run, during }) {
   let origin;
   let harness;
   const opened = Promise.withResolvers();
   const turnEnds = [];
+  let requests;
   const { row, sent, server } = await capRun(t, {
     specOf: (sent) => {
-      origin = firstStalls(sent, failing);
+      requests = sent;
+      origin = firstStalls(sent, failing, answerable);
       return (_claim, run) => {
         harness = run.harness;
-        const adapter = piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: origin.fetch, price: () => ANSWER_USD });
+        const adapter = piAdapter({ redact: heldRedactor((text) => text), run: wrap(run), model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: origin.fetch, price: () => ANSWER_USD });
         return {
           adapter: {
             ...adapter,
@@ -105,7 +109,7 @@ async function piRun(t, { attached, failing = false, during }) {
     runCap: { capUsd: () => 1, modelOf: () => PRICED },
     during: async (server) => {
       await origin.streamed;
-      await during(server, await opened.promise, harness);
+      await during(server, await opened.promise, harness, requests);
     },
   });
   // Whatever the run's end left untaken, a reopen among it, has had its runner's poll.
@@ -116,8 +120,19 @@ async function piRun(t, { attached, failing = false, during }) {
   const tokens = (usage?.lines ?? []).filter((line) => line.meter === "tokens");
   const billed = tokens.length === 1 ? { requests: tokens[0].requests, stopped: tokens[0].stopped_requests ?? 0, stoppedUsd: eight(tokens[0].stopped_usd ?? 0), usd: eight(usage.total?.usd ?? NaN) } : { lines: usage?.lines ?? null };
   const [end] = await rootEntries(server, KINDS.end);
-  return { row: await server.runs.get("run-1"), end, sent, turnEnds, billed, commands: await server.commands("run-1", 0) };
+  const said = (await rootEntries(server)).filter((entry) => entry.kind === "pi.user").map((entry) => textOf(entry.model?.[0]));
+  return { row: await server.runs.get("run-1"), end, sent, turnEnds, billed, said, commands: await server.commands("run-1", 0) };
 }
+
+/** A pi run (piRun's `wrap`) whose root conversation answers these calls itself, each given the root it stands for. */
+const rootWith = (calls) => (run) => {
+  const over = (target, own) => new Proxy(target, { get: (on, key) => own[key] ?? (typeof on[key] === "function" ? on[key].bind(on) : on[key]) });
+  const rootOf = async (...args) => {
+    const root = await run.harness.root(...args);
+    return over(root, Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, (...given) => call(root, ...given)])));
+  };
+  return { ...run, harness: over(run.harness, { root: rootOf }) };
+};
 
 /** What the run reads as now, through its served view: its status and state. */
 const served = async (server) => (await runViewOverStore(server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined })).view;
@@ -126,11 +141,18 @@ const reads = async (server) => {
   return [view.status, view.state];
 };
 
+/** A message's text. */
+const textOf = (message) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join(""));
 /** The newest person message's text in a request the provider got. */
-const lastPerson = (body) => {
-  const message = [...(body.messages ?? [])].reverse().find((one) => one.role === "user");
-  return typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join("");
+const lastPerson = (body) => textOf([...(body.messages ?? [])].reverse().find((one) => one.role === "user"));
+/** Sends a client's message and waits until its row is taken: queued in pi behind the turn in flight. */
+const steer = async (server, text) => {
+  const { id } = await sendCommand(server, "run-1", { kind: "steer", body: { text } });
+  await until(async () => (await server.commands("run-1", 0)).find((one) => one.id === id)?.takenAt != null, `"${text}" is taken`, 10_000);
 };
+/** Each row's kind, whether it was taken, and why it was refused. */
+const rows = ({ commands }) => commands.map((command) => [command.kind, command.takenAt !== null, command.refused]);
+const TAKEN = ["steer", true, null];
 /** A run's end as its row and its end entry say it. */
 const endOf = ({ row, end }) => ({ state: row.state, summary: row.summary, outcome: row.outcome, cause: end?.cause });
 
@@ -207,6 +229,166 @@ test("a client's stop of an attached pi run with no client left to hold for ends
   assert.equal(seen.holds, 1, "it looked for its clients once, and found none");
   assert.equal(ran.sent.length, 1);
   assert.deepEqual(ran.billed, { requests: 1, stopped: 1, stoppedUsd: STOPPED_USD, usd: STOPPED_USD });
+});
+
+test("a message sent while the turn runs, then a client's stop: the run holds and the message is its next turn, once, and so is one sent after it", async (t) => {
+  const { seen, attached } = clients();
+  const ran = await piRun(t, {
+    attached,
+    during: async (server, session) => {
+      await steer(server, "Queued words.");
+      await session.interrupt();
+      await until(() => seen.holds === 2, "the run holds after the queued message's turn", 10_000);
+      assert.match((await served(server)).result.final_answer, /Queued words/, "its answer is served");
+      await sendCommand(server, "run-1", { kind: "steer", body: { text: "And then this.", message_id: CLIENT_ID } });
+      await until(() => seen.holds === 3, "the run holds after the message sent after it", 10_000);
+      seen.here = false;
+    },
+  });
+  assert.deepEqual(endOf(ran), { state: "ended", summary: null, outcome: null, cause: undefined }, JSON.stringify(ran.row));
+  assert.deepEqual(ran.said, ["Take your time.", "Queued words.", "And then this."], "each message is on the record once, in order");
+  assert.deepEqual(ran.turnEnds, ["interrupted", "completed", "completed"]);
+  assert.equal(ran.sent.length, 3);
+  assert.deepEqual(rows(ran), [TAKEN, TAKEN]);
+  assert.equal(ran.row.epoch, 2, "one claim: never opened again on either message");
+  assert.deepEqual(ran.billed, { requests: 3, stopped: 1, stoppedUsd: STOPPED_USD, usd: eight(STOPPED_USD + 2 * ANSWER_USD) });
+});
+
+test("two messages waiting at a client's stop run in the order they were sent, each once", async (t) => {
+  const { seen, attached } = clients();
+  const ran = await piRun(t, {
+    attached,
+    during: async (server, session) => {
+      await steer(server, "First words.");
+      await steer(server, "Second words.");
+      await session.interrupt();
+      await until(() => seen.holds === 2, "the run holds after both", 10_000);
+      seen.here = false;
+    },
+  });
+  assert.deepEqual(endOf(ran), { state: "ended", summary: null, outcome: null, cause: undefined }, JSON.stringify(ran.row));
+  assert.deepEqual(ran.said, ["Take your time.", "First words.", "Second words."]);
+  assert.deepEqual(ran.turnEnds, ["interrupted", "completed", "completed"]);
+  assert.deepEqual(rows(ran), [TAKEN, TAKEN]);
+});
+
+test("a second client's stop, in the turn of a message the first one held back: what waits then still runs, after what waited before it", async (t) => {
+  const { seen, attached } = clients();
+  const ran = await piRun(t, {
+    attached,
+    during: async (server, session, _harness, sent) => {
+      await steer(server, "STALL on this.");
+      await steer(server, "Second words.");
+      await session.interrupt();
+      await until(() => sent.length === 2, "the first message's turn asks its model", 10_000);
+      // Sent while "Second words." still waits its turn: never ahead of it.
+      await sendCommand(server, "run-1", { kind: "steer", body: { text: "Third words." } });
+      await sleep(700);
+      await session.interrupt();
+      await until(() => seen.holds === 3, "the run holds after every message's turn", 10_000);
+      seen.here = false;
+    },
+  });
+  assert.deepEqual(endOf(ran), { state: "ended", summary: null, outcome: null, cause: undefined }, JSON.stringify(ran.row));
+  assert.deepEqual(ran.said, ["Take your time.", "STALL on this.", "Second words.", "Third words."]);
+  assert.deepEqual(ran.turnEnds, ["interrupted", "interrupted", "completed", "completed"]);
+  assert.deepEqual(rows(ran), [TAKEN, TAKEN, TAKEN]);
+});
+
+test("a message sent while others a client's stop held back wait their turn runs after them, never steered in ahead", async (t) => {
+  const { seen, attached } = clients();
+  const answer = Promise.withResolvers();
+  const ran = await piRun(t, {
+    attached,
+    answerable: answer.promise,
+    during: async (server, session, _harness, sent) => {
+      await steer(server, "WAIT for this.");
+      await steer(server, "Second words.");
+      await session.interrupt();
+      await until(() => sent.length === 2, "the first message's turn asks its model", 10_000);
+      await sendCommand(server, "run-1", { kind: "steer", body: { text: "Third words." } });
+      // The runner's next poll hands it over while that turn is still open.
+      await sleep(700);
+      answer.resolve();
+      await until(() => seen.holds === 2, "the run holds after every message's turn", 10_000);
+      seen.here = false;
+    },
+  });
+  assert.deepEqual(ran.said, ["Take your time.", "WAIT for this.", "Second words.", "Third words."]);
+  assert.deepEqual(rows(ran), [TAKEN, TAKEN, TAKEN]);
+});
+
+test("a message waiting at the stop of a client that then leaves is still answered before the run ends", async (t) => {
+  const { seen, attached } = clients();
+  const ran = await piRun(t, {
+    attached,
+    during: async (server, session) => {
+      await steer(server, "Queued words.");
+      seen.here = false;
+      await session.interrupt();
+    },
+  });
+  assert.deepEqual(endOf(ran), { state: "ended", summary: null, outcome: null, cause: undefined }, JSON.stringify(ran.row));
+  assert.deepEqual(ran.said, ["Take your time.", "Queued words."]);
+});
+
+test("an attached pi run whose model fails as its client's stop comes ends failed, never held: the stop is not why its turn ended", async (t) => {
+  const { seen, attached } = clients();
+  const failed = Promise.withResolvers();
+  // The stop reaches pi only once the model's failure ended the turn: the session is stopping, its turn failed.
+  const wrap = rootWith({
+    abort: async (root, ...given) => {
+      failed.resolve();
+      await root.waitForIdle(ctx);
+      return root.abort(...given);
+    },
+  });
+  const ran = await piRun(t, { attached, failing: failed.promise, wrap, during: (_server, session) => session.interrupt() });
+  assert.deepEqual(endOf(ran), { state: "failed", summary: "the run gave no answer (failed)", outcome: null, cause: "model_error" }, JSON.stringify(ran.row));
+  assert.deepEqual(ran.turnEnds, ["failed"]);
+  assert.equal(seen.holds, 0, "never held for its clients");
+});
+
+// Placed at once, the loop finds that turn already running; placed later, only once it has read the stopped turn's end.
+for (const [when, wait] of [["as a client's stop lands", 0], ["just after a client's stop", 500]]) test(`a message pi places ${when} runs as its own turn, and a stop of that turn holds the run too`, async (t) => {
+  const { seen, attached } = clients();
+  const steering = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  // The steer reaches pi only once the stop has ended the turn it was sent in.
+  const wrap = rootWith({
+    submit: async (root, draft, ...rest) => {
+      if (draft.whenBusy === "steer") {
+        steering.resolve();
+        await stopped.promise;
+        await sleep(wait);
+      }
+      return root.submit(draft, ...rest);
+    },
+    abort: async (root, ...given) => {
+      await root.abort(...given);
+      stopped.resolve();
+    },
+  });
+  const ran = await piRun(t, {
+    attached,
+    wrap,
+    during: async (server, session, _harness, sent) => {
+      await sendCommand(server, "run-1", { kind: "steer", body: { text: "STALL on this." } });
+      await steering.promise;
+      await session.interrupt();
+      await until(() => sent.length === 2, "the message's own turn asks its model", 10_000);
+      if (wait) await until(() => seen.holds === 1, "the loop waits on that turn", 10_000);
+      await session.interrupt();
+      const held = seen.holds;
+      await until(() => seen.holds > held || seen.holds > 1, "the run holds after the second stop", 10_000);
+      await sendCommand(server, "run-1", { kind: "steer", body: { text: "And then this.", message_id: CLIENT_ID } });
+      await until(() => sent.length === 3, "the next message's turn asks its model", 10_000);
+      seen.here = false;
+    },
+  });
+  assert.deepEqual(endOf(ran), { state: "ended", summary: null, outcome: null, cause: undefined }, JSON.stringify(ran.row));
+  assert.deepEqual(ran.said, ["Take your time.", "STALL on this.", "And then this."]);
+  assert.deepEqual(rows(ran), [TAKEN, TAKEN]);
 });
 
 /** How each cut ends a pi run with no clients attached, as it did before attached runs held (pinned: unchanged), and

@@ -978,7 +978,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -1455,8 +1455,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // its turn would end, before this loop reads that end, so one that met a turn ending on ask_person ran in place of the
     // person's answer and the run ended with its question unasked. Held here, that turn's end parks on the question first,
     // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
-    // clients (holding): no turn is in flight to steer.
-    if (!session.steer || holding || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
+    // clients (holding): no turn is in flight to steer. And so is one sent while messages a client's stop held back wait
+    // their turn (takeWithdrawn): it runs after them, in the order they were sent.
+    if (!session.steer || holding || afterTurn.some((one) => one.rowTaken) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       const clientId = clientIdOf(command);
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(origin ? { origin } : {}) });
@@ -1479,7 +1480,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // on that question, starting next, takes it as its answer. Any other idle steer is no answer to a wait.
     if (askedLast && !followUp) rememberIdle(requestId, steering);
     // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
-    const placedIn = placed(steering.then(() => void (!askedLast && steeredIn.push(requestId))));
+    const placedIn = placed(steering.then(() => void (!askedLast && steeredPi({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) }))));
     try {
       await placedIn;
     } catch (error) {
@@ -3615,6 +3616,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // The turn's end on the record, after its last text: a CLI run reads working until here.
           await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error));
           await harness.waitForIdle(context);
+          // pi's turn a client's stop ended: what was queued behind it is the run's next turns, never lost with it.
+          if (!record && outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached) {
+            await settlePlacing();
+            await takeWithdrawn(harness, root);
+          }
           const settledEntries = await entriesOf(gate.journal, root.id, context);
           const cutOff = restartLimited(settledEntries);
           // A turn whose booked spend passed the run's cap ends the run failed in the cap's words (overCap), its crossing
@@ -3672,7 +3678,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
-          } else if (outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed)) {
+          } else if (outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed || (!record && steeredIn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted))) {
             // On either record's path: a CLI's, or pi's own, whose turn its session's stop cut ends interrupted only with
             // clients attached (PiSessionIO.attached).
             // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel
@@ -3688,8 +3694,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return await interrupted(cutBy?.kind ?? (deps.signal.aborted ? "its claim's signal aborted" : "the Session closed"));
             }
             // A client's stop (turn/interrupt) with clients still attached: the turn is over and the run holds for them; their
-            // next message is its next turn.
-            turn = sendAfterTurn(gate, afterTurn.shift()!);
+            // next message is its next turn. A steer pi placed as the stop landed already runs as a turn of its own: it is
+            // waited on first.
+            turn = !record && steeredIn.length > 0 ? turnOfRequest(harness, root, steeredIn.shift()!) : sendAfterTurn(gate, afterTurn.shift()!);
             continue;
           } else if (outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached && loopStop.snapshot.reason?.kind === "command") {
             // A person's stop while the run held for its clients: ended stopped, its row taken.
