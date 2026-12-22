@@ -389,10 +389,49 @@ test("one allow of the card runs every MCP action it named, each once, with no s
   assert.deepEqual([calls(fake, "add").length, calls(fake, "paid").length], [1, 1], "each named action ran once");
 });
 
-test("map calls remain visible to the deny check but have no up-front approval key", async () => {
+test("only a root map with a known input list can name its item calls on the approval card", async () => {
   const body = step("add", "mcp:fake/add", { a: "{a}", b: 1 }, "sum");
   const flow = chain("totals", [{ node: "map", label: "each", itemsPath: "items", as: "sums", body }], "sums");
-  assert.deepEqual(await learnedMcpCalls(JSON.stringify(flow)), [{ tool: body.tool, args: body.args }]);
+  const input = { items: [2, 3] };
+  assert.deepEqual(await learnedMcpCalls(JSON.stringify(flow), input), [{ tool: body.tool, args: body.args }]);
+  const rootMap = JSON.stringify({ ...flow, root: flow.root.steps[0] });
+  assert.deepEqual(await learnedMcpCalls(rootMap), [{ tool: body.tool, args: body.args }]);
+  const actions = await learnedMcpCalls(rootMap, input);
+  assert.deepEqual(actions.map((action) => action.item_index), [0, 1]);
+  assert.equal(new Set(actions.map((action) => action.key)).size, 2);
+  const card = { mcp_calls: [{ tool: body.tool, args: body.args, item_index: 0 }] };
+  assert.ok(learnedCardCovers(card, body.tool, { a: 2, b: 1 }, actions[0]));
+  assert.ok(!learnedCardCovers(card, body.tool, { a: 3, b: 1 }, actions[1]));
+  assert.deepEqual(await learnedMcpCalls(rootMap, { items: Array(1000).fill(1) }), [{ tool: body.tool, args: body.args }]);
+});
+
+test("a composed MCP step inside a loop stays visible to the deny check without an approval key", async () => {
+  const body = { node: "workflow", label: "pair", workflow: ADD_FLOW, input: { a: "{a}", b: "{b}" }, out: "Any", as: "sum" };
+  const flow = chain("repeat", [
+    { node: "loop", label: "again", maxIters: 2, until: { predicate: "field_equals", path: "sum", value: 5 }, body },
+  ], "sum");
+  assert.deepEqual(await learnedMcpCalls(JSON.stringify(flow), { a: 2, b: 3 }), [{ tool: ADD_FLOW.root.tool, args: ADD_FLOW.root.args }]);
+});
+
+test("one workflow approval runs a composed MCP step under its full invocation label in a child run", { timeout: 180_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serveOf(t, { faux: FAUX_MCP, accounts: true, openSetup: true, childRuns: {} });
+  const { api } = server;
+  const answer = await owner(server);
+  const fake = await addFake(t, api);
+  const wrap = (label, workflow) => chain(label, [
+    { node: "workflow", label, workflow, input: { a: "{a}", b: "{b}" }, out: "Any", as: "sum" },
+  ], "sum");
+  const flow = wrap("total", wrap("pair", ADD_FLOW));
+  const runId = await learnedRun(server, "composed", ["mcp:fake/add"], [flow], runOf(flow.name, { a: 2, b: 3 }));
+  const pending = await pendingOf(api, runId, LEARNED_WORKFLOW_TOOL);
+  assert.match(pending.args_preview, /mcp:fake\/add/);
+  assert.equal(await answer(runId, pending.id, { decision: "allow" }), 204);
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+  const { body } = await api("GET", `/runs/${runId}`);
+  assert.equal(body.status, "completed", JSON.stringify(body.pending ?? body.error));
+  assert.equal(body.result.final_answer, "The tool said: 5");
+  assert.equal(calls(fake, "add").length, 1);
 });
 
 test("the runner accepts two distinct steps of the same tool on one workflow card in a child run", { timeout: 180_000 }, async (t) => {

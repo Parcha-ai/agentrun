@@ -743,14 +743,14 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     if ((call.tool as string) !== LEARNED_WORKFLOW_TOOL || typeof decision === "object") return decision;
     const flow = flowOf(call.args);
     if (!flow) return decision;
-    const actions = await learnedMcpCalls(flow.workflow);
+    const actions = await learnedMcpCalls(flow.workflow, (call.args as { input?: unknown }).input);
     const refused = (why: string) => ({ deny: `The learned workflow ${String((call.args as { name?: unknown }).name)} was not run: ${why}` });
     const denied = actions.find(({ tool }) => gate.policy(tool) === "deny");
     if (denied) return refused(deniedText(denied.tool, undefined, gate.denyFrom(denied.tool)));
     const asks = actions.filter(({ tool }) => gate.policy(tool) === "ask");
     // An ask no one can answer (the server's accounts off) is refused at once in the gate's words, never parked.
     if (asks.length && !approvers) return refused(noApproverText(asks[0]!.tool, "no"));
-    const listed = asks.filter((action) => action.key !== undefined).map(({ tool, args }) => ({ tool, args }));
+    const listed = asks.filter((action) => action.key !== undefined).map(({ key, ...action }) => action);
     return listed.length ? { ask: { workflow_digest: workflowDigest(flow), ...learnedAskShown(listed) } } : decision;
   };
   /** The learned workflow of the run's a learned_workflow call's arguments name, if any. */

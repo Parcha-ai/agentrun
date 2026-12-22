@@ -8043,9 +8043,11 @@ Every write (a run's merge, a person's corrections, retire, approve or restore) 
 agent's newest version, computed again when another write landed first; one that keeps losing is `503`, to retry.
 
 An approval for a `learned_workflow` call covers each MCP step listed on its card once, for the workflow revision
-identified by `workflow_digest`. The tool and argument template must match that step. A map item, loop iteration,
-additional attempt or step under an older card without a digest needs its own approval if the tool asks. A workflow
-served before the agent's first turn cannot pause partway and refuses a call that still needs approval.
+identified by `workflow_digest`. The tool and argument template must match that step, including its place in a
+child workflow. When the root node maps over the workflow input, the card can list each call by `item_index`.
+Other maps, loop iterations, additional attempts and steps missing from the card or under an older card without
+a digest need their own approval if the tool asks. A workflow served before the agent's first turn cannot pause
+partway and refuses a call that still needs approval.
 
 ### Approving a workflow that waits
 
