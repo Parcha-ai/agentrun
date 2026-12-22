@@ -9,6 +9,9 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { openStore } from "../dist/store/index.js";
+import { PgConnection } from "../dist/store/postgres/connection.js";
+import { Connection } from "../dist/store/sqlite/connection.js";
+import { workingSpend } from "../dist/working-spend.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
@@ -23,9 +26,12 @@ async function server(t) {
     withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
     atTestEnd(() => dropSchema(schema));
   }
-  const made = await serve(t, { runner: false, listerIdleMs: Infinity, openStore });
+  // `served` is the handle the server's routes read through: a mock of a read goes there.
+  let served;
+  const opens = async (given) => (served = await openStore(given));
+  const made = await serve(t, { runner: false, listerIdleMs: Infinity, openStore: opens });
   await made.store.agents.create({ id: "mine", name: "mine" }, { id: "rev-mine", kind: "agentic", body: { instructions: "Answer." } });
-  return made;
+  return { ...made, served };
 }
 
 /** A working run with a long enough transcript to tell apart, and `book`: paid steps written under its current claim. */
@@ -50,6 +56,7 @@ async function working(store, id, startedAt = 1) {
   };
   return {
     epoch: () => claim.epoch,
+    journal: () => store.journal(claim),
     book: (use) => session(TOOL_SESSION, async (sessions, writer) => use(await runCap({ sessions, capUsd: () => 100, modelOf: () => undefined }).tools(writer))),
     decide: () => session("decisions", (_, writer) => writer.append([{ kind: "runner.request", data: { turn: 1, model: "decision:abc" } }])),
     /** The claim is let go and the run claimed again: its next turn. */
@@ -223,4 +230,151 @@ test("a held value in a charger's or a computer provider's name is redacted", { 
   assert.deepEqual([...new Set(spend.time.lines.map((line) => line.provider))], ["[redacted]"]);
   assert.deepEqual(spend.time.lines.filter((line) => line.resource === "gpu").map((line) => line.gpu_type), ["[redacted]"]);
   assert.ok(!JSON.stringify(spend).includes(held));
+});
+
+/** The records a learning turn writes (runner/end-of-run.ts reflectRanges reads them): a CLI's prompt entry, or pi's input
+ *  submission naming the entry it placed; and the end entry that closes it. */
+async function rootEntry(journal, kind, data = {}, id) {
+  const value = { id: id ?? await journal.mintId(), conversationId: 1, kind, data };
+  await commitWrites(journal, [{ type: "entry", value }], ctx);
+  return value.id;
+}
+const prompt = (journal, id) => rootEntry(journal, "agentrun.end-of-run.turn", { role: "person", text: "Learn.", requestId: "learn-reflect-one" }, id);
+
+/** How many root entries each rootMarks read gave back. */
+function marksRead(t, store) {
+  const counts = [];
+  const real = store.runs.rootMarks;
+  t.mock.method(store.runs, "rootMarks", async (cursors) => {
+    const out = await real.call(store.runs, cursors);
+    for (const one of out.values()) counts.push(one.marks.length);
+    return out;
+  });
+  return counts;
+}
+
+test("a learning turn's paid calls are left out while it is open and after, as /usage leaves them, and each poll reads only new entries", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, listingSettled } = await server(t);
+  const counts = marksRead(t, served);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  await prompt(run.journal());
+  await run.book((paid) => call(paid, "learned", 0.3));
+  await listingSettled();
+  const jobAlone = { incomplete: false, lines: [{ turn: 1, charged_by: "parallel", usd: "0.01" }] };
+  assert.deepEqual((await spendOf(api, "one")).tools, jobAlone, "while the learning turn is open");
+  await rootEntry(run.journal(), "agentrun.end");
+  assert.deepEqual((await spendOf(api, "one")).tools, jobAlone, "after it ended");
+  await run.next();
+  await run.book((paid) => call(paid, "followed", 0.02));
+  const warm = await spendOf(api, "one");
+  assert.deepEqual(warm.tools, { incomplete: false, lines: [...jobAlone.lines, { turn: 2, charged_by: "parallel", usd: "0.02" }] });
+  assert.deepEqual(counts, [1, 1, 0], "entries read by each poll");
+  // A process that has kept nothing reads the same.
+  const fresh = (await workingSpend(Object.create(store), ["one"], [])).get("one");
+  assert.deepEqual(fresh.tools, warm.tools);
+  const both = await Promise.all([spendOf(api, "one"), spendOf(api, "one")]);
+  assert.deepEqual(both.map((one) => one.tools), [warm.tools, warm.tools]);
+  const { billed } = await billedTools(api, run, "one");
+  assert.deepEqual(billed, { parallel: 0.03 });
+});
+
+test("a learning turn found by its input submission is left out of paid calls; its computer time stays, as in /usage", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  const journal = run.journal();
+  const placed = await rootEntry(journal, "pi.user");
+  await commitWrites(journal, [{ type: "submission", value: { id: await journal.mintId(), conversationId: 1, type: "input", requestId: "learn-reflect-one", status: "placed", entry: placed } }], ctx);
+  await run.book((paid) => call(paid, "learned", 0.3));
+  const started = Date.now() - 60_000;
+  await store.computerIntervals.opened(computer("one", "c", started));
+  await store.computerIntervals.ended("sample", "c", started + 50_000);
+  await listingSettled();
+  const last = await spendOf(api, "one");
+  assert.deepEqual(last.tools, { incomplete: false, lines: [{ turn: 1, charged_by: "parallel", usd: "0.01" }] });
+  await run.end();
+  const usage = await api("GET", "/runs/one/usage");
+  const by = (meter) => usage.body.lines.filter((line) => line.meter === meter && line.billable && !line.absorbed);
+  assert.deepEqual(byKey(by("tools"), (l) => l.charged_by, (l) => l.usd), { parallel: 0.01 });
+  for (const figure of ["quantity", "unheld_quantity"]) assert.deepEqual(byKey(last.time.lines, (l) => l.resource, (l) => l[figure]), byKey(by("compute_time"), (l) => l.resource, (l) => l[figure]), figure);
+  assert.equal(byKey(last.time.lines, (l) => l.resource, (l) => l.quantity).vcpu, 100, "the learning turn's time is in it");
+});
+
+test("an entry that lands below one already read is still found", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  const journal = run.journal();
+  const early = await journal.mintId();
+  await rootEntry(journal, "pi.assistant");
+  await listingSettled();
+  await spendOf(api, "one");
+  await prompt(journal, early);
+  await run.book((paid) => call(paid, "learned", 0.3));
+  assert.deepEqual((await spendOf(api, "one")).tools.lines, [{ turn: 1, charged_by: "parallel", usd: "0.01" }]);
+});
+
+test("learning turns that cannot be read leave a run's paid tools unknown, and the next poll reads on from where it was", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, listingSettled } = await server(t);
+  const counts = marksRead(t, served);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  await prompt(run.journal());
+  await store.computerIntervals.opened(computer("one", "c", Date.now() - 1000));
+  await listingSettled();
+  await spendOf(api, "one");
+  await rootEntry(run.journal(), "agentrun.end");
+  await run.book((paid) => call(paid, "after", 0.02));
+  for (const read of ["rootMarks", "reflectInputs"]) {
+    const failing = t.mock.method(served.runs, read, async () => { throw new Error("unreadable"); });
+    const spend = await spendOf(api, "one");
+    assert.deepEqual(spend.tools, { incomplete: true, lines: [] }, read);
+    assert.equal(spend.time.lines.length, 2);
+    failing.mock.restore();
+  }
+  assert.deepEqual((await spendOf(api, "one")).tools, { incomplete: false, lines: [{ turn: 1, charged_by: "parallel", usd: "0.03" }] });
+  // The failed polls kept the cursor: the end entry is read once, and the prompt not again.
+  assert.equal(counts.at(-1), 1, String(counts));
+});
+
+test("a run no poll has asked for in ten minutes is dropped, and read again from the start", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, listingSettled } = await server(t);
+  const counts = marksRead(t, served);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  await prompt(run.journal());
+  await listingSettled();
+  await spendOf(api, "one");
+  await spendOf(api, "one");
+  const real = Date.now;
+  t.mock.method(Date, "now", () => real() + 660_000);
+  await spendOf(api, "one");
+  assert.deepEqual(counts, [1, 0, 1]);
+});
+
+test("an entry that lands below the cursor between a poll's count and its read is found by the next", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  const journal = run.journal();
+  const early = await journal.mintId();
+  await rootEntry(journal, "pi.assistant");
+  await listingSettled();
+  await spendOf(api, "one");
+  await run.book((paid) => call(paid, "learned", 0.3));
+  const connection = (PG_URL ? PgConnection : Connection).prototype;
+  const real = connection.all;
+  let landed = false;
+  t.mock.method(connection, "all", async function (sql, ...params) {
+    const rows = await real.call(this, sql, ...params);
+    if (!landed && sql.includes("AS behind FROM pi_entries")) {
+      landed = true;
+      await prompt(run.journal(), early);
+    }
+    return rows;
+  });
+  assert.equal((await spendOf(api, "one")).tools.incomplete, false);
+  assert.ok(landed, "the count was never read");
+  assert.deepEqual((await spendOf(api, "one")).tools.lines, [{ turn: 1, charged_by: "parallel", usd: "0.01" }]);
 });

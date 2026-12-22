@@ -72899,7 +72899,7 @@
                         "lines",
                         "incomplete"
                       ],
-                      "description": "Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet. A run with workflow decisions is `incomplete`: their spend is not read here.",
+                      "description": "Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet, and, as in `GET /runs/{run_id}/usage`, the calls of the end-of-run learning turn are not in it. A run with workflow decisions is `incomplete`: their spend is not read here.",
                       "properties": {
                         "lines": {
                           "type": "array",
@@ -72941,7 +72941,7 @@
                         "lines",
                         "incomplete"
                       ],
-                      "description": "Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length.",
+                      "description": "Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length. Computer time of the end-of-run learning turn is included, as in `GET /runs/{run_id}/usage`.",
                       "properties": {
                         "lines": {
                           "type": "array",

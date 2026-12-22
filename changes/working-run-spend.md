@@ -8,4 +8,5 @@ kind: feature
   tokens are not included. `incomplete: true` marks a list with something left out. Computer time gives both all of it and
   the part not booked yet: while a run works, the booked part lags by up to 300 seconds per computer. Summed over all turns
   it is never over what it ends at; one turn's figure can be over or under, since time not booked yet is spread over all the
-  turns by their length. Without `spend` the answer is unchanged.
+  turns by their length. As `GET /runs/{id}/usage`, the paid calls leave out the end-of-run learning turn and computer time
+  includes it. Without `spend` the answer is unchanged.

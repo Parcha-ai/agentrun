@@ -1,12 +1,15 @@
 // What working runs have booked so far on paid tools and computer time (runslight/2), for the light list: their paid-tools
-// sessions and computers, read once for the whole page, never a transcript. Browser time is not in it.
+// sessions and computers, read once for the whole page. A run with paid calls also has its end-of-run turns found, to
+// leave their calls out as GET /usage does: its root conversation is read once, then only past a cursor (learningRanges).
+// Browser time is not in it.
 import { reportedTurns, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { COMPUTE_TOOL } from "./cap.js";
 import { redacted } from "./key-refusal.js";
+import { inReflect, type ReflectRange, reflectRanges } from "./runner/end-of-run.js";
 import { attemptTags, computeLinesOf, usageLinesOf } from "./run-usage.js";
 import { KINDS } from "./runner/journal-kinds.js";
-import type { ComputerIntervalRow, RunAttemptRow, RunBookings, Store } from "./store/store.js";
+import type { ComputerIntervalRow, RunAttemptRow, RootMarks, RunBookings, Store } from "./store/store.js";
 
 export interface RunSpend {
   readonly turn: number;
@@ -18,14 +21,43 @@ export async function workingSpend(store: Store, runIds: readonly string[], secr
   const [bookings, attempts, computers] = await Promise.all([store.runs.bookings(runIds), store.runAttempts.forRuns(runIds), store.computerIntervals.forRuns(runIds)]);
   const at = Date.now();
   const named = (name: string) => redacted(name, secrets);
-  return new Map(runIds.map((id) => [id, spendOf(bookings.get(id)!, attempts.get(id) ?? [], computers.get(id) ?? [], at, named)]));
+  const paid = runIds.filter((id) => bookings.get(id)!.entries.some((entry) => dataOf(entry).model?.startsWith("paid:")));
+  // Unread, any of a run's calls could be a learning turn's: its tools are then unknown, and the poll still answers.
+  const ranges = await learningRanges(store, paid, at).catch(() => undefined);
+  return new Map(runIds.map((id) => {
+    const booked = bookings.get(id)!;
+    const spend = spendOf(booked, ranges ? (ranges.get(id) ?? []) : [], attempts.get(id) ?? [], computers.get(id) ?? [], at, named);
+    return [id, ranges || !paid.includes(id) ? spend : { ...spend, tools: { lines: [], incomplete: true } }];
+  }));
+}
+
+/** What is kept of a run between polls: its cursor, and the two kinds of root entry reflectRanges reads. A run no poll has
+ *  asked for in KEPT_MS is dropped: it left the working list. */
+type Kept = Pick<RootMarks, "last" | "count" | "marks"> & { readonly asked: number };
+const KEPT_MS = 600_000;
+const keptRuns = new WeakMap<Store, Map<string, Kept>>();
+
+async function learningRanges(store: Store, runIds: readonly string[], at: number): Promise<Map<string, ReflectRange[]>> {
+  const kept = keptRuns.get(store) ?? new Map<string, Kept>();
+  keptRuns.set(store, kept);
+  for (const [id, one] of kept) if (at - one.asked > KEPT_MS) kept.delete(id);
+  // Taken before the read: a poll beside this one extends the same state, and each sets a whole one.
+  const before = new Map(runIds.map((id) => [id, kept.get(id)]));
+  const [inputs, reads] = await Promise.all([store.runs.reflectInputs(runIds), store.runs.rootMarks(before)]);
+  return new Map(runIds.map((id) => {
+    const { again, last, count, marks } = reads.get(id)!;
+    const all = again ? marks : [...(before.get(id)?.marks ?? []), ...marks];
+    kept.set(id, { last, count, marks: all, asked: at });
+    return [id, reflectRanges(inputs.get(id) ?? [], all)];
+  }));
 }
 
 const decimal = (value: number) => value.toFixed(12).replace(/\.?0+$/, "");
 
-function spendOf({ entries, operator }: RunBookings, attempts: readonly RunAttemptRow[], rows: readonly ComputerIntervalRow[], at: number, named: (name: string) => string): RunSpend {
+function spendOf({ entries: booked, operator }: RunBookings, ranges: readonly ReflectRange[], attempts: readonly RunAttemptRow[], rows: readonly ComputerIntervalRow[], at: number, named: (name: string) => string): RunSpend {
   // Each claim's turn in the place of its attempt: the usage read's own claim windows then split by turn.
   const tags = attemptTags(attempts.map((row) => ({ ...row, attempt: row.turn })));
+  const entries = booked.filter((entry) => !inReflect(ranges, entry.id));
   return { turn: attempts.at(-1)?.turn ?? 1, tools: toolsOf(entries, operator, tags, named), time: timeOf(rows, at, tags.spans, named) };
 }
 

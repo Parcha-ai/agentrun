@@ -9,6 +9,8 @@ import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
+import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
+import { KINDS } from "../../runner/journal-kinds.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
@@ -29,7 +31,7 @@ import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effect
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
-  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunBookings, type RunLabels, type UpdatedRun,
+  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
@@ -2255,6 +2257,44 @@ class SqliteStore implements Store, LeaseStore {
         const keys = new Map(runIds.map((id) => [jevAllowanceKey(id), id]));
         for (const row of await db.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${marks})`, ...keys.keys())) {
           out.get(keys.get(row.key)!)!.operator = JSON.parse(row.value).decisions;
+        }
+        return out;
+      },
+      reflectInputs: async (runIds) => {
+        const out = new Map<string, { type?: string; requestId?: string; entry?: unknown }[]>();
+        if (runIds.length === 0) return out;
+        // request_id is kept as its JSON (journal/storage.ts encodeIndexedString).
+        const rows = await db.all<{ run_id: string; record: string }>(`SELECT run_id, record FROM pi_submissions WHERE run_id IN (${runIds.map(() => "?").join(", ")}) AND conversation_id = 1 AND request_id LIKE ?`, ...runIds, `"${REFLECT_PREFIX}%`);
+        for (const row of rows) out.set(row.run_id, [...(out.get(row.run_id) ?? []), JSON.parse(row.record)]);
+        return out;
+      },
+      rootMarks: async (cursors) => {
+        const out = new Map<string, RootMarks>();
+        if (cursors.size === 0) return out;
+        const asked = [...cursors];
+        // Each part reads one run by the conversation index; the first from that index alone.
+        const heads = await db.all<{ run_id: string; n: number | string; last: number | string; behind: number | string }>(
+          asked.map(() => "SELECT run_id, COUNT(*) AS n, MAX(id) AS last, SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END) AS behind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 GROUP BY run_id").join(" UNION ALL "),
+          ...asked.flatMap(([id, cursor]) => [cursor?.last ?? 0, id]),
+        );
+        const head = new Map(heads.map((row) => [row.run_id, row]));
+        const parts: (string | number)[] = [];
+        for (const [id, cursor] of asked) {
+          const now = head.get(id);
+          const again = cursor !== undefined && Number(now?.behind ?? 0) !== cursor.count;
+          const after = again ? 0 : (cursor?.last ?? 0);
+          out.set(id, { again, last: Number(now?.last ?? 0), count: Number(now?.n ?? 0), marks: [] });
+          if (now && Number(now.last) > after) parts.push(id, after, Number(now.last));
+        }
+        if (parts.length === 0) return out;
+        const kind = d.jsonText(readableJson(d, "record"), ["kind"]);
+        const rows = await db.all<{ run_id: string; record: string }>(
+          Array(parts.length / 3).fill(`SELECT run_id, record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id > ? AND id <= ? AND ${kind} IN ('${KINDS.end}', '${KINDS.endOfRunTurn}')`).join(" UNION ALL "),
+          ...parts,
+        );
+        for (const row of rows) {
+          const { id, kind: name, data } = JSON.parse(row.record);
+          (out.get(row.run_id)!.marks as RootMarks["marks"][number][]).push({ id, kind: name, data: { role: data?.role, requestId: data?.requestId } });
         }
         return out;
       },
