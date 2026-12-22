@@ -20,17 +20,23 @@ import { forModel } from "../result.js";
 import type { AskContext, ToolBinding, ToolHost } from "../tools.js";
 import { isObject } from "../validate.js";
 import { isGmailAccount, keepsSentCopy, keptAccount, NO_ACCOUNT, openAccount, type OpenedAccount } from "./account.js";
-import { held } from "../runner/held.js";
+import { held, heldOrThrow } from "../runner/held.js";
 import { type EmailMode, emailModeOf, emailSendOf, type HostVerdict } from "../learning-judge.js";
 import { stopRun } from "../paid-calls.js";
-
-/** Whether this process can open the server's email account: with the seal key, or through its runner (held.ts). */
-const opens = (host: ToolHost): boolean => host.store !== undefined && (host.sealKey !== undefined || held() !== undefined);
-/** The server's email account, opened here with the seal key, or by the runner for a run its revision grants it. */
-const accountOf = async (host: ToolHost): Promise<OpenedAccount | undefined> => (host.sealKey ? openAccount(host.store!, host.sealKey) : held()?.emailAccount());
 import { EMAIL_ANSWER_MAX_CHARS, emailError, emailText } from "./answer.js";
 import { archiveDescription, EMAIL_ADDRESS, EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileDescription, LIMIT_DEFAULT, LIMIT_MAX, OUTSIDE_THREAD, RELAYED_NO_MAILBOX, RELAYED_SEND_DESCRIPTION, SEND_CAP, type ServerKind } from "./names.js";
 import { addressKey, composed, foundOf, type ImapSession, inThread, involves, MailError, type MailHead, type MailMessage, neverSentTo, READ_BYTES, readOf, SEARCH_BYTES, SENT_HEADER, smtpSend, TOOL_SOCKET_TIMEOUT_MS, withImap } from "./mail.js";
+
+type MailHost = Pick<ToolHost, "store" | "sealKey" | "toolSettings" | "startedBy" | "now" | "emailFake"> & { hold?: (values: string[]) => void };
+
+const opens = (host: MailHost): boolean => host.store !== undefined && (host.sealKey !== undefined || held() !== undefined);
+
+/** Read at each operation so a change in settings takes effect on the next call. */
+async function accountOf(host: MailHost) {
+  const account = await openAccount(host.store!, host.sealKey!);
+  if (account) host.hold?.([account.password]);
+  return account;
+}
 
 export { EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SCOPES, EMAIL_SEARCH, EMAIL_SEND, OUTSIDE_THREAD, SCOPED_TOOLS, SEND_CAP, sendSummary } from "./names.js";
 
@@ -95,7 +101,7 @@ export function threadRootOf(attrs: Readonly<Record<string, unknown>> | undefine
 
 /** The scope of `tool`'s calls in the run `host` binds for: the agent's `scope: "mailbox"` reads the whole account; a run
  *  an email trigger started reads its thread; any other run, the whole account. */
-async function scopeOf(host: ToolHost, tool: string): Promise<Scope> {
+async function scopeOf(host: MailHost, tool: string): Promise<Scope> {
   const settings = isObject(host.toolSettings) ? host.toolSettings[tool] : undefined;
   if (isObject(settings) && settings.scope === "mailbox") return { kind: "mailbox" };
   const started = host.startedBy;
@@ -110,8 +116,8 @@ async function scopeOf(host: ToolHost, tool: string): Promise<Scope> {
 type ThreadView = { ids: Set<string>; sender: string | null };
 /** Each run's thread, kept across its tools' calls on one host so it is read once; a host after a pause reads it again
  *  (located finds the message where it went). */
-const threads = new WeakMap<ToolHost, { view?: Promise<ThreadView> }>();
-const threadOf = (host: ToolHost) => {
+const threads = new WeakMap<MailHost, { view?: Promise<ThreadView> }>();
+const threadOf = (host: MailHost) => {
   let held = threads.get(host);
   if (!held) threads.set(host, (held = {}));
   return held;
@@ -401,11 +407,23 @@ export async function sendAsks(args: Record<string, unknown>, ctx: AskContext): 
   const why: string[] = [];
   const sent = await ctx.ran(EMAIL_SEND);
   if (sent >= SEND_CAP) why.push(`this run has sent ${sent} emails`);
-  const outside = await outsideWords(ctx.host, args);
-  if (outside) why.push(outside);
-  const fresh = await newWords(ctx, args);
-  if (fresh) why.push(fresh);
+  if (opens(ctx.host) && ctx.host.startedBy) {
+    try {
+      const previous = (await ctx.made(EMAIL_SEND)).flatMap((one) => isObject(one) ? recipientsOf(one) : []);
+      const reason = ctx.host.sealKey ? await emailChecks(ctx.host, args, previous) : await heldOrThrow(EMAIL_SEND).emailChecks(args, previous);
+      if (reason) why.push(reason);
+    } catch {
+      why.push("its recipients couldn't be checked against this account's sent mail");
+    }
+  }
   return why.length ? why.join("; ") : undefined;
+}
+
+/** Only the run's earlier recipients come from its gate. The account and the trigger's thread stay on the runner. */
+export async function emailChecks(host: MailHost, args: Record<string, unknown>, previous: readonly string[]): Promise<string | undefined> {
+  const outside = await outsideWords(host, args);
+  const fresh = await newWords(host, args, previous);
+  return [outside, fresh].filter(Boolean).join("; ") || undefined;
 }
 
 /** The recipients of a send's arguments (to and cc), as compared (addressKey), once each; none when they don't read. */
@@ -423,8 +441,7 @@ function recipientsOf(args: Record<string, unknown>): string[] {
  *  Authentication-Results said dmarc=pass for the From's domain); a From it didn't vouch for may be forged, and asks
  *  as anyone's. Everyone else that message names, its Cc's strangers among them, is checked as on any other run. A Sent
  *  folder that can't be read asks, saying so (fail closed). Nothing on a run no trigger started. */
-async function newWords(ctx: AskContext, args: Record<string, unknown>): Promise<string | undefined> {
-  const host = ctx.host;
+async function newWords(host: MailHost, args: Record<string, unknown>, previous: readonly string[]): Promise<string | undefined> {
   if (!host.startedBy || !opens(host)) return undefined;
   const scope = await scopeOf(host, EMAIL_READ);
   const starter = scope.kind === "thread" && scope.root?.dmarc ? [scope.root.from] : [];
@@ -442,7 +459,7 @@ async function newWords(ctx: AskContext, args: Record<string, unknown>): Promise
     if (!account) throw new MailError("missing", NO_ACCOUNT);
     // One a template eval's run may not open: the send itself is refused in its own words.
     if (!fakeHeld(host, account)) return undefined;
-    const known = new Set([addressKey(account.address), ...starter, ...(await ctx.made(EMAIL_SEND)).flatMap((one) => (isObject(one) ? recipientsOf(one) : []))]);
+    const known = new Set([addressKey(account.address), ...starter, ...previous]);
     const unknown = recipients.filter((one) => !known.has(one));
     if (!unknown.length) return undefined;
     const never = await withImap(account, (session) => neverSentTo(session, unknown, account.address), { socketTimeoutMs: TOOL_SOCKET_TIMEOUT_MS });
@@ -453,7 +470,7 @@ async function newWords(ctx: AskContext, args: Record<string, unknown>): Promise
 }
 
 /** The recipients of the send `args` outside the run's thread, in words; nothing on a run that reads the whole account. */
-async function outsideWords(host: ToolHost, args: Record<string, unknown>): Promise<string | undefined> {
+async function outsideWords(host: MailHost, args: Record<string, unknown>): Promise<string | undefined> {
   const scope = await scopeOf(host, EMAIL_READ);
   if (scope.kind === "mailbox" || !opens(host)) return undefined;
   let recipients: string[];
@@ -480,7 +497,7 @@ async function outsideWords(host: ToolHost, args: Record<string, unknown>): Prom
 const same = (a: { host: string; port: number }, b: { host: string; port: number }) => a.host === b.host && a.port === b.port;
 /** False when `account` is not the one this run may open: a template eval's run opens only its case's fake account, so a
  *  real one saved meanwhile is never reached. */
-function fakeHeld(host: ToolHost, account: { imap: { host: string; port: number }; smtp: { host: string; port: number } }): boolean {
+function fakeHeld(host: MailHost, account: { imap: { host: string; port: number }; smtp: { host: string; port: number } }): boolean {
   const fake = host.emailFake;
   return !fake || (same(account.imap, fake.imap) && same(account.smtp, fake.smtp));
 }
@@ -556,7 +573,7 @@ const ADDRESSES = { type: "array", items: STRING, description: "Email addresses,
 
 /** The five tools, by name: their words for the model (names.ts EMAIL_DESCRIPTIONS, the catalog's too), their arguments,
  *  how a call cut off by a crash is replayed, and what a call does. */
-const TOOLS: Record<string, { description: string; properties: Record<string, unknown>; required: string[]; replay: "safe" | "unsafe"; run(mail: Mail, args: Record<string, unknown>, host: ToolHost): Promise<unknown> }> = {
+const TOOLS: Record<string, { description: string; properties: Record<string, unknown>; required: string[]; replay: "safe" | "unsafe"; run(mail: Mail, args: Record<string, unknown>, runId: string): Promise<unknown> }> = {
   [EMAIL_SEARCH]: {
     description: EMAIL_DESCRIPTIONS[EMAIL_SEARCH]!,
     properties: { from: STRING, to: STRING, subject: STRING, text: { type: "string", description: "Words anywhere in the message." }, since: { type: "string", description: "A date, such as 2026-06-01: messages from then on." }, unread: { type: "boolean" }, mailbox: { type: "string", description: "INBOX (default), Drafts, Sent, or a folder's name." }, limit: { type: "number", description: `1-${LIMIT_MAX} (default ${LIMIT_DEFAULT}).` } },
@@ -583,7 +600,7 @@ const TOOLS: Record<string, { description: string; properties: Record<string, un
     properties: { to: ADDRESSES, cc: ADDRESSES, subject: STRING, text: { type: "string", description: "The message, as plain text." }, in_reply_to: { type: "string", description: "The message_id it answers." } },
     required: ["to", "subject", "text"],
     replay: "unsafe",
-    run: (mail, args, host) => send(mail, args, host.where.ref.id),
+    run: (mail, args, runId) => send(mail, args, runId),
   },
   [EMAIL_FILE]: {
     description: EMAIL_DESCRIPTIONS[EMAIL_FILE]!,
@@ -598,11 +615,10 @@ const TOOLS: Record<string, { description: string; properties: Record<string, un
 export const emailRegistrations = (host: ToolHost): ToolRegistration[] => Object.keys(TOOLS).map((name) => emailTool(name, host));
 
 /** `name`'s tool, bound for the run `host` serves: its account opened at each call (a password saved since counts), its
- *  scope read once. email_file's description and archive parameter say what filing does on `kind`'s server, both kinds
+ *  scope from the claim. email_file's description and archive parameter say what filing does on `kind`'s server, both kinds
  *  when it is not known. */
 function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = false): ToolRegistration {
   const tool = TOOLS[name]!;
-  let scope: Promise<Scope> | undefined;
   const filing = name === EMAIL_FILE;
   const properties = filing ? { ...tool.properties, archive: { type: "boolean", description: archiveDescription(kind) } } : tool.properties;
   return defineTool({
@@ -623,23 +639,45 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
           if (name === EMAIL_SEND) await stopRun(words, "platform");
           return forModel(words, { isError: true });
         }
+        const given = isObject(args) ? args : {};
         if (mode === "host") {
           if (name !== EMAIL_SEND) return forModel(`${name}: ${RELAYED_NO_MAILBOX}.`, { isError: true });
-          return await relayedSend(host, (isObject(args) ? args : {}) as Record<string, unknown>, api.callId);
+          return await relayedSend(host, given, api.callId);
         }
-        const account = await accountOf(host);
-        if (!account) return forModel(`${name}: ${NO_ACCOUNT}`, { isError: true });
-        if (!fakeHeld(host, account)) return forModel(`${name}: this eval run reads only its case's fake mailbox, and the server's email account is another.`, { isError: true });
-        const mail = new Mail(account, await (scope ??= scopeOf(host, name)), threadOf(host), host.now);
-        const answer = await tool.run(mail, (isObject(args) ? args : {}) as Record<string, unknown>, host);
-        return forModel(emailText(answer as Record<string, unknown>));
+        if (!host.sealKey) return heldOrThrow(name).emailCall(name, given, api?.callId);
+        return emailCall(host, name, given, host.where.ref.id);
       } catch (error) {
-        // Words that already start with the tool's name say it once.
-        if (error instanceof BadArgs || error instanceof MailError) return forModel(emailError(error.message.startsWith(`${name} `) ? error.message : `${name}: ${error.message}`), { isError: true });
-        throw error;
+        return emailFailure(name, error);
       }
     },
   }) as unknown as ToolRegistration;
+}
+
+/** Execute one account tool where the runner holds the password. Only the bounded model answer leaves. */
+export async function emailCall(host: MailHost, name: string, args: Record<string, unknown>, runId: string) {
+  try {
+    const account = await accountOf(host);
+    if (!account) return forModel(`${name}: ${NO_ACCOUNT}`, { isError: true });
+    if (!fakeHeld(host, account)) return forModel(`${name}: this eval run reads only its case's fake mailbox, and the server's email account is another.`, { isError: true });
+    const mail = new Mail(account, await scopeOf(host, name), threadOf(host), host.now);
+    const answer = await TOOLS[name]!.run(mail, args, runId);
+    return forModel(emailText(answer as Record<string, unknown>));
+  } catch (error) {
+    return emailFailure(name, error);
+  }
+}
+
+function emailFailure(name: string, error: unknown) {
+  if (!(error instanceof BadArgs || error instanceof MailError)) throw error;
+  const words = error.message.startsWith(`${name} `) ? error.message : `${name}: ${error.message}`;
+  return forModel(emailError(words), { isError: true });
+}
+
+export async function emailKind(host: MailHost): Promise<ServerKind | undefined> {
+  if (host.emailFake) return host.emailFake.kind;
+  if (!host.sealKey) return heldOrThrow(EMAIL_FILE).emailKind();
+  const kept = await keptAccount(host.store!, host.sealKey);
+  return kept ? (isGmailAccount(kept) ? "gmail" : "folders") : undefined;
 }
 
 /** `name` bound for the run `host` serves (tools.ts emailTool, its catalog entry). email_file says the saved account's
@@ -647,8 +685,8 @@ function emailTool(name: string, host: ToolHost, kind?: ServerKind, relayed = fa
  *  eval's fake account says the kind it plays. */
 export async function bindEmail(name: string, host: ToolHost): Promise<ToolBinding> {
   const relayed = (await modeOf(host)) === "host";
-  const kept = name === EMAIL_FILE && !relayed && !host.emailFake && opens(host) ? (host.sealKey ? await keptAccount(host.store!, host.sealKey) : await accountOf(host)) : undefined;
-  const registration = emailTool(name, host, host.emailFake ? host.emailFake.kind : kept ? (isGmailAccount(kept) ? "gmail" : "folders") : undefined, relayed);
+  const kind = name === EMAIL_FILE && !relayed && opens(host) ? await emailKind(host) : undefined;
+  const registration = emailTool(name, host, kind, relayed);
   const extension = defineExtension({ name: name.replaceAll("_", "-"), tools: [registration] });
   host.install(extension);
   return { tools: [registration], extensions: [extension] };

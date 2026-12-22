@@ -20,7 +20,7 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
@@ -32,9 +32,8 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
-import { EMAIL_SEND } from "../email/names.js";
-import { openCalendar } from "../calendar/address.js";
-import { openAccount } from "../email/account.js";
+import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
+import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
@@ -1079,8 +1078,6 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
   })();
 }
 
-/** The email tools a revision may grant. */
-const grantsEmail = (granted: readonly string[]): boolean => granted.some((tool) => tool.startsWith("email_"));
 /** A send as a run's process handed it (Held.emailSend), in its shape: a call id fit for a webhook-id beside the run's id,
  *  lists of addresses, a subject, a text and the Message-ID it answers or null; undefined for anything else. */
 const heldSendOf = (send: unknown): { readonly callId: string; readonly question: Omit<EmailSendQuestion, "kind" | "run_id" | "agent_id"> } | undefined => {
@@ -1365,6 +1362,29 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     }
     const web = paidWeb;
     return withWebApproval(checked, () => use(web));
+  };
+  // The claim supplies the thread, tool settings, clock and network policy. The process supplies only a tool call.
+  const fakes = deps.evalFakes?.(run.agentId);
+  const mail = {
+    store, sealKey, hold, emailFake: fakes?.email, now: fakes?.now, toolSettings: revision.body.toolSettings,
+    ...(launch.trigger && launch.inputOrigin?.kind === "trigger" ? { startedBy: { trigger: launch.trigger, source: launch.inputOrigin.source } } : {}),
+  };
+  const mayUse = (name: string) => !modelRefused && granted.includes(name) && !launch.toolsLeftOut?.some((t) => t.tool === name);
+  const emailMode = async () => mail.emailFake ? "account" as const : emailModeOf(store.settings);
+  const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
+  let accountGate: HeldCallCheck | undefined;
+  const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>) => {
+    const args = dataOnly(input);
+    if (!isObject(args)) throw new ClaimRefused("Expected tool arguments.");
+    const check = accountGate ??= heldMcpGate({ store, claim, revision, effectOf: () => undefined, argumentsOf: () => undefined, log });
+    const checked = await check({ catalog: name, args, ...(typeof callId === "string" ? { callId } : {}) });
+    const refused = "refused" in checked ? checked.refused : await checked.spend?.();
+    if (refused) return forModel(cut(refused), { isError: true });
+    try {
+      return cutDeep(await execute(args), cut);
+    } catch {
+      throw new ClaimRefused(`${name}: the runner could not complete the call.`);
+    }
   };
   const held: Held = {
     browserHold: async () => browserHoldWriter(store.settings, claim),
@@ -1686,15 +1706,41 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     keyedBeside: () => keyedBesideOf(store, claim.runId),
     signInPeek: (resolution) => peekSignIn(store, sealKey, run.agentId, String(resolution)),
     signInForgotten: (resolution) => forgottenSignIns(store, sealKey, run.agentId, String(resolution)),
-    emailAccount: async () => (grantsEmail(granted) ? openAccount(store, sealKey) : undefined),
+    emailKind: async () => {
+      if (!(await mailbox(EMAIL_FILE))) return undefined;
+      const { emailKind } = await import("../email/tools.js");
+      // When the layout can't be read, the description explains both kinds of filing.
+      return emailKind(mail).catch(() => undefined);
+    },
+    emailChecks: async (input, previous) => {
+      const args = dataOnly(input);
+      if (!(await mailbox(EMAIL_SEND)) || !isObject(args) || !Array.isArray(previous) || !previous.every((one) => typeof one === "string")) throw new ClaimRefused("Cannot check these recipients.");
+      const { emailChecks } = await import("../email/tools.js");
+      const reason = await emailChecks(mail, args, previous);
+      return reason && cut(reason);
+    },
+    emailCall: async (name, input, callId) => {
+      if (!(await mailbox(name))) throw new ClaimRefused("This mailbox operation is unavailable.");
+      const { emailCall } = await import("../email/tools.js");
+      return accountCall(name, input, callId, (args) => emailCall(mail, name, args, claim.runId));
+    },
     // The claim's own run and its agent, whatever the process names: the send's event id is the runner's to make.
     emailSend: async (send) => {
       const asked = heldSendOf(send);
       if (!granted.includes(EMAIL_SEND) || !asked) return { unjudged: "this run's process asked for a send its run may not make" };
       return emailSendOf(store.settings, deps.data)({ kind: "email_send", run_id: claim.runId, agent_id: run.agentId, ...asked.question }, `${claim.runId}:${asked.callId}`);
     },
-    emailMode: () => emailModeOf(store.settings),
-    calendar: async () => (granted.includes(CALENDAR_EVENTS) ? openCalendar(store, sealKey) : undefined),
+    emailMode,
+    calendarEvents: async (input, callId, signal) => {
+      if (!mayUse(CALENDAR_EVENTS)) throw new ClaimRefused("This calendar operation is unavailable.");
+      return accountCall(CALENDAR_EVENTS, input, callId, async (args) => {
+        const reach = await mcpReachOf(deps);
+        const { calendarEvents } = await import("../calendar/tools.js");
+        const abort = signal instanceof AbortSignal ? signal : undefined;
+        const cancel = reads.signal && abort ? AbortSignal.any([reads.signal, abort]) : reads.signal ?? abort;
+        return calendarEvents({ store, sealKey, now: fakes?.now, calendarLoopback: reach.loopback, serverOwn: reach.own, redact: cut }, args, cancel);
+      });
+    },
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
