@@ -8,6 +8,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { receiptDigest } from "../dist/runner/runner-ledger.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { openStore } from "../dist/store/index.js";
 import { PgConnection } from "../dist/store/postgres/connection.js";
@@ -59,6 +60,11 @@ async function working(store, id, startedAt = 1, launch = {}) {
     epoch: () => claim.epoch,
     journal: () => store.journal(claim),
     book: (use) => session(TOOL_SESSION, async (sessions, writer) => use(await runCap({ sessions, capUsd: () => 100, modelOf: () => undefined }).tools(writer))),
+    /** A runner's report of a charge, filed on the paid call booked under 'key'. */
+    report: (key, usd) => session(TOOL_SESSION, async (sessions, writer) => {
+      const turn = (await sessions.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn" && r.data.awaitingCharge?.key === key).data.turn;
+      await writer.append([{ kind: "runner.charge", data: { turn, key, usd } }]);
+    }),
     decide: () => session("decisions", (_, writer) => writer.append([{ kind: "runner.request", data: { turn: 1, model: "decision:abc" } }])),
     /** The claim is let go and the run claimed again: its next turn. */
     next: async () => {
@@ -216,6 +222,106 @@ test("an operator-paid decision call is left out, never above what /usage bills,
   assert.deepEqual(last, { incomplete: true, lines: [{ turn: 1, charged_by: "parallel", usd: "0.01" }] });
   const { billed } = await billedTools(api, run, "one");
   assert.deepEqual(billed, { parallel: 0.01 });
+});
+
+test("a claim and its first paid call that land while a poll reads are that claim's turn", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "a", 0.01));
+  await listingSettled();
+  const bookings = served.runs.bookings;
+  t.mock.method(served.runs, "bookings", async (ids) => {
+    await run.next();
+    await run.book((paid) => call(paid, "b", 0.02));
+    return bookings(ids);
+  }, { times: 1 });
+  const spend = await spendOf(api, "one");
+  assert.equal(spend.turn, 2);
+  assert.deepEqual(spend.tools.lines, [{ turn: 1, charged_by: "parallel", usd: "0.01" }, { turn: 2, charged_by: "parallel", usd: "0.02" }]);
+});
+
+test("computer time after a claim that lands while a poll reads is that claim's turn", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await store.computerIntervals.opened(computer("one", "c", Date.now() - 60_000));
+  await listingSettled();
+  const forRuns = served.computerIntervals.forRuns;
+  t.mock.method(served.computerIntervals, "forRuns", async (ids) => {
+    await run.next();
+    await new Promise((done) => setTimeout(done, 20));
+    return forRuns(ids);
+  }, { times: 1 });
+  const spend = await spendOf(api, "one");
+  assert.equal(spend.turn, 2);
+  assert.deepEqual([...new Set(spend.time.lines.map((line) => line.turn))].sort(), [1, 2], JSON.stringify(spend.time.lines));
+});
+
+/** A working run with a call booked under each key at its figure, the reports filed on them, and the runner ledger row's
+ *  mismatches; then its spend while working, and what /usage bills once it has ended. */
+async function corrected(t, figures, reports, mismatches) {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book(async (paid) => {
+    for (const [key, usd] of Object.entries(figures)) {
+      await paid.admit({ id: key, name: "web_search", tool: "web_search", chargedBy: key, holdUsd: 1, basis: "the test's" });
+      // A call booked at a figure kept its receipt because that figure was its ceiling.
+      await paid.settle(key, usd, { awaitingCharge: { key, ...(usd !== null && { ceilingUsd: usd, limitUsd: usd, unitLimit: 100 }) } });
+    }
+  });
+  for (const [key, usd] of reports) await run.report(key, usd);
+  await store.settings.put("runner-ledger.one", { mismatches: mismatches.map((one) => ({ ...one, intended: receiptDigest(one.intended), observed: receiptDigest(one.observed) })) });
+  await listingSettled();
+  const tools = (await spendOf(api, "one")).tools;
+  const { billed } = await billedTools(api, run, "one");
+  return { tools, live: byKey(tools.lines, (l) => l.charged_by, (l) => l.usd), billed };
+}
+
+test("a charge the runner reported at another amount is at that amount, as /usage bills it", { timeout: 120_000 }, async (t) => {
+  const { tools, live, billed } = await corrected(t, { source: 2 }, [], [{ intended: "source", observed: "source", usd: 0.5 }]);
+  assert.equal(tools.incomplete, false);
+  assert.deepEqual(live, { source: 0.5 });
+  assert.deepEqual(live, billed);
+});
+
+test("a report filed on another call is moved back, as /usage bills it", { timeout: 120_000 }, async (t) => {
+  const { tools, live, billed } = await corrected(t, { source: null, destination: null }, [["destination", 0.3]], [{ intended: "source", observed: "destination", usd: 0.3 }]);
+  assert.deepEqual(billed, { source: 0.3 });
+  assert.deepEqual(live, billed, JSON.stringify(tools));
+});
+
+test("a refused redirect leaves the other call its own report, as /usage bills it", { timeout: 120_000 }, async (t) => {
+  const { tools, live, billed } = await corrected(t, { source: null, destination: null }, [["destination", 0.3]], [{ intended: "source", observed: "destination", usd: 0.3, refused: true }]);
+  assert.deepEqual(billed, { source: 0.3, destination: 0.3 });
+  assert.deepEqual(live, billed, JSON.stringify(tools));
+});
+
+test("a runner ledger row that cannot be read marks the paid tools incomplete", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book(async (paid) => {
+    await paid.admit({ id: "a", name: "web_search", tool: "web_search", chargedBy: "parallel", holdUsd: 1, basis: "the test's" });
+    await paid.settle("a", 0.01, { awaitingCharge: { key: "a", ceilingUsd: 0.01, limitUsd: 0.01, unitLimit: 1 } });
+  });
+  await listingSettled();
+  const lines = [{ turn: 1, charged_by: "parallel", usd: "0.01" }];
+  assert.deepEqual((await spendOf(api, "one")).tools, { incomplete: false, lines });
+  await store.settings.put("runner-ledger.one", { mismatches: "not a list" });
+  assert.deepEqual((await spendOf(api, "one")).tools, { incomplete: true, lines });
+});
+
+test("an operator-paid decision leaves out the calls of its claim alone", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const run = await working(store, "one");
+  await run.book((paid) => call(paid, "ours", 0.05, { chargedBy: "typesafe" }));
+  const first = run.epoch();
+  await run.next();
+  await run.book((paid) => call(paid, "theirs", 0.07, { chargedBy: "typesafe" }));
+  await store.settings.put("runner-jev.one", { spent: 120_000, epoch: run.epoch(), decisions: { [first]: { calls: 1, usd: 0.05, billable: false }, [run.epoch()]: { calls: 1, usd: 0.07, billable: true } } });
+  await listingSettled();
+  const last = (await spendOf(api, "one")).tools;
+  assert.deepEqual(last, { incomplete: true, lines: [{ turn: 2, charged_by: "typesafe", usd: "0.07" }] });
+  const { billed } = await billedTools(api, run, "one");
+  assert.deepEqual(byKey(last.lines, (l) => l.charged_by, (l) => l.usd), billed);
 });
 
 test("a held value in a charger's or a computer provider's name is redacted", { timeout: 120_000 }, async (t) => {

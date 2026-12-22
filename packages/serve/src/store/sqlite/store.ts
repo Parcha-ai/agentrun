@@ -2231,7 +2231,7 @@ class SqliteStore implements Store, LeaseStore {
         };
       },
       bookings: async (runIds) => {
-        const out = new Map(runIds.map((id) => [id, { entries: [] as RunBookings["entries"][number][], operator: undefined as RunBookings["operator"] }]));
+        const out = new Map(runIds.map((id) => [id, { entries: [] as RunBookings["entries"][number][], operator: undefined as RunBookings["operator"], mismatches: [] as RunBookings["mismatches"] }]));
         if (runIds.length === 0) return out;
         const marks = runIds.map(() => "?").join(", ");
         const model = d.jsonText(readableJson(d, "f.record"), ["data", "model"]);
@@ -2257,6 +2257,19 @@ class SqliteStore implements Store, LeaseStore {
         const keys = new Map(runIds.map((id) => [jevAllowanceKey(id), id]));
         for (const row of await db.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${marks})`, ...keys.keys())) {
           out.get(keys.get(row.key)!)!.operator = JSON.parse(row.value).decisions;
+        }
+        // A mismatch amends only a call that kept a receipt, so no other run's ledger row is read (as GET /usage does).
+        // Only the mismatches are taken from it: the rest of the row grows with the run's paid steps.
+        const { runnerLedgerKey } = await import("../../runner/runner-ledger.js");
+        const receipted = [...out].filter(([, one]) => one.entries.some((e) => (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge));
+        const ledgers = new Map(receipted.map(([id]) => [runnerLedgerKey(id), id]));
+        if (ledgers.size > 0) {
+          try {
+            const rows = await db.all<{ key: string; mismatches: string | null }>(`SELECT key, ${d.jsonText("value", ["mismatches"])} AS mismatches FROM settings WHERE key IN (${Array(ledgers.size).fill("?").join(", ")})`, ...ledgers.keys());
+            for (const row of rows) if (row.mismatches !== null) out.get(ledgers.get(row.key)!)!.mismatches = JSON.parse(row.mismatches);
+          } catch {
+            for (const id of ledgers.values()) out.get(id)!.mismatches = null;
+          }
         }
         return out;
       },

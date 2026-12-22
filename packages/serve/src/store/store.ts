@@ -19,6 +19,8 @@ import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 import type { PauseRequest } from "../run-pause-state.js";
+import type { operatorDecisions } from "../runner/jev-allowance.js";
+import type { ReceiptReports } from "../runner/runner-ledger.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
@@ -270,10 +272,12 @@ export interface LastWorkingRun {
   readonly held: boolean;
 }
 /** What a run has booked outside its transcript (Runs.bookings): its paid-tools session's entries and the first entry of
- *  its decisions' session, and its operator-paid decisions by claim (none: undefined). */
+ *  its decisions' session, its operator-paid decisions by claim (none: undefined), and, of a run whose paid calls
+ *  kept a receipt, the charge mismatches its runner ledger row records (null: the row could not be read). */
 export interface RunBookings {
   readonly entries: readonly { readonly id: number; readonly conversationId: number; readonly kind: string; readonly data?: unknown }[];
-  readonly operator: Readonly<Record<string, { readonly billable: boolean }>> | undefined;
+  readonly operator: NonNullable<Awaited<ReturnType<typeof operatorDecisions>>> | undefined;
+  readonly mismatches: ReceiptReports["mismatches"] | null;
 }
 /** Where a reader of a run's root conversation got to (Runs.rootMarks): the highest entry id read and how many entries
  *  were at or below it. */

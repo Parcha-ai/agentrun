@@ -7,7 +7,7 @@ import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { COMPUTE_TOOL } from "./cap.js";
 import { redacted } from "./key-refusal.js";
 import { inReflect, type ReflectRange, reflectRanges } from "./runner/end-of-run.js";
-import { attemptTags, computeLinesOf, usageLinesOf } from "./run-usage.js";
+import { attemptTags, computeLinesOf, reportedTools, usageLinesOf } from "./run-usage.js";
 import { KINDS } from "./runner/journal-kinds.js";
 import type { ComputerIntervalRow, RunAttemptRow, RootMarks, RunBookings, Store } from "./store/store.js";
 
@@ -18,8 +18,10 @@ export interface RunSpend {
 }
 
 export async function workingSpend(store: Store, runIds: readonly string[], secrets: readonly string[]): Promise<Map<string, RunSpend>> {
-  const [bookings, attempts, computers] = await Promise.all([store.runs.bookings(runIds), store.runAttempts.forRuns(runIds), store.computerIntervals.forRuns(runIds)]);
+  const [bookings, computers] = await Promise.all([store.runs.bookings(runIds), store.computerIntervals.forRuns(runIds)]);
   const at = Date.now();
+  // Read after the calls and after `at`: each call read, and each moment up to `at`, has its claim in view.
+  const attempts = await store.runAttempts.forRuns(runIds);
   const named = (name: string) => redacted(name, secrets);
   const paid = runIds.filter((id) => bookings.get(id)!.entries.some((entry) => dataOf(entry).model?.startsWith("paid:")));
   // Unread, any of a run's calls could be a learning turn's: its tools are then unknown, and the poll still answers.
@@ -72,21 +74,27 @@ async function learningRanges(store: Store, runIds: readonly string[], at: numbe
 
 const decimal = (value: number) => value.toFixed(12).replace(/\.?0+$/, "");
 
-function spendOf({ entries: booked, operator }: RunBookings, ranges: readonly ReflectRange[], attempts: readonly RunAttemptRow[], rows: readonly ComputerIntervalRow[], at: number, named: (name: string) => string): RunSpend {
+function spendOf({ entries: booked, operator, mismatches }: RunBookings, ranges: readonly ReflectRange[], attempts: readonly RunAttemptRow[], rows: readonly ComputerIntervalRow[], at: number, named: (name: string) => string): RunSpend {
   // Each claim's turn in the place of its attempt: the usage read's own claim windows then split by turn.
-  const tags = attemptTags(attempts.map((row) => ({ ...row, attempt: row.turn })));
+  const claims = attempts.map((row) => ({ ...row, attempt: row.turn }));
+  const tags = attemptTags(claims);
   const entries = booked.filter((entry) => !inReflect(ranges, entry.id));
-  return { turn: attempts.at(-1)?.turn ?? 1, tools: toolsOf(entries, operator, tags, named), time: timeOf(rows, at, tags.spans, named) };
+  return { turn: attempts.at(-1)?.turn ?? 1, tools: toolsOf(entries, operator, mismatches, claims, tags, named), time: timeOf(rows, at, tags.spans, named) };
 }
 
 type Data = { turn?: number; model?: string; tool?: string };
 const dataOf = (entry: RunBookings["entries"][number]) => (entry.data ?? {}) as Data;
 
 /** The paid calls booked so far, by turn and charger, as GET /usage's `tools` lines would bill them now. A call still out
- *  is not booked. One with no figure, and any workflow decision (its receipt is not read), leave the list incomplete. */
-function toolsOf(entries: RunBookings["entries"], operator: RunBookings["operator"], tags: ReturnType<typeof attemptTags>, named: (name: string) => string): RunSpend["tools"] {
+ *  is not booked. One with no figure, any operator-paid or workflow decision (its receipt is not read), and a runner
+ *  ledger row that cannot be read leave the list incomplete. */
+function toolsOf(entries: RunBookings["entries"], operator: RunBookings["operator"], mismatches: RunBookings["mismatches"], claims: readonly RunAttemptRow[], tags: ReturnType<typeof attemptTags>, named: (name: string) => string): RunSpend["tools"] {
   const decisions = new Set(entries.filter((e) => dataOf(e).model?.startsWith("decision:")).map((e) => e.conversationId));
-  const records = reportedTurns(entries.filter((e) => !decisions.has(e.conversationId)));
+  const paid = entries.filter((e) => !decisions.has(e.conversationId));
+  if (!paid.length) return { lines: [], incomplete: decisions.size > 0 || Object.keys(operator ?? {}).length > 0 };
+  const session = { id: 0, conversationId: 1, kind: KINDS.sessionKey, data: { key: TOOL_SESSION, conversation: paid[0]!.conversationId } };
+  // The runner's recorded charge mismatches, applied as GET /usage applies them to a run still going.
+  const records = reportedTools([session, ...reportedTurns(paid)], mismatches ?? []) as typeof paid;
   const settled = new Set(records.filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => dataOf(e).turn));
   const steps = new Map<number, Set<number | undefined>>();
   for (const e of records) {
@@ -95,17 +103,15 @@ function toolsOf(entries: RunBookings["entries"], operator: RunBookings["operato
     const turn = tags.atEntry(e.id).attempt ?? 1;
     steps.set(turn, (steps.get(turn) ?? new Set()).add(step));
   }
-  const decided = Object.values(operator ?? {});
-  let incomplete = decisions.size > 0 || decided.length > 0;
+  let incomplete = decisions.size > 0 || Object.keys(operator ?? {}).length > 0 || mismatches === null;
   const lines: RunSpend["tools"]["lines"] = [];
   for (const [turn, own] of steps) {
     const booked = records.filter((e) => own.has(dataOf(e).turn));
-    const session = { id: 0, conversationId: 1, kind: KINDS.sessionKey, data: { key: TOOL_SESSION, conversation: booked[0]!.conversationId } };
     const sums = new Map<string | null, number>();
     // Read as an ended run's, so a call cut with no figure is absorbed, as the final usage read has it.
-    for (const line of usageLinesOf([session, ...booked], undefined, undefined, undefined, undefined, undefined, { ended: true }).lines) {
+    for (const line of usageLinesOf([session, ...booked], undefined, undefined, undefined, claims, undefined, { ended: true, operator }).lines) {
       if (line.absorbed === "cut_unpriced") incomplete = true;
-      if (!line.billable || line.absorbed || line.on_model_key || (line.charged_by === "typesafe" && decided.some((one) => !one.billable))) continue;
+      if (!line.billable || line.absorbed || line.on_model_key) continue;
       const unknown = line.usd === null || line.upper_bound === true;
       incomplete ||= unknown;
       const usd = unknown ? (line.so_far_usd ?? 0) : line.usd!;
