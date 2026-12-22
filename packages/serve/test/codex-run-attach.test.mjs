@@ -1378,6 +1378,33 @@ test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between 
   assert.ok(JSON.stringify(rows).includes("go on after the Esc"), "on the run's own timeline");
 });
 
+// A message Codex would not take into its turn (the stand-in refuses every steer) waits for that turn's end: an Esc then
+// stops the turn, not the message.
+test("a message steered into a turn and not read yet when an attached TUI's Esc comes is the run's next turn, once, and the run never ends", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store, gw } = await codexServe(t, {}, {}, undefined, { FAKE_CODEX_STEER: "reject" });
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const attaches = JSON.stringify(await store.agentAttaches.of(id));
+  const tui = await attachWhenUp(t, url, token, id);
+  await tui.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const thread = (await tui.ask("thread/resume", { threadId: "any" })).result.thread.id;
+  const turnId = (await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
+  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "sent before the Esc", expect_mode: "steer" })).status, 202);
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.equal(gw.seen.length, 1, "not read in the turn in flight");
+  await tui.ask("turn/interrupt", { threadId: thread, turnId });
+  await until(() => gw.seen.some(({ body }) => JSON.stringify(body).includes("sent before the Esc")), "the message's own turn", 60_000);
+  await until(() => completed(tui) >= 2, "the TUI hears it end", 60_000);
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+  assert.equal(JSON.stringify(await store.agentAttaches.of(id)), attaches, "the same session all along: the run never ended");
+  assert.equal(JSON.stringify(gw.seen.at(-1).body.input).split("sent before the Esc").length - 1, 1, "sent once");
+  assert.equal(gw.seen.length, 2, "one request for it");
+  const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
+  assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("sent before the Esc")).length, 1, "once on the timeline");
+  await tui.close();
+});
+
 test("a run whose turn an attached TUI's Esc ended pauses once idle, never ended, and a message wakes it", { timeout: 240_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, url, token, store, gw } = server;

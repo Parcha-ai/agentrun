@@ -601,6 +601,47 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.ok(JSON.stringify((await api("GET", `/runs/${id}/timeline`)).body.rows).includes("go on after the Esc"), "on the run's own timeline");
     await tui.close();
   });
+
+  // A message typed while a turn runs waits in the CLI until its next step. An Esc before that stops the turn, not the
+  // message: it is the next turn, on the same open run, so what the run holds (its background commands) lives on.
+  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read," : ""} is the run's next turn, once, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("typed before the Esc") ? { text: "Claude read it." } : { hold: held, then: { text: "too late" } }) });
+    t.after(() => (release(), fake.close()));
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const id = (await api("POST", "/agents/claude/runs", { input: { content: "" } })).body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
+    await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    const typed = randomUUID();
+    tui.send({ event: { type: "user", uuid: typed, message: { role: "user", content: "typed before the Esc" } }, ack: "a2" });
+    await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
+    const attaches = JSON.stringify(await store.agentAttaches.of(id));
+    tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+    if (twice) {
+      // As the message's turn starts, before its CLI has read it. On a machine so slow that it has, this Esc finds the
+      // answer given: runner-cli-steer.test.mjs pins the case with no clock.
+      await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
+    }
+    await until(() => said(tui, "assistant", "Claude read it.") && results(tui) >= 2, "the message's own turn", 120_000);
+    await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+    assert.equal(JSON.stringify(await store.agentAttaches.of(id)), attaches, "the same session all along: the run never ended");
+    const last = JSON.stringify(fake.messages().at(-1).messages);
+    assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("start working")], [1, true], "sent once, in the same conversation");
+    const shown = tui.got.filter((f) => JSON.stringify(f.message ?? {}).includes("typed before the Esc"));
+    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid]), [["user", typed]], "drawn once, as the prompt the person typed");
+    const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
+    assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
+    assert.ok(!said(tui, "assistant", "too late"), "nothing of the stopped turn after its Esc");
+    await tui.close();
+  });
 }
 
 // A person's `!command` is a Codex run's alone (cli-run-spec.ts: the shell and its row are offered where the run has a

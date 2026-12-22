@@ -214,6 +214,35 @@ for (const [name, language, body, says] of [
   });
 }
 
+const jailedOnly = () => metaTools({ tools: () => TOOLS, granted: async () => true, codemode: true, discovery: { search: false, call: false }, jailedOnly: true })[0];
+
+test("a run whose scripts run jailed or not at all runs none on a runner whose jail is off, in either language, in words, and calls no tool", async () => {
+  for (const mode of [undefined, "off"]) {
+    if (mode === undefined) delete process.env[SCRIPT_JAIL_ENV];
+    else process.env[SCRIPT_JAIL_ENV] = mode;
+    for (const [language, script] of [["javascript", "return await tools.read_file({})"], ["python", "return tools.read_file({})"]]) {
+      const { calls, nested } = nestedCalls();
+      const answer = await jailedOnly().call({ script, language }, { signal: new AbortController().signal, nested });
+      assert.equal(answer.isError, true, `${language} with the jail ${mode}: ${JSON.stringify(answer)}`);
+      assert.match(answer.text, /AGENTRUN_SCRIPT_JAIL is off, and this run is on a model login its host supplies/);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("a run whose scripts run jailed or not at all answers as any run does where the runner jails them, in either language", { skip: realOnly, timeout: 60_000 }, async () => {
+  jailed(REAL);
+  for (const [language, script] of [["javascript", "return (await tools.read_file({})) + ' in js'"], ["python", "return (await tools.read_file({})) + ' in python'"]]) {
+    const one = nestedCalls();
+    const other = nestedCalls();
+    const signal = new AbortController().signal;
+    const answer = await jailedOnly().call({ script, language }, { signal, nested: one.nested });
+    assert.notEqual(answer.isError, true, JSON.stringify(answer));
+    assert.deepEqual(answer, await codemode().call({ script, language }, { signal, nested: other.nested }));
+    assert.deepEqual(one.calls, ["read_file"]);
+  }
+});
+
 test("a child that sends what isn't a line of JSON, or a line past the cap, is stopped in words", { skip: !LINUX && "a jail is Linux's", timeout: 60_000 }, async () => {
   for (const [name, body, says] of [
     ["not-json", 'raw("{nope\\n");', /a line that is not JSON/],

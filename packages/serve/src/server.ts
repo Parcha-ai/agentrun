@@ -189,6 +189,7 @@ import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
 import { defaultTools, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { hostLoginAnswers, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
+import { modelLoginCheck } from "./model-login-claim.js";
 import { modelLoginStore, SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
@@ -1716,8 +1717,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   if (options.launchHook || options.emailHook) {
     // A verdict on a person's message that is not an allow forgets their attach probe (message-check.ts).
     const answeredCheck = (ask: { kind: string; caller?: string | null }, verdict: object) => void (ask.kind === "message_check" && !("keep" in verdict) && messageChecks.forget(ask.caller ?? null));
-    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken, answeredCheck, seal.key);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, sealKey: seal.key, seen: seenOperatorToken, answered: answeredCheck, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+    const loginCheck = modelLoginCheck(store);
+    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken, answeredCheck, seal.key, loginCheck);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, loginCheck, sealKey: seal.key, seen: seenOperatorToken, answered: answeredCheck, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
@@ -4705,9 +4707,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteRun":
         return await runCommands.deleteRun(res, id);
       case "stopRun":
-        return await runCommands.stop(res, id);
+        return await runCommands.stop(req, res, url, id);
       case "cancelRun":
-        return await runCommands.cancelRun(res, id);
+        return await runCommands.cancelRun(req, res, url, id);
       case "answerApproval":
         return await runCommands.answerApproval(req, res, id, second);
       case "gradeRun":

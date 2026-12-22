@@ -1218,6 +1218,19 @@ Route: `DELETE /agents/{agent_id}/panes/{name}`.
 
 - `--agent AGENT_ID` (string, this CLI's own): the agent whose panes these are (default: the agent bound to this checkout's GitHub repo)
 
+## pi
+
+### `agentrun pi`
+
+pi's TUI as a client of a new run on the pi harness, on a sandbox (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the pi harness with a sandbox computer (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi; on AgentRun cloud, AGENTRUN_PI_AGENT, else the pi agent made for you in the workspace, made when there is none. One made runs on a sandbox; on AgentRun cloud, on particle-1)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the pi harness, on a sandbox, that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+
 ## race
 
 ### `agentrun race show LABEL`
@@ -1299,6 +1312,9 @@ Route: `POST /runs/{run_id}/archive`.
 End the run.
 
 Route: `POST /runs/{run_id}/cancel`.
+
+- `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs computer-call RUN_ID`
 
@@ -1569,6 +1585,9 @@ Route: `POST /runs/{run_id}/start`.
 End the current turn; a TUI pane's run ends for good.
 
 Route: `POST /runs/{run_id}/stop`.
+
+- `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs take-over-run-computer RUN_ID`
 

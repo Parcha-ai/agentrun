@@ -11,6 +11,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { KINDS } from "../../runner/journal-kinds.js";
+import { modelLoginKeyOf } from "../../model-access.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
@@ -1130,7 +1131,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?)", browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)", browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId));
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_named_panes WHERE run_id = ?", runId);
@@ -4282,10 +4283,10 @@ class SqliteStore implements Store, LeaseStore {
         if (!row || Number(row.list_mark) !== questionMark) throw new CommandRaced(runId, kind);
       }
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
-      if (after) {
+      for (const read of after === undefined ? [] : [after].flat()) {
         // Number: Postgres answers a bigint as text.
-        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, after.kind);
-        if (Number(newest?.id ?? 0) !== after.id) throw new CommandRaced(runId, after.kind);
+        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, read.kind);
+        if (Number(newest?.id ?? 0) !== read.id) throw new CommandRaced(runId, read.kind);
       }
       if (kind === "raise") {
         await tx.dialect.lockRow(tx, "runs", "id", runId, "update");

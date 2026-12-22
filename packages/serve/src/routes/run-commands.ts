@@ -12,7 +12,7 @@ import type { MessageGuards } from "../message-guards.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, heldEgressOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, type EndRequest, heldEgressOf, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import type { TriggerTargets } from "../trigger-targets.js";
@@ -61,11 +61,26 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
   triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
-  async function stop(res: ServerResponse, id: string) {
+  /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
+   *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
+  async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: true }>) {
+    const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
+    if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
+    const target = lastMessageId === undefined ? {} : { last_message_id: lastMessageId };
+    const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
+      return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
+    });
+    return send(res, answer.status, answer.body, answer.headers);
+  }
+
+  async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
-    const stopped = await stopRunOverStore(store, run);
-    const { status, state } = await runStatusState(run.id);
-    return send(res, 200, { run_id: run.id, stopped, status, state });
+    return endOnce(req, res, url, run, "stop", async (request) => {
+      const { stopped, replayed } = await stopRunOverStore(store, run, request);
+      const { status, state } = await runStatusState(run.id);
+      return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
+    });
   }
 
   async function pauseOrResume(req: IncomingMessage, res: ServerResponse, id: string, operation: "pauseRun" | "resumeRun") {
@@ -110,10 +125,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return empty(res);
   }
 
-  async function cancelRun(res: ServerResponse, id: string) {
+  async function cancelRun(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
-    const requested = await cancel(store, run);
-    return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
+    return endOnce(req, res, url, run, "cancel", async (request) => {
+      const { requested, replayed } = await cancel(store, run, request);
+      return { status: 202, body: { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status }, replayed };
+    });
   }
 
   async function sendMessage(req: IncomingMessage, res: ServerResponse, id: string) {

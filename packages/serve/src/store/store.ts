@@ -528,8 +528,11 @@ export class JournalPositionChanged extends Error {
   constructor(readonly nextSeq: number) { super("The journal changed during admission."); }
 }
 
-/** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
- *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
+/** The newest command of `kind` a writer read and built on, by its `id` (0: the run has none). */
+export interface CommandAfter { readonly kind: string; readonly id: number }
+
+/** A command's write (Store.command). `after`: written only while the run's newest command of each named kind is still the
+ *  one its writer read; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
@@ -537,7 +540,7 @@ export interface CommandWrite extends LaunchSealedWrite {
   readonly receipt?: CommandReceipt;
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
   readonly wakesParked?: true;
-  readonly after?: { readonly kind: string; readonly id: number };
+  readonly after?: CommandAfter | readonly CommandAfter[];
 }
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.

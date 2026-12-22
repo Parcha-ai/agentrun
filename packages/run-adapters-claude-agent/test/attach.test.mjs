@@ -358,6 +358,38 @@ test('a prompt a recovery message carried is under its submission\'s id in the h
   assert.equal(one.frames.length, 1, 'not sent again after the history');
 });
 
+test('prompts a stop left unread, said again in one message: the clients that drew them are sent nothing, and one that joins later is sent them once, the journal holding that message or not', async () => {
+  const typed = ['66666666-6666-4666-8666-666666666666', '77777777-7777-4777-8777-777777777777'];
+  for (const sent of [typed.slice(0, 1), typed, ['agentrun:command:7'], ['agentrun:command:7', 'agentrun:command:8']]) {
+    const uuid = uuidFrom(`note:${sent[0]}`);
+    const lines = [];
+    const ids = submissionsByUuid(sent);
+    const hub = hubOn({ history: async () => ({ lines: [...lines], submissionOf: (one) => ids.get(one) }) });
+    const user = (id, content, first, carried) => hub.message({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, uuid: id, session_id: 's' }, first, carried);
+    const here = client();
+    hub.join(here, door());
+    await tick();
+    for (const id of sent) user(uuidFrom(id), `words of ${id}`, id, [id]);
+    // Twice: a second stop left them unread again.
+    const both = sent.map((id) => `words of ${id}`).join('\n\n');
+    for (let i = 0; i < 2; i += 1) user(uuid, both, sent[0], sent);
+    const drawn = (one) => one.frames.flatMap((f) => [...(f.history ?? []), f.message]).filter(Boolean).map((m) => m.message.content).join('\n');
+    const times = (one) => sent.map((id) => drawn(one).split(`words of ${id}`).length - 1);
+    const once = sent.map(() => 1);
+    assert.deepEqual(times(here), once, `drawn once: ${sent}`);
+    for (const held of [false, true]) {
+      if (held) lines.push({ type: 'user', uuid, sessionId: 's', message: { role: 'user', content: both } });
+      const later = client();
+      hub.join(later, door());
+      await tick();
+      assert.deepEqual(times(later), once, `a later client, held by the journal ${held}: ${sent}`);
+    }
+    // One of them new to the clients: all of it is sent.
+    user('new', `${both}\n\nmore`, 'agentrun:command:9', ['agentrun:command:9', ...sent]);
+    assert.match(drawn(here), /more$/);
+  }
+});
+
 test('a sub-agent\'s message is not sent live, as the history leaves it out', async () => {
   const hub = hubOn();
   const one = client();

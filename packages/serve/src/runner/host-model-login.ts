@@ -1,5 +1,5 @@
 // A run's model login its host supplies (RunCreate `model_access`, model-access.ts), as the run's own process (its
-// worker, run-child.ts: a user of its own) takes it. At the claim's spec the process makes an X25519 key pair
+// worker, run-child.ts: a user of its own) takes it. For each claim the process makes one X25519 key pair
 // (model-login-envelope.ts newWorkerKeys) whose private key never leaves it. Each time the run's CLI needs a token
 // (its start, and a token the provider refused mid-turn), the process asks its runner (held.ts modelLogin) with the
 // public key, and after a refusal with that token's fingerprint alone; the runner puts the ask to the launch hook's host
@@ -60,10 +60,19 @@ export type HostLoginAsk = (ask: { readonly workerPublicKey: string; readonly re
 /** The claim's login as its CLI reads it (the adapter's token mode), and its release. */
 export type HostModelLogin = ClaudeLoginToken & { release(): void };
 
+/** Each claim's key pair, for every login made for it: a session made again in one claim (after a fault) asks with the key
+ *  the claim asked with before, the only one the server takes from it (model-login-claim.ts). */
+const claimKeys = new WeakMap<HostLoginClaim, WorkerKeys>();
+function keysOf(claim: HostLoginClaim): WorkerKeys {
+  const keys = claimKeys.get(claim) ?? newWorkerKeys();
+  claimKeys.set(claim, keys);
+  return keys;
+}
+
 /** The claim's host login over `ask`. `hold`: each token, before the CLI is handed it. `keys`: a test's fixed pair. */
 export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly claim: HostLoginClaim; readonly access: ModelAccess; readonly hold: (values: string[]) => void; readonly now?: () => number; readonly keys?: WorkerKeys }): HostModelLogin {
   const now = options.now ?? Date.now;
-  const keys = options.keys ?? newWorkerKeys();
+  const keys = options.keys ?? keysOf(options.claim);
   const { claim, access } = options;
   const refusedOnes = new Set<string>();
   let refusedLast: string | undefined;
