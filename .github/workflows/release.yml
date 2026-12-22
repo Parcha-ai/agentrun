@@ -1264,12 +1264,14 @@ jobs:
         run: |
           helm lint deploy/helm/agentrun
           helm package deploy/helm/agentrun --destination "$RUNNER_TEMP/chart"
+      # helm push uploads the manifest, then tags it with the chart's version; ghcr can answer the tag with the manifest "not found"
+      # (beta.1063), which leaves the chart under no version. scripts/helm-push-retry.sh tries that push again; nothing else.
       - name: Push it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          helm push "$RUNNER_TEMP/chart/agentrun-${RELEASE_TAG#v}.tgz" "$CHART"
+          bash scripts/helm-push-retry.sh "$RUNNER_TEMP/chart/agentrun-${RELEASE_TAG#v}.tgz" "$CHART"
           helm registry logout ghcr.io
 
   # Anyone installs the chart without credentials: this reads it back with none. GHCR makes a new package private, so until
