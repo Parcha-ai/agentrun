@@ -5,20 +5,22 @@
 // install directly, with no link from its data or fetch at run time. Each install is sealed (sealBake) once laid, its
 // programs left exec-only, and a server's user checks them by their seal, unread, only under the root that file names.
 // AGENTRUN_BAKED_HARNESSES=<root> alone serves an image built before that file, whose programs are readable.
-// agy, a pinned native archive its owner installs (harness-owned.ts), is laid by that same checked download and unpack
-// into <root>/agy@<version>-<platform> and sealed with its binary exec-only (sealArchiveBake); a server uses that install
-// in place of its data's. Grok Build is laid the same way, its binary run once to unpack its runtime beside it, its two
-// programs left readable; only where its pin holds that runtime for the build's platform, and the build says so and goes
-// on where it does not. Baked is not served: AGENTRUN_SERVE_HARNESSES still decides whether a server runs it.
-//   node scripts/bake-harnesses.mjs <root> <harness>[,<harness>...]     claude-agent, codex, agy, grok
+// agy, Muse and Grok Build, each a pinned native release its owner installs (harness-owned.ts), are laid by that same
+// checked download (and agy's unpack) into <root>/<id>@<version>-<platform> and sealed with its binary exec-only
+// (sealArchiveBake); a server uses that install in place of its data's. Grok's binary is run once to unpack its runtime
+// beside it, and its two programs are left readable; only where its pin holds that runtime for the build's platform, and
+// the build says so and goes on where it does not. Baked is not served: AGENTRUN_SERVE_HARNESSES still decides whether a
+// server runs it.
+//   node scripts/bake-harnesses.mjs <root> <harness>[,<harness>...]     claude-agent, codex, agy, muse, grok
 import { HARNESS_INSTALLS, bakedDirOf, npmInstall, sealBake } from "../dist/harness-install.js";
 import { claudePins, codexPins } from "../dist/adapters.js";
 import { AGY } from "../dist/harness-agy.js";
 import { GROK } from "../dist/harness-grok.js";
+import { MUSE } from "../dist/harness-muse.js";
 
 const PINS = { "claude-agent": claudePins, codex: codexPins };
 /** The harnesses laid from a pinned archive, by id. */
-const OWNED = { [AGY.id]: AGY, [GROK.id]: GROK };
+const OWNED = { [AGY.id]: AGY, [MUSE.id]: MUSE, [GROK.id]: GROK };
 
 const [root, list] = process.argv.slice(2);
 if (!root || !list) {

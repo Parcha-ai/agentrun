@@ -7,7 +7,8 @@
 //     unless it is the pin's before anything reads it;
 //   - the verified archive is unpacked there by the system's tar (`tar -xjf` for Goose's tar.bz2, `-xzf` for Cursor's
 //     tar.gz; a fixed argument list, no shell, an environment of PATH alone): node has no bzip2 of its own, and the
-//     repository carries none. A zip (Google Antigravity's) is unpacked by node itself (harness-zip.ts), no tool needed.
+//     repository carries none. A zip (Google Antigravity's) is unpacked by node itself (harness-zip.ts), no tool needed;
+//     a release pinned as a bare binary (format `binary`, Muse's) is not packed: the download is put at the pin's path.
 //     A harness with a step of its own (`lay`: Grok Build's binary, run once to unpack its runtime) lays it instead;
 //   - the binary's sha256 is checked there against the pin, and where the pin holds one the digest of every file beside
 //     it (Cursor's launcher runs its own node on a hundred files of code; Antigravity's server runs a sidecar), and only
@@ -20,7 +21,7 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, realpath, rename } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -158,8 +159,9 @@ export async function installArchive(harness: ArchiveHarness, dir: string, optio
   const algorithm = release.sha256 !== undefined ? "sha256" : "sha512";
   const want = release.sha256 ?? release.sha512;
   if (!want) throw fail(ARCHIVE_CODES.platform, `${named}'s archive on ${platform} has no sha256 or sha512 pinned, so it cannot be checked`);
+  const bare = release.format === "binary";
   const flag = (UNPACK as Readonly<Record<string, string>>)[release.format];
-  if (!harness.lay && (!flag || !Object.hasOwn(UNPACK, release.format))) throw fail(ARCHIVE_CODES.platform, `${named}'s archive on ${platform} is ${release.format}, and this installer unpacks ${ARCHIVE_FORMATS.slice(0, -1).join(", ")} and ${ARCHIVE_FORMATS.at(-1)} alone`);
+  if (!harness.lay && !bare && (!flag || !Object.hasOwn(UNPACK, release.format))) throw fail(ARCHIVE_CODES.platform, `${named}'s archive on ${platform} is ${release.format}, and this installer unpacks ${ARCHIVE_FORMATS.slice(0, -1).join(", ")} and ${ARCHIVE_FORMATS.at(-1)} alone`);
   const treeRecord = release.treeSha256 ? undefined : options.treeRecord;
   if (!release.binarySha256 && !release.treeSha256 && !treeRecord) throw fail(ARCHIVE_CODES.platform, `${named}'s binary on ${platform} has no sha256 pinned, so what its archive unpacks to cannot be checked`);
   if ((release.treeSha256 || treeRecord) && !harness.tree) throw fail(ARCHIVE_CODES.platform, `${named}'s files on ${platform} are ${release.treeSha256 ? "pinned" : "recorded"} by a tree digest, and this install was given no way to take one`);
@@ -235,6 +237,12 @@ export async function installArchive(harness: ArchiveHarness, dir: string, optio
       } catch (error) {
         throw fail(ARCHIVE_CODES.unpack, `${named} was not laid from its download: ${(error as Error).message}`);
       }
+    } else if (bare) {
+      // Not packed: the verified download is the binary, at the pin's path, its own to run.
+      const at = binaryUnder(tree, release.cmd)!;
+      await mkdir(dirname(at), { recursive: true });
+      await rename(archive, at);
+      await chmod(at, 0o700);
     } else if (release.format === "zip") {
       try {
         await unzipInto(archive, tree);

@@ -16,9 +16,10 @@ import type { AcpProxy, AcpRecipe } from "@parcha/agentrun-harness-acp";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, GROK_FACTS } from "./adapter-facts.js";
+import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS, GROK_FACTS, MUSE_FACTS } from "./adapter-facts.js";
 import { agyHidden, agyMissing, agyModel, agyOwnedLook } from "./harness-agy.js";
 import { GROK_NO_GATEWAY, grokCard, grokDefault, grokGatewayId, grokHidden, grokMissing, grokModel, grokOwnedLook } from "./harness-grok.js";
+import { museHidden, museMissing, museModel, museOwnedLook } from "./harness-muse.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
@@ -514,7 +515,7 @@ const MODULE_KIT: HarnessModuleKit = Object.freeze<HarnessModuleKit>({
   acpEntry: (options) => acpProxyEntryOf(options),
 });
 
-/** Why an owner-installed harness (Goose, agy, Grok) cannot run here (harness-owned.ts `missing`: not installed, or not the
+/** Why an owner-installed harness (Goose, agy, Muse, Grok) cannot run here (harness-owned.ts `missing`: not installed, or not the
  *  pinned binary) as an error of its code, so moduleAdapter refuses it with the install fix its facts name. */
 const ownerRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
 
@@ -574,6 +575,43 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
     },
     // The runner's look at the image's install of it, for its claim's own process (runner/harness-look.ts).
     ownedLook: (env: NodeJS.ProcessEnv) => agyOwnedLook(env),
+  });
+}
+
+/** Muse's adapter for one run: as agy's (agyLaunch), its package's museAdapter on the binary its owner installed
+ *  (`agentrun harness install muse`), looked up and verified again. Its model goes to serve's gateway on the Responses
+ *  API (providerFor), through a model proxy of its own. */
+async function museLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
+  const found = await museMissing(launch.env);
+  if ("missing" in found) throw ownerRefused(found.missing);
+  return acpPackage()!.museAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.confine ? { confine: launch.confine } : {}),
+  });
+}
+
+/** Muse's entry: as agy's (agyEntryOf), its model a Meta model of serve's gateway alone, one its package lists, the
+ *  first by default (harness-muse.ts museModel); its start's probe asks of that default. */
+function museEntryOf(facts: AdapterFacts): HarnessEntry {
+  const base = moduleEntryOf(facts, museLaunch, {
+    missing: async (env) => {
+      const found = await museMissing(env);
+      if ("missing" in found) throw ownerRefused(found.missing);
+      return undefined;
+    },
+    promises: ACP_PROMISES,
+    // Read when called, as agy's: harness-muse's import of model.js reaches this table while it is still loading.
+    hidden: (env) => museHidden(env),
+  });
+  return Object.freeze({
+    ...base,
+    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in museModel(env, model),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? museModel(env, ref) : undefined),
+    refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
+      const chosen = given ? undefined : museModel(env, undefined);
+      return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);
+    },
+    ownedLook: (env: NodeJS.ProcessEnv) => museOwnedLook(env),
   });
 }
 
@@ -707,6 +745,9 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   // harness install agy`, harness-agy.ts); listed only once it is installed and verified, and its model only a Gemini
   // model of serve's gateway.
   ...(AGY_FACTS ? { [AGY_FACTS.id]: agyEntryOf(AGY_FACTS) } : {}),
+  // Muse Code, over ACP, where the same package has it: as agy, installed by its owner (`agentrun harness install
+  // muse`, harness-muse.ts), listed once installed and verified, its model only a Meta model of serve's gateway.
+  ...(MUSE_FACTS ? { [MUSE_FACTS.id]: museEntryOf(MUSE_FACTS) } : {}),
   // Grok Build, over ACP, where the same package has it: as agy, installed by its owner (`agentrun harness install
   // grok`, harness-grok.ts), listed once installed and verified, its model any one serve's gateway lists.
   ...(GROK_FACTS ? { [GROK_FACTS.id]: grokEntryOf(GROK_FACTS) } : {}),

@@ -33,6 +33,14 @@ export type AcpPackage = {
   readonly AGY_NOT_INSTALLED?: string;
   readonly AGY_MODELS?: readonly string[];
   agyAdapter?(options: Record<string, unknown>): AgentAdapter;
+  /** Muse Code: its facts, pin, install line, not-installed code, the gateway's Meta models it runs (the first its
+   *  default) and its adapter. Absent from a package older than it. */
+  readonly museFacts?: AdapterFacts;
+  readonly MUSE_PIN?: AcpPin;
+  readonly MUSE_INSTALL?: string;
+  readonly MUSE_NOT_INSTALLED?: string;
+  readonly MUSE_MODELS?: readonly string[];
+  museAdapter?(options: Record<string, unknown>): AgentAdapter;
   /** Grok Build: its facts, pin, install line, not-installed code and default model, the install that lays its runtime
    *  from its binary, that runtime's digest and check, and its adapter. Absent from a package older than it. */
   readonly grokFacts?: AdapterFacts;
@@ -102,7 +110,7 @@ function withDebug(pkg: AcpPackage): AcpPackage {
 }
 
 /** The package's harness facts alone (its `harness-facts` entry): what the harness table lists at load. */
-export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts" | "grokFacts">;
+export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts" | "museFacts" | "grokFacts">;
 let facts: AcpFacts | null | undefined;
 
 /** The ACP harnesses' facts, or undefined where the package is not installed beside serve: from its `harness-facts`

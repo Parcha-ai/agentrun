@@ -1,14 +1,14 @@
 // serve's one debug switch for the ACP adapter, AGENTRUN_LOG=debug, reaches the adapter every ACP entry of the harness
 // table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter), agy's (agyLaunch,
-// agyAdapter) and Grok's (grokLaunch, grokAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan
-// branch), a proxy-billed recipe's (its proxy branch). Unset, it reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it
-// until it is walked too.
+// agyAdapter), Muse's (museLaunch, museAdapter) and Grok's (grokLaunch, grokAdapter), the built-in Cursor's and a
+// plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its proxy branch). Unset, it reaches none.
+// The test walks the table: an entry it does not know (a new ACP entry) fails it until it is walked too.
 // What reached each adapter is read from the package itself: a hook hands serve's loader (acp-package.ts) the package
 // with each adapter factory recording its options (fixtures/acp-recording.mjs), before serve loads it.
-// No real release is needed, so it runs anywhere: Goose, Cursor, agy and Grok are built on stand-ins installed where
-// their installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN, AGY_PIN and GROK_PIN).
-// Serve's checks run unchanged on them: Goose's, agy's and Grok's binary sha256, Grok's runtime digest and Cursor's tree
-// digest against the pin, before their launches reach a factory.
+// No real release is needed, so it runs anywhere: Goose, Cursor, agy, Muse and Grok are built on stand-ins installed
+// where their installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN, AGY_PIN, MUSE_PIN and
+// GROK_PIN). Serve's checks run unchanged on them: Goose's, agy's, Muse's and Grok's binary sha256, Grok's runtime digest
+// and Cursor's tree digest against the pin, before their launches reach a factory.
 // A stand-in changed after it was pinned is refused by them before any factory is called: the injected pins let no
 // stand-in through by themselves.
 import assert from "node:assert/strict";
@@ -41,6 +41,8 @@ const NATIVE = ["pi", "claude-agent", "codex", "opencode"];
 const MODEL = "claude-sonnet-5-5";
 /** agy's model: a Gemini model of serve's gateway (harness-agy.ts agyModel). */
 const GEMINI = { provider: "agent-model", modelId: "gemini-4-neon" };
+/** Muse's: a Meta model of serve's gateway, on the Responses API (harness-muse.ts museModel). */
+const META = { provider: "agent-model", modelId: "muse-spark-1.3" };
 /** Grok's: a model serve's gateway serves (harness-grok.ts grokModel). */
 const GROK = { provider: "agent-model", modelId: "grok-4.7" };
 const AGENT = new URL("./fixtures/model-acp-agent.mjs", import.meta.url).pathname;
@@ -125,7 +127,7 @@ async function walk(env, value) {
   for (const id of Object.keys(table).filter((one) => !NATIVE.includes(one)).sort()) {
     calls.length = 0;
     const wire = table[id].facts?.wire;
-    const model = id === "grok" ? GROK : wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : { provider: id, modelId: "default" };
+    const model = id === "grok" ? GROK : wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : wire === "openai-responses" ? META : { provider: id, modelId: "default" };
     try {
       await table[id].adapter(env, { model, models: { getModel: () => undefined } });
     } catch (error) {
@@ -144,6 +146,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
   await standIn(data, "goose", recording.GOOSE_PIN, "goose");
   await standIn(data, "cursor", recording.CURSOR_PIN, "dist-package/cursor-agent", true);
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
   await grokStandIn(data);
   const built = await release(t);
   const proxy = await installed(t, data, built, recipeOf(built));
@@ -164,6 +167,7 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
     goose: [["gooseAdapter", debug]],
     grok: [["grokAdapter", debug]],
     "model-agent": [["acpAdapter", debug]],
+    muse: [["museAdapter", debug]],
     "plan-agent": [["acpAdapter", debug]],
   });
   assert.deepEqual(await walk(env, "debug"), expect(true));

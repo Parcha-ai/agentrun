@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyMuse, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { applyMuse, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
 import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
 
 // Every request here comes from this test's own process, never Muse's: the peer check (PEER_CHECK_ENV), which enforces by
@@ -25,6 +25,7 @@ const recorded = (name) => structuredClone(RECORDED[name]);
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake. */
 async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
+  const logged = [];
   const origin = await fakeResponses({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
   t.after(() => origin.close());
   const writer = await memorySessionStore().open('s1');
@@ -35,13 +36,13 @@ async function started(t, { cap, usage, step, tools = ['echo'], server } = {}) {
     onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
   });
   const halted = [];
-  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price });
+  const factory = museProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]) });
   const proxy = await factory({ models: booking.models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(String(reason?.message ?? reason)) });
   t.after(() => proxy.close());
   const key = proxy.env.META_API_KEY;
   /** A recorded request (or `{ headers, body }`), sent as Muse sends it, with the session's key. */
   const post = ({ headers, body }, as = key) => fetch(`${proxy.baseUrl}/responses`, { method: 'POST', headers: { ...headers, authorization: `Bearer ${as}` }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
-  return { origin, writer, booking, ends, halted, proxy, key, post };
+  return { origin, writer, booking, ends, halted, proxy, key, post, logged };
 }
 
 test('each Muse process gets the proxy\'s own key in META_API_KEY and a loopback base URL for its settings, never the provider\'s key', async (t) => {
@@ -94,7 +95,7 @@ test('a step that asks the provider to keep it is sent with store off', async (t
 });
 
 test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are answered 400 here, never sent, never booked, and the run goes on', async (t) => {
-  const { origin, post, booking, halted } = await started(t);
+  const { origin, post, booking, halted, logged } = await started(t);
   for (const name of ['judge', 'goalReminder']) {
     const answer = await post(recorded(name));
     assert.equal(answer.status, 400, name);
@@ -103,6 +104,7 @@ test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are
   assert.equal(origin.requests.length, 0);
   assert.equal(booking.turns(), 0);
   assert.deepEqual(halted, []);
+  assert.deepEqual(logged.filter(([message]) => message === MUSE_SIDE_LOGGED), [[MUSE_SIDE_LOGGED, { status: 400 }], [MUSE_SIDE_LOGGED, { status: 400 }]], 'each said in the log: a Muse that asks again shows');
 });
 
 test('what a step may not carry is refused before the provider is asked, and ends the run: Muse\'s own tools as recorded, a tool beside ours, another model, a key Muse does not send, a part or a part\'s key Muse does not send, a step not streamed, a role it does not send, a sub-agent\'s step', async (t) => {
@@ -213,8 +215,8 @@ test('the policy: recorded steps pass whole (a tool\'s result, a resumed history
   const stream = sse(answerEvents('1', { text: 'hi' }, { usage }));
   assert.deepEqual(museUsage(stream), { input: 200, output: 300, cacheRead: 1000, reasoning: 120 });
   assert.equal(museUsage(stream.split('event: response.completed')[0]), undefined, 'a stream that never ended reports no usage');
-  // The terminal event's line longer than the proxy keeps: its usage is read from the end kept.
-  assert.deepEqual(museUsage(stream.split('\n').filter((line) => line.includes('response.completed')).at(-1).slice(40)), { input: 200, output: 300, cacheRead: 1000, reasoning: 120 });
+  // A terminal line longer than the proxy keeps is not read whole: an unknown cost, never one read from its end.
+  assert.equal(museUsage(stream.split('\n').filter((line) => line.includes('response.completed')).at(-1).slice(40)), undefined);
   assert.deepEqual(policy.cut(sse(answerEvents('2', { text: 'hi' }, { usage, status: 'incomplete' })), []), { outputTokens: 300 });
   assert.equal(policy.cut(stream, []), undefined);
   assert.equal(policy.filtered(stream, []), false);
@@ -240,6 +242,20 @@ test('an answer in bare-CR lines that the provider stopped on its content filter
   assert.deepEqual(halted, ['content_filter: the model provider stopped this answer']);
 });
 
+test('a usage only a non-terminal event carries is never booked: an answer cut short after it, its text streamed, books an unknown cost', async (t) => {
+  const [created, added, delta] = answerEvents('p', { text: 'text the model streamed' });
+  const progress = { type: 'response.in_progress', response: { ...created.response, usage: { input_tokens: 1000, output_tokens: 0 } } };
+  const dropped = sse([created, progress, added, delta]);
+  assert.equal(museUsage(dropped), undefined);
+  // Nor one a whole body says while it is still in progress: only a response that ended counts the answer.
+  assert.equal(museUsage(JSON.stringify(progress.response)), undefined);
+  assert.deepEqual(museUsage(JSON.stringify({ ...progress.response, status: 'completed' })), { input: 1000, output: 0, cacheRead: 0 });
+  const { post, ends } = await started(t, { step: () => ({ raw: dropped }) });
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].usd, null, 'an unknown cost, never 1000 in and 0 out');
+});
+
 test('an answer whose only usage is a zero one echoed in its tools, or whose end reads no input, is booked at an unknown cost, never $0; one that reads its input books its counts', async (t) => {
   // Cut short before its end: its one `usage` is a zero one, in a tool's schema response.created echoes.
   const created = { type: 'response.created', response: { id: 'resp_z', object: 'response', status: 'in_progress', output: [], tools: [{ type: 'function', name: 'x', parameters: { type: 'object', properties: {}, usage: { input_tokens: 0, output_tokens: 0 } } }] } };
@@ -247,6 +263,11 @@ test('an answer whose only usage is a zero one echoed in its tools, or whose end
   assert.equal(museUsage(interrupted), undefined);
   assert.equal(museUsage(sse(answerEvents('z', { text: 'x' }, { usage: { input_tokens: 0, output_tokens: 5 } }))), undefined);
   assert.deepEqual(museUsage(sse(answerEvents('n', { text: 'x' }, { usage: { input_tokens: 10, output_tokens: 5 } }))), { input: 10, output: 5, cacheRead: 0 });
+  // The tokens written to the cache are out of input too, as those read from it; together never more than it holds.
+  const cached = (details) => museUsage(sse(answerEvents('w', { text: 'x' }, { usage: { input_tokens: 1000, output_tokens: 5, input_tokens_details: details } })));
+  assert.deepEqual(cached({ cached_tokens: 300, cache_write_tokens: 200 }), { input: 500, output: 5, cacheRead: 300, cacheWrite: 200 });
+  assert.deepEqual(cached({ cached_tokens: 900, cache_write_tokens: 400 }), { input: 0, output: 5, cacheRead: 900, cacheWrite: 100 });
+  assert.equal(museUsage(sse(answerEvents('w', { text: 'x' }, { usage: { input_tokens: 0, output_tokens: 5, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } } }))), undefined);
   const { post, ends } = await started(t, { step: () => ({ raw: interrupted }) });
   assert.equal((await post(recorded('mainFirst'))).status, 200);
   assert.equal(ends.length, 1);

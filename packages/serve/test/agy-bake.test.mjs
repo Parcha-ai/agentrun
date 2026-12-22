@@ -223,10 +223,10 @@ test("bake refuses a program the pin does not name, an archive off its pin, and 
   }
 });
 
-test("the bake script names agy and Grok among the harnesses it lays", async () => {
+test("the bake script names agy, Muse and Grok among the harnesses it lays", async () => {
   const run = spawnSync(process.execPath, [fileURLToPath(new URL("../scripts/bake-harnesses.mjs", import.meta.url)), "/nonexistent-root", "no-such-harness"], { encoding: "utf8" });
   assert.equal(run.status, 1);
-  assert.match(run.stderr, /no harness no-such-harness; one of claude-agent, codex, agy, grok\n/);
+  assert.match(run.stderr, /no harness no-such-harness; one of claude-agent, codex, agy, muse, grok\n/);
 });
 
 // ---- as root, then as the server's user ---------------------------------------------------------------------------------
