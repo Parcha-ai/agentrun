@@ -688,12 +688,14 @@ test('endBelow: each process below is stopped and killed, its start read as it i
   // and nothing is signalled.
   assert.deepEqual(run(procAt(proc, { 100: [300, 99, 300] })).sent, [], 'its start differs');
   // The last look reads past what one look of the watch reads (256): each process it stops starts nothing more.
+  // Ids past Linux's most (4194304): endBelow signals no process of its own id, and this test's could be any below that.
+  const launch = 5_000_000;
   const wide = scratch();
-  mkdirSync(join(wide, '200', 'task', '200'), { recursive: true });
-  const many = Array.from({ length: 300 }, (_, i) => 201 + i);
-  writeFileSync(join(wide, '200', 'task', '200', 'children'), many.join(' '));
+  mkdirSync(join(wide, `${launch}`, 'task', `${launch}`), { recursive: true });
+  const many = Array.from({ length: 300 }, (_, i) => launch + 1 + i);
+  writeFileSync(join(wide, `${launch}`, 'task', `${launch}`, 'children'), many.join(' '));
   const stops = [];
-  endBelow(200, 10, seenOf({}, []), { ...procAt(wide, Object.fromEntries([[200, [200, 10]], ...many.map((pid) => [pid, [200, pid]])])), kill: (pid, signal) => void (signal === 'SIGSTOP' && stops.push(pid)) });
+  endBelow(launch, 10, seenOf({}, []), { ...procAt(wide, Object.fromEntries([[launch, [launch, 10]], ...many.map((pid) => [pid, [launch, pid]])])), kill: (pid, signal) => void (signal === 'SIGSTOP' && stops.push(pid)) });
   assert.equal(stops.length, 301, 'the launch and all 300 below it stopped');
 });
 
