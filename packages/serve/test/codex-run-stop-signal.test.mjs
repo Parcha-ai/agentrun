@@ -41,6 +41,7 @@ test("a command under way when a stop signals every process of the runner's stil
   const started = join(dir, "started");
   // The script yields before the command ends, as one of minutes does, and the model waits on it.
   const script = `// @exec: {"yield_time_ms": 3000}\nconst r = await tools.bash({ command: "echo once >> ${started}; sleep 20; echo MARK-$((6*7))" }); text(JSON.stringify(r));`;
+  let waiting = false;
   const gw = await startFauxGateway({
     text: "done",
     call: (request) => {
@@ -48,7 +49,9 @@ test("a command under way when a stop signals every process of the runner's stil
       if (!input.some((item) => item.type === "additional_tools")) return;
       if (!input.some((item) => item.type === "custom_tool_call")) return { custom: true, name: "exec", input: script, id: "call_exec_1" };
       const cell = JSON.stringify(input).match(/Script running with cell ID (\w+)/)?.[1];
-      if (cell && !input.some((item) => item.type === "function_call")) return { name: "wait", input: { cell_id: cell, yield_time_ms: 120_000 }, id: "call_wait_1" };
+      if (!cell || input.some((item) => item.type === "function_call")) return;
+      waiting = true;
+      return { name: "wait", input: { cell_id: cell, yield_time_ms: 120_000 }, id: "call_wait_1" };
     },
   });
   t.after(() => gw.close());
@@ -60,10 +63,12 @@ test("a command under way when a stop signals every process of the runner's stil
   t.after(() => (closed ? undefined : close()));
   await server.store.agents.create({ id: "coder", name: "coder" }, { id: "rev-stop", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash"] } });
   await server.store.runs.create({ id: "run-stop-1", agentId: "coder", revisionId: "rev-stop" }, { body: { input: { content: "Run the command." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-6.1-terra" }, caller: "token:default" } });
-  await until(() => existsSync(started) && gw.requests.some((request) => JSON.stringify(request.body).includes("call_wait_1")), "the model waits on the command");
+  // The wait's own id is in a request only once the command has ended, so what is waited for is the gateway's answer.
+  await until(() => existsSync(started) && waiting, "the model waits on the command");
 
   const hit = descendants().filter((row) => APP_SERVER.test(row.args) || CODE_MODE_HOST.test(row.args) || /run-child\.js/.test(row.args));
   assert.ok(hit.some((row) => APP_SERVER.test(row.args)) && hit.some((row) => CODE_MODE_HOST.test(row.args)), hit.map((row) => row.args).join("\n"));
+  assert.ok(!gw.requests.some((request) => JSON.stringify(request.body).includes("call_wait_1")), "the command is still under way");
   for (const row of hit) for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.kill(row.pid, signal);
   closed = true;
   await close();
