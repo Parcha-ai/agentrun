@@ -55,6 +55,91 @@ test("a setup that fails after the socket opened closes the socket", async (t) =
   assert.equal(closed, true, "the observer's socket is closed after its setup failed");
 });
 
+async function requestObserver(t, decisions, answer) {
+  const fake = await startFakeCdp({ answer });
+  const observer = await EffectObserver.open({ sdkCdpUrl: fake.url }, effectDecider("ask", decisions));
+  t.after(async () => { observer.close(); await fake.close(); });
+  const request = { method: "POST", url: "https://example.test/save" };
+  const pause = (id, sessionId = "S1") => fake.send({ sessionId, method: "Fetch.requestPaused", params: { requestId: id, networkId: id, request } });
+  const answers = () => fake.commands.filter(c => c.params.requestId).map(c => [c.method, c.params.requestId]);
+  return { fake, observer, request, pause, answers };
+}
+
+test("only a target with interception enabled can ask for approval", { timeout: 5000 }, async (t) => {
+  let asked = 0;
+  const { fake, observer, pause, answers } = await requestObserver(t, { approveEffect: async () => { asked++; return true; } });
+  observer.record(() => {});
+  fake.send({ method: "Target.attachedToTarget", params: {
+    sessionId: "S2", targetInfo: { targetId: "T2", type: "worker", url: "https://example.test/worker.js" }, waitingForDebugger: false,
+  } });
+  pause("worker", "S2");
+  pause("page");
+  await observer.flush(undefined, 100);
+  assert.equal(asked, 1);
+  assert.deepEqual(answers().sort(), [["Fetch.continueRequest", "page"], ["Fetch.failRequest", "worker"]]);
+});
+
+test("a refused Fetch.enable leaves requests visible as unheld", { timeout: 5000 }, async (t) => {
+  let asked = 0;
+  const enabling = Promise.withResolvers();
+  const { fake, observer, request, pause, answers } = await requestObserver(t, { approveEffect: async () => { asked++; return true; } }, m => {
+    if (m.method !== "Fetch.enable") return false;
+    enabling.resolve(m.id);
+    return true;
+  });
+  const rows = [];
+  observer.record(row => rows.push([row.requestId, row.held]));
+  const id = await enabling.promise;
+  assert.equal(observer.holding, false);
+  fake.send({ sessionId: "S1", method: "Network.requestWillBeSent", params: { requestId: "early", request } });
+  pause("early");
+  fake.send({ id, error: { message: "interception unavailable" } });
+  await observer.flush();
+  fake.send({ sessionId: "S1", method: "Network.requestWillBeSent", params: { requestId: "seen", request } });
+  pause("unexpected");
+  await observer.flush(undefined, 100);
+  assert.equal(observer.holding, false);
+  assert.deepEqual(rows, [["early", null], ["seen", null]]);
+  assert.equal(asked, 0);
+  assert.deepEqual(answers(), [["Fetch.failRequest", "early"], ["Fetch.failRequest", "unexpected"]]);
+  assert.equal(fake.commands.some(c => c.method === "SystemInfo.getProcessInfo"), false);
+});
+
+test("an approval belongs to the recording that opened the hold", { timeout: 5000 }, async (t) => {
+  const asked = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  let count = 0;
+  const { observer, pause, answers } = await requestObserver(t, { approveEffect: async () => { count++; asked.resolve(); return answer.promise; } });
+  const stop = observer.record(() => {});
+  pause("first");
+  await asked.promise;
+  stop();
+  answer.resolve(true);
+  pause("between");
+  await observer.flush(undefined, 100);
+  assert.equal(count, 1);
+  assert.deepEqual(answers(), [["Fetch.failRequest", "first"], ["Fetch.failRequest", "between"]]);
+});
+
+test("a judgment that finishes after the request ended cannot prompt for approval", { timeout: 5000 }, async (t) => {
+  const judging = Promise.withResolvers();
+  const verdict = Promise.withResolvers();
+  let asked = 0;
+  const { fake, observer, pause } = await requestObserver(t, {
+    judgeEffect: () => { judging.resolve(); return verdict.promise; },
+    approveEffect: async () => { asked++; return true; },
+  });
+  observer.record(() => {});
+  pause("first");
+  await judging.promise;
+  fake.send({ sessionId: "S1", method: "Network.loadingFailed", params: { requestId: "first" } });
+  await observer.flush();
+  verdict.resolve(null);
+  pause("next");
+  await observer.flush(undefined, 100);
+  assert.equal(asked, 1, "only the live request sharing the judgment asks");
+});
+
 test("a request whose URL cannot be parsed is refused, not left paused; a journaling observer lets it go", async (t) => {
   const bad = "http://[not-a-host/x";
   const holding = await startFakeCdp();
