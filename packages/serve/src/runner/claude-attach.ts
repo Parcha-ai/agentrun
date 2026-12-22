@@ -32,7 +32,6 @@ import { CLAUDE_CLI } from "../attach-clis.js";
 import { servePath } from "../serve-file.js";
 import { BOX_CWD } from "./codex-attach.js";
 import { claudeProjectFolder } from "./pane-drivers.js";
-import type { OperatorIdentity } from "./operator-github.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
 import { type PtyPane, type PtyPaneCommon, type PtyPaneJailed, runnerMachineNote } from "./pty-pane.js";
@@ -227,15 +226,10 @@ export function claudeModelOverrides(model: string | undefined): Record<string, 
   return own === model ? undefined : { [own]: model };
 }
 
-/** Claude Code's co-author settings: the run's GitHub App (operator-github.ts) as the commit's co-author and no line in a
- *  pull request's text; with no App known, neither line (never Claude Code's own default). */
-const coAuthorSetting = (identity: OperatorIdentity | undefined) =>
-  identity ? { attribution: { commit: `Co-Authored-By: ${identity.name} <${identity.email}>`, pr: "" } } : { includeCoAuthoredBy: false };
-
 /** Claude Code's settings and state in its home: onboarding done, the working directory trusted, Bash and the pane's MCP
  *  tools allowed (each runs in the sandbox, or on the server), the model it is given known by its own id, and nothing that
  *  would update or report. */
-export async function claudeHomeFiles(home: string, cwd: string, mcpNames: readonly string[], model?: string, identity?: OperatorIdentity): Promise<void> {
+export async function claudeHomeFiles(home: string, cwd: string, mcpNames: readonly string[], model?: string): Promise<void> {
   await mkdir(join(home, ".claude"), { recursive: true, mode: 0o700 });
   const state = {
     hasCompletedOnboarding: true,
@@ -257,7 +251,7 @@ export async function claudeHomeFiles(home: string, cwd: string, mcpNames: reado
   };
   await writeFile(join(home, ".claude.json"), JSON.stringify(state, null, 2), { mode: 0o600 });
   const overrides = claudeModelOverrides(model);
-  const settings = { permissions: { allow: ["Bash", ...mcpNames.map((name) => `mcp__${name}`)], defaultMode: "acceptEdits" }, autoUpdates: false, ...coAuthorSetting(identity), ...(overrides ? { modelOverrides: overrides } : {}) };
+  const settings = { permissions: { allow: ["Bash", ...mcpNames.map((name) => `mcp__${name}`)], defaultMode: "acceptEdits" }, autoUpdates: false, includeCoAuthoredBy: false, ...(overrides ? { modelOverrides: overrides } : {}) };
   await writeFile(join(home, ".claude", "settings.json"), JSON.stringify(settings, null, 2), { mode: 0o600 });
 }
 
@@ -318,7 +312,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
       return claudePanePolicy(opts.route, claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp, claudePaneBuiltins(opts.subagents)));
     },
     configure: async ({ bridge, sandbox, proxy }) => {
-      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)], opts.route.model, await opts.github?.identity?.());
+      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)], opts.route.model);
       const conversations = join(opts.home, claudeProjectFolder(opts.cwd));
       await mkdir(conversations, { recursive: true, mode: 0o700 });
       // The MCP config, the servers' tokens in it: a file of the private folder (0700), readable by this user alone.

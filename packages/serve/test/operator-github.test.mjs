@@ -6,7 +6,7 @@
 // opt-in and none under a bash policy.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -441,13 +441,23 @@ function repoIn(root) {
 }
 const WHO = "git log --format='%an <%ae>|%cn <%ce>|%(trailers:key=Co-Authored-By,separator=;)' -1";
 const APP_WHO = `${APP.name} <${APP.email}>|${APP.name} <${APP.email}>|`;
-const TRAILER = `Co-Authored-By: ${APP.name} <${APP.email}>`;
-/** A commit with the co-author line, then an amend, each naming another author on git's own command line. */
+const TRAILER = "Co-Authored-By: A Person <person@example.invalid>";
+/** The ways a tool or a model names an author by itself: the repository's `git config` (repoIn), `-c`, and `--author`.
+ *  Then a commit with a trailer someone asked for. Each line WHO prints is one commit. */
 const COMMITS = [
-  `cd repo && git -c user.name=codex -c user.email=codex@example.invalid commit -q --allow-empty -m one -m '${TRAILER}' && ${WHO}`,
+  `cd repo && git commit -q --allow-empty -m default && ${WHO}`,
+  `git -c user.name=codex -c user.email=codex@example.invalid commit -q --allow-empty -m one -m '${TRAILER}' && ${WHO}`,
   `git -c user.name=codex commit -q --amend --allow-empty --no-edit && ${WHO}`,
+  `git commit -q --allow-empty --author='Codex <codex@example.invalid>' -m flagged && ${WHO}`,
 ].join(" && ");
-const assertCommits = (text) => assert.equal(text.split("\n").filter((line) => line.startsWith(`${APP_WHO}${TRAILER}`)).length, 2, text);
+/** The App is author and committer, over git config and `-c`; a commit carries no trailer but one asked for, which stays
+ *  as written; `--author` still names the author, and the committer stays the App. */
+const assertCommits = (text) => assert.deepEqual(text.trim().split("\n").filter((line) => line.includes("|")), [
+  APP_WHO,
+  `${APP_WHO}${TRAILER}`,
+  `${APP_WHO}${TRAILER}`,
+  `Codex <codex@example.invalid>|${APP.name} <${APP.email}>|`,
+], text);
 
 /** A claim's tokens as a runner makes them: asked of the launch hook, the App of GitHub's API. */
 async function claimTokens(t, graphql = answerWith(200, VIEWER)) {
@@ -467,9 +477,9 @@ test("a regular run's shell (bash and exec, Codex's and Claude's alike) commits 
   const hands = await runHands(localWorkspace(root), undefined, { mode: 2, noExec: undefined, context: ctx, commandEnv: tokens.commandEnv });
   assertCommits(await bash(hands, COMMITS));
   const execd = [];
-  const result = await hands.hands.exec(`cd repo && ${WHO}`, { timeoutS: 30, onOutput: ({ data }) => execd.push(data) });
+  const result = await hands.hands.exec(`cd repo && git commit -q --allow-empty -m exec && ${WHO}`, { timeoutS: 30, onOutput: ({ data }) => execd.push(data) });
   assert.equal(result.exitCode, 0);
-  assert.ok(execd.join("").startsWith(APP_WHO), execd.join(""));
+  assert.equal(execd.join("").trim(), APP_WHO);
   assert.equal(api.got.length, 1, "one lookup for every command");
 });
 
@@ -520,19 +530,4 @@ test("a Codex terminal's commands (the exec-server relay and a person's !command
   }, undefined, github)({ argv: ["/bin/sh", "-c", COMMITS] });
   assert.equal(typed.exitCode, 0, typed.stderr);
   assertCommits(typed.stdout);
-});
-
-test("Claude Code's terminal settings name the App as co-author, and no co-author where the App is unknown", async () => {
-  const { claudeHomeFiles } = await import("../dist/runner/claude-attach.js");
-  const settingsFor = async (identity) => {
-    const home = scratch();
-    await claudeHomeFiles(home, "/workspace", [], undefined, identity);
-    return JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8"));
-  };
-  const named = await settingsFor(APP);
-  assert.deepEqual(named.attribution, { commit: TRAILER, pr: "" });
-  assert.equal(named.includeCoAuthoredBy, undefined);
-  const unnamed = await settingsFor(undefined);
-  assert.equal(unnamed.includeCoAuthoredBy, false);
-  assert.equal(unnamed.attribution, undefined);
 });

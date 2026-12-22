@@ -1123,7 +1123,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
-              ...(paneCommandEnv ? { github: { commandEnv: paneCommandEnv, shown: () => [...(operatorGithub?.shown() ?? []), ...(paneToken !== undefined ? [paneToken] : [])], identity: async () => (await operatorGithub?.current())?.identity } } : {}),
+              ...(paneCommandEnv ? { github: { commandEnv: paneCommandEnv, shown: () => [...(operatorGithub?.shown() ?? []), ...(paneToken !== undefined ? [paneToken] : [])] } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
