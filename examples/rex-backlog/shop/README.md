@@ -3,7 +3,7 @@
 A small shop for mugs, coffee and a monthly coffee club. It is plain Node with no dependencies.
 
 ```sh
-npm start   # http://localhost:3000
+npm start   # the shop, on port 3000
 npm test
 ```
 

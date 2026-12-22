@@ -12,7 +12,7 @@ const json = (value, status = 200) => ({ status, headers: { "content-type": "app
 export function shop({ products, orders, cart, members, now = Date.now }) {
   const allow = limiter({ max: 60, windowMs: 60_000, now });
   return ({ method = "GET", url, client = "someone" }) => {
-    const { pathname, searchParams } = new URL(url, "http://shop.local");
+    const { pathname, searchParams } = new URL(url, "https://mugs.example");
     if (method !== "GET") return json({ error: "read only" }, 405);
     if (pathname === "/") return html(homePage(products));
     if (pathname === "/style.css") return { status: 200, headers: { "content-type": "text/css" }, body: css };

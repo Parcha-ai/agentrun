@@ -8,4 +8,4 @@ createServer((req, res) => {
   const { status, headers, body } = answer({ method: req.method, url: req.url, client: req.socket.remoteAddress });
   res.writeHead(status, headers);
   res.end(body);
-}).listen(port, () => console.log(`Mug Shop is open at http://localhost:${port}`));
+}).listen(port, () => console.log(`Mug Shop is open on port ${port}`));
