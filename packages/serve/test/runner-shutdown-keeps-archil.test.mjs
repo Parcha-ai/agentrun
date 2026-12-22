@@ -22,14 +22,25 @@ const until = async (done, what, ms = 60_000) => {
   }
 };
 
+/** Whether the disk's key can still be asked for. */
+const keyNow = (state) => {
+  try {
+    state.key();
+    return "held";
+  } catch (error) {
+    assert.match(error.message, /keys were released/);
+    return "released";
+  }
+};
+
 /** `loop` whose claim never settles: a claim's release that never returns. */
 const neverSettles = (loop) => new Proxy(loop, { get: (target, key) => (key === "start" ? (...given) => target.start(...given).then(() => new Promise(() => {})) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
 
 /** A run whose model has used its sandbox once and is in its next request, on runner-a; `disk.hang` leaves every later
  *  write to the disk unanswered. */
-async function running(t, { wrap = (loop) => loop } = {}) {
+async function running(t, { wrap = (loop) => loop, onEvent } = {}) {
   t.after(closeOpenSessions);
-  const state = { hang: false, hung: 0, inFlight: false, key: undefined };
+  const state = { hang: false, hung: 0, inFlight: false, key: undefined, fenced: false };
   const inner = new FakeArchilDisk();
   const disk = new Proxy(inner, {
     get(target, name) {
@@ -59,7 +70,9 @@ async function running(t, { wrap = (loop) => loop } = {}) {
   const { store } = deps;
   const loop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: () => createAdapterLoop((claim, given) => adapterRunSpecFromLaunch(launch, given, deps, claim)) });
   let launch;
-  const runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 12_000, stopMarginMs: 2_000, renewEveryMs: 3_000, drainMs: 0, createLoop: (made) => { launch = made; return wrap(loop(made)); } });
+  // `state.fenced`: the store answers every later renewal as it does once another claim took the run.
+  const renewed = new Proxy(store, { get: (target, key) => (key === "renewMany" ? async (claims, options) => (state.fenced ? claims.map(() => ({ kind: "fenced" })) : target.renewMany(claims, options)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const runner = startRunner({ ...(onEvent ? { onEvent } : {}), store: renewed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 12_000, stopMarginMs: 2_000, renewEveryMs: 3_000, drainMs: 0, createLoop: (made) => { launch = made; return wrap(loop(made)); } });
   t.after(() => runner.close().catch(() => {}));
   await until(() => state.inFlight && run.mounts.length === 1, "the turn in flight on its sandbox");
   return { run, state, store, runner, claimGone: () => launch.claimGone };
@@ -85,4 +98,23 @@ test("a claim whose release has not returned at the close's window is told its k
   assert.equal(claimGone().aborted, false);
   await runner.close();
   assert.equal(claimGone().aborted, true);
+});
+
+test("a claim lost after the close's abort drops the kept keys at once, not at the window's end", { timeout: 120_000 }, async (t) => {
+  let atLoss;
+  let state;
+  // Read right after the loss is said, in the same turn of the loop: nothing later, the window's end included, has run.
+  const onEvent = (event) => {
+    if (event.type === "claim-lost") queueMicrotask(() => (atLoss = keyNow(state)));
+  };
+  const made = await running(t, { onEvent });
+  state = made.state;
+  state.hang = true;
+  const closing = made.runner.close();
+  await until(() => state.hung > 0, "the park writing");
+  assert.equal(keyNow(state), "held", "the close's own abort keeps the keys for the park");
+  state.fenced = true;
+  await until(() => atLoss !== undefined, "the claim lost");
+  assert.equal(atLoss, "released");
+  await closing;
 });
