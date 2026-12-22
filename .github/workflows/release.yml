@@ -832,7 +832,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public
+          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-index image-release chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380
@@ -953,8 +953,8 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-      # Kept as long as the publish job keeps its evidence: a re-run of a failed image-release, days later, still finds them.
-      - name: Keep the build's digest for image-release
+      # Kept as long as the publish job keeps its evidence: a re-run of a failed image-index, days later, still finds them.
+      - name: Keep the build's digest for image-index
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -967,7 +967,52 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
 
-  # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once npm serves the release's serve: after
+  # The two builds as one image, tagged with the commit alone: ghcr.io/parcha-ai/agentrun-server:commit-<sha>. It waits for no
+  # approval and nothing on npm, so a host that deploys the image by digest can take this release as soon as it is built, about
+  # nine minutes after the tag. An install never reads this tag: those read the release's (image-release), which names the same
+  # digest once npm serves the release. A re-run of the builds moves the commit's tag to the new digests. A manifest list over
+  # the two digests, each with its SBOM and max provenance: seconds.
+  image-index:
+    needs: image
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/parcha-ai/agentrun-server
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      # BuildKit's own image from mirror.gcr.io, by the same digest: Docker Hub refused the anonymous pull (beta.956).
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the commit's image from the two digests
+        id: index
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -- *
+          [ "$#" -eq 2 ] || { echo "::error::expected the amd64 and arm64 digests, found $#: $*" >&2; exit 1; }
+          refs=()
+          for digest in "$@"; do refs+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create --tag "$IMAGE:commit-$GITHUB_SHA" "${refs[@]}"
+          digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:commit-$GITHUB_SHA")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the commit's image reads as '$digest', not a digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "::notice::$IMAGE:commit-$GITHUB_SHA is $digest"
+
+  # Tags the commit's image (image-index) as the release's, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once npm serves the release's serve: after
   # a passed fresh installation (fresh-install), or with fresh-install skipped because publish failed on another package, once npm
   # lists serve at the release's version (scripts/image-serve.mjs published) and serves its verified tarball byte for byte
   # (scripts/verify-published.mjs --package serve, the check fresh-install makes of every package). An install of that serve (the
@@ -975,16 +1020,15 @@ jobs:
   # failed, nothing was tagged, and npm's latest serve, 0.1.0-beta.602, named an image that did not exist. A serve npm does not
   # list, or serves with other bytes, fails the job, so no chart goes out for it, and a failed fresh installation still tags
   # nothing. Then, whatever happened before, the last step fails when npm's latest serve is this release's or older and its tag
-  # does not pull (scripts/image-serve.mjs pullable). A manifest list over the two digests, each with its SBOM and max
-  # provenance: seconds.
+  # does not pull (scripts/image-serve.mjs pullable).
   # :beta follows npm's latest serve, which only moves forward, so an older release's run that ends late (a re-run, a slow fresh
   # installation) never takes it back (scripts/image-beta.mjs). No concurrency group: GitHub keeps one job pending in a group and a
   # newer one cancels it, which would skip that release's chart and GitHub release.
   image-release:
-    needs: [fresh-install, image]
+    needs: [fresh-install, image-index]
     if: >-
       github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false && !cancelled() &&
-      needs.image.result == 'success' && (needs.fresh-install.result == 'success' || needs.fresh-install.result == 'skipped')
+      needs.image-index.result == 'success' && (needs.fresh-install.result == 'success' || needs.fresh-install.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -994,11 +1038,6 @@ jobs:
       IMAGE: ghcr.io/parcha-ai/agentrun-server
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: image-digest-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/digests
       # BuildKit's own image from mirror.gcr.io, by the same digest: Docker Hub refused the anonymous pull (beta.956).
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
@@ -1028,14 +1067,13 @@ jobs:
           path: .release
       - name: Check that npm serves the verified serve
         run: node scripts/verify-published.mjs --package serve
-      - name: Tag the release from the two digests
-        working-directory: ${{ runner.temp }}/digests
+      # From one image, imagetools copies it as it is: the release's tag names the digest the commit's already does.
+      - name: Tag the commit's image as the release
+        env:
+          DIGEST: ${{ needs.image-index.outputs.digest }}
         run: |
-          set -- *
-          [ "$#" -eq 2 ] || { echo "::error::expected the amd64 and arm64 digests, found $#: $*" >&2; exit 1; }
-          refs=()
-          for digest in "$@"; do refs+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "${refs[@]}"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::image-index gave '$DIGEST', not an image digest" >&2; exit 1; }
+          docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "$IMAGE@$DIGEST"
           docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
       # beta names this release, or npm's newer latest serve once its image is tagged. Read again after each move: an answer that
       # changed means a newer release published in between, and beta moves again, so the last run to write leaves it on the newest.
