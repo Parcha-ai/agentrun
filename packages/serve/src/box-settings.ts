@@ -7,11 +7,12 @@
  *  replaces the default list; `none` for no network at all. Unset or empty, the default. */
 export const BOX_ALLOW_ENV = "AGENTRUN_BOX_ALLOW";
 /** Whether the operator set the setting (a list of their own, or none), not left it to the default: a browser is held to
- *  the operator's list, never to the default, which is a sandbox's package-install list and no browsing policy. */
+ *  the operator's list, never to the default, which is a sandbox's tools' list and no browsing policy. */
 export const boxAllowSetIn = (env: NodeJS.ProcessEnv): boolean => (env[BOX_ALLOW_ENV] ?? "").trim() !== "";
-/** The hosts a box reaches when the setting names none: the package registries pip and npm (and yarn) install from, and
- *  GitHub for a clone, an archive or its CLI (gh calls api.github.com). */
-export const DEFAULT_BOX_ALLOW: readonly string[] = Object.freeze(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "github.com", "codeload.github.com", "api.github.com"]);
+/** The hosts a box reaches when the setting names none: the package registries pip and npm (and yarn) install from,
+ *  GitHub for a clone, an archive or its CLI (gh calls api.github.com), and 1Password for its CLI (op): the host the box
+ *  image's op downloads it from, and the account hosts of each region, where op reads the run's own secrets. */
+export const DEFAULT_BOX_ALLOW: readonly string[] = Object.freeze(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "github.com", "codeload.github.com", "api.github.com", "cache.agilebits.com", "*.1password.com", "*.1password.eu", "*.1password.ca"]);
 /** The most hosts the list may hold: Daytona's own limit on a sandbox's domain list. */
 export const MAX_BOX_ALLOW = 100;
 /** A host name, or `*.` and one: letters, digits and hyphens in dotted labels, the last one starting with a letter, so no

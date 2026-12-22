@@ -2,7 +2,7 @@
 // host's room, exactly as before, and only a map past room plain packs against a fixed preset dictionary ("d"). These rows
 // pin both halves: stored maps written by the packer before the dictionary (frozen below, made by it) still read back exactly
 // and are packed the same today, so a sweep still knows every sandbox already running; and a hosted Modal computer's labels
-// (UUID run and agent ids, the default 7-host allow list, an Archil mount) fit Modal's 10 tags and 512 bytes.
+// (UUID run and agent ids, the default allow list, an Archil mount) fit Modal's 10 tags and 512 bytes.
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -13,7 +13,7 @@ import { packLabels, unpackLabels } from "../dist/hosted/values.js";
 /** Modal's room for a sandbox's tags (modal.ts): 10 tags, 512 bytes of names and values. */
 const MODAL = { count: 10, bytes: 512, packed: {} };
 /** A hosted server's default box allow list (packages/serve box-settings.ts DEFAULT_BOX_ALLOW). */
-const DEFAULT_ALLOW = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "github.com", "codeload.github.com", "api.github.com"];
+const DEFAULT_ALLOW = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "github.com", "codeload.github.com", "api.github.com", "cache.agilebits.com", "*.1password.com", "*.1password.eu", "*.1password.ca"];
 const bytesOf = (labels) => Object.entries(labels).reduce((sum, [key, value]) => sum + Buffer.byteLength(key) + Buffer.byteLength(value), 0);
 const wrapsOf = (labels) => [...new Set(Object.entries(labels).filter(([key]) => key !== "agentrun").map(([, value]) => value[0]))];
 
@@ -95,7 +95,7 @@ test("a map past its room plain packs against the dictionary (\"d\") and reads b
 	assert.deepEqual(unpackLabels(Object.fromEntries(Object.entries(counted.labels).reverse())), OLD_FULL);
 });
 
-test("hosted labels with random UUID run and agent ids and the default 7-host allow list fit Modal's 10 tags and 512 bytes, every time, and read back exactly", () => {
+test("hosted labels with random UUID run and agent ids and the default allow list fit Modal's 10 tags and 512 bytes, every time, and read back exactly", () => {
 	for (let i = 0; i < 200; i++) {
 		const labels = hostedLabels(randomUUID(), randomUUID());
 		const packed = packLabels(labels, labels["agentrun.computer.name"], MODAL);
