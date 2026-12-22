@@ -64429,7 +64429,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "The hosts a box whose `network` is `allowlist` may reach: AGENTRUN_BOX_ALLOW's, else the package registries and GitHub; empty when it is `none`.",
+                "description": "The hosts a box whose `network` is `allowlist` may reach: AGENTRUN_BOX_ALLOW's, else the package registries, GitHub and 1Password; empty when it is `none`.",
                 "x-agentrun-serve": "place/2"
               }
             },

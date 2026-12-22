@@ -45,7 +45,7 @@ services:
       start_period: 10s
     environment:
       AGENTRUN_BOXES: docker
-      # The hosts a box may reach, as a comma list; empty, the package registries and GitHub; none for no network.
+      # The hosts a box may reach, as a comma list; empty, the package registries, GitHub and 1Password; none for no network.
       AGENTRUN_BOX_ALLOW: ${AGENTRUN_BOX_ALLOW:-}
       # More of this Docker host's own IP addresses, as a comma list, beside the ones the server reads through the
       # socket: the ones no interface shows, such as a NAT'd or elastic public address. A sandbox's egress proxy refuses
