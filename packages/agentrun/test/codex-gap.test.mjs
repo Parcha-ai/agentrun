@@ -306,6 +306,45 @@ test("frames are read and passed on however the bytes are cut; a close is held b
   assert.equal(read([Buffer.from("hello")]).passed.toString(), "hello");
 });
 
+test("with `whole`, a frame is passed only once it is whole, however the bytes are cut; one too long to hold passes as it comes", () => {
+  const text = serverFrame(1, Buffer.from("x".repeat(200)));
+  const passed = [];
+  const closes = [];
+  const frames = wholeFrames({ whole: true, pass: (bytes) => passed.push(Buffer.from(bytes)), frame: () => {}, close: (raw) => closes.push(raw) });
+  for (const byte of Buffer.concat([text, serverFrame(9, Buffer.alloc(0)), closeFrame(1001, "the session stopped"), text.subarray(0, 100)])) frames(Buffer.from([byte]));
+  assert.deepEqual(passed, [text, serverFrame(9, Buffer.alloc(0))]);
+  assert.deepEqual(closes, [closeFrame(1001, "the session stopped")]);
+  assert.equal(frames.partial(), false, "nothing passed stops part way");
+  frames(text.subarray(100));
+  assert.deepEqual(passed.at(-1), text);
+  const long = Buffer.from([0x81, 127, 0, 0, 0, 0, 0x04, 0, 0, 0, 1, 2, 3]);
+  frames(long);
+  assert.deepEqual(passed.at(-2), long.subarray(0, 10));
+  assert.deepEqual(passed.at(-1), long.subarray(10));
+  assert.equal(frames.partial(), true);
+});
+
+test("a connection lost part way through a message is a gap like any other: the TUI has whole messages only, is told, and the session is dialed", async () => {
+  let dials = 0;
+  const local = new PassThrough();
+  const remote = new PassThrough();
+  const got = [];
+  local.on("data", (chunk) => got.push(chunk));
+  const link = codexGaps({ dialSession: async () => (dials++, "away"), over: () => false, random: () => 0 }).link(local, remote);
+  const ask = Buffer.from(JSON.stringify({ id: 1, method: "thread/resume" }));
+  link.fromClient(Buffer.concat([Buffer.from([0x81, 0x80 | ask.length, 0, 0, 0, 0]), ask]));
+  const hello = Buffer.from("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+  const answer = serverFrame(1, Buffer.from(JSON.stringify({ id: 1, result: { thread: { id: "t1" } } })));
+  link.fromServer(Buffer.concat([hello, answer, serverFrame(1, Buffer.from("x".repeat(200))).subarray(0, 90)]));
+  link.dropped();
+  await sleep(600);
+  link.gone();
+  assert.equal(local.destroyed, false);
+  assert.ok(dials > 0, "it was dialing");
+  const said = serverFrame(1, Buffer.from(JSON.stringify({ method: "modelProvider/authRecoveryStarted", params: { threadId: "t1", turnId: "agentrun", provider: "agentrun", message: SAY_AWAY } })));
+  assert.deepEqual(Buffer.concat(got), Buffer.concat([hello, answer, said]));
+});
+
 test("a TUI that leaves while the session is away stops its own dials, whatever else the command still has open", async () => {
   let dials = 0;
   const local = new PassThrough();

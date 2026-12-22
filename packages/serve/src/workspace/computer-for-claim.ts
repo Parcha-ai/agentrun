@@ -2354,7 +2354,7 @@ export async function computerForClaim(
             const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }
-          await untakeKept(settings, launch.runId, taking).catch(() => false);
+          await untakeKept(settings, launch.runId, taking, fence).catch(() => false);
           throw error;
         }
         // Never marked taking (its clock read or its take threw): its row may still be taken by a later claim.

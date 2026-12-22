@@ -827,6 +827,44 @@ test("a stop or a shutdown that comes after the box was resumed pauses it again 
   assert.equal(account.records.get(kept.id).status, "running");
 });
 
+test("a stop or a shutdown that comes while the box's resume is under way waits for it, then pauses the box again: never left running with no claim", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  account.endPause(kept.id);
+  const cut = new AbortController();
+  const takes = Promise.withResolvers();
+  account.slowResume = takes.promise;
+  const next = assert.rejects(claim(5, { signal: cut.signal }));
+  await soon();
+  assert.equal(account.named("resume").length, 1);
+  cut.abort(new Error("the runner is closing"));
+  await soon();
+  takes.resolve();
+  await next;
+  await soon();
+  account.slowResume = undefined;
+  assert.equal(account.records.get(kept.id).status, "paused");
+  assert.deepEqual(await deps.store.settings.get(keptKeyOf("run-1")), kept);
+  await claim(7);
+  assert.equal(account.named("create").length, 1);
+});
+
+test("a claim that lost the run while it waited for the box leaves the row marked: the run went on on a new box, and no later claim takes the old one back", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  const cut = new AbortController();
+  const lost = assert.rejects(claim(5, { signal: cut.signal }));
+  await soon();
+  await claim(7);
+  assert.equal(account.named("create").length, 2, "the next claim found the box being taken, and made its own");
+  cut.abort(new Error("the claim was lost"));
+  await lost;
+  const row = await deps.store.settings.get(keptKeyOf("run-1"));
+  assert.equal(row?.id, kept.id);
+  assert.equal(row.taking, 5, "never put back as kept");
+  account.endPause(kept.id);
+  await claim(9);
+  assert.equal(account.named("resume").length, 0, "the old box never runs again");
+});
+
 test("an idle pause that outlasts its request counts as parked, and the next message's claim waits for it and takes the same box", async t => {
   const { account, deps, claim, kept, janitor } = await pausingBox(t, {}, "idle");
   const said = [];

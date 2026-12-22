@@ -3275,11 +3275,14 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * A parked machine run again (host.resume), then read until it runs, within createMs: the machine as read then. One
-	 * that does not come back is refused in words and left as it is.
+	 * that does not come back is refused in words and left as it is. The request, once sent, is waited for even when the
+	 * caller's signal is aborted: the vendor may still act on it, and a caller that then reads the machine (to pause it
+	 * again) must not read it before it does.
 	 */
 	async #resumed(machine: Machine, signal?: AbortSignal): Promise<Result<Machine>> {
 		const name = machine.labels[NAME_LABEL] as string;
-		const resumed = await this.#call(`the resume of ${name}`, (ctx) => this.host.resume!(machine.id, ctx), this.#timeouts.requestMs, signal);
+		if (signal?.aborted) return this.#fail("aborted", `the resume of ${name} was aborted before it was called`);
+		const resumed = await this.#call(`the resume of ${name}`, (ctx) => this.host.resume!(machine.id, ctx), this.#timeouts.requestMs);
 		if (!resumed.ok) return resumed;
 		const until = Date.now() + this.#timeouts.createMs;
 		for (;;) {

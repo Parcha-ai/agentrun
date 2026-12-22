@@ -397,9 +397,11 @@ export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId:
 }
 
 /** The claim that marked `taking` (takeKept) was cut before it reached its machine: the mark taken off, only while the
- *  row still reads so, so the run's next claim takes the machine back. */
-export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept): Promise<boolean> {
-  return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, taking: undefined } as unknown as Kept)));
+ *  row still reads so, so the run's next claim takes the machine back. Under `claim` (the store's fence): a claim that
+ *  lost the run leaves the row marked, since the next claim may have read it so and gone on on a new machine, and the old
+ *  one then ends at its time. */
+export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim): Promise<boolean> {
+  return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, taking: undefined } as unknown as Kept), claim));
 }
 
 /** The claim that marked `taking` (takeKept) reached its machine: the row taken off, only while it still reads so. True

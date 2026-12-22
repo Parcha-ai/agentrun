@@ -367,6 +367,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				if (now.status === "running") return sandboxOf(now);
 				if (now.status === "pausing") throw stillPausing();
 				if (now.status !== "paused") throw new ArchilApiError(409, "sandbox_not_paused", `Sandbox ${rec.id} is ${now.status}, not paused`);
+				if (held.resuming) await held.resuming;
 				now.status = "running";
 				held.resumed?.();
 				return sandboxOf(now);
@@ -434,6 +435,10 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		/** Called as a resume takes, before it answers. */
 		set onResume(hook) {
 			held.resumed = hook;
+		},
+		/** A promise each resume waits for before it takes, as one Archil is slow over does. */
+		set slowResume(until) {
+			held.resuming = until;
 		},
 		set holdPauses(hold) {
 			held.pauses = hold;

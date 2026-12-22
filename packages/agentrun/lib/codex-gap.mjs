@@ -29,26 +29,32 @@ const OPENS = new Set(["thread/start", "thread/resume", "thread/fork"]);
  *  terminals do not reach a new runner together. */
 export const redialMs = (n, random = Math.random) => Math.round(Math.min(8_000, 500 * 2 ** n) * (0.5 + random() / 2));
 
-/** One direction of a WebSocket, however its bytes are cut. Bytes go to `pass` as they come, but for a close frame's,
- *  which is kept and handed to `close(raw, payload)` once whole. `frame({ fin, op, payload })` for each other frame read
- *  whole (payload unmasked). Bytes that are no plain WebSocket (a reserved bit: compressed, or not a frame at all) are
- *  only passed on from there, and `opaque()` is true. A frame past FRAME_MAX is passed and not read. `partial()`: part way
- *  through a frame. */
-export function wholeFrames({ pass, frame, close }) {
+/** One direction of a WebSocket, however its bytes are cut. Bytes go to `pass` as they come (with `whole`, a frame's only
+ *  once it is whole, so what was passed never stops part way through one), but for a close frame's, which is kept and
+ *  handed to `close(raw, payload)` once whole. `frame({ fin, op, payload })` for each other frame read whole (payload
+ *  unmasked). Bytes that are no plain WebSocket (a reserved bit: compressed, or not a frame at all) are only passed on
+ *  from there, and `opaque()` is true. A frame past FRAME_MAX is passed as it comes and not read. `partial()`: what was
+ *  passed stops part way through a frame. */
+export function wholeFrames({ pass, frame, close, whole = false }) {
   let head = [];
   let now;
-  let closing;
+  /** The frame under way is a close frame. */
+  let closing = false;
+  /** The bytes of the frame under way, where they are held until it is whole. */
+  let held;
   let opaque = false;
   const finish = () => {
     const { fin, op, key, parts, kept } = now;
+    const raw = held && Buffer.concat(held);
     now = undefined;
     head = [];
+    held = undefined;
+    if (raw && !closing) pass(raw);
     if (!kept) return;
     let payload = Buffer.concat(parts);
     if (key) payload = Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]));
     if (!closing) return frame({ fin, op, payload });
-    const raw = Buffer.from(closing);
-    closing = undefined;
+    closing = false;
     close(raw, payload);
   };
   const read = (chunk) => {
@@ -59,7 +65,7 @@ export function wholeFrames({ pass, frame, close }) {
       if (now) {
         const n = Math.min(now.left, chunk.length - at);
         if (now.kept) now.parts.push(chunk.subarray(at, at + n));
-        if (closing) closing.push(...chunk.subarray(at, at + n)), (from = at + n);
+        if (held) held.push(chunk.subarray(at, at + n)), (from = at + n);
         at += n;
         now.left -= n;
         if (!now.left) finish();
@@ -67,12 +73,13 @@ export function wholeFrames({ pass, frame, close }) {
       }
       if (!head.length) {
         if (chunk[at] & 0x70) return (opaque = true), pass(chunk.subarray(from));
-        if ((chunk[at] & 0x0f) === 8) {
+        closing = (chunk[at] & 0x0f) === 8;
+        if (closing || whole) {
           if (at > from) pass(chunk.subarray(from, at));
-          closing = [];
+          held = [];
         }
       }
-      if (closing) closing.push(chunk[at]), (from = at + 1);
+      if (held) held.push(chunk.subarray(at, at + 1)), (from = at + 1);
       head.push(chunk[at++]);
       if (head.length < 2) continue;
       const masked = (head[1] & 0x80) !== 0;
@@ -82,11 +89,12 @@ export function wholeFrames({ pass, frame, close }) {
       const bytes = Buffer.from(head);
       const left = short === 126 ? bytes.readUInt16BE(2) : short === 127 ? Number(bytes.readBigUInt64BE(2)) : short;
       now = { fin: (head[0] & 0x80) !== 0, op: head[0] & 0x0f, key: masked ? bytes.subarray(lengthEnd) : undefined, left, parts: [], kept: left <= FRAME_MAX };
+      if (held && !now.kept) pass(Buffer.concat(held)), (held = undefined);
       if (!left) finish();
     }
     if (at > from) pass(chunk.subarray(from, at));
   };
-  read.partial = () => now !== undefined || head.length > 0;
+  read.partial = () => !held && (now !== undefined || head.length > 0);
   read.opaque = () => opaque;
   return read;
 }
@@ -166,7 +174,7 @@ export function codexGaps({ dialSession, over, random }) {
     const hold = () => {
       if (held || final || local.destroyed) return;
       // A connection with no conversation yet is Codex still connecting, which its own tries are for; bytes that cannot be
-      // read, or stop part way through a message, leave nowhere to write a line.
+      // read, or stop part way through a message (one in fragments, or too long to hold), leave nowhere to write a line.
       if (!opened || fragment || fromServer.opaque() || fromServer.partial()) return void local.destroy();
       held = true;
       if (local.isPaused()) local.resume();
@@ -189,6 +197,7 @@ export function codexGaps({ dialSession, over, random }) {
       if (away) (away = false), (back = setTimeout(note, BACK_MS, "Completed", SAY_BACK));
     });
     const fromServer = wholeFrames({
+      whole: true,
       pass: (bytes) => void (held || pass(local, remote, bytes)),
       frame: (frame) => {
         if (held) return;
