@@ -1,4 +1,5 @@
-import { jevRoute } from "./decisions.js";
+import { jevGatewayBase } from "./jev-operator.js";
+import { savedGatewayIn } from "./model-gateway.js";
 import { mcpServerOf } from "./tool-names.js";
 
 /** The providers whose charges this server pays itself, apart from a run's cap (runCap's `absorbs`), named in
@@ -28,16 +29,29 @@ export function ownMcpChargers(saved: Iterable<string>, grants: unknown, ...pins
 /** The names Jev's charges are booked under: its own, and its biller's. */
 const JEV_CHARGERS: ReadonlySet<string> = new Set(["jev", "typesafe"]);
 
-/** Whether `env` says the server pays for Jev: the operator's route is configured, or the environment holds a key of the
- *  server's (decisions.ts jevKey). The operator's route is read by its name, not by jevRoute: a run's own process is never
- *  given the operator's key (runner/run-env.ts), and with no key that route sends nothing. Any other answer is no: on the
- *  gateway route the run's own model key pays, and a gateway or a key saved in Settings is not in the process's
- *  environment, so an unknown route may be that one. */
-function serverPaysJev(env: NodeJS.ProcessEnv): boolean {
-  if (env.AGENTRUN_JEV_ROUTE === "operator_gateway") return true;
-  const route = jevRoute(env);
-  return route === "typesafe" || route === "openrouter";
+/** Whether the server pays for a run's Jev, "1" or "0", as its runner tells the run's own process at every start
+ *  (run-child-host.ts): that process's environment has no route (run-env.ts). */
+export const SERVER_PAYS_JEV_ENV = "AGENTRUN_JEV_SERVER_PAYS";
+/** In a run's own process, what its runner said; undefined in a server or a runner, which go by their own route. */
+let runnerSaid: boolean | undefined;
+
+/** Takes the runner's answer off `env` at a run's own process's start (run-child.ts), before a tool or a command of the
+ *  run's can start: none of them sees it, and nothing set later changes it. Missing, the route
+ *  rule answers, which is no there: that environment has no route. */
+export function takeJevPayer(env: NodeJS.ProcessEnv = process.env): void {
+  const said = env[SERVER_PAYS_JEV_ENV];
+  runnerSaid = said === undefined ? undefined : said === "1";
+  delete env[SERVER_PAYS_JEV_ENV];
 }
+
+/** Whether the server is known to pay for Jev: in a run's own process its runner's answer, else the operator's route
+ *  through the gateway `env` itself names. Any other answer is no, since the run's own model key may pay: the gateway
+ *  route; a gateway saved in Settings, which a server's environment lacks; OpenRouter's route, where a run with no
+ *  decision node is handed no OpenRouter key and its web tools rank through the gateway on its own (decisions.ts
+ *  decisionKeysFor); and TypeSafe's, whose key secrets.ts takes off the process's environment, so the server's reads
+ *  can't see it. The marker is never read here: a server's or a runner's own is no answer. */
+export const serverPaysJev = (env: NodeJS.ProcessEnv): boolean =>
+  runnerSaid ?? (env.AGENTRUN_JEV_ROUTE === "operator_gateway" && !savedGatewayIn(env) && jevGatewayBase(env) !== undefined);
 
 /** The providers a run's cap leaves out: this server's absorbed ones (absorbedProviders) less any name the run's own MCP
  *  servers book under (ownMcpChargers), and less Jev unless the server is known to pay for it (serverPaysJev): where the

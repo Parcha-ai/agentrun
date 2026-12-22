@@ -180,10 +180,12 @@ test("a bare runCap with no absorbs (the pane's cap before this) refuses the $3 
 for (const saved of [true, false]) {
   test(`${saved ? "an MCP server saved as \"jev\"" : "the platform's own jev charger"}: a $1 jev step on a $5 cap with $3 spent ${saved ? "takes" : "leaves"} its room, before and after a sample`, async (t) => {
     absorbing(t, "jev");
-    // The server pays for Jev: its route is the operator's, in a process without the operator's key.
-    const route = process.env.AGENTRUN_JEV_ROUTE;
-    process.env.AGENTRUN_JEV_ROUTE = "operator_gateway";
-    t.after(() => { if (route === undefined) delete process.env.AGENTRUN_JEV_ROUTE; else process.env.AGENTRUN_JEV_ROUTE = route; });
+    // The server pays for Jev: the operator's route, through the gateway its environment names.
+    for (const [name, value] of Object.entries({ AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: "https://gateway.example.com" })) {
+      const was = process.env[name];
+      process.env[name] = value;
+      t.after(() => { if (was === undefined) delete process.env[name]; else process.env[name] = was; });
+    }
     const { store, claim, harness } = await started(t);
     if (saved) await store.mcp.put({ name: "jev", url: "https://mcp.example.com/jev", auth: "none", tools: [], sealed: null });
     const { book, sessions } = await paneSessions(harness, store);

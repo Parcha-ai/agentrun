@@ -15,7 +15,7 @@ import { runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { runUsageOverStore, usageJournalSample } from "../dist/run-usage.js";
 import { servedProviderOfHost } from "../dist/model-charger.js";
 import { claimAbsorbed } from "../dist/absorbed.js";
-import { jevRoute } from "../dist/decisions.js";
+import { decisionKeysFor, jevRoute } from "../dist/decisions.js";
 import { storeOn } from "./store-helpers.mjs";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 const { decisionKey } = await import("../dist/workflow/decisions.js");
@@ -310,11 +310,12 @@ for (const pane of [false, true]) {
 
   // On the gateway route a decision, and a web ranking, go out on the run's own model key, whose meter the customer is
   // billed by, whoever the server absorbs: $4 of a $5 cap leaves $1.
-  // A gateway saved in Settings is on the claim's environment alone, so the process reads no route: the same.
-  for (const kind of ["decision", "ranking"]) for (const saved of [false, true]) test(`a ${kind} the run's own model key pays stays inside its cap, saved gateway=${saved}, pane=${pane}`, async (t) => {
-    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe", ...(!saved && { AGENT_MODEL_BASE_URL: "https://gateway.example.com" }) },
+  // A gateway saved in Settings is on the claim's environment alone, so the process reads no route: the same. Beside the
+  // server's OpenRouter key, a run with web tools alone is handed no key of the server's and ranks on its own: the same.
+  for (const kind of ["decision", "ranking"]) for (const route of ["the environment's gateway", "a saved gateway", "a gateway beside the server's OpenRouter key"]) test(`a ${kind} the run's own model key pays stays inside its cap, on ${route}, pane=${pane}`, async (t) => {
+    withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe", ...(route !== "a saved gateway" && { AGENT_MODEL_BASE_URL: "https://gateway.example.com" }), ...(route.includes("OpenRouter") && { OPENROUTER_API_KEY: "k" }) },
       ["AGENTRUN_ABSORBED_PROVIDERS", "AGENT_MODEL_BASE_URL", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_JEV_ROUTE"]);
-    assert.equal(jevRoute(process.env), saved ? undefined : "gateway");
+    assert.equal(jevRoute(process.env), route === "a saved gateway" ? undefined : route.includes("OpenRouter") ? "openrouter" : "gateway");
     const { store, claim, harness } = await started(t, { pane });
     const { book, sessions } = await shaped(harness, store, pane);
     const absorbed = claimAbsorbed(process.env, undefined);
@@ -332,15 +333,19 @@ for (const pane of [false, true]) {
   });
 }
 
-// A run's own process is never given the operator's key (run-env.ts), so its route reads as unavailable there.
-test("the operator's route keeps Jev absorbed in a process without the operator's key", () => {
+test("Jev is absorbed only where the server is known to pay for it", () => {
   const listed = { AGENTRUN_ABSORBED_PROVIDERS: "jev,typesafe,fal" }, base = "https://gateway.example.com";
   const of = (env) => [...claimAbsorbed({ ...listed, ...env }, undefined)].sort();
   const all = ["fal", "jev", "typesafe"];
   assert.deepEqual(of({ AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: base }), all);
-  assert.deepEqual(of({ TYPESAFE_API_KEY: "k" }), all);
-  assert.deepEqual(of({ OPENROUTER_API_KEY: "k" }), all);
+  assert.deepEqual(of({ TYPESAFE_API_KEY: "k" }), ["fal"], "secrets.ts takes the key off the process's environment");
+  assert.deepEqual(of({ AGENTRUN_JEV_ROUTE: "operator_gateway" }), ["fal"], "no gateway of the server's: one saved in Settings may be in force");
   assert.deepEqual(of({}), ["fal"]);
   assert.deepEqual(of({ AGENT_MODEL_BASE_URL: base }), ["fal"]);
   assert.deepEqual(of({ AGENTRUN_JEV_ROUTE: "run_gateway", AGENT_MODEL_BASE_URL: base }), ["fal"]);
+  // A run with web tools alone is handed no OpenRouter key: its rankings go to the gateway on its own.
+  const server = { OPENROUTER_API_KEY: "k", AGENT_MODEL_BASE_URL: base };
+  const handed = decisionKeysFor(server, { providers: [], parallelWeb: false, jevWeb: true });
+  assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: base, ...handed }), "gateway");
+  assert.deepEqual(of(server), ["fal"]);
 });
