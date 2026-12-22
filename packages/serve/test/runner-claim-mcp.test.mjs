@@ -183,7 +183,7 @@ async function drive(t, mode) {
     return {
       ...base,
       get mcp() { say("bind " + n); return n === 1 && mode === "unbound" ? undefined : binding(n); },
-      modelKey: { async fresh() { say("key " + n); } },
+      modelKey: { async fresh() { say("key " + n); }, everHeld: () => true },
       lifecycle: {
         onConversation: [], beforeResume: [],
         beforeRelease: [() => { say("ending"); if (mode === "admission") resume.resolve(); }],

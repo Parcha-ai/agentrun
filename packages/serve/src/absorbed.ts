@@ -27,7 +27,7 @@ export function ownMcpChargers(saved: Iterable<string>, grants: unknown, ...pins
 }
 
 /** The names Jev's charges are booked under: its own, and its biller's. */
-const JEV_CHARGERS: ReadonlySet<string> = new Set(["jev", "typesafe"]);
+export const JEV_CHARGERS: ReadonlySet<string> = new Set(["jev", "typesafe"]);
 
 /** Whether the server pays for a run's Jev, "1" or "0", as its runner tells the run's own process at every start
  *  (run-child-host.ts): that process's environment has no route (run-env.ts). */

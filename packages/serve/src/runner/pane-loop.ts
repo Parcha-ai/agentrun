@@ -53,7 +53,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -80,6 +80,7 @@ import type { PaneSlot } from "./run-child-host.js";
 import { bindDirectWeb } from "../web-run.js";
 import { directFor } from "../direct-tools.js";
 import { ownMcpChargers, platformAbsorbed } from "../absorbed.js";
+import { capAbsorbs } from "../prices.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -186,10 +187,10 @@ export function paneRequestData(turn: number, answer: { readonly reservation?: {
 /** A pane run's cap, held as a headless run's is (the kernel's runCap): a provider this server pays itself
  *  (AGENTRUN_ABSORBED_PROVIDERS, absorbed.ts absorbedProviders) counts against neither its cap nor its turn budget,
  *  unless the run's own MCP servers book under its name (`own`, absorbed.ts ownMcpChargers): absorbing applies only to
- *  chargers the platform assigns. */
-export function paneCap(options: RunCapOptions, own: ReadonlySet<string>) {
-  const absorbed = platformAbsorbed(process.env, own);
-  return runCap({ ...options, absorbs: (provider) => absorbed.has(provider) });
+ *  chargers the platform assigns. Once the claim has held a model key of the run's own (`modelKey`), only the providers
+ *  that never bill that key (prices.ts absorbedOffKey). */
+export function paneCap(options: RunCapOptions, own: ReadonlySet<string>, modelKey?: Pick<ClaimModelKey, "everHeld">) {
+  return runCap({ ...options, absorbs: capAbsorbs(platformAbsorbed(process.env, own), process.env, () => modelKey?.everHeld() ?? false) });
 }
 
 /**
@@ -874,7 +875,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The names the run's own MCP servers book under, never absorbed (absorbed.ts platformAbsorbed): the claim budget
             // the server reads (store/turn-limits.ts) leaves out the same.
             const ownChargers = ownMcpChargers((await host.store.mcp.servers()).map((one) => one.name), grants, revision.mcpPin, launch.paneMcpPin);
-            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers);
+            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers, runKey);
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
