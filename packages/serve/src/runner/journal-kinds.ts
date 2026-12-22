@@ -580,3 +580,7 @@ export interface SessionKeyData {
 
 /** The session a workflow's model requests are booked under, in its run's journal. */
 export const WORKFLOW_SESSION = "workflow";
+
+/** The phase row (HOST_PHASE) a run's loop writes, just before the end of a turn that ended interrupted, when its attached
+ *  clients hold it (an Esc): until the next turn starts the run reads between turns (store-view heldForClients). */
+export const HELD_FOR_CLIENTS = "Held for its terminal: the turn was stopped";

@@ -2830,7 +2830,7 @@
             "name": "fake's page guard",
             "by": "fake",
             "usd": 0.0002,
-            "basis": "the most a request of 3412 bytes may cost at fake's price; its settle failed, so the hold stands, not $0.0001 (fake's cost as estimated (it reported none))"
+            "basis": "the most a request of 3703 bytes may cost at fake's price; its settle failed, so the hold stands, not $0.0001 (fake's cost as estimated (it reported none))"
           }
         ]
       },

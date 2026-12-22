@@ -13,6 +13,16 @@ import { until } from "./runner-support.mjs";
 
 const context = BACKGROUND_CONTEXT;
 
+/** The command wakes `store` tells of. Its "queued" is left out: Postgres tells of a queued run by a NOTIFY sent after the
+ *  commit, on its own, so a run queued before this listens can still be told of after it, between any two of these. */
+function commandWakes(store) {
+  const events = [];
+  const stop = store.watchCommands((event) => {
+    if (event.what !== "queued") events.push(event);
+  });
+  return { events, stop };
+}
+
 /** A journal commit by `claim` that takes `command`, with `answer` when given: one entry, the take keyed to it. */
 async function commitTaking(store, claim, command, answer) {
   const journal = store.journal(claim);
@@ -84,8 +94,7 @@ test("watchCommands across two handles on one data directory: command() wakes wr
   const first = await storeOn(t);
   const second = await storeOn(t, { file: first.file, role: "runner" });
   await queued(first.store, "run-1");
-  const events = [];
-  const stop = second.store.watchCommands((event) => events.push(event));
+  const { events, stop } = commandWakes(second.store);
   const row = await first.store.command("run-1", { kind: "steer", body: { content: "hi" } });
   await until(() => events.length >= 1, "a written wake");
   assert.deepEqual(events[0], { runId: "run-1", what: "written" });
@@ -107,11 +116,10 @@ test("watchCommands across two handles on one data directory: command() wakes wr
 test("a listener that throws never fails the write, nor stops the others", async (t) => {
   const { store } = await storeOn(t);
   await queued(store, "run-1");
-  const heard = [];
   const stopThrowing = store.watchCommands(() => {
     throw new Error("a listener's own failure");
   });
-  const stopHearing = store.watchCommands((event) => heard.push(event));
+  const { events: heard, stop: stopHearing } = commandWakes(store);
   t.after(() => (stopThrowing(), stopHearing()));
   await store.command("run-1", { kind: "steer", body: {} });
   await until(() => heard.length === 1, "the second listener hears it");

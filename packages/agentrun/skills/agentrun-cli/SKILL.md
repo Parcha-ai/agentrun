@@ -128,11 +128,11 @@ A year of the person's own coding-agent work (tokens, cost, models, harnesses, w
 ## Exit codes
 
 - 0: done; for `runs wait` and `runs start --wait`, the run completed.
-- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed.
+- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed. For `panes ls` and `panes rm`, a proxy 404 (empty or `{"message":"Not Found"}`) is an unexpected response and exits 1.
 - 2: bad usage, nothing sent: a bad flag or argument, or a base URL that is not http or https or has a query, a fragment, a user or a password.
 - 3: the server cannot be reached.
 - 4: no token, the token was refused, or the config file, the local server's record or its token file was refused (open to others, or not what it should hold).
-- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say).
+- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say). `panes ls` and `panes rm` also exit 5 for a 405 or a `no route` 404 from the server.
 - 8: the run waits on a person: a question, its spend cap, a stopped turn, or a paused workflow. stderr says what to run next.
 
 ## A report on a schedule

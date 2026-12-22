@@ -309,8 +309,10 @@ for (const live of [false, true]) {
 }
 
 test("a child cannot name its price or model, and two concurrent calls share the last operator allowance", async t => {
-  const f = await fixture(t, { ceiling: String(hold / 1e6) });
-  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]));
+  // The first reply stays in flight until the other call is refused: once it settles, the refusal is a final one.
+  const f = await fixture(t, { ceiling: String(hold / 1e6), gateway: { hold: () => true } });
+  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]),
+    undefined, { onCeiling: f.gw.release });
   assert.equal(answers[0].code, "invalid_request");
   assert.equal(f.gw.requests.length, 1);
   assert.equal(answers.filter(a => a === "ok").length, 1);
@@ -1203,7 +1205,7 @@ for (const path of ["decision", "rank", "guard"]) for (const [name, options, usd
   const held = heldJev(hostedJev(env), f.store, claim, env, runnerLedger(f.store, claim, 1), () => {}, async () => true);
   const ctx = { decisionId: "d", signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 };
   const url = "https://example.test";
-  const model = path === "decision" ? "jev-1.14.0" : "jev-1.16.0";
+  const model = "jev-1.16.0";
   const request = path === "decision" ? { ...ask, model } : path === "rank" ? judgeRequest(url, "find it", ["one"]) : pageGuardRequest(url, 200, "page");
   const bytes = Buffer.byteLength(JSON.stringify({ state: request.state, questions: request.questions }));
   const reserved = Math.ceil(bytes * 0.042);
@@ -2398,4 +2400,30 @@ test("a run-paid failure books the same price above the hold as a successful dec
   assert.deepEqual(failed.turns, success.turns);
   assert.equal(failed.decisions.spentUsd(), success.decisions.spentUsd());
   assert.equal(failed.operator.spent, 30000);
+});
+
+test("an MCP result is asked the tool question through both operator guards; a web result and a bare URL are asked the page question", async t => {
+  const { pageGuardRequest } = await import("@parcha/agentrun-web/server");
+  const { hostedGuard } = await import("../dist/web-run.js");
+  const { guardResult } = await import("../dist/result-guard.js");
+  const seen = [];
+  const f = await fixture(t, { gateway: { observe: b => seen.push(b) } });
+  const env = { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENT_MODEL_BASE_URL: f.gw.url };
+  const claim = await f.firstClaim();
+  const held = heldJev(hostedJev(env), f.store, claim, env, runnerLedger(f.store, claim, 1), () => {}, async () => true);
+  const page = pageGuardRequest("u", 200, "t").questions.injection;
+  const tool = pageGuardRequest("u", 200, "t", "tool_result").questions.injection;
+  assert.notDeepEqual(tool, page);
+  const text = "x".repeat(16_001);
+  for (const decider of [held.host, hostedGuard(bindJev({}, hostedJev(env)))]) {
+    for (const [surface, name, question] of [["mcp", "mcp:example/list", tool], ["web", "web_fetch", page]]) {
+      const from = seen.length;
+      const got = await guardResult({ surface, tool: name, text, runId: "run", agentId: "agent" }, { mode: "gate", decider });
+      assert.equal(got.action, "withhold", "the fake scores every window over the threshold");
+      assert.deepEqual(seen.slice(from).map(r => r.questions.injection), [question], `${surface}: one call, stopped at the first flagged window`);
+      assert.equal(seen[from].state.page.url, name);
+    }
+    await decider.guard("mcp:example/list", 200, "text", { signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 });
+    assert.deepEqual(seen.at(-1).questions.injection, page, "no source, the page question");
+  }
 });
