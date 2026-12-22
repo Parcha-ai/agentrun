@@ -731,7 +731,7 @@ test("--run on a run that ended before its session came up fails, task or no tas
     const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex, ...more], { cwd: dir });
     assert.equal(out.code, 1, out.err);
     assert.equal(out.out, "", "no answer printed");
-    assert.match(out.err, /Run run-7 ended \(completed\) before its Codex session came up/);
+    assert.match(out.err, /Run run-7 has ended \(completed\): it has no Codex session to attach to\.\n {2}To continue it: agentrun runs message run-7 --content TEXT --base-url \S+, then attach again/);
     assert.deepEqual([seen.creates, seen.messages], [[], []]);
   }
 });
@@ -747,7 +747,7 @@ test("--run on a run that stopped with no session (its first client's wait lapse
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 });
   assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started} ms`);
   assert.equal(out.code, 1, out.err);
-  assert.match(out.err, /Run run-7 ended \(stopped\) before its Codex session came up/);
+  assert.match(out.err, /Run run-7 has ended \(stopped\): it has no Codex session to attach to\./);
   assert.ok(seen.probes <= 2, `${seen.probes} probes`);
 });
 
@@ -853,7 +853,7 @@ test("a person's stop of the run (it waits on a message, stopped) ends the attac
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { timeout: 30_000 });
   assert.equal(out.code, 0, out.err);
   assert.ok(Date.now() - started < 10_000, "ended at the read that found it stopped, not by the TUI's own exit");
-  assert.match(out.err, /agentrun codex: run run-7 ended \(stopped\): its Codex session with it\n/);
+  assert.match(out.err, /agentrun codex: run run-7 ended \(stopped\): its Codex session with it\n {2}To continue it: agentrun runs message run-7 --content TEXT --base-url \S+, then attach again\n/);
   assert.deepEqual(seen.other, []);
 });
 
