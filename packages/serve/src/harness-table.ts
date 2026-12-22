@@ -127,13 +127,13 @@ export interface HarnessEntry {
 }
 
 /** What one run of a module's adapter harness is given (HarnessModuleKit.adapterEntry): the model as its provider names it,
- *  where the session's proxy forwards it (origin, credential, auth, and `gateway` where serve's gateway is LiteLLM by its
+ *  where the session's proxy forwards it (origin, credential, auth, `headers` each request on serve's gateway carries, its run and attempt, and `gateway` where serve's gateway is LiteLLM by its
  *  configuration: ModelProxyOptions.gateway), the price of a request's usage, a log, the
  *  confinement its process starts under, and the skills it loads itself. serve chooses each from the run's model and
  *  this server's keys (providerFor), as it does for the built-in harnesses. */
 export interface ModuleLaunch {
   readonly model: string;
-  readonly provider: { readonly origin: string; readonly credential: () => string | Promise<string>; readonly auth?: "bearer" | "x-api-key"; readonly gateway?: "litellm" };
+  readonly provider: { readonly origin: string; readonly credential: () => string | Promise<string>; readonly auth?: "bearer" | "x-api-key"; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm" };
   /** What the session's proxy forwards with, for a model the route translates onto the harness's wire (an Ollama model on
    *  Anthropic's Messages: provider.ts routedProvider): the route's own fetch, answering at `provider.origin`. A module
    *  hands it to its model proxy (startModelProxy's `fetch`); absent, the network. */
@@ -322,7 +322,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     try {
       return await build({
         model: provider.modelId,
-        provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
+        provider: { origin: provider.origin, credential: provider.credential, ...(provider.auth ? { auth: provider.auth } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) },
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...loweredCeiling(needs),
         ...(ceiling ? { gatewayCeiling: ceiling } : {}),

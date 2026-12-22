@@ -178,6 +178,28 @@ test("Muse on a gateway of other models: its proxy is given the model's own outp
   assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
 });
 
+test("on serve's gateway, Goose's, agy's and Muse's proxies are given the headers that name the run and its attempt; on a provider's own endpoint, none", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const { gatewayHeadersOf, REQUEST_METADATA_ENV } = await import("../dist/request-metadata.js");
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "goose", recording.GOOSE_PIN, "goose");
+  await standIn(data, "agy", recording.AGY_PIN, "antigravity");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", ANTHROPIC_API_KEY: "fake-test-key", [REQUEST_METADATA_ENV]: JSON.stringify({ run_id: "run_1", turn: 1, attempt: 2 }) };
+  const headers = gatewayHeadersOf(env);
+  assert.ok(headers && Object.keys(headers).length > 0);
+  const calls = (globalThis[RECORDS] ??= []);
+  const given = async (id, model) => {
+    calls.length = 0;
+    await harnessTable(env)[id].adapter(env, { model, models: { getModel: () => undefined } });
+    return calls.map((call) => call.headers);
+  };
+  assert.deepEqual(await given("muse", META), [headers]);
+  assert.deepEqual(await given("agy", GEMINI), [headers]);
+  assert.deepEqual(await given("goose", { provider: "agent-model", modelId: MODEL }), [headers]);
+  assert.deepEqual(await given("goose", { provider: "anthropic", modelId: MODEL }), [undefined]);
+});
+
 test("a stand-in whose files no longer match its pin is refused by serve's own check before any adapter is made: Goose's binary changed after its sha256 was pinned, a file of Cursor's tree changed after its digest was pinned", { timeout: 60_000 }, async (t) => {
   withEnv(t, { AGENTRUN_LOG: "debug" }, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
   const data = join(await scratch(t), "agents");
