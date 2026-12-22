@@ -4,6 +4,7 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, FAL_OFFER_LOOKUPS, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
+import { SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS } from "./runner/meta-tools.js";
 import { SCRIPT_JAIL_ENV } from "./runner/script-jail.js";
@@ -3003,6 +3004,17 @@ const WORKSPACE_DISK_PATH = {
   description: "A path from the workspace disk's root, such as `desk/AGENTS.md`. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
+/** A host's sealed model login on the workspace's disk (model-login-store.ts). */
+const SEALED_LOGIN_MARK = { "x-agentrun-serve": "modelloginstore/1" };
+const CONNECTION_PATH = {
+  name: "connection_id", in: "path", required: true,
+  description: "The host's own id for its connection, as a run's `model_access.connection_id` names it. Not `.` or `..` alone, which HTTP clients take out of a path.",
+  schema: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" },
+};
+const SEALED_LOGIN_IF_MATCH = { name: "If-Match", in: "header", required: false, description: "The version this one replaces or removes, as an ETag here answered it (or `*`, any version): another there, or none on a write, is `412 precondition_failed` with `details.reason` `version_mismatch` and `details.version` the one there (null for none). Read and applied in turn within one server process; two processes writing one connection at once can both pass it.", schema: { type: "string" } };
+const SEALED_LOGIN_ETAG = { ETag: { description: "The object's version: the SHA-256 of its bytes, quoted.", schema: { type: "string" } }, "X-Content-Type-Options": ref("headers/NoSniff") };
+const SEALED_LOGIN_FAILED = { description: "`upstream_failed`: the disk refused the call or was not reached.", content: { "application/json": { schema: ref("schemas/Error") } } };
+const SEALED_LOGIN_WHO = "Only this server's own token, sent for no person (no `AgentRun-Caller`): anything else is `403 forbidden` with `details.reason` `model_login_store_server_token`. The disk's file routes refuse the object's place for every verb.";
 const RAW = { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } }, "*/*": { schema: { type: "string" } } };
 const HOME_PATHS = "A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`.";
 const HOME_WRITES = "A path more than 16 directories deep, past where the list goes, is `400 invalid_file_path`. A path at or under one of `capabilities.home.host_owned` (`learning/`, `sign-ins/`) is `403 system_file_forbidden` with `details.reason` `host_owned`: matched on the path as normalized, by its first segment folded (compatibility form, any case, no combining marks), so `./Learning/x` too. A link on the way, or as the file, is `403 system_file_forbidden` with `details.reason` `link`: never followed. A path that names a directory, or runs through a file, is `400 invalid_file_path`. An archived agent's home is written as any other's. Where \`capabilities.home.writes\` is false (no /proc/self/fd, as on macOS), the write or delete is \`501 unsupported_here\`.";
@@ -4042,6 +4054,40 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [WORKSPACE_DISK_PATH],
       responses: { "204": { description: "The file is gone." }, ...errors(400, 401, 403, 404, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not remove the file.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/model-logins/{connection_id}": {
+    get: {
+      operationId: "readSealedModelLogin", tags: ["agents"], summary: "EXPERIMENTAL: a connection's sealed model login, raw, with its version",
+      description: `The bytes the host last wrote for this connection, as they were sent, with their version as the ETag. ${SEALED_LOGIN_WHO} 404 \`not_found\` with \`details.reason\` \`no_model_login\` when the connection has none, or \`no_workspace_disk\` when the workspace has no disk yet; 424 when the disk can't be read, or holds there what no write here made.`,
+      parameters: [CONNECTION_PATH],
+      responses: {
+        "200": { description: "The sealed login.", headers: SEALED_LOGIN_ETAG, content: { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } } } },
+        ...errors(400, 401, 403, 404, 429, 500, 503), "424": SEALED_LOGIN_FAILED,
+      },
+      ...SEALED_LOGIN_MARK,
+    },
+    put: {
+      operationId: "writeSealedModelLogin", tags: ["agents"], summary: "EXPERIMENTAL: keep a connection's sealed model login, replacing the one there",
+      description: `The raw body becomes the connection's one object, whole: a reader sees the old one or the new one. The host seals it: the server keeps the bytes as they are and holds no key to them. **Send ciphertext alone**: a pane mounts the workspace's whole disk read-only at \`/ws\`, so an agent's commands can read the object, and a runner can overwrite it or put an older one back. Name the workspace, the person, the provider, the connection, its generation and its version in the seal's authenticated data, and check them against the host's own record on opening. ${SEALED_LOGIN_WHO} 1 to ${SEALED_MODEL_LOGIN_MAX} bytes (\`capabilities.limits.sealed_model_login_max_bytes\`): empty is 400, over it 413. 404 with \`details.reason\` \`no_workspace_disk\` when the workspace has no disk yet; 424 when the disk did not take it: whether it landed is then unknown, so read before writing again.`,
+      parameters: [CONNECTION_PATH, SEALED_LOGIN_IF_MATCH],
+      requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } } } },
+      responses: {
+        "200": { ...json(closed({
+          connection_id: { type: "string" },
+          version: { type: "string", pattern: "^[0-9a-f]{64}$", description: "The SHA-256 of the bytes, as the ETag names it." },
+          size_bytes: { type: "integer", minimum: 1, maximum: SEALED_MODEL_LOGIN_MAX },
+        }), "The object as it is kept."), headers: SEALED_LOGIN_ETAG },
+        ...errors(400, 401, 403, 404, 412, 413, 429, 500, 503), "424": SEALED_LOGIN_FAILED,
+      },
+      ...SEALED_LOGIN_MARK,
+    },
+    delete: {
+      operationId: "deleteSealedModelLogin", tags: ["agents"], summary: "EXPERIMENTAL: remove a connection's sealed model login",
+      description: `204 once none is there, one that was not there included, with or without If-Match. ${SEALED_LOGIN_WHO} 404 with \`details.reason\` \`no_workspace_disk\` when the workspace has no disk; 424 when the disk did not remove it: ask again.`,
+      parameters: [CONNECTION_PATH, SEALED_LOGIN_IF_MATCH],
+      responses: { "204": { description: "The connection has no sealed login here." }, ...errors(400, 401, 403, 404, 412, 429, 500, 503), "424": SEALED_LOGIN_FAILED },
+      ...SEALED_LOGIN_MARK,
     },
   },
   "/workspace/disk/import": {
@@ -5583,6 +5629,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Limits: {
     fal_quote_max_body_bytes: { type: "integer", minimum: 1, description: `The largest body \`POST /v2/fal/quote\` takes, ${FAL_QUOTE_MAX_BODY} bytes (32 MiB), so a job's input can carry its media inline as data URIs. \`max_body_bytes\` is every other route's. Over it, 413 \`payload_too_large\` with \`details.limit\` \`fal_quote_max_body_bytes\`.`, "x-agentrun-serve": "falquote/2" },
+    sealed_model_login_max_bytes: { type: "integer", minimum: 1, description: `The largest sealed model login \`PUT /v2/workspace/disk/model-logins/{connection_id}\` takes, ${SEALED_MODEL_LOGIN_MAX} bytes. Over it, 413 \`payload_too_large\` with \`details.limit\` \`sealed_model_login_max_bytes\`.`, "x-agentrun-serve": "modelloginstore/1" },
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {
@@ -6499,6 +6546,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     run_onepassword: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take \`onepassword_token\` (RunCreate \`onepassword_token\`): the run's own 1Password service account token, handed to each of its shell commands as \`OP_SERVICE_ACCOUNT_TOKEN\`. The runner that claims a run reads it, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_ONEPASSWORD_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runonepassword/1" },
     github_operator: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).", "x-agentrun-serve": "githuboperator/1" },
     model_login: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. False or absent elsewhere, where the field is refused (422, or 503 while an earlier runner is there).", "x-agentrun-serve": "modellogin/1" },
+    model_login_store: { type: "boolean", description: "Whether a host keeps a sealed model login per connection on the workspace's own disk, with a server token: PUT, GET and DELETE /workspace/disk/model-logins/{connection_id}. True only while this server keeps workspace disks (Archil on); whether this workspace's disk is made is GET /workspace/disk's to say. Apart from `model_login`, which says a run may use a login. Absent on an earlier server, which has no such route (404).", "x-agentrun-serve": "modelloginstore/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },

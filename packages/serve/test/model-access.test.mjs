@@ -260,6 +260,9 @@ test("a runner of an earlier build would run model_access on a key: a start with
   // This runner can ask for the login but refuses the pinned SDK's OAuth refresh marker at CLI startup.
   await store.runners.put({ ...runner, version: "0.1.0-beta.1124" });
   assert.equal(await modelLoginKnown(store.runners), false);
+  // This release was cut before runners kept `billing: "plan"` on a run's usage lines.
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1126" });
+  assert.equal(await modelLoginKnown(store.runners), false);
   // The runner rolled to the floor: the start is checked as any other (this test's server refuses it for its one user).
   await store.runners.put({ ...runner, version: MODEL_LOGIN_FLOOR });
   assert.equal(await modelLoginKnown(store.runners), true);

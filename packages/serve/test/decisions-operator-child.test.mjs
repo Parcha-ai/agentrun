@@ -309,8 +309,10 @@ for (const live of [false, true]) {
 }
 
 test("a child cannot name its price or model, and two concurrent calls share the last operator allowance", async t => {
-  const f = await fixture(t, { ceiling: String(hold / 1e6) });
-  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]));
+  // The first reply stays in flight until the other call is refused: once it settles, the refusal is a final one.
+  const f = await fixture(t, { ceiling: String(hold / 1e6), gateway: { hold: () => true } });
+  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]),
+    undefined, { onCeiling: f.gw.release });
   assert.equal(answers[0].code, "invalid_request");
   assert.equal(f.gw.requests.length, 1);
   assert.equal(answers.filter(a => a === "ok").length, 1);
@@ -1197,7 +1199,7 @@ for (const path of ["decision", "rank", "guard"]) for (const [name, options, usd
   const held = heldJev(hostedJev(env), f.store, claim, env, runnerLedger(f.store, claim, 1), () => {}, async () => true);
   const ctx = { decisionId: "d", signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 };
   const url = "https://example.test";
-  const model = path === "decision" ? "jev-1.14.0" : "jev-1.16.0";
+  const model = "jev-1.16.0";
   const request = path === "decision" ? { ...ask, model } : path === "rank" ? judgeRequest(url, "find it", ["one"]) : pageGuardRequest(url, 200, "page");
   const bytes = Buffer.byteLength(JSON.stringify({ state: request.state, questions: request.questions }));
   const reserved = Math.ceil(bytes * 0.042);
@@ -1380,6 +1382,7 @@ for (const arm of ["absorbed in flight", "run-paid in flight", "absorbed", "abso
     const request = records.find(r => r.kind === "runner.request").data;
     assert.equal(request.heldUsd, held / 1e6);
     assert.equal(!!request.ledgerId, protectedTurn);
+    if (arm === "no crash") await protectedLedger(f.store, first, launch).flush(5000);
     await original.close();
     const receipt = await f.operator();
     if (absorbed) {
@@ -1465,6 +1468,8 @@ for (const arm of ["absorbed in flight", "run-paid in flight", "absorbed", "abso
             const step = await take(arm === "high hold" ? 0.008 : 0.012);
             assert.ok(step.id);
             await step.settle(0);
+            // The next claim must read this settle. Its ledger write is never waited for by the settle (runner-ledger.ts close).
+            await protectedLedger(f.store, next, launch).flush(5000);
           }
         } else if (sibling) {
           const [one, two] = receipt.local;

@@ -2603,9 +2603,11 @@ For page checks the run sends only bounded text. The runner supplies the questio
 With `run_gateway` and direct web admission (`tool_admission_v1`), a ranking request is refused before
 dispatch with “Web admission unavailable for this route.” The run's key incurs no ranking charge.
 
-On `operator_gateway`, workflow decisions default to `jev-1.16.0`. A node may explicitly name `jev-1.16.0` or
-`jev-1.14.0`. Serve rejects other models before sending a request. Ranking and guard checks always use
-`jev-1.16.0`. On `run_gateway`, the run may choose its decision model.
+On either route, workflow decisions run on `jev-1.16.0`. A node may omit `model` or name `jev-1.16.0`. Serve
+rejects any other model, aliases such as `jev-latest` included, before sending a request. A saved workflow that
+names another one shows a run blocker and starts no run (`409 agent_not_runnable`): change the node's `model` to
+`jev-1.16.0` or remove it. Ranking
+and guard checks always use `jev-1.16.0`.
 
 Both selections keep decision and ranking receipts and spend limits. On the operator route, decisions and
 ranking draw the run's `typesafe` allowance and pool unless `AGENTRUN_ABSORBED_PROVIDERS` includes `typesafe`.
@@ -3457,6 +3459,12 @@ one 30-second deadline. A refusal on any window decides the read. The `result_gu
 decision per checked read, without content. Its fields include `surface` (`agentrun_web` or `agentrun_mcp`),
 `mode`, `action`, `reason_class`, `latency_ms`, `judged_chars`, `route` and `run_id`. With no host configured,
 web reads pass through with `judge=none`. MCP result moderation stays off without a launch hook.
+
+Runners apart from the server share 8 result check slots. A check that finds them full waits for one inside
+its 30 seconds, web and MCP checks each in their own line, and is logged `skipped=busy` if none comes free
+while it can still be asked. In shadow a process runs at most 32 checks behind their deliveries, holding at
+most 2,048,000 characters between them; one past either is skipped as busy at once. A check the host answers
+`check_unavailable` is asked once more within the same 30 seconds.
 An invalid `AGENTRUN_WEB_RESULT_GUARD` or `AGENTRUN_RESULT_GUARD` value selects shadow and produces
 one warning per setting per process.
 
@@ -6588,6 +6596,32 @@ The server, the store's relay and the runner carry ciphertext alone.
    asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
    itself. The token goes when the claim is let go, with the worker's process.
 
+#### A sealed model login kept on the workspace's disk
+
+EXPERIMENTAL. A host can keep the login behind each connection on the workspace's own disk (`POST /v2/workspace/disk`),
+one sealed object per connection, where `features.model_login_store` is true (this server keeps workspace disks):
+
+```sh
+curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+  -H "content-type: application/octet-stream" --data-binary @login.sealed
+```
+
+- **Calls.** `PUT` replaces the object whole and answers `{connection_id, version, size_bytes}`; `GET` answers the bytes
+  as they were sent; `DELETE` is 204 whether or not one was there. `{connection_id}` is the id a run's `model_access`
+  names. `version` is the bytes' SHA-256, also the `ETag`. `If-Match` on a `PUT` or `DELETE` refuses another version
+  (`412 precondition_failed`, `details.version` the one there). It is read and applied in turn within one server process;
+  two processes writing one connection at once can both pass it, so a host with several writers keeps its own lease.
+- **Size.** 1 byte to 64 KiB (`limits.sealed_model_login_max_bytes`); over it is `413 payload_too_large`.
+- **Who.** The server's own token, sent for no person (no `AgentRun-Caller`). A key made in the console, a signed-in page
+  and a token sent for a person are `403 forbidden` with `details.reason` `model_login_store_server_token`.
+- **Where.** `.model-logins/` at the disk's root. The disk's file routes, its MCP tools and a pane's `desk_write` refuse
+  that folder for every verb, and no list names it.
+- **Send ciphertext alone.** A pane mounts the whole disk read-only at `/ws`, so an agent's commands can read an object,
+  and a runner holds the disk's account key, so it can overwrite, delete or put back an older one. Seal the login under a
+  key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
+  version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
+  bytes, never opens them and never hands them to a run: a run's token comes from the hook above.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
@@ -7058,7 +7092,7 @@ Jev models on that route. Explicit Jev requests through the OpenRouter provider 
 With automatic routing the server uses the following provider keys.
 
 - Jev, TypeSafe's System One, through `@parcha/agentrun-jev`, answers a node that names no provider.
-  Both direct and gateway TypeSafe requests default to `jev-1.16.0`. Set the node's `model` to use another version.
+  Both direct and gateway TypeSafe requests default to `jev-1.16.0`. Set the node's `model` to use another version; with `AGENTRUN_JEV_ROUTE` set, only `jev-1.16.0` is taken.
   Set `TYPESAFE_API_KEY`: it is the route whose key stays out of a run's reach (below). `OPENROUTER_API_KEY` also works,
   for Jev through OpenRouter, and so does a model gateway on OpenRouter: with `AGENT_MODEL_BASE_URL` on the host
   `openrouter.ai` and neither key set, Jev runs on `AGENT_MODEL_API_KEY`.
@@ -7070,7 +7104,7 @@ With automatic routing the server uses the following provider keys.
   was lost after sending is never sent again on either route: the run escalates it as interrupted. Capabilities say which
   route it runs on (`route: "parallel"` or `"openrouter"`).
 - OpenRouter's Decisions models answer a node that says `provider: "openrouter"` and names its model in `model`
-  (`liquid/d1`, `perplexity/pplx-decider-v1.2`, `cloudflare/clef`, `typesafe/jev-1.14`). They run on the OpenRouter key
+  (`liquid/d1`, `perplexity/pplx-decider-v1.2`, `cloudflare/clef`, `typesafe/jev-1.16`). They run on the OpenRouter key
   Jev's OpenRouter route reads (`OPENROUTER_API_KEY`, else `AGENT_MODEL_API_KEY` with `AGENT_MODEL_BASE_URL` on
   openrouter.ai), laid on the run's claim's own environment as Jev's is. That key is also the model
   gateway's, which a run's process holds. Images to them are experimental. A model that cites the web returns

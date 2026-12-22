@@ -11,7 +11,7 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
-import { codeOutputKeys } from "./code-output.js";
+import { codeOutput } from "./code-output.js";
 import { stateReadChecks } from "./workflow-state-reads.js";
 import { interruptionOf, moveEffectAttempt, type EffectAttempt, type EffectAttemptEvent, type InterruptedAttempt } from "./workflow-effect-attempt.js";
 import { missingOutputFields, predicatePathMiss } from "./workflow-probe-results.js";
@@ -1016,9 +1016,9 @@ function checkDocument(
           // Authoring only. At run time the host can supply runCode and afterNode patches.
           // Keep those contracts and the existing checks for reads after code unchanged.
           if (authoring && workflow.output?.path) {
-            const names = node.as ? [node.as] : codeOutputKeys(node.code);
-            if (names) for (const key of names) written.add(key);
-            else dynamicPatch = true;
+            const { keys, closed } = node.as ? { keys: [node.as], closed: true } : codeOutput(node.code);
+            for (const key of keys) written.add(key);
+            if (!closed) dynamicPatch = true;
           }
           const patches = probeCodePatches(node.code, { path, label: node.label });
           const keys = new Set(patches.flatMap((patch) => Object.keys(patch)));
@@ -3216,7 +3216,7 @@ function checkDecisionProviders(node: WorkflowNode, deps: WorkflowDeps, workflow
     if (!provider) throw new Error(`${what} names the decision provider ${id}, which this host does not have`);
     const capabilities = provider.capabilities;
     if (choice.evidence === "required" && capabilities.evidence === "none") throw new Error(`${what} requires evidence, and the decision provider ${id} gives none`);
-    if (choice.model !== undefined && capabilities.models && !capabilities.models.includes(choice.model)) throw new Error(`${what} pins the model ${choice.model}, which the decision provider ${id} does not answer with`);
+    if (choice.model !== undefined && capabilities.models && !capabilities.models.includes(choice.model)) throw new Error(`${what} pins the model ${choice.model}, which the decision provider ${id} does not answer with; it answers with ${capabilities.models.join(", ")}`);
     const missing = [...new Set(types.filter((type) => !(capabilities.types as string[]).includes(type)))];
     if (missing.length) throw new Error(`${what} asks ${missing.join(", ")} questions, which the decision provider ${id} does not answer`);
     if (count !== null && capabilities.maxQuestions !== null && count > capabilities.maxQuestions) throw new Error(`${what} asks ${count} questions, more than the ${capabilities.maxQuestions} one request to ${id} may hold`);

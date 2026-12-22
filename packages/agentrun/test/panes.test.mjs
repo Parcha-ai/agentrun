@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { againCommand, PANE_NAME } from "../lib/pane.mjs";
+import { panesTable } from "../lib/panes.mjs";
 import { checkout } from "./pane-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
@@ -71,7 +72,7 @@ async function panesServer(t, { panes, listing, removals = {}, route, agents = [
     for await (const chunk of req) void chunk;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     seen.push(`${req.method} ${req.url}`);
-    const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    const json = (status, value) => value === undefined ? res.writeHead(status).end() : res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return agentsRefusal ? json(...agentsRefusal) : json(200, { agents, next_cursor: null });
     if (req.method === "GET" && req.url === at && listing) return json(...listing);
     if (req.method === "GET" && req.url === at && panes) return json(200, panes);
@@ -122,7 +123,7 @@ test("agentrun panes ls: the agent's panes as a table (name, run, CLI, state, fo
   const none = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", empty.base]);
   assert.equal(none.out, "Agent widget has no live panes (no maximum of live panes).\n");
 
-  const older = await panesServer(t);
+  const older = await panesServer(t, { listing: [404, { error: { code: "not_found", message: "no route /agents/widget/panes" } }] });
   const old = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", older.base]);
   assert.equal(old.code, 5);
   assert.match(old.err, /agentrun panes ls: this server doesn't list panes yet\./);
@@ -261,6 +262,36 @@ test("a token refused (401, 403) by the panes routes or the agent lookup exits 4
   }
 });
 
+test("panes ls caps each cell before one long value can widen every row", () => {
+  const long = "x".repeat(1024);
+  const short = { name: "main", run_id: "run-7", cli: "codex", state: "running", folder: "work" };
+  const rows = panesTable([{ name: long, run_id: long, cli: long, state: long, stopping: true, folder: long }, ...Array(2000).fill(short)]).split("\n");
+  assert.equal(rows.length, 2002);
+  assert.equal(rows.at(-1).length, 4 * (128 + 2) + short.folder.length);
+  const cut = `${"x".repeat(127)}…`;
+  assert.equal(rows[1], [cut, cut, cut, `${"x".repeat(116)}… (stopping)`, cut].join("  "));
+  const run = "r".repeat(128);
+  const table = panesTable([{ run_id: run, folder: `${"x".repeat(126)}🌍/more` }]);
+  assert.ok(table.includes(run));
+  assert.ok(table.endsWith(`${"x".repeat(126)}…`));
+});
+
+test("panes ls and rm clean zero-width characters, direction marks and tags from terminal output", async (t) => {
+  const { env } = scratch("panes-marks");
+  const marked = "a\u200bb\u200cc\u200dd\u200ee\u200ff\u061cg\ufeffh\u{e0001}i\u{e0020}j\u{e0041}k\u{e007f}l";
+  const { base } = await panesServer(t, {
+    panes: { panes: [{ name: marked }], max_panes: null },
+    removals: { live: [409, { error: { code: "pane_live", message: marked } }] },
+  });
+  const run = (...args) => cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["panes", ...args, "--agent", "widget", "--base-url", base]);
+  const ls = await run("ls");
+  assert.equal(ls.code, 0, ls.err);
+  assert.match(ls.out, /^a b c d e f g h i j k l  /m);
+  const rm = await run("rm", "live");
+  assert.equal(rm.code, 1);
+  assert.match(rm.err, /pane_live: a b c d e f g h i j k l\n$/);
+});
+
 test("agentrun panes ls with no maximum lists 200,000 panes as one table", { timeout: 120_000 }, async (t) => {
   const { env: base0 } = scratch("panes-many");
   const panes = Array.from({ length: 200_000 }, (_, i) => ({ name: `p${i}`, run_id: `run-${i}`, cli: "codex", state: "running", stopping: false, folder: `wt/widget/p${i}` }));
@@ -273,14 +304,16 @@ test("agentrun panes ls with no maximum lists 200,000 panes as one table", { tim
   assert.equal(lines[199_999 + 2], "p199999  run-199999  codex  running  wt/widget/p199999");
 });
 
-test("a JSON 404 with no code is the server's own answer, not a missing route: rm and ls say it and exit 1, not 5", { timeout: 60_000 }, async (t) => {
-  const { env: base0 } = scratch("panes-json-404");
-  const env = { ...base0, AGENTRUN_API_KEY: TOKEN };
-  const { base } = await panesServer(t, { listing: [404, { detail: "no agent" }], removals: { "feat-x": [404, { detail: "no pane" }] } });
-  const rm = await cli(env, ["panes", "rm", "feat-x", "--agent", "widget", "--base-url", base]);
-  assert.equal(rm.code, 1, rm.err);
-  assert.equal(rm.err, "agentrun panes rm: agent widget has no pane feat-x to remove (http_404: HTTP 404). `agentrun panes ls` lists its panes.\n");
-  const ls = await cli(env, ["panes", "ls", "--agent", "widget", "--base-url", base]);
-  assert.equal(ls.code, 1, ls.err);
-  assert.equal(ls.err, "agentrun panes ls: http_404: HTTP 404\n");
-});
+for (const [kind, body] of [["empty", undefined], ["proxy", { message: "Not Found" }], ["detail only", { detail: "no pane" }]]) {
+  test(`panes ls and rm: a 404 without a server error (${kind}) is unexpected, not evidence of a missing route or pane`, async (t) => {
+    const { env } = scratch("panes-404");
+    const refusal = [404, body];
+    const { base } = await panesServer(t, { listing: refusal, removals: { "feat-x": refusal } });
+    for (const args of [["ls"], ["rm", "feat-x"]]) {
+      const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["panes", ...args, "--agent", "widget", "--base-url", base]);
+      assert.equal(out.code, 1, out.err);
+      assert.match(out.err, /unexpected response \(HTTP 404\)/);
+      assert.doesNotMatch(out.err, /has no pane|doesn't (list|support)/);
+    }
+  });
+}

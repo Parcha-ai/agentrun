@@ -19,14 +19,15 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
-async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true } = {}) {
+async function attachedSession(t, { graceMs = 300, script, env = {}, attach = true, answer } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   // `script`: what each turn does in order, in place of its text (fake-app-server.mjs FAKE_CODEX_SCRIPT).
   if (script) writeFileSync(join(dir, 'script.json'), JSON.stringify(script));
   const resumes = join(dir, 'resumes');
   const booked = [];
+  // `answer`: the provider's last event for a request, when it is not a completed one.
   const fetch = async () => {
-    const events = [{ type: 'response.output_text.delta', delta: 'ok' }, { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+    const events = [{ type: 'response.output_text.delta', delta: 'ok' }, answer?.() ?? { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
     return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   const adapter = codexAdapter({
@@ -60,7 +61,7 @@ async function attachedSession(t, { graceMs = 300, script, env = {}, attach = tr
       if (session.state === 'open_turn') await session.settleOpenTurn();
     },
   };
-  return { session, folded, transcript, booked, events, door, resumed, dir };
+  return { session, folded, transcript, booked, events, door, resumed, dir, stop };
 }
 
 /** A client: what it was sent, and a request that resolves with its answer. */
@@ -236,11 +237,34 @@ test("a client's turn/interrupt is the session's interrupt; the client stays att
   assert.ok(busy.result.turn.id);
   assert.deepEqual((await tui.ask('turn/interrupt', { threadId: 'x', turnId: busy.result.turn.id })).result, {});
   assert.equal((await s.session.turnEnd()).status, 'interrupted');
+  await until(() => tui.got.some((m) => m.method === 'turn/completed' && m.params.turn.id === busy.result.turn.id));
+  const heard = tui.got.find((m) => m.method === 'turn/completed' && m.params.turn.id === busy.result.turn.id).params.turn;
+  assert.deepEqual([heard.status, heard.error], ['interrupted', null]);
   const next = await tui.ask('turn/start', { input: [{ type: 'text', text: 'after the stop' }] });
   assert.ok(next.result.turn.id, JSON.stringify(next));
   assert.equal((await s.session.turnEnd()).status, 'completed');
   // The next turn answers the client's message (a stopped prompt the rollout never held is carried into it, as settleOpenTurn does).
   assert.match(texts(await s.transcript(), 'assistant').at(-1), /^echo: [\s\S]*after the stop$/);
+  tui.close();
+});
+
+// A halt that is no stop (the provider's content filter here) fails the turn, and the client hears it failed with the
+// reason; its host's own abort is a stop, heard as interrupted.
+test("a client's turn the harness halts is heard failed with its error; one the host aborts is heard interrupted", { timeout: 30_000 }, async (t) => {
+  let filtered = true;
+  const s = await attachedSession(t, { answer: () => (filtered ? { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, usage: { input_tokens: 12, output_tokens: 0 } } } : undefined) });
+  const tui = client(s.session, s.door);
+  const ended = (id) => tui.got.find((m) => m.method === 'turn/completed' && m.params.turn.id === id)?.params.turn;
+  const halted = (await tui.ask('turn/start', { input: [{ type: 'text', text: 'filtered' }] })).result.turn.id;
+  const outcome = await s.session.turnEnd();
+  assert.equal(outcome.status, 'failed');
+  await until(() => ended(halted));
+  assert.deepEqual([ended(halted).status, ended(halted).error?.message], ['failed', outcome.error]);
+  filtered = false;
+  const busy = (await tui.ask('turn/start', { input: [{ type: 'text', text: 'busy lines' }] })).result.turn.id;
+  s.stop.abort();
+  await until(() => ended(busy));
+  assert.deepEqual([ended(busy).status, ended(busy).error], ['interrupted', null]);
   tui.close();
 });
 

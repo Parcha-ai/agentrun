@@ -29,10 +29,18 @@ test('a deleted output producer behind parallel patches is caught without runnin
   const doc = flow({ node: 'parallel', label: 'both', branches: [code('first', 's => ({ text: s.topic.toUpperCase() })'), branch] });
   doc.output.path = 'step';
   assert.equal(check(doc).issues[0].code, 'STATE_PATH_UNPRODUCED');
-  for (const source of ['s => ({ [s.topic]: {} })', 's => ({ ...s })', 's => s']) {
+  for (const source of ['s => ({ [s.topic]: {} })', 's => ({ ...s })', 's => s', 's => { const make = () => ({ step: 1 }); return make(); }']) {
     branch.code = source;
     assert.equal(check(doc).ok, true);
     assert.match(check(doc).warnings[0], /step.*code/);
+  }
+  for (const source of [
+    's => { const step = { text: s.topic }; return { step }; }',
+    'function (s) { if (!s.topic) return s; return { step: { text: s.topic } }; }',
+    's => ({ ...s, step: { text: s.topic } })',
+  ]) {
+    branch.code = source;
+    assert.deepEqual(check(doc), { ok: true });
   }
   branch.code = 's => ({ "step": { text: s.topic } })';
   assert.deepEqual(check(doc), { ok: true });
@@ -126,4 +134,13 @@ test('a nested escalation skips the enclosing output check after a code patch', 
   assert.equal(broken.ok, false);
   assert.equal(broken.issues[0].path, '/root/steps/1/workflow');
   assert.match(broken.issues[0].message, /reply/);
+});
+
+test('a code block that assigns to the state it receives can still be saved', async () => {
+  const doc = flow({ node: 'code', label: 'prepare', code: 's => { s.reply = { text: s.topic }; return { copy: s.topic }; }' });
+  doc.output.path = 'reply';
+  assert.deepEqual((await runWorkflow(doc, { topic: 'fruit' }, {})).output, { text: 'fruit' });
+  const result = check(doc);
+  assert.equal(result.ok, true);
+  assert.match(result.warnings[0], /reply/);
 });

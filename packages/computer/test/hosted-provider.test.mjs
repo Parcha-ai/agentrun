@@ -3453,7 +3453,8 @@ test("facts.labels.packed.unpacked: a listing by name asked both ways keeps to o
 	assert.equal(listed.ok, false);
 	assert.equal(listed.error.code, "timeout", JSON.stringify(listed.error));
 	assert.ok(took < ms + 150, `the listing took ${took} ms, past its bound of ${ms}`);
-	assert.equal(host.budgets[0], ms);
+	// The bound starts before the first ask is made, so a clock tick or two may be gone from it already.
+	assert.ok(host.budgets[0] <= ms && host.budgets[0] > ms - 100, `the first ask was given ${host.budgets[0]} ms, not the whole bound of ${ms}`);
 	assert.ok(host.budgets[1] <= ms * 0.25 + 20, `the second ask was given ${host.budgets[1]} ms, more than what the first left of ${ms}`);
 });
 
