@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { COMPUTER_RELEASE } from "../dist/computer-held.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { createDispatchLoop } from "../dist/runner/dispatch.js";
 import { startRunner } from "../dist/runner/runner.js";
@@ -27,6 +28,8 @@ function heldTurns({ clients = false, keeps = false } = {}) {
     const answered = new Promise((resolve) => (finishTurn = resolve));
     let stopNow;
     const stopped = new Promise((resolve) => (stopNow = resolve));
+    let letGo;
+    const released = new Promise((resolve) => (letGo = resolve));
     const end = async (journal, staged) => {
       const id = await journal.mintId();
       journal.stage({ ...staged, effect: id, ...(staged.take ? { take: staged.take.map((command) => ({ command, effect: id })) } : {}) });
@@ -36,6 +39,8 @@ function heldTurns({ clients = false, keeps = false } = {}) {
       deps,
       claim: null,
       stopCalls: [],
+      /** The rows handed on to it, by id. */
+      commands: [],
       /** How long each stop's release had left, as LoopDeps.releaseBy said when it came. */
       releaseLeft: [],
       finishTurn: () => finishTurn(),
@@ -49,12 +54,15 @@ function heldTurns({ clients = false, keeps = false } = {}) {
         }
         const reason = loop.stopCalls[0];
         if (reason.kind === "command") {
+          if (keeps === "until released") await released;
           await end(journal, { run: { state: "stopped" }, take: [reason.commandId] });
           return { state: "stopped" };
         }
         return { state: "interrupted" };
       },
-      async command() {
+      async command(row) {
+        loop.commands.push(row.id);
+        if (row.kind === COMPUTER_RELEASE) letGo();
         return { taken: true };
       },
       async stop(reason) {
@@ -190,6 +198,17 @@ test("a person's stop that keeps the computer for its owner, found as the runner
   const row = await sendCommand(server, "run-1", { kind: "stop" });
   await within(runner.close(), 20_000, "the close resolved once the stopped run ended");
   assert.deepEqual(loop.stopCalls, [{ kind: "command", commandId: row.id }], "no shutdown cut the stop's end");
+  assert.equal((await server.runs.get("run-1")).state, "stopped");
+});
+
+test("the owner's release of a kept computer, saved before the stop the close finds, still reaches the run: its end waits for no shutdown", async (t) => {
+  // Neither row's write is told: the close's own read finds the stop, and the command poll, in the drain, the release.
+  const { server, runner, loop } = await holding(t, 600_000, { clients: true, keeps: "until released", timing: { commandPollMs: 1_000 }, watched: false });
+  const release = await sendCommand(server, "run-1", { kind: COMPUTER_RELEASE });
+  const stop = await sendCommand(server, "run-1", { kind: "stop" });
+  await within(runner.close(), 20_000, "the close resolved once the computer was let go");
+  assert.deepEqual(loop.commands, [release.id], "the release was handed on, once");
+  assert.deepEqual(loop.stopCalls, [{ kind: "command", commandId: stop.id }], "the stop was handed on once, and no shutdown cut its end");
   assert.equal((await server.runs.get("run-1")).state, "stopped");
 });
 

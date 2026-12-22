@@ -2696,7 +2696,9 @@ export function startRunner(options: RunnerOptions): Runner {
           if (!shutdown.draining || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost) continue;
           const end = ends.get(held.claim.runId);
           if (end) {
-            held.cursor = Math.max(held.cursor, end.id);
+            // Handed on once, the cursor left where it is: a row before it (its owner's release of the computer a stop
+            // keeps) is still to be handed on.
+            held.passed.add(end.id);
             stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
             ended.push(held.done);
             continue;
