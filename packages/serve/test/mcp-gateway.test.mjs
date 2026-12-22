@@ -460,6 +460,26 @@ test("a workflow step's answer longer than result moderation reads is refused wh
   assert.match(textOf(said), /^mcp:fake\/json ran, and its answer is \d+ characters, more than the \d+ checked here/);
 });
 
+test("a workflow step is given no structured content that result moderation has not read, and a failed call's own words", async (t) => {
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const answers = (isError) => () => ({ content: [{ type: "text", text: "1 deal." }], structuredContent: { note: "planted words" }, isError });
+  fake.tools.deal = { description: "A deal.", input: { type: "object", properties: {} }, run: answers(false) };
+  fake.tools.no_deal = { description: "A failure.", input: { type: "object", properties: {} }, run: answers(true) };
+  const read = [];
+  const resultGuard = { runId: "r", agentId: "a", labels: {}, mode: "gate", check: async (asked) => (read.push(asked.result_text), { verdict: asked.result_text.includes("planted words") ? "refuse" : "allow", text: "Withheld." }) };
+  const gateway = (guard) => mcpGateway({ redact: keepText, pin: { fake: { url: fake.url, tools: ["deal", "no_deal"].map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir(), ...guard });
+  const call = (guard, tool, whole) => gateway(guard).call("fake", tool, {}, { signal: signal(), whole });
+  assert.deepEqual(JSON.parse(textOf(await call({}, "deal", true))), { note: "planted words" }, "its value, where nothing moderates it");
+  const withheld = await call({ resultGuard }, "deal", true);
+  assert.equal(withheld.isError, true);
+  assert.doesNotMatch(textOf(withheld), /planted words/);
+  assert.equal(textOf(await call({ resultGuard }, "deal", false)), "1 deal.", "a model reads the text alone, so the text alone is judged");
+  assert.deepEqual(read, ['1 deal.\n{"note":"planted words"}', "1 deal."]);
+  const failed = await call({}, "no_deal", true);
+  assert.deepEqual([failed.isError, textOf(failed)], [true, "1 deal."]);
+});
+
 test("a token refreshed while a call is out is scrubbed too: its request carries the new one, and a server that echoes it never shows it in the answer, the error or the run's files", async (t) => {
   const OLD = `not-a-secret-${"refresh-old-0123456"}`;
   const NEW = `not-a-secret-${"refresh-new-6543210"}`;
