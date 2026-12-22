@@ -11,11 +11,11 @@ import * as acp from "../../../run-adapters-acp/dist/index.js";
 
 export * from "../../../run-adapters-acp/dist/index.js";
 
-/** Where the records are kept: `{ factory, debug, maxOutputTokens, headers }` per call, in order. */
+/** Where the records are kept: `{ factory, model, debug, maxOutputTokens, headers }` per call, in order. */
 export const RECORDS = Symbol.for("agentrun.test.acp-adapter-calls");
 const records = () => (globalThis[RECORDS] ??= []);
 const recorded = (factory) => (options) => {
-  records().push({ factory, debug: options?.debug, maxOutputTokens: options?.maxOutputTokens, headers: options?.provider?.headers });
+  records().push({ factory, model: options?.model, debug: options?.debug, maxOutputTokens: options?.maxOutputTokens, headers: options?.provider?.headers });
   return acp[factory](options);
 };
 

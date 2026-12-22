@@ -8,6 +8,7 @@
 // binary is run.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -22,6 +23,14 @@ const needsMuse = MUSE_BINARY ? false : "AGENTRUN_TEST_MUSE is not set: it names
 const GATEWAY = "https://gateway.invalid";
 const MODELS = ["muse-spark-1.3", "muse-ember-1.1", "muse-ember-1.0"];
 const namesInstall = (data) => (text) => /HARNESS_NOT_INSTALLED/.test(text) && text.includes(`agentrun harness install muse --data ${data}`);
+
+/** A gateway on loopback that lists `ids` at GET /v1/models. */
+async function gateway(t, ids) {
+  const server = createServer((req, res) => res.end(JSON.stringify(req.url === "/v1/models" ? { data: ids.map((id) => ({ id })) } : {})));
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
 
 async function dataWith(t, binary) {
   const data = join(await scratch(t), "agents");
@@ -81,7 +90,13 @@ test("its entry runs only its own models, on the gateway alone, and chooses Spar
   assert.equal(muse.runs(env, "agent-model/muse-ember-1.0"), true);
   assert.equal(muse.runs(env, "agent-model/gpt-5.4"), false);
   assert.equal(muse.runs({ [DATA_ENV]: data }, "agent-model/muse-spark-1.3"), false, "no gateway: none");
-  assert.deepEqual(await muse.model(env, undefined, true), { model: { provider: MODEL_PROVIDER, modelId: "muse-spark-1.3" } });
+  const served = { ...env, AGENT_MODEL_BASE_URL: await gateway(t, ["muse-spark-1.3", "gpt-5.4"]) };
+  assert.deepEqual(await muse.model(served, undefined, true), { model: { provider: MODEL_PROVIDER, modelId: "muse-spark-1.3" } });
+  assert.match((await muse.model(served, "agent-model/gpt-5.4", true)).why, /Muse Code runs agent-model\/muse-spark-1\.3, /, "listed, and none of Muse's");
+  // One of Muse's that the gateway does not list is refused where it is chosen, naming what was asked.
+  const unlisted = await muse.model(served, "agent-model/muse-ember-1.0", true);
+  assert.deepEqual([unlisted.needs, unlisted.host], ["model", false]);
+  assert.match(unlisted.why, /agent-model\/muse-ember-1\.0 is not one: the gateway does not list muse-ember-1\.0 at GET \S+\/v1\/models/);
   assert.equal(await muse.model(env, undefined, false), undefined);
   const provider = providerFor("openai-responses", env, { provider: MODEL_PROVIDER, modelId: "muse-spark-1.3" }, "Muse Code");
   assert.equal(provider.origin, GATEWAY);

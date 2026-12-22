@@ -189,8 +189,8 @@ const CLI_HARNESSES = {
   cursor: { model: { provider: "cursor", modelId: "default" }, env: () => ({ CURSOR_API_KEY: fake("cursor") }) },
   // agy runs a Gemini model of serve's gateway here (harness-agy.ts agyModel).
   agy: { model: { provider: "agent-model", modelId: "gemini-4-neon" }, env: GATEWAY.env },
-  // Muse runs a Meta model of serve's gateway here (harness-muse.ts museModel).
-  muse: { model: { provider: "agent-model", modelId: "muse-spark-1.3" }, env: GATEWAY.env },
+  // Muse runs a Meta model serve's gateway lists (harness-muse.ts museServed): this gateway lists it.
+  muse: { model: { provider: "agent-model", modelId: "muse-spark-1.3" }, env: GATEWAY.env, models: ["muse-spark-1.3"] },
   // Grok runs a model serve's gateway lists (harness-grok.ts grokModel): this gateway lists it.
   grok: { model: { provider: "agent-model", modelId: "grok-4.7" }, env: GATEWAY.env, models: ["grok-4.7"] },
 };
