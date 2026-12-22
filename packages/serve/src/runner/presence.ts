@@ -488,7 +488,7 @@ export async function refuseSaidWhileEarlierRunner(runners: Pick<Runners, "live"
  *  release that carries it, before that release is tagged. A harness not named here runs on every runner. */
 export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([
   ["agy", "0.1.0-beta.105"],
-  ["grok", "0.1.0-beta.1111"], // floor set at rebase
+  ["grok", "0.1.0-beta.1200"],
 ]);
 
 /** Whether a runner whose row says `version` runs `harness` on a server of build `server` (RUNNER_VERSION): one with no

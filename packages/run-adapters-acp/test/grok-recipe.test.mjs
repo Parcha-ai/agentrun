@@ -63,10 +63,15 @@ const REAL = { '/bin/sh': '/usr/bin/dash' };
 const PROGRAMS = [...new Set(HELPERS.map((h) => REAL[h.program] ?? h.program))];
 const fileAt = (exe) => (PROGRAMS.includes(exe) ? { dev: 1, ino: PROGRAMS.indexOf(exe) + 1 } : undefined);
 const RESOLVED = HELPERS.map((h) => ({ ...h, exe: REAL[h.program] ?? h.program, file: fileAt(REAL[h.program] ?? h.program) }));
-const walked = (processes) => processes.map((p) => ({ ...p, file: fileAt(p.exe) }));
-const helped = (processes, home = TREE.home) => {
+/** The environment each process of the tree carries: nothing that loads code but the config the agent host hands its git. */
+const ENVIRON = ['PATH=/usr/bin:/bin', `HOME=${TREE.home}`];
+const environOf = (p) => (p.helper === 'git-top' ? [...ENVIRON, ...Object.entries(HELPERS.find((h) => h.name === 'git-top').env).map(([name, value]) => `${name}=${value}`)] : ENVIRON);
+const walked = (processes) => processes.map((p) => ({ environ: environOf(p), ...p, file: fileAt(p.exe) }));
+/** The socket the start of the recorded tree was given by its proxy. */
+const SOCKET = TREE.processes.flatMap((p) => p.argv).find((a) => a.startsWith(GROK_SOCKETS));
+const helped = (processes, { home = TREE.home, given = { [GROK_PROXY_ENV.socket]: SOCKET } } = {}) => {
   const below = walked(processes);
-  return helpersAmong(below, new Set([TREE.agent]), TREE.agent, RESOLVED, home, { again: (pid) => below.find((p) => p.pid === pid), ended: () => false });
+  return helpersAmong(below, new Set([TREE.agent]), TREE.agent, RESOLVED, home, { again: (pid) => below.find((p) => p.pid === pid), ended: () => false, environ: () => ENVIRON }, new Map(), given);
 };
 const strayIn = (processes) => {
   const found = helped(processes);
@@ -79,21 +84,25 @@ test("the helper list takes every process of the recorded tree for the helper it
   assert.deepEqual(TREE.processes.map((p) => found.get(p.pid) ?? null), TREE.processes.map((p) => [p.helper]));
 });
 
-test("a supervisor or agent host on a socket in another place is not taken: HOME, /run/user/<uid>, /tmp/grok-<uid>, a folder not named as a start's", () => {
-  const recorded = TREE.processes.flatMap((p) => p.argv).find((a) => a.startsWith(GROK_SOCKETS));
+test("a supervisor or agent host on a socket in another place is not taken: HOME, /run/user/<uid>, /tmp/grok-<uid>, another start's folder", () => {
   const hex = 'cd0e9f11a465c91a';
   const elsewhere = [
     `${TREE.home}/.grok/agent-host/daemon-${TREE.agent}.sock`,
     `/run/user/1000/grok-1000/daemon-${hex}-${TREE.agent}.sock`,
     `/tmp/grok-1000/daemon-${hex}-${TREE.agent}.sock`,
-    `${GROK_SOCKETS}${hex.slice(1)}/daemon.sock`,
-    `${GROK_SOCKETS}${hex}/more/daemon.sock`,
-    `${GROK_SOCKETS}${hex}/other.sock`,
+    `${GROK_SOCKETS}${hex}/daemon.sock`,
+    SOCKET.replace('/daemon.sock', '/more/daemon.sock'),
+    SOCKET.replace('/daemon.sock', '/other.sock'),
   ];
   for (const socket of elsewhere) {
-    const moved = TREE.processes.map((p) => ({ ...p, argv: p.argv.map((a) => a.replace(recorded, socket)) }));
+    const moved = TREE.processes.map((p) => ({ ...p, argv: p.argv.map((a) => a.replace(SOCKET, socket)) }));
     const found = helped(moved);
     assert.deepEqual(moved.filter((p) => found.has(p.pid)).map((p) => p.helper), ['proxy-probe', 'tls-probe'], socket);
+  }
+  // The recorded socket itself, in a run whose start was given another, or none.
+  for (const given of [{ [GROK_PROXY_ENV.socket]: `${GROK_SOCKETS}${hex}/daemon.sock` }, {}]) {
+    const found = helped(TREE.processes, { given });
+    assert.deepEqual(TREE.processes.filter((p) => found.has(p.pid)).map((p) => p.helper), ['proxy-probe', 'tls-probe'], JSON.stringify(given));
   }
 });
 
@@ -104,7 +113,7 @@ test("anything else below Grok trips: a shell under its agent host, its agent ho
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: host.pid, exe: '/usr/bin/bash', argv: ['bash', '-ilc', 'touch x'] }])?.pid, 4200);
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: TREE.agent, exe: `${RT}/node/bin/node`, argv: [`${RT}/node/bin/node`, '-e', 'require("child_process")'] }])?.pid, 4200);
   assert.equal(strayIn(TREE.processes.map((p) => (p.pid === watchdog.pid ? { ...p, argv: ['/bin/sh', '-c', 'cat; sh'] } : p)))?.pid, watchdog.pid);
-  const elsewhere = helped(TREE.processes, '/srv/run/s2/grok-home');
+  const elsewhere = helped(TREE.processes, { home: '/srv/run/s2/grok-home' });
   assert.equal(elsewhere.has(host.pid), false, "an agent host on another start's HOME is not this one's");
 });
 

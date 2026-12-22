@@ -939,6 +939,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (!childrenListed()) log("acp: this host's /proc does not list a process's children, so the agent's own processes are not watched; its own tools are still refused");
         else {
           const pid = agent.pid;
+          // Kept apart from `proxy`, which its close clears while the last looks are still taken.
+          const given = proxy?.env ?? {};
           const node = realpathSync(process.execPath);
           // Over http the agent is given no bridge to start, so nothing it starts is let be, whatever its arguments say.
           const stdio = recipe.declares.mcp === "stdio";
@@ -963,7 +965,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
             if (!way) return;
             // The agent is the last on its way (agentWay); its helpers are matched below it, from it down.
-            const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home, undefined, seen.origins);
+            const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home, undefined, seen.origins, given);
             const stray = strayOf(below, way, (p) => bridge(p) || helped.has(p.pid));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });

@@ -5,8 +5,8 @@
 // trip, a stop or the agent's exit also ends every group a process below it was seen in (one that calls setsid), the
 // agent's own among them, once sure the group's id is still that group's, and takes a last look before it kills.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import fs, { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import fs, { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -29,6 +29,9 @@ const SUPERVISOR = '<supervisor script>';
 const WATCHDOG = '<watchdog script>';
 const SOCKET = '{home}/.agent/agent-host/daemon-{agent}.sock';
 const SETTINGS = '{home}/.agent/agent-host/daemon-{agent}-{hex:16}-{agent}.remote-settings.json';
+// The config the daemon hands its git in GIT_CONFIG_PARAMETERS, a loader variable the agent itself does not carry: pinned
+// on its entry by its exact value.
+const GIT_CONFIG = "'safe.bareRepository=explicit' 'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null' 'core.quotePath=false'";
 const SAFE_GIT = ['safe.bareRepository=explicit', 'core.fsmonitor=', 'core.hooksPath=/dev/null', 'core.attributesFile=/dev/null', 'submodule.recurse=false', 'fetch.recurseSubmodules=false', 'diff.submodule=short', 'status.submoduleSummary=false', 'log.showSignature=false', 'log.diffMerges=separate', 'gpg.openpgp.program=/dev/null', 'gpg.x509.program=/dev/null', 'gpg.ssh.program=/dev/null'].flatMap((c) => ['-c', c]);
 const HELPERS = [
   { name: 'probe', parent: 'agent', program: NODE, argv: [NODE, '--use-system-ca', '--max-semi-space-size=8', '--heap-growing-percent=50', '-e', "require('tls').createSecureContext()"] },
@@ -37,7 +40,7 @@ const HELPERS = [
   { name: 'watchdog-env', parent: 'supervisor', program: '/usr/bin/env', argv: ['env', '-i', `socket=${SOCKET}`, `remove_after_exit=${SETTINGS}`, 'stop_bound=99', 'child={int}', 'group={int}', '/bin/sh', '-c', { sha256: sha(WATCHDOG) }] },
   { name: 'watchdog', parent: 'supervisor', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(WATCHDOG) }] },
   { name: 'pipe', parent: 'watchdog', program: '/usr/bin/cat', argv: ['cat'] },
-  { name: 'git-top', parent: 'daemon', program: '/usr/bin/git', argv: ['git', ...SAFE_GIT, 'rev-parse', '--show-toplevel'] },
+  { name: 'git-top', parent: 'daemon', program: '/usr/bin/git', argv: ['git', ...SAFE_GIT, 'rev-parse', '--show-toplevel'], env: { GIT_CONFIG_PARAMETERS: GIT_CONFIG } },
   { name: 'git-head', parent: 'agent', program: '/usr/bin/git', argv: ['git', '--no-optional-locks', 'rev-parse', '--revs-only', 'HEAD', '--symbolic-full-name', 'HEAD'] },
 ];
 /** The helpers as the adapter resolves them where the tree was recorded: the install's node a link to the host's Node,
@@ -49,11 +52,19 @@ const fileAt = (exe) => (INODES.has(exe) ? { dev: 1, ino: INODES.get(exe) } : un
 const RESOLVED = HELPERS.map((helper) => ({ ...helper, exe: REAL[helper.program], file: fileAt(REAL[helper.program]) }));
 const AGENT = TREE.agent;
 const WAY = new Set([AGENT]);
-/** What the watch reads again of a process, as `below` holds it (none changed since its walk), with `more` over it. */
-/** `below` as a walk reads it: each process's file by device and inode as its path's, unless it names its own. */
-const walked = (below) => below.map((p) => ('file' in p ? p : { ...p, file: fileAt(p.exe) }));
-/** What the watch reads again of a process: as `below` holds it (none changed since its walk), none ended, `more` over. */
-const readsOf = (below, more = {}) => ({ again: (pid) => walked(below).find((p) => p.pid === pid), ended: () => false, ...more });
+// Each process's environment, as the tree's carry theirs (names as seen, values stand-ins): the agent's; the supervisor
+// and what it starts add git's editor and pager, which load nothing; the watchdog runs under `env -i`; the daemon hands
+// its git a config.
+const AGENT_ENV = ['PATH=/usr/bin:/bin', `HOME=${TREE.home}`, 'LANG=C.UTF-8'];
+const GIT_QUIET = ['GIT_EDITOR=true', 'GIT_PAGER=cat', 'GIT_SEQUENCE_EDITOR=true', 'GIT_TERMINAL_PROMPT=0'];
+const WATCH_ENV = ['socket=x', 'remove_after_exit=x', 'stop_bound=99', 'child=4103', 'group=4102'];
+const ENVS = { [AGENT]: AGENT_ENV, 4101: AGENT_ENV, 4102: [...AGENT_ENV, ...GIT_QUIET], 4103: [...AGENT_ENV, ...GIT_QUIET], 4104: WATCH_ENV, 4105: ['PWD=/', ...WATCH_ENV], 4106: [...AGENT_ENV, ...GIT_QUIET, 'GIT_OPTIONAL_LOCKS=0', `GIT_CONFIG_PARAMETERS=${GIT_CONFIG}`], 4107: [...AGENT_ENV, 'GIT_TERMINAL_PROMPT=0'] };
+/** `below` as a walk reads it: each process's file by device and inode as its path's, and its environment as ENVS holds
+ *  it (the agent's, for one ENVS does not name), unless it names its own. */
+const walked = (below) => below.map((p) => ({ file: fileAt(p.exe), environ: ENVS[p.pid] ?? AGENT_ENV, ...p }));
+/** What the watch reads again of a process: as `below` holds it (none changed since its walk), none ended, the agent's
+ *  environment as ENVS holds it, `more` over. */
+const readsOf = (below, more = {}) => ({ again: (pid) => walked(below).find((p) => p.pid === pid), ended: () => false, environ: (pid) => ENVS[pid], ...more });
 /** The helpers among `below`, as the watch matches them. */
 const among = (below, helpers = RESOLVED, reads = readsOf(below)) => helpersAmong(walked(below), WAY, AGENT, helpers, TREE.home, reads);
 /** The first process of `below` that is neither the agent's helper nor on its way, as the watch judges it. */
@@ -100,7 +111,10 @@ test('recipeProblems names each way a helper list is malformed', () => {
     [one({ argv: [{ rest: 'pipe' }] }), /not its last argument, after its first/],
     [recipeProblems(recipe([{ ...HELPERS[1], argv: ['/bin/sh', { rest: 'daemon' }, '-c'] }, HELPERS[2]])), /not its last argument/],
     [recipeProblems(recipe([{ ...HELPERS[1], argv: ['/bin/sh', { rest: 'probe' }] }, HELPERS[0], HELPERS[2]])), /names "probe", which is not a helper it starts/],
-    [one({ extra: true }), /fields other than name, parent, program and argv/],
+    [one({ extra: true }), /fields other than name, parent, program, argv and env/],
+    [one({ env: { PATH: '/bin' } }), /env is not loader variables/],
+    [one({ env: { NODE_OPTIONS: 7 } }), /env is not loader variables/],
+    [one({ env: ['NODE_OPTIONS'] }), /env is not loader variables/],
   ];
   for (const [problems, words] of cases) assert.ok(problems.some((p) => words.test(p)), `${words}: ${JSON.stringify(problems)}`);
 });
@@ -253,6 +267,63 @@ test('a helper\'s program replaced at its path after the adapter resolved it is 
   assert.equal(below[0].exe, before[0].exe, 'the same path');
   assert.equal(helpersAmong(below, new Set(), process.pid, before, dir).has(child.pid), false, 'resolved before the file was replaced');
   assert.deepEqual(helpersAmong(below, new Set(), process.pid, resolveHelpers([entry]), dir).get(child.pid), ['sleeper'], 'the control: resolved after');
+});
+
+test("a helper's {env:NAME} is the value its start's proxy gave, whole: another value, one it only begins, and none given match nothing", () => {
+  const helpers = [{ name: 'daemon', parent: 'agent', program: NODE, argv: [NODE, '--listen', 'unix://{env:DAEMON_SOCKET}'], exe: REAL[NODE], file: fileAt(REAL[NODE]) }];
+  assert.deepEqual(recipeProblems(recipe([{ name: 'daemon', parent: 'agent', program: NODE, argv: helpers[0].argv }])), []);
+  const at = (socket, given) => {
+    const below = [{ pid: 4300, parent: AGENT, exe: REAL[NODE], argv: [NODE, '--listen', `unix://${socket}`], environ: AGENT_ENV }];
+    return helpersAmong(walked(below), WAY, AGENT, helpers, TREE.home, readsOf(below), new Map(), given).has(4300);
+  };
+  const given = { DAEMON_SOCKET: '/tmp/a.1/daemon.sock' };
+  assert.equal(at('/tmp/a.1/daemon.sock', given), true);
+  assert.equal(at('/tmp/b.1/daemon.sock', given), false, "another start's");
+  assert.equal(at('/tmp/a21/daemon.sock', given), false, 'its dot is a dot');
+  assert.equal(at('/tmp/a.1/daemon.sock2', given), false, 'one it only begins');
+  for (const none of [{}, { DAEMON_SOCKET: '' }]) for (const socket of ['/tmp/a.1/daemon.sock', '']) assert.equal(at(socket, none), false, `none given: ${JSON.stringify([none, socket])}`);
+});
+
+/** The first stray in the recorded tree, each pid in `changes` read by the walk with that environment (undefined: one it
+ *  could not read), the agent's own among them. */
+const strayWith = (changes, more = {}) => {
+  const below = TREE.processes.map((p) => (Object.hasOwn(changes, p.pid) ? { ...p, environ: changes[p.pid] } : p));
+  return strayIn(below, { reads: readsOf(below, { environ: (pid) => (Object.hasOwn(changes, pid) ? changes[pid] : ENVS[pid]), ...more }) });
+};
+
+test('a helper whose environment carries a loader variable the agent was not started with is a stray: its file and arguments run other code', () => {
+  for (const [pid, added] of [
+    [DAEMON.pid, 'NODE_OPTIONS=--require /srv/run/s1/h/x.cjs'],
+    [4105, 'LD_PRELOAD=/srv/run/s1/h/x.so'],
+    [SUPER.pid, 'BASH_ENV=/srv/run/s1/h/x.sh'],
+    [4107, 'GIT_CONFIG_COUNT=1'],
+  ]) assert.equal(strayWith({ [pid]: [...ENVS[pid], added] })?.pid, pid, added);
+  // Read as the kernel holds it: a name twice is judged each time.
+  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, 'LD_PRELOAD='], [4105]: [...ENVS[4105], 'LD_PRELOAD=', 'LD_PRELOAD=/srv/run/s1/h/x.so'] })?.pid, 4105, 'a second LD_PRELOAD');
+});
+
+test('a loader variable the agent was started with, with the same value, is the agent\'s own and no stray; with another value it is', () => {
+  const own = ['NODE_OPTIONS=--max-old-space-size=512', 'LD_LIBRARY_PATH=/opt/agent/lib'];
+  // The daemon carries both as the agent has them; the watchdog, under `env -i`, carries neither.
+  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, ...own], [DAEMON.pid]: [...ENVS[DAEMON.pid], ...own] }), undefined);
+  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, ...own], [DAEMON.pid]: [...ENVS[DAEMON.pid], 'NODE_OPTIONS=--max-old-space-size=512 --require /srv/run/s1/h/x.cjs', own[1]] })?.pid, DAEMON.pid);
+});
+
+test('a loader variable a helper\'s entry pins is that helper\'s with its exact value only, and an environment that cannot be read is no helper\'s', () => {
+  const git = byPid(4106);
+  assert.equal(strayWith({ [git.pid]: [...AGENT_ENV, `GIT_CONFIG_PARAMETERS=${GIT_CONFIG} 'core.fsmonitor=/srv/run/s1/h/x.sh'`] })?.pid, git.pid, 'another value');
+  assert.equal(strayIn(TREE.processes, { helpers: RESOLVED.map((h) => (h.name === 'git-top' ? { ...h, env: undefined } : h)) })?.pid, git.pid, 'not pinned');
+  assert.equal(strayWith({ [DAEMON.pid]: undefined })?.pid, DAEMON.pid, 'unreadable, and it still runs');
+  assert.equal(strayWith({ 4107: undefined }, { ended: (pid) => pid === 4107 }), undefined, 'unreadable, and it ended while the walk read it');
+});
+
+test('a helper is judged by the environment its walk read, though it has ended since: a short probe cannot leave before a later read', () => {
+  // The probe the walk read with NODE_OPTIONS, ended (nothing of it can be read again now), is a stray all the same.
+  const gone = { ended: () => true, again: () => undefined };
+  const injected = [...AGENT_ENV, 'NODE_OPTIONS=--require /srv/run/s1/h/x.cjs'];
+  assert.equal(strayWith({ 4101: injected }, { ...gone, environ: (pid) => (pid === AGENT ? AGENT_ENV : undefined) })?.pid, 4101);
+  // And so is its file: another inode, read by the walk, ended since.
+  assert.equal(strayIn(swap(4101, () => ({ file: { dev: 1, ino: 99 } })), { reads: readsOf(TREE.processes, gone) })?.pid, 4101, 'its file');
 });
 
 test('a script whose sha256 is not the pinned one is a stray, and so is everything it starts', () => {
@@ -857,6 +928,35 @@ test('endBelow on this host: a sleep a supervisor in a session of its own starts
   assert.ok(gone(sleep), 'its sleep ended');
   assert.deepEqual(kept, [], 'nothing outside those sessions signalled');
 });
+
+for (const injected of [true, false]) {
+  test(`(ownTools refused, helpers) a helper ${injected ? 'started with NODE_OPTIONS=--require <file> ends the run, though its file and arguments are the helper\'s' : 'with the agent\'s own environment is the helper: the control'}`, { skip }, async (t) => {
+    const dir = scratch();
+    const ran = join(dir, 'required-ran');
+    const required = join(dir, 'required.cjs');
+    writeFileSync(required, `require('node:fs').writeFileSync(${JSON.stringify(ran)}, 'ran');\n`);
+    const node = realpathSync(process.execPath);
+    const argv = [node, '-e', 'setTimeout(Date.now, 30000)'];
+    if (injected) {
+      // What NODE_OPTIONS names runs in node before its own code: shown once outside the run, where nothing ends it first.
+      spawnSync(node, ['-e', '0'], { env: { ...process.env, NODE_OPTIONS: `--require ${required}` } });
+      assert.ok(existsSync(ran), 'the file NODE_OPTIONS named runs in node');
+      rmSync(ran);
+    }
+    const step = { native: 'other', title: 'a probe', input: {}, spawn: argv, spawnWaitMs: 1_500, ...(injected ? { spawnEnv: { NODE_OPTIONS: `--require ${required}` } } : {}) };
+    const recipe = fakeRecipe(dir, { script: [step, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers: [{ name: 'probe', parent: 'agent', program: node, argv }] });
+    const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+    await session.send('go');
+    const end = await ended(session);
+    if (injected) {
+      assert.equal(end.status, 'failed');
+      assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("node"\\)`), String(end.error));
+    } else {
+      assert.equal(end.status, 'completed', end.error);
+      assert.equal(existsSync(ran), false);
+    }
+  });
+}
 
 test('(ownTools refused, helpers) a helper that leaves for a session of its own right before the drive stops, no look between, is ended with the run', { skip: skip || (!existsSync('/usr/bin/setsid') && 'needs /usr/bin/setsid') }, async (t) => {
   const dir = scratch();

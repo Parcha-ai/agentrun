@@ -35,9 +35,11 @@ entries.
 - Under `ownTools: "refused"` the agent's own permission requests are answered `reject_once` at once, and on Linux a
   watch reads the processes it starts every 100 ms: any but the stdio bridge ends the run with `ACP_OWN_TOOL_RAN`. A
   recipe's `helpers` name the programs the agent starts to do its own work (a daemon, the shell that supervises it), each
-  by what starts it, the real file it runs (its path, device and inode) and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, a
-  script's `{ "sha256" }`, the `{ "rest" }` a supervisor hands its child); a helper's child that no entry names is
-  still the agent's own. A trip, a stop or the agent's exit ends every process below the agent (stopped first, so none
+  by what starts it, the real file it runs (its path, device and inode) and its exact arguments (literals, `{home}`, `{agent}`, `{int}`, `{hex:N}`, `{env:NAME}` for what the
+  start's model proxy gave it in that variable, a script's `{ "sha256" }`, the `{ "rest" }` a supervisor hands its child); a helper's child that no entry names is
+  still the agent's own. Its environment is read too: a process that carries a loader variable (`LOADER_VARIABLES`:
+  `NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `GIT_CONFIG_*` and others) the agent was not started with, or with another
+  value, is no helper unless its entry's `env` names that value, and neither is one whose environment cannot be read. A trip, a stop or the agent's exit ends every process below the agent (stopped first, so none
   it starts meanwhile is missed) and every process group one was seen in, the agent's own included: the group whole
   while it holds a process, each in the session it was read in, and that session is one made below the agent (the
   agent's own, or one a process below it leads), and each process read in it one by one either way. A group is kept

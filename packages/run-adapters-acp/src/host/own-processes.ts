@@ -10,8 +10,8 @@ export interface FileId {
 }
 
 /** One process the agent started (a child, or a child's child): its pid, its parent's, the file it runs
- *  (/proc/<pid>/exe) by path and by device and inode, its arguments, and whether what it runs cannot be read yet
- *  (`pending`), all read in one pass. A process that ended while it was read is left out. */
+ *  (/proc/<pid>/exe) by path and by device and inode, its environment, its arguments, and whether what it runs cannot
+ *  be read yet (`pending`), all read in one pass. A process that ended while it was read is left out. */
 export interface OwnProcess {
   readonly pid: number;
   readonly parent: number;
@@ -19,6 +19,8 @@ export interface OwnProcess {
   /** The file it runs, by device and inode (a stat of /proc/<pid>/exe, read right after `exe`); undefined when it could
    *  not be read. */
   readonly file?: FileId | undefined;
+  /** The environment it was started with (environOf, read after `file`); undefined when it could not be read. */
+  readonly environ?: readonly string[] | undefined;
   readonly argv: readonly string[];
   /** What it runs cannot be read yet: forked and not yet exec'd (the kernel's PF_FORKNOEXEC), so its exe and arguments
    *  are still its parent's, or in its exec with no arguments set yet. Optional: a process read without it is taken
@@ -134,8 +136,20 @@ export function childrenListed(proc = "/proc"): boolean {
   }
 }
 
-/** The file `pid` runs, by path and by device and inode, and its arguments, read now in that order. */
-const filesOf = (proc: string, pid: number): { exe: string | undefined; file: FileId | undefined } => {
+/** The environment `pid` was started with (/proc/<pid>/environ: `NAME=value` entries, a name possibly twice); undefined
+ *  when it cannot be read (ended, or not ours to read). */
+export function environOf(pid: number, proc = "/proc", read = readText): string[] | undefined {
+  try {
+    return read(join(proc, String(pid), "environ")).split("\0").filter((entry) => entry !== "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** The file `pid` runs, by path and by device and inode, and its environment, read now in that order. Its arguments are
+ *  read after them: a process whose memory is gone (exiting) reads an empty environment and no arguments, so arguments
+ *  read whole mean its environment was read whole too. */
+const filesOf = (proc: string, pid: number, read: (path: string) => string): { exe: string | undefined; file: FileId | undefined; environ: string[] | undefined } => {
   let exe: string | undefined;
   let file: FileId | undefined;
   try {
@@ -145,22 +159,22 @@ const filesOf = (proc: string, pid: number): { exe: string | undefined; file: Fi
   } catch {
     // Ended, or not ours to read: what was read stands, the rest is undefined.
   }
-  return { exe, file };
+  return { exe, file, environ: environOf(pid, proc, read) };
 };
 const argvIn = (text: string) => text.split("\0").filter((arg, i, all) => i < all.length - 1 || arg !== "");
 
 /** What the process at `pid` that started at `start` runs, read again now (its file by path and by device and inode,
- *  and its arguments); undefined when its arguments cannot be read or are none, or when `pid` is not that process once
- *  read (its start another, or unread): then what was read may be another's. */
-export function readAgain(pid: number, start: number | undefined, proc = "/proc", read = readText): { exe: string | undefined; file: FileId | undefined; argv: string[] } | undefined {
-  const { exe, file } = filesOf(proc, pid);
+ *  its environment and its arguments); undefined when its arguments cannot be read or are none, or when `pid` is not
+ *  that process once read (its start another, or unread): then what was read may be another's. */
+export function readAgain(pid: number, start: number | undefined, proc = "/proc", read = readText): { exe: string | undefined; file: FileId | undefined; environ: string[] | undefined; argv: string[] } | undefined {
+  const { exe, file, environ } = filesOf(proc, pid, read);
   let argv: string[];
   try {
     argv = argvIn(read(join(proc, String(pid), "cmdline")));
   } catch {
     return undefined;
   }
-  return argv.length && start !== undefined && statOf(read, proc, pid)?.start === start ? { exe, file, argv } : undefined;
+  return argv.length && start !== undefined && statOf(read, proc, pid)?.start === start ? { exe, file, environ, argv } : undefined;
 }
 
 /** The children of each of `pid`'s tasks; `failed` is handed each read that fails, and what it throws is thrown. */
@@ -230,7 +244,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
       if (strict) throw new Error(`more than ${cap} processes run below it`);
       break;
     }
-    const { exe, file } = filesOf(proc, child);
+    const { exe, file, environ } = filesOf(proc, child, read);
     let argv: string[] = [];
     try {
       argv = argvIn(read(join(proc, String(child), "cmdline")));
@@ -246,7 +260,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     const group = after?.group ?? before?.group;
     const session = after?.session ?? before?.session;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
-    out.push({ pid: child, parent, exe, file, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
+    out.push({ pid: child, parent, exe, file, environ, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
     queue.push(...childrenOf(proc, child, failed).map((grandchild) => ({ child: grandchild, from: child })));
   }
   return out;

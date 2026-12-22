@@ -29,7 +29,7 @@ import { checkGrokRuntime } from "./grok-install.js";
 import { recipeFile } from "./goose.js";
 import type { AcpHelper } from "./host/own-helpers.js";
 import { ownProcesses } from "./host/own-processes.js";
-import { GROK_PROXY_ENV, GROK_SOCKETS, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
+import { GROK_PROXY_ENV, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
 import { ACP_CODES } from "./facts.js";
 import { AcpBinaryRefused, acpPlatform, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
@@ -42,6 +42,9 @@ const MODEL_KEY = "agentrun";
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
 /** The `-c` settings Grok's agent host runs git with, as recorded. */
 const SAFE_GIT = ["safe.bareRepository=explicit", "core.fsmonitor=", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", "submodule.recurse=false", "fetch.recurseSubmodules=false", "diff.submodule=short", "status.submoduleSummary=false", "log.showSignature=false", "log.diffMerges=separate", "gpg.openpgp.program=/dev/null", "gpg.x509.program=/dev/null", "gpg.ssh.program=/dev/null"].flatMap((c) => ["-c", c]);
+/** The config Grok's agent host hands that git in its environment besides, as recorded: a loader variable Grok itself is
+ *  not started with, so the helper names its exact value. */
+const SAFE_GIT_ENV = { GIT_CONFIG_PARAMETERS: "'safe.bareRepository=explicit' 'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null' 'core.quotePath=false'" };
 
 /** `name` as a shell's `command -p` finds it (the default PATH), or as `path` does: the first file there. */
 function which(name: string, path: string = "/usr/bin:/bin"): string {
@@ -66,9 +69,9 @@ export function grokHelpers(rt: string, scripts: { supervisor: string; watchdog:
   const flags = ["--use-system-ca", "--max-semi-space-size=8", "--heap-growing-percent=50", "--use-env-proxy", "--disable-warning=UNDICI-EHPA"];
   const [sh, env, cat, sleep, rm, git] = ["/bin/sh", which("env"), which("cat"), which("sleep"), which("rm"), which("git", path)];
   // The agent host listens on the socket the proxy names for the start (grokProxy), never where Grok would put it itself
-  // (HOME, /run/user/<uid> or /tmp/grok-<uid>, as the host has them): the supervisor's family. Grok names the settings
-  // file beside it by the socket's name, a digest of its path and Grok's pid.
-  const socket = `${GROK_SOCKETS}{hex:16}/daemon.sock`;
+  // (HOME, /run/user/<uid> or /tmp/grok-<uid>, as the host has them) nor on another start's: the supervisor's family.
+  // Grok names the settings file beside it by the socket's name, a digest of its path and Grok's pid.
+  const socket = `{env:${GROK_PROXY_ENV.socket}}`;
   const settings = `${host}/daemon-{hex:16}-{agent}.remote-settings.json`;
   return [
     { name: "tls-probe", parent: "agent", program: node, argv: [node, ...flags, "-e", "require('tls').createSecureContext()"] },
@@ -85,7 +88,7 @@ export function grokHelpers(rt: string, scripts: { supervisor: string; watchdog:
     { name: "watchdog-clean", parent: "watchdog", program: rm, argv: ["rm", "-f", "--", socket, settings] },
     { name: "supervisor-clean", parent: "supervisor", program: rm, argv: ["rm", "-f", "--", socket, settings] },
     { name: "supervisor-sweep", parent: "supervisor", program: sleep, argv: ["sleep", "0.02"] },
-    { name: "git-top", parent: "agent-host", program: git, argv: ["git", ...SAFE_GIT, "rev-parse", "--show-toplevel"] },
+    { name: "git-top", parent: "agent-host", program: git, argv: ["git", ...SAFE_GIT, "rev-parse", "--show-toplevel"], env: SAFE_GIT_ENV },
   ];
 }
 

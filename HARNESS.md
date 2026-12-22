@@ -683,7 +683,8 @@ network and a HOME of its own, to unpack the runtime it carries. The install kee
 host, checks them against the pin's digest, and leaves `<data>/harnesses/grok/grok` and
 `<data>/harnesses/grok/runtime/<hash>` read-only. It is listed once both are there and match. Before each start the
 binary's sha256, the runtime's digest and the sizes and times its `.unpacked` list names are checked again: a runtime
-Grok would unpack again is refused.
+Grok would unpack again is refused, and so is one the run's user can write, as root can: a server run as root without a
+user for each run needs that folder on a read-only mount.
 
 - **Its models**: any model the gateway lists at `GET /v1/models`, named `agent-model/<id>`, and `grok-4.7` when the
   agent names none. A model the gateway does not list is refused before anything starts. No xAI key of the host's is
