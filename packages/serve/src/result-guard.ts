@@ -96,7 +96,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const harmCheck = deps.check && (ask.surface === "web"
     ? webHarmOf(ask, deps.check, signal, stop, ends)
     : harmOf(ask, text, deps.check, signal, ends));
-  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
+  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS, ...(ask.surface === "mcp" ? { source: "tool_result" as const } : {}) }, guardPolicy("gate")).catch(() => undefined);
   const answer = await harmCheck;
   if (answer?.skipped && deps.mode !== "gate") {
     stop.abort();

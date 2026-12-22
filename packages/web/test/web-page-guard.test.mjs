@@ -245,3 +245,20 @@ test("a fetch stopped while it waits on another fetch's guard check of the same 
   const again = await w.fetch(PUBLIC, { part: { offset: 600 } });
   assert.deepEqual([again.receipt.wall.verdict, guard.calls], ["content", 1], "the verdict is kept with the page: a caller's stop does not drop it");
 });
+
+test("a tool result is asked about harm to the reader's user; a page, and any source the guard does not know, is asked the page question", async () => {
+  const asked = (url, source) => web.pageGuardRequest(url, 200, LONG, source).questions.injection;
+  const page = asked(PUBLIC);
+  const tool = asked("mcp:example/list", "tool_result");
+  assert.match(tool.instructions, /against the person it works for/);
+  assert.notDeepEqual(tool, page);
+  for (const source of [undefined, "page", "mcp", "", "TOOL_RESULT"]) assert.deepEqual(asked(PUBLIC, source), page, String(source));
+  assert.deepEqual(asked("mcp:example/list"), page, "a URL never picks the question");
+  assert.deepEqual(web.pageGuardRequest(PUBLIC, 200, LONG, "tool_result").questions.wall, web.pageGuardRequest(PUBLIC, 200, LONG).questions.wall);
+  const { asked: requests, provider } = scoringProvider({ ...SCORES, ...CONTENT });
+  const { guard } = priced(provider);
+  const ctx = { signal: AbortSignal.timeout(5_000), deadlineMs: 5_000 };
+  await guard("mcp:example/list", 200, "text", ctx);
+  await guard("mcp:example/list", 200, "text", { ...ctx, source: "tool_result" });
+  assert.deepEqual(requests.map(r => r.request.questions.injection), [page, tool], "one request a call, the source from its context");
+});

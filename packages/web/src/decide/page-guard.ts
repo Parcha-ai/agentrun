@@ -109,7 +109,7 @@ export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, 
 
 /** The page `read` judged by `decider`'s guard. Never rejects: a failed guard leaves the page unjudged. */
 async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: Read, options: StepOptions, threshold: number): Promise<PageGuard & { retryable?: true }> {
-  const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, ctx), options);
+  const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, options.source ? { ...ctx, source: options.source } : ctx), options);
   if ("code" in got) return { ...(got.retryable && { retryable: got.retryable }), wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };
   const scores = got.wall;
   const content = scores?.content ?? 0;
