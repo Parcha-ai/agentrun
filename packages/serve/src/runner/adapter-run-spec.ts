@@ -59,7 +59,7 @@ import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js";
-import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
+import { learnedStepApproved, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
@@ -741,22 +741,21 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     // is still asked at the gate as itself as it runs (its pins, a deny set since). Checked whether the learned_workflow
     // call is itself allowed or asked: a workflow that can't run is never put to a person.
     if ((call.tool as string) !== LEARNED_WORKFLOW_TOOL || typeof decision === "object") return decision;
-    const actions = await mcpOf(call.args);
+    const flow = flowOf(call.args);
+    if (!flow) return decision;
+    const actions = await learnedMcpCalls(flow.workflow);
     const refused = (why: string) => ({ deny: `The learned workflow ${String((call.args as { name?: unknown }).name)} was not run: ${why}` });
     const denied = actions.find(({ tool }) => gate.policy(tool) === "deny");
     if (denied) return refused(deniedText(denied.tool, undefined, gate.denyFrom(denied.tool)));
     const asks = actions.filter(({ tool }) => gate.policy(tool) === "ask");
     // An ask no one can answer (the server's accounts off) is refused at once in the gate's words, never parked.
     if (asks.length && !approvers) return refused(noApproverText(asks[0]!.tool, "no"));
-    return asks.length ? { ask: learnedAskShown(asks) } : decision;
+    const listed = asks.filter((action) => action.key !== undefined).map(({ tool, args }) => ({ tool, args }));
+    return listed.length ? { ask: { workflow_digest: workflowDigest(flow), ...learnedAskShown(listed) } } : decision;
   };
   /** The learned workflow of the run's a learned_workflow call's arguments name, if any. */
   const flowOf = (args: unknown) => learned.find((one) => one.name === (args as { name?: unknown } | undefined)?.name);
-  /** The MCP actions the learned workflow a learned_workflow call names can call; none for another call or workflow. */
-  const mcpOf = async (args: unknown): Promise<LearnedAction[]> => {
-    const flow = flowOf(args);
-    return flow ? learnedMcpCalls(flow.workflow) : [];
-  };
+  const covers = (card: unknown, callId: string, tool: string, args: unknown) => learnedStepApproved(learned, card, callId, tool, args);
   /** That workflow's name and digest (SpecGate.learnedOf): what the record of a call of it the gate refuses names. */
   const learnedOf = (args: unknown) => {
     const flow = flowOf(args);
@@ -796,7 +795,7 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
       claim.runId, revision, () => snapshot, approvers);
     return await check.decide(name, args, { keepAsk: true }) === "allow";
   };
-  return Object.assign(decide, { allowsFalRead, askedAs: (tool: string, args?: unknown) => gate.askedAs(tool, args), permissions, permission, sessionPermission, learnedOf, learn: (flows: readonly LearnedWorkflow[]) => void (learned = flows), askedOn: (made: ToolHost) => void (host = made), computerOff: () => gate.computerOff !== undefined, writes: () => gate.writeBar() === undefined, opsRefused: () => gate.opsRefused(), release: (callId: string) => void [...quotaHeld.values()].forEach((held) => held.delete(callId)) });
+  return Object.assign(decide, { allowsFalRead, askedAs: (tool: string, args?: unknown) => gate.askedAs(tool, args), permissions, permission, sessionPermission, learnedOf, covers, learn: (flows: readonly LearnedWorkflow[]) => void (learned = flows), askedOn: (made: ToolHost) => void (host = made), computerOff: () => gate.computerOff !== undefined, writes: () => gate.writeBar() === undefined, opsRefused: () => gate.opsRefused(), release: (callId: string) => void [...quotaHeld.values()].forEach((held) => held.delete(callId)) });
 }
 
 /** The server's tool settings from the store now; a read that throws is unread (no value of it said). A workflow's call

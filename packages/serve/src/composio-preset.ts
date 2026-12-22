@@ -7,7 +7,7 @@
 // is never logged, echoed or put in an error. A save may name it instead by a variable of the server's environment
 // (`api_key_env`, an allowed project key only, a secret the launcher hands the server and each runner over its pipe): the server
 // then keeps the name, seals nothing, and reads the value at each use (composio-made.ts composioKeyFromEnv).
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { textUpTo } from "./answer-text.js";
 import { COMPOSIO_KEY_ENV, COMPOSIO_KEY_ENVS, type ComposioKeyEnv, isComposioKeyEnv, COMPOSIO_ORIGIN, composioKeyFromEnv, type Cleanup, type ComposioMade, type Made, type Thing } from "./composio-made.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
@@ -35,6 +35,13 @@ export const composioTokenUser = (user: string): string => COMPOSIO_TOKEN_USER_P
 /** Whether `user` is in the API token's namespace: the prefix exactly as its saves write it, and a user after it. Every
  *  listed API token is one principal (api-token.ts), so the prefix is the namespace, not one per token. */
 export const composioTokenNamespaced = (user: string): boolean => user.startsWith(COMPOSIO_TOKEN_USER_PREFIX) && user.length > COMPOSIO_TOKEN_USER_PREFIX.length;
+/** Derive the external user from the authenticated run scope and the backend's local id. JSON preserves the
+ *  boundary between the two case-sensitive names. The result fits even when both names have their maximum length. */
+const WORKSPACE_PREFIX = "agentrun.ws.";
+export const composioWorkspaceUser = (workspace: string, user: string): string =>
+  WORKSPACE_PREFIX + createHash("sha256").update(JSON.stringify([workspace, user])).digest("hex");
+export const composioWorkspaceReserved = (user: string): boolean => user.toLowerCase().startsWith(WORKSPACE_PREFIX);
+
 /** Why a run's Composio binding on an API-only server can't be used: its user is one the owner's servers call as here
  *  (composio-owners.ts ownersComposioUsers). Never names the user or the server. */
 export const COMPOSIO_OWNERS_USER_WORDS = `it is a Composio user this server's owner calls as here (the preset's default user, its tool-listing user, or the user an MCP server the owner saved calls as), and a run's binding on this API-only server never calls as the owner: name a Composio user of the run's own person`;
@@ -430,6 +437,7 @@ export async function composioSave<T extends { tools?: readonly { name: string }
   if (!USER_ID.test(given)) issues.push(issue("user_id", "invalid", `A user_id is ${COMPOSIO_USER_ID_WORDS}, or "${COMPOSIO_PER_RUN}" for a server each run names its own account for.`));
   // In any letter case: Composio may fold a user id's, and then such a user would land in the token's namespace.
   else if (given.toLowerCase().startsWith(COMPOSIO_TOKEN_USER_PREFIX)) issues.push(issue("user_id", "not_allowed", `A user_id starting "${COMPOSIO_TOKEN_USER_PREFIX}" (in any letter case) is the API token's: its saves are kept at Composio under that prefix, and no save names one. Name another user_id.`));
+  else if (composioWorkspaceReserved(given)) issues.push(issue("user_id", "not_allowed", "The agentrun.ws. prefix is reserved for per-run workspace users. Name another user_id."));
   else if (userAs && given !== COMPOSIO_PER_RUN && !USER_ID.test(userAs(given))) issues.push(issue("user_id", "invalid", `This save's user_id is at most ${128 - userAs("").length} characters (${COMPOSIO_USER_ID_WORDS} in all): Composio knows it as ${userAs("<user_id>")}.`));
   if (price !== undefined && !priceValid(price)) issues.push(issue("price_usd", "invalid", "price_usd is what each call of the server's actions costs, in USD: a finite number, 0 or more."));
   if (ownConfig !== undefined && !COMPOSIO_AUTH_CONFIG_ID.test(ownConfig)) issues.push(issue("auth_config_id", "invalid", "An auth_config_id is the id Composio shows for an auth config: ac_ then letters, digits, _ and - (at most 64 after ac_)."));

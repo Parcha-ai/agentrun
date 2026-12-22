@@ -74,7 +74,7 @@ import { outsideWorkspace } from "../workspace-scope.js";
 import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
 import { sourceOf } from "../mcp-sources.js";
 import { mcpSourceKey } from "../store/mcp-record-keys.js";
-import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery } from "../composio-preset.js";
+import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery, composioWorkspaceReserved, composioWorkspaceUser } from "../composio-preset.js";
 import { META_REASON, metaToolOf } from "../mcp-meta.js";
 import { resourceToolProblem } from "../mcp-resources.js";
 import { credentialInQuery, credentialInQueryWords, gatewayAddress, isGatewayPath, shownUrl } from "../mcp-probe.js";
@@ -202,7 +202,8 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   // Each server its tools name is read from its run's workspace's own row when it has one, else from the shared row of
   // that name (mcp-workspace.ts runMcp): a workspace's run never reads another's.
   const granted = [...new Set(given.grants.flatMap((name) => mcpServerOf(name) ?? []))];
-  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, await given.store.runs.workspace(given.claim.runId), granted) };
+  const workspace = await given.store.runs.workspace(given.claim.runId);
+  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, workspace, granted) };
   /** The registry as stored, every row under its row key: what the owner saved is read here, never through the run's view. */
   const registry = given.store;
   const { store, claim, sealKey, signal } = options;
@@ -566,6 +567,13 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     const owners = await outsideWorkspace(() => ownersComposioUsers(registry));
     const apiOnly = (await heldApiOnlyMcpOrigins(store)) !== undefined;
     if (apiOnly ? ownersUser(owners, given.composio.user_id) : !bindingRuns(given.composio, owners)) return { unopened: apiOnly ? COMPOSIO_OWNERS_USER_WORDS : UNUSABLE.composioOwnersUser };
+    const { user_id: user, local_user_id: local } = given.composio;
+    if (workspace != null) {
+      if (!local || composioWorkspaceUser(workspace, local) !== user) return { unopened: "this binding does not match the run's workspace. Send mcp_auth again" };
+      if (ownersUser(owners, local)) return { unopened: COMPOSIO_OWNERS_USER_WORDS };
+    } else if (local !== undefined || (apiOnly && composioWorkspaceReserved(user))) {
+      return { unopened: "this Composio binding requires a workspace" };
+    }
     return { query: composioRunQuery(given.composio) };
   };
 

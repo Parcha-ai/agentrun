@@ -15,7 +15,7 @@ import { agent, call, clientOwnerSession, follow, retried, runRecordOf, scratch,
 import { NODE_REQUESTS_ENV } from "./fixtures/faux-learned-node.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { learnedAskShown, learnedCardCovers, learnedCardTools, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
+import { learnedAskShown, learnedCardCovers, learnedCardTools, learnedMcpCalls, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
 import { ARGS_PREVIEW_BYTES } from "../dist/tool-gate.js";
 import { putLearning } from "./learn-support.mjs";
 
@@ -387,6 +387,31 @@ test("one allow of the card runs every MCP action it named, each once, with no s
   assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
   assert.match(await answerOf(api, runId) ?? "", /5/);
   assert.deepEqual([calls(fake, "add").length, calls(fake, "paid").length], [1, 1], "each named action ran once");
+});
+
+test("map calls remain visible to the deny check but have no up-front approval key", async () => {
+  const body = step("add", "mcp:fake/add", { a: "{a}", b: 1 }, "sum");
+  const flow = chain("totals", [{ node: "map", label: "each", itemsPath: "items", as: "sums", body }], "sums");
+  assert.deepEqual(await learnedMcpCalls(JSON.stringify(flow)), [{ tool: body.tool, args: body.args }]);
+});
+
+test("the runner accepts two distinct steps of the same tool on one workflow card in a child run", { timeout: 180_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serveOf(t, { faux: FAUX_MCP, accounts: true, openSetup: true, childRuns: {} });
+  const { api } = server;
+  const answer = await owner(server);
+  const fake = await addFake(t, api);
+  const flow = chain("two-sums", [
+    step("first", "mcp:fake/add", { a: "{a}", b: 1 }, "firstSum"),
+    step("second", "mcp:fake/add", { a: "{b}", b: 2 }, "secondSum"),
+  ], "secondSum");
+  const runId = await learnedRun(server, "sums", ["mcp:fake/add"], [flow], runOf(flow.name, { a: 2, b: 3 }));
+  const pending = await pendingOf(api, runId, LEARNED_WORKFLOW_TOOL);
+  assert.match(pending.args_preview, /workflow_digest/);
+  assert.equal(await answer(runId, pending.id, { decision: "allow" }), 204);
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+  assert.match(await answerOf(api, runId) ?? "", /5/);
+  assert.equal(calls(fake, "add").length, 2);
 });
 
 test("each check of a polled MCP node is a call of its own: the server is asked again at every check, never answered the first check's record", { timeout: 150_000 }, async (t) => {

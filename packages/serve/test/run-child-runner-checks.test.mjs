@@ -5,6 +5,7 @@
 // The runner's side here is the runner's (heldFor, runChannel); the process's side is a bare channel that calls the
 // held tools straight, as code in the process could. No key, no network beyond the fake MCP server on loopback.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -256,15 +257,32 @@ test("the runner's check: a deny, a refused approve or a denied ask refuses; an 
 });
 
 test("the runner's check: a call nested in a learned_workflow call passes on that call's approved card when the card shows that action, and no other", async () => {
-  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", args: { to: "{to}", channel: "email" } }] } };
-  const store = storeWith({ commands: [approve("w1", card)], asks: [card] });
-  const check = checkOf(store, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } });
+  const action = { tool: "mcp:acme/send", args: { to: "{to}", channel: "email" } };
+  const workflow = JSON.stringify({
+    v: 2, name: "notify", schemas: { Any: {} }, output: { schemaId: "Any", path: "result" },
+    root: { node: "call", label: "send", via: "tool", ...action, out: "Any", as: "result", deadline_s: 60 },
+  });
+  const digest = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+  const key = `send-${digest(JSON.stringify(["send", "/root", null]))}`;
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", workflow_digest: digest(workflow), mcp_calls: [action] } };
+  const earlier = { ...card, callId: "old", args: { name: "notify", mcp_calls: [action] } };
+  const store = storeWith({ commands: [approve("w1", card), approve("old", earlier)], asks: [card, earlier] });
+  let flows = [];
+  const check = asWords(heldMcpGate({ store, claim: { runId: "run-own", epoch: 1 }, revision: GATE_REVISION({ "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } }), effectOf: () => "write", argumentsOf: () => undefined, workflows: () => flows }));
   const args = { to: "x@example.com", channel: "email" };
-  assert.equal(await check({ catalog: "mcp:acme/send", args, callId: "w1/k1" }), undefined, "its card shows this action, its {to} filled in");
-  assert.match(await check({ catalog: "mcp:acme/send", args: { ...args, channel: "public" }, callId: "w1/k3" }), /needs a person's approval/, "the same tool with another fixed argument");
-  assert.match(await check({ catalog: "mcp:acme/send", args: { ...args, bcc: "y@example.com" }, callId: "w1/k4" }), /needs a person's approval/, "the same tool with an argument the card never showed");
-  assert.match(await check({ catalog: "mcp:acme/note", args: {}, callId: "w1/k2" }), /needs a person's approval/, "its card did not name note");
-  assert.match(await check({ catalog: "mcp:acme/send", args, callId: "w2/k1" }), /needs a person's approval/, "another call's card");
+  const call = { catalog: action.tool, args, callId: `w1/${key}` };
+  assert.match(await check(call), /needs a person's approval/, "no workflow selected");
+  flows = [{ name: "notify", workflow: workflow.replace("email", "letter") }];
+  assert.match(await check(call), /needs a person's approval/, "another revision");
+  flows = [{ name: "notify", workflow }];
+  assert.match(await check({ ...call, callId: `old/${key}` }), /needs a person's approval/, "an older card without a workflow digest");
+  assert.match(await check({ ...call, args: { ...args, channel: "public" } }), /needs a person's approval/, "another fixed argument");
+  assert.match(await check({ ...call, args: { ...args, bcc: "y@example.com" } }), /needs a person's approval/, "an extra argument");
+  assert.match(await check({ ...call, catalog: "mcp:acme/note" }), /needs a person's approval/, "another tool");
+  assert.match(await check({ ...call, callId: `w2/${key}` }), /needs a person's approval/, "another call's card");
+  assert.equal(await check(call), undefined, "the workflow step shown on the card");
+  assert.match(await check(call), /approved for one call/);
+  assert.match(await check({ ...call, callId: `w1/${key}-1` }), /needs a person's approval/, "another occurrence needs its own approval");
 });
 
 const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");

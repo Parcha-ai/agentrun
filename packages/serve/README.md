@@ -4373,7 +4373,8 @@ has connected since has its calls answered, unsent, that the user is the owner's
 again or a new run starts. The owner's session binds any user, the owner's own included, but `agentrun`: no caller
 binds a run to the preset's shared default user (`422 not_allowed`), so a run that forgot its own never lands there. On
 an [API-only](#api-only) server every caller is the token: the same users are refused, at the request and at each claim whoever handed the
-binding, and a named account must be one Composio lists under the run's user.
+binding, and a named account must be one Composio lists under the run's user. A [workspace](#workspaces) run also
+requires a workspace-specific Composio user, even on a shared server.
 
 What this leaves open: a per-run server lends the install's Composio key to whoever starts a run, and a token can still
 name a user the owner connected directly at Composio (the dashboard, or another client of the same Composio project),
@@ -5751,8 +5752,9 @@ serves these routes alone:
     never calls as a user the owner calls as here, since every caller here is the token: its `composio_user_id`, in any
     letter case, is not the preset's default user (`agentrun`), its tool-listing user, or any user a server the owner
     saved (no token's mark on its record) stands on, by its preset record, the account its refresh kept or its address,
-    else `422` `not_allowed` under it, before any account is looked up. Any other user is the caller's: a backend's
-    own bare user id or one in the token's namespace alike. A `connected_account_id` it names is
+    else `422` `not_allowed` under it, before any account is looked up. Outside a workspace the backend may use a
+    bare user id or one in the token's namespace. The `agentrun.ws.` prefix in any letter case is reserved for
+    [workspace runs](#workspaces) and cannot be used for a fixed-user save. A `connected_account_id` it names is
     one Composio lists under that user for the server's toolkit, read at the start or the message that hands it with the
     server's key, 50 a page and at most 10 pages, as the save's lookup reads; one Composio answers under another user,
     or with no `user_id`, never counts. An account it doesn't list there is `422` `not_allowed` under `connected_account_id`, and so is one
@@ -5916,6 +5918,17 @@ the owner's Composio user. A workspace's server is kept as `<workspace>/<name>`,
 so a credential copied to another workspace's row does not open. A preview is of its own server by name, or of an address at the
 operator's MCP origins (`AGENTRUN_API_ONLY_MCP_ORIGINS`), any other `404` before anything is sent. A sign-in
 (`/oauth/start`) and the Composio triggers' routes stay unscoped.
+
+For per-run Composio, keep sending the person's local `composio_user_id`. For workspace runs the server derives
+the external id from the exact, case-sensitive workspace name and that local id. Connect each account at Composio
+under `agentrun.ws.<digest>`, where `digest` is the lowercase SHA-256 hex of the UTF-8 bytes of
+`JSON.stringify([workspace, composio_user_id])`. The backend still decides which person in the workspace each run
+represents. A run without a workspace keeps its original id. The `agentrun.ws.` prefix is reserved in any letter case.
+
+The workspace comes from the run even when an unscoped token starts it or the server is shared. A start or message
+checks any named account under the derived id. Each runner verifies the sealed binding against the run's workspace.
+To upgrade, reconnect existing workspace accounts under the derived ids and send fresh bindings on a message or
+a new run. A workspace binding sealed before this change cannot be used again.
 
 A launch disk (`archil_disk` on a run's start) belongs to the first workspace whose run names it: the server keeps that
 binding, once a disk Archil has passes its check and before the run is made, and every other caller that names it, a
@@ -8028,6 +8041,11 @@ file name holding one (a workflow named after a value made secret since, say) re
 workflows, the log's `files` and a diff's `path`, while its route still answers the real name to a caller who knows it.
 Every write (a run's merge, a person's corrections, retire, approve or restore) is one save, a compare and swap on the
 agent's newest version, computed again when another write landed first; one that keeps losing is `503`, to retry.
+
+An approval for a `learned_workflow` call covers each MCP step listed on its card once, for the workflow revision
+identified by `workflow_digest`. The tool and argument template must match that step. A map item, loop iteration,
+additional attempt or step under an older card without a digest needs its own approval if the tool asks. A workflow
+served before the agent's first turn cannot pause partway and refuses a call that still needs approval.
 
 ### Approving a workflow that waits
 

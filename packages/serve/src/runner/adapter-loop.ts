@@ -139,7 +139,7 @@ import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
-import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedCardCovers, learnedCardTools } from "../learned-workflow.js";
+import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedCardTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
 import { stepNow } from "../step-marks.js";
@@ -194,6 +194,8 @@ export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean
    *  `permission`, but a deny for a tool a run's tool quota covers, since no such call can be counted or put to a person.
    *  None: `permission`. */
   readonly sessionPermission?: (tool: string) => Promise<"allow" | "ask" | "deny">;
+  /** Whether the approved card covers this step of a workflow selected for this run. */
+  readonly covers?: (card: unknown, callId: string, tool: string, args: unknown) => Promise<boolean>;
   /** The run's learned workflow a learned_workflow call's arguments name (its name and its digest, workflow-first.ts
    *  workflowDigest), or undefined for a name the run has none of: what the record of such a call the gate refuses
    *  names (learnedEntry). */
@@ -3329,7 +3331,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (typeof given === "object" && "deny" in given) return { text: given.deny, isError: true, refused: true, fresh: true };
             // An ask with a reason of its own (a tool quota's) is the call's alone: the card never answers it.
             const because = typeof given === "object" && "ask" in given ? given.because : undefined;
-            if (given !== "allow" && (because !== undefined || !learnedCardCovers(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL), catalog, args))) {
+            if (given !== "allow" && (because !== undefined || !(await coveredByWorkflow(spec, callId, catalog, args)))) {
               return { text: `This ${asked} call needs a person's approval${because !== undefined ? ` (${because})` : ""}, which a learned workflow run first cannot wait for; it was not run.`, isError: true, refused: true, fresh: true };
             }
             // pi keeps no record of the loop's, whose wrapper writes a CLI's: each call's start and end go on the step's
@@ -4021,10 +4023,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const because = typeof given === "object" && "ask" in given ? given.because : undefined;
       let decision = shown ? ("ask" as const) : (given as Exclude<GateAnswer, { readonly ask: unknown }>);
       // A call nested in a learned_workflow call a person approved, of an MCP action that call's card named (its tool, its
-      // arguments as the workflow writes them: learnedCardCovers): its ask is answered by that approval, as the card they
+      // arguments as the workflow writes them: learnedStepApproved): its ask is answered by that approval, as the card they
       // saw named it (never one built again now). An ask with a reason the card never showed (`because`: a tool quota's
       // ask, its tool's own) asks for itself, and so does any other.
-      if (call.nested === true && decision === "ask" && because === undefined && learnedCardCovers(await approvedCardOver(call.callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL), tool, call.args)) decision = "allow";
+      if (call.nested === true && decision === "ask" && because === undefined && await coveredByWorkflow(spec, call.callId, tool, call.args)) decision = "allow";
       // Asked about by the name the gate gives (its settings key, as main's pending approval is named), else the call's own;
       // an MCP call by its catalog name (tool) either way, never pi's wire name, and so are its call and its price.
       // A script's computer op is asked about by the tool it is held to (RunGate.askedAs with its arguments: bash for its
@@ -4092,12 +4094,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return ask?.tool === learnedAs && answer?.approved === true ? ask.args : undefined;
   }
 
+  async function coveredByWorkflow(spec: AdapterRunSpec, callId: string, tool: string, args: unknown): Promise<boolean> {
+    const card = await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL);
+    return card !== undefined && spec.gate?.covers !== undefined && spec.gate.covers(card, callId, tool, args);
+  }
+
   /** Whether the call `callId` of `tool` with `args` runs on a person's approval: its own (approvedOf), or that of the
    *  learned_workflow call it is nested in, whose approved card covers it (approvedCardOver), which lets it run
    *  (preIntentGate, servedNested). A call that asks for a reason of its own (`reasoned`) runs on its own approval
    *  alone. */
   function cardedOf(spec: AdapterRunSpec, tool: string, args: unknown): (callId: string, reasoned?: boolean) => Promise<boolean> {
-    return async (callId, reasoned) => (await approvedOf(callId)) || (reasoned !== true && learnedCardCovers(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL), tool, args));
+    return async (callId, reasoned) => (await approvedOf(callId)) || (reasoned !== true && await coveredByWorkflow(spec, callId, tool, args));
   }
 
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read

@@ -20,7 +20,7 @@ import { GATEWAY_KEY_ROW, gatewayKeyRowSecrets } from "../model-gateway.js";
 import { unseal } from "../sealing.js";
 import { besideTheStore, ServerSecrets } from "../server-secrets.js";
 import { SLACK_CHANNEL, slackUrlForms } from "../slack-url.js";
-import type { SealedSecretRow, Store } from "../store/index.js";
+import type { ComposioBinding, SealedSecretRow, Store } from "../store/index.js";
 import type { TriggerAdapter } from "../trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "../trigger-adapters.js";
 import type { HeldRedact } from "./redact.js";
@@ -93,7 +93,7 @@ function jsonSecrets(text: string): string[] {
 
 /** A launch's sealed JSON: its own listed values (jsonSecrets), each handed MCP credential's headers (store/seal.ts
  *  sealRunLaunch: `{"mcp": {"<server>": {"headers": {...}}}}`), as a saved server's are listed, each per-run Composio
- *  binding's user and account (`{"mcp": {"<server>": {"composio": {"user_id", "connected_account_id"}}}}`), the run's
+ *  binding's local and external user ids and account, the run's
  *  own model key (`{"model": {"key": "..."}}`), each of its own tool keys (`{"keys": {"<NAME>": "..."}}`) and each value a
  *  message replaced since its turn began (`{"retired": ["..."]}`). */
 export function launchSecrets(text: string): string[] {
@@ -108,8 +108,8 @@ export function launchSecrets(text: string): string[] {
   if (mcp && typeof mcp === "object") {
     for (const entry of Object.values(mcp)) {
       out.push(...jsonSecrets(JSON.stringify(entry)));
-      const binding = (entry as { composio?: { user_id?: unknown; connected_account_id?: unknown } } | null)?.composio;
-      for (const value of [binding?.user_id, binding?.connected_account_id]) if (typeof value === "string") out.push(value);
+      const binding = (entry as { composio?: ComposioBinding } | null)?.composio;
+      for (const value of [binding?.user_id, binding?.local_user_id, binding?.connected_account_id]) if (typeof value === "string") out.push(value);
     }
   }
   if (typeof opened?.model?.key === "string") out.push(opened.model.key);

@@ -1500,7 +1500,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       releases.push(() => made.release());
       // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
       // refuses it, and an ask needs a person's approval of that very call in the store, whatever the process says.
-      const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
+      const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, workflows: () => learnedFlows, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
     // The card and the request come from one copy of the tool input. No

@@ -25,6 +25,7 @@
 // from its start: each node answers what it answered the first time (NestedCalls.memo), each recorded MCP call from its
 // record, never sent twice.
 import { createHash } from "node:crypto";
+import { canonicalArgs } from "./approval-card.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { TSchema } from "typebox";
 import { defineTool, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -86,7 +87,7 @@ export function learnedAskShown(asks: readonly LearnedAction[]): Record<string, 
 
 /** The fields of a learned_workflow call's card that only the gate writes (learnedAskShown): one of the same name in the
  *  call's input, which the model wrote, is never shown on its card. */
-export const LEARNED_CARD_FIELDS: ReadonlySet<string> = new Set(["mcp_arguments", "mcp_calls"]);
+export const LEARNED_CARD_FIELDS: ReadonlySet<string> = new Set(["mcp_arguments", "mcp_calls", "workflow_digest"]);
 
 /** The MCP actions an approval card names (learnedAskShown's `mcp_calls`); none for a card that named none. */
 const cardActions = (card: unknown): LearnedAction[] => {
@@ -140,31 +141,40 @@ const fillsShape = (shape: unknown, value: unknown): boolean => {
 /** Whether the card a person approved covers a call of `tool` with `args` nested in the approved one: it names an action
  *  of that tool whose arguments' shape the call's fill in (fillsShape). Any other call, one of a tool the card names with
  *  other arguments included, asks on its own. */
-export const learnedCardCovers = (card: unknown, tool: string, args: unknown): boolean =>
-  cardActions(card).some((one) => one.tool === tool && one.args !== undefined && fillsShape(one.args, args ?? {}));
+export const learnedCardCovers = (card: unknown, tool: string, args: unknown, step?: LearnedAction): boolean =>
+  cardActions(card).some((one) => one.tool === tool && one.args !== undefined && (!step || canonicalArgs(one.args) === canonicalArgs(step.args)) && fillsShape(one.args, args ?? {}));
 
-/** The MCP actions a learned workflow's call nodes name (`via: "tool"`, `tool: "mcp:<server>/<tool>"`), each with its
- *  arguments as written, once per distinct pair; none for one that does not read. The run's gate asks about them before
- *  the workflow's call runs (adapter-run-spec.ts). */
-export async function learnedMcpCalls(workflow: string): Promise<LearnedAction[]> {
-  let doc: unknown;
-  try {
-    doc = JSON.parse(workflow);
-  } catch {
-    return [];
-  }
+/** Each MCP call node and its first nested call id. A map or loop gives its body a path only at runtime,
+ *  so those calls and additional attempts of a node need their own approval. */
+export async function learnedMcpCalls(workflow: string): Promise<(LearnedAction & { key?: string })[]> {
   const { inspectWorkflow } = await import("@parcha/agentrun-dsl");
   try {
-    const seen = new Map<string, LearnedAction>();
-    for (const node of workflowNodes(doc, inspectWorkflow(doc as never))) {
-      if (node.node !== "call" || node.via !== "tool" || typeof node.tool !== "string" || !isMcpName(node.tool)) continue;
-      const action = { tool: node.tool, args: node.args ?? {} };
-      seen.set(JSON.stringify(action), action);
+    const doc = JSON.parse(workflow);
+    const inspection = inspectWorkflow(doc);
+    const nodes = workflowNodes(doc, inspection);
+    const repeated = new Set<string>();
+    const actions: (LearnedAction & { key?: string })[] = [];
+    for (const [i, { path, parent, kind, label }] of inspection.nodes.entries()) {
+      if (kind === "map" || kind === "loop" || (parent && repeated.has(parent))) repeated.add(path);
+      const node = nodes[i]!;
+      if (kind !== "call" || node.via !== "tool" || typeof node.tool !== "string" || !isMcpName(node.tool)) continue;
+      actions.push({ tool: node.tool, args: node.args ?? {}, ...(repeated.has(path) ? {} : { key: nestedKey(label, path, undefined) }) });
     }
-    return [...seen.values()];
+    return actions;
   } catch {
     return [];
   }
+}
+
+/** Match the nested id against the workflow selected for this claim. Only the exact template of that step can
+ *  authorize its arguments, even when the card lists several actions of the same tool. */
+export async function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unknown, callId: string, tool: string, args: unknown): Promise<boolean> {
+  const named = card as { name?: unknown; workflow_digest?: unknown } | undefined;
+  const flow = flows.find((one) => one.name === named?.name);
+  if (!flow || workflowDigest(flow) !== named?.workflow_digest) return false;
+  const key = callId.slice(callId.lastIndexOf("/") + 1);
+  const step = (await learnedMcpCalls(flow.workflow)).find((one) => one.key === key && one.tool === tool);
+  return step !== undefined && learnedCardCovers(card, tool, args, step);
 }
 
 /** A call node's MCP result as the workflow's value: its text as JSON when it parses, else `{ text }`. */
