@@ -12,7 +12,7 @@ import { call, serve } from "./support.mjs";
 const limitError = "limit is an integer from 1 to 100";
 const cursorError = "cursor is not one this server gave";
 const factoryError = "cursor is not a factory cursor for these filters";
-const lightError = "view is light, with status=working, and takes no other filter but limit and cursor; each once";
+const lightError = "view is light, with status=working, and takes no other filter but spend=true, limit and cursor; each once";
 const light = "view=light&status=working";
 const url = (query) => new URL("https://example.invalid/v2/runs?" + query);
 const offset = (n) => Buffer.from(String(n)).toString("base64url");

@@ -17,6 +17,7 @@ import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
+import { resolveHelpers } from "./host/own-helpers.js";
 
 /** A tool name every ACP agent we know keeps whole in its MCP client. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -94,6 +95,8 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
   if (problems.length) throw new Error(`acp: the recipe ${JSON.stringify(recipe?.id ?? "")} cannot run: ${problems.join("; ")}`);
   if (recipe.billing.kind === "proxy" && !options.proxy) throw new Error(`acp: the recipe ${recipe.id} is billed through the host's proxy, and the adapter was given no proxy option`);
   const label = recipe.label ?? recipe.id;
+  // The programs its helpers run, by their real paths on this host, read now: a link or a file changed later is not one.
+  const helpers = resolveHelpers(recipe.helpers ?? [], options.log);
 
   return {
     id: recipe.id,
@@ -144,6 +147,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.debug ? { debug: true } : {}),
+        helpers,
         // The host's gate: asked by the kernel's tool bridge for our tools, and by the harness for the agent's own.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
       }, (c) => void (control = c));

@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { usageLinesOf } from "../dist/run-usage.js";
+import { withEnv } from "./support.mjs";
 
 let id = 0;
 const e = (conversationId, kind, data) => ({ id: String(++id), conversationId, kind, data });
@@ -75,6 +76,28 @@ test("a direct route is its own provider's charge, no fallback; a served host st
   assert.deepEqual(tokens(plan.lines).map((one) => [one.charged_by, one.fallback]), [[null, false]], "billed to a plan");
   const unknown = usageLinesOf([...keys(), ...served(1, "mystery-7b", 0.001, undefined)], { model: { provider: "agent-model", modelId: "mystery-7b" } });
   assert.deepEqual(tokens(unknown.lines).map((one) => [one.charged_by, one.fallback]), [[null, false]], "no primary to fall back to: none named, no mark");
+});
+
+test("a request admitted against a provider the server absorbs keeps it on its line, whatever deployment served it", (t) => {
+  const against = (turn, by, usd, host) => served(turn, "gpt-5-mini", usd, host).map((one) => (one.kind === "runner.request" ? { ...one, data: { ...one.data, charged_by: by } } : one));
+  const entries = [...keys(), ...against(1, "sponsored", 3, "api.openai.com"), ...against(2, "sponsored", 2, undefined), ...against(3, "openai", 1, "api.openai.com"), ...against(4, "openai", 0.5, "acme-east.openai.azure.com")];
+  const read = () => {
+    const { lines, total } = usageLinesOf(entries, GATEWAY);
+    assert.equal(total.usd, 6.5, "who pays never changes what the requests cost");
+    return tokens(lines).map(({ model, ...line }) => line).sort((a, b) => `${a.charged_by}${a.fallback}`.localeCompare(`${b.charged_by}${b.fallback}`));
+  };
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "sponsored" }, []);
+  assert.deepEqual(read(), [
+    { charged_by: "azure", fallback: false, requests: 1, usd: 0.5 },
+    { charged_by: "openai", fallback: false, requests: 1, usd: 1 },
+    { charged_by: "sponsored", fallback: false, requests: 2, usd: 5 },
+  ]);
+  delete process.env.AGENTRUN_ABSORBED_PROVIDERS;
+  assert.deepEqual(read(), [
+    { charged_by: "azure", fallback: false, requests: 1, usd: 0.5 },
+    { charged_by: "openai", fallback: false, requests: 2, usd: 4 },
+    { charged_by: "openai", fallback: true, requests: 1, usd: 2 },
+  ], "none absorbed: each line names who served it, as before");
 });
 
 /** The `tokens` lines' provider and charger, by model. */

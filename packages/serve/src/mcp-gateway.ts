@@ -335,6 +335,8 @@ function unreachable(error: unknown): string {
 }
 
 const said = (text: string, isError = false): McpCallResult => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
+/** The results result moderation withheld, so nothing is added that says to make their calls again (mcp-run.ts). */
+export const withheldResults = new WeakSet<McpCallResult>();
 /** The refusal of a call of a tool whose stored file setting does not read (filed-tool.ts UNREADABLE). */
 const unreadableFile = (server: string, tool: string): string => `${mcpToolName(server, tool)} can't be called: its file setting in the agent's tool settings does not read, so no call is let through until the owner sets it again or removes it (Settings → Tools). Nothing was sent.`;
 
@@ -744,7 +746,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
         runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels,
       }, { ...moderation, ...(moderation.mode === "gate" ? { signal } : {}) });
-      if (checked.action === "withhold") return said(checked.text + suffix, true);
+      if (checked.action === "withhold") {
+        const result = said(checked.text + suffix, true);
+        withheldResults.add(result);
+        return result;
+      }
       // A cut result has no whole file. Keep file-only metadata out of the answer.
       if (moderation.mode === "gate" && checked.sentChars > 0 && checked.sentChars < candidate.length) {
         const note = checked.text.slice(checked.sentChars);

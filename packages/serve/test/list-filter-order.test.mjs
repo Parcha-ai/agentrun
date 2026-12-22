@@ -30,7 +30,7 @@ test("a list reports the first bad filter in the HTTP answer, independent of que
     ["agents?archived=True", archiveError],
     ["runs?label=a:b&label=a:c", "label is given once: one <key>:<value> per request"],
     ["runs?scope=active&archived=no", "scope cannot be combined with status or archived: active includes archived executions; review lists terminal reviews separately"],
-    ["runs?source=Bad&view=light&status=working", "view is light, with status=working, and takes no other filter but limit and cursor; each once"],
+    ["runs?source=Bad&view=light&status=working", "view is light, with status=working, and takes no other filter but spend=true, limit and cursor; each once"],
     ["agents/missing/runs?archived=no", "no agent missing", 404],
   ]) {
     const reply = await call(port, { path: "/v2/" + path, headers });

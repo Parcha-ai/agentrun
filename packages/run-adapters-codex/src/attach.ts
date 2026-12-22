@@ -18,6 +18,7 @@
 // app-server's notifications go to every client; its requests (a tool call, an approval) are the harness's to answer.
 import { randomUUID } from 'node:crypto';
 import { RpcError } from './app-server.js';
+import { abortedOutcome } from '@parcha/agentrun-kernel/kernel';
 
 export type RpcMessage = Record<string, unknown>;
 
@@ -57,7 +58,8 @@ export interface AttachPoint {
   /** Called when that may have changed; returns the unsubscribe. */
   onChange(listener: () => void): () => void;
   link(link: AttachLink): void;
-  unlink(link: AttachLink): void;
+  /** `drive`: the drive's signal, which says why one that was halted was. */
+  unlink(link: AttachLink, drive?: AbortSignal): void;
   /** app-server's notification, for every client. */
   notify(notification: { method: string; params?: unknown }): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
@@ -131,7 +133,8 @@ export class CodexAttachHub implements AttachPoint {
    * `used`: whether the session already holds a submission with this id (one an earlier turn took): a client's
    * repeated id is replaced, as the session would replace it, before its start is waited on.
    */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  /** `host`: the session's host signal, whose abort is a stop. */
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -168,11 +171,19 @@ export class CodexAttachHub implements AttachPoint {
     this.changed();
   }
 
-  unlink(link: AttachLink): void {
+  unlink(link: AttachLink, drive?: AbortSignal): void {
     if (this.live !== link) return;
     this.live = undefined;
-    // That app-server's turn went with it: a recovered one is announced anew.
+    // That app-server's turn went with it (a halted drive, or its death): its clients are told it ended, so none waits on a
+    // turn no one will end. A halt that is no stop (abortedOutcome) failed it, with why; anything else is interrupted, as
+    // Codex tells them of a turn it stops. A recovered one is announced anew.
+    const turn = this.turnId;
     this.turnId = undefined;
+    if (turn !== undefined) {
+      const halted = drive?.aborted ? abortedOutcome(drive, this.options.host) : undefined;
+      const error = halted?.error === undefined ? null : { message: halted.error, codexErrorInfo: null, additionalDetails: null };
+      this.notify({ method: 'turn/completed', params: { threadId: link.threadId, turn: { id: turn, status: error ? 'failed' : 'interrupted', error, items: [] } } });
+    }
     this.linked = this.waiting();
     // Clients still here: the next drive is wanted now, not at their next request.
     if (this.clients.size) this.options.wake?.();

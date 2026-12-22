@@ -1026,8 +1026,8 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     byDefault: true,
     // On the runner its hosted search goes through the run's own route (host.search, run.search), labelled web_search.
     // A template eval's web fake (host.web) answers in the provider's place.
-    bind: async (host) => installTool(host, "web-search", booking(webSearchTool(host.env, host.search, host.web && ((args, provider) => fakeSearch(host.web!, args, provider)))) as unknown as ToolRegistration),
-    effect: async (args, run) => bookedIn(run.ledger, () => searchFor(run.env, args, run.signal, run.search)),
+    bind: async (host) => installTool(host, "web-search", booking(webSearchTool(host.env, host.search, host.web && ((args, provider) => fakeSearch(host.web!, args, provider)), undefined, undefined, host.redact)) as unknown as ToolRegistration),
+    effect: async (args, run) => bookedIn(run.ledger, () => searchFor(run.env, args, run.signal, run.search, run.redact)),
   },
   // web_save (web-save.ts). It makes no paid request, so nothing books it. No node or call node names it.
   [WEB_SAVE_TOOL]: {

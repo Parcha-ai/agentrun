@@ -137,7 +137,7 @@ for (const [name, owner, rejectRestore, reason] of [
 }
 
 for (const [name, options, replaced] of [
-  ["clock fails before taking", { row: other, clockFails: true }, plain],
+  ["clock fails before taking", { row: other, clockFails: true, unswept: true }, plain],
   ["clock fails on an ending row", { row: { ending: true }, clockFails: true }, { ...plain, lapsed: true }],
   ["time is up", { row: { until: now } }, { ...plain, lapsed: true }],
   ["time alone does not prove replacement", { row: { until: now }, journal: false }, undefined],
@@ -145,7 +145,8 @@ for (const [name, options, replaced] of [
   test(name, async (t) => {
     const { result, events, row } = await resume(t, options);
     const phase = replaced ? { ...ready, replaced } : ready;
-    assert.deepEqual(events, ["list", "connect new", JSON.stringify(phase)]);
+    // A row never marked taking may still be taken by a later claim, so nothing older is listed to delete.
+    assert.deepEqual(events, [...(options.unswept ? [] : ["list"]), "connect new", JSON.stringify(phase)]);
     assert.equal(row(), JSON.stringify({ ...kept, ...options.row }));
     assert.deepEqual(result.replaced, replaced);
     await result.release();

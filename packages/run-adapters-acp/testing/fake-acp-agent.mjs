@@ -88,7 +88,8 @@
 //               ({mcpServers: {name: {command, args}}}), unasked, as Antigravity 1.5.14 does; each start is said
 //               ({type: "planted-mcp", command}).
 // (a native step's `spawn`: [command, ...args], a process the step starts when it runs, left running, as a shell tool's
-// command or a daemon is; said as {type: "spawned", command};)
+// command or a daemon is; said as {type: "spawned", command}; `spawnOwnGroup` starts it in a session of its own,
+// `spawnArgv0` names its first argument;)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
 // closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
@@ -463,8 +464,11 @@ async function takeTurn(client, session, prompt, signal) {
       if (allowed && config.nativeLog) appendFileSync(config.nativeLog, `${update.title}\n`);
       if (allowed && Array.isArray(s.spawn)) {
         said({ type: "spawned", command: s.spawn[0] });
-        // spawnHold: its stdin a pipe this process keeps open, for a program that ends when its stdin does.
-        const child = spawn(s.spawn[0], s.spawn.slice(1), { stdio: s.spawnHold ? ["pipe", "ignore", "ignore"] : "ignore" }).on("error", () => {});
+        // spawnHold: its stdin a pipe this process keeps open, for a program that ends when its stdin does. spawnOwnGroup:
+        // in a session and group of its own (setsid), as a daemon's supervisor puts itself. spawnArgv0: its first argument
+        // instead of its file's path. `<home>` and `<pid>` in its arguments: this process's HOME and pid.
+        const args = s.spawn.slice(1).map((arg) => arg.replaceAll("<home>", home).replaceAll("<pid>", String(process.pid)));
+        const child = spawn(s.spawn[0], args, { stdio: s.spawnHold ? ["pipe", "ignore", "ignore"] : "ignore", detached: s.spawnOwnGroup === true, ...(s.spawnArgv0 ? { argv0: s.spawnArgv0 } : {}) }).on("error", () => {});
         if (s.spawnHold) held.push(child);
         // Long enough for a host that reads its processes to see this one before the call says it ended.
         await new Promise((resolve) => setTimeout(resolve, s.spawnWaitMs ?? 0));

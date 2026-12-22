@@ -270,7 +270,7 @@ function waited(runs) {
     if (timeline) {
       const run = runs[decodeURIComponent(timeline[1])];
       const ended = ENDED.has(run.status) && run.final !== false;
-      return { status: 200, body: { run_id: run.run_id, status: run.status, rows: [], next_after: 1, unchanged: !ended, has_more: false, final: ended, poll_after_ms: 100 } };
+      return { status: 200, body: { run_id: run.run_id, status: run.status, state: run.state, rows: [], next_after: 1, unchanged: !ended, has_more: false, final: ended, poll_after_ms: 100 } };
     }
     const one = /^\/runs\/([^/?]+)$/.exec(path);
     if (one) return { status: 200, body: runs[decodeURIComponent(one[1])] };
@@ -328,6 +328,16 @@ test("race start --wait past --timeout exits 1 and names each lane still running
   assert.match(out.out, /^2 +pi\/b +running /m);
   assert.match(out.err, /^Lane 2 \(pi\/b\) is still running after 1 s; it goes on: see agentrun race show w --wait\.$/m);
   assert.doesNotMatch(out.err, /Lane 1/);
+});
+
+test("race start --wait goes on past a lane's turn end while a terminal holds its run open: that lane is not done", { timeout: 60_000 }, async (t) => {
+  const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "done" } }), "run-2": runOf("run-2", 2, "pi", "b", "working", { state: "idle", result: { output: null, final_answer: "so far" } }) };
+  const { agentrun } = await fake(t, starting(runs));
+  const began = Date.now();
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "w", "--wait", "--timeout", "1"]);
+  assert.equal(out.code, 1, out.err);
+  assert.ok(Date.now() - began >= 1_000, "the lane is waited for until --timeout");
+  assert.match(out.err, /^Lane 2 \(pi\/b\) is still working after 1 s; it goes on: see agentrun race show w --wait\.$/m);
 });
 
 test("race start --wait: a lane waiting on an approval ends the wait for that lane, says where to answer it, exit 8 when no lane failed", { timeout: 60_000 }, async (t) => {

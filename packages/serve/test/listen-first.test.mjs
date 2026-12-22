@@ -173,6 +173,40 @@ test("after a standby takes over, a held read keeps its place until its answer e
   assert.equal(answers[2].body.error.retryable, true);
 });
 
+test("a request held behind another caller's is served as its own at the takeover: never in that caller's workspace or account, which it would read, write and keep its idempotent answer in", async (t) => {
+  const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
+  const { accountNow, inWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
+  const data = mkdtempSync(join(tmpdir(), "serve-hold-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+  // One place: each request is handed over by the end of the read before it, whose answer was written in its workspace.
+  const server = await listenFirst({ host: "127.0.0.1", port, data, env: {}, hold: { ms: 20_000, max: 10, release: 1 } });
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  standBy(server);
+  const answers = [];
+  for (const [path, method, workspace] of [["/v2/agents", "GET", "one"], ["/v2/files", "POST"], ["/v2/runs", "GET", "two"], ["/v2/agents", "GET"]]) {
+    const held = new Promise((resolve) => server.once("request", () => resolve()));
+    const headers = workspace ? { "agentrun-workspace": workspace, "agentrun-account": `${workspace}-account` } : {};
+    answers.push(fetch(`http://127.0.0.1:${port}${path}`, { method, headers }).then((res) => res.json()));
+    await held;
+  }
+  takeOver(server, (req, res) => {
+    // As the server's own listener does: a request that names no workspace enters none.
+    const seen = () => ({ workspace: workspaceNow() ?? null, account: accountNow() ?? null });
+    void inWorkspace(req.headers["agentrun-workspace"], async () => {
+      const before = seen();
+      await new Promise((resolve) => setImmediate(resolve));
+      res.end(JSON.stringify(before));
+    }, req.headers["agentrun-account"]);
+  }, () => {});
+  assert.deepEqual(await Promise.all(answers), [
+    { workspace: "one", account: "one-account" },
+    { workspace: null, account: null },
+    { workspace: "two", account: "two-account" },
+    { workspace: null, account: null },
+  ]);
+});
+
 test("a held request whose target is no URL (GET //[) goes to the server's handler at the takeover, as the requests held beside it do: it never ends the start", async (t) => {
   const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
   const data = mkdtempSync(join(tmpdir(), "serve-hold-"));

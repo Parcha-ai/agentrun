@@ -4,6 +4,7 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, FAL_OFFER_LOOKUPS, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
+import { SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS } from "./runner/meta-tools.js";
 import { SCRIPT_JAIL_ENV } from "./runner/script-jail.js";
@@ -245,6 +246,33 @@ const VIEW_PARAMETER: Json = {
   description: "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
   schema: { type: "string", enum: ["light"] },
   "x-agentrun-serve": "runslight/1",
+};
+
+/** runslight/2: what each working run of the light view has booked so far on paid tools and computer time. */
+const SPEND_PARAMETER: Json = {
+  name: "spend", in: "query", required: false,
+  description: "`true`, with `view=light` only: each entry of `working` also carries `spend`, what the run has booked so far on paid tools and computer time, under `tools` and `time` as `GET /runs/{run_id}/usage` names them. Browser time and model tokens are not in it. A server of an earlier build refuses the request (400).",
+  schema: { type: "string", enum: ["true"] },
+  "x-agentrun-serve": "runslight/2",
+};
+
+const spendPart = (description: string, required: string[], properties: Record<string, Json>): Json => ({
+  type: "object", additionalProperties: false, required: ["lines", "incomplete"], description,
+  properties: {
+    lines: { type: "array", items: { type: "object", additionalProperties: false, required, properties } },
+    incomplete: { type: "boolean", description: "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known." },
+  },
+});
+const TURN: Json = { type: "integer", minimum: 1 };
+const SPEND: Json = {
+  type: "object", additionalProperties: false, required: ["turn", "tools", "time"],
+  description: "Present only with `spend=true`. Decimal figures are strings.",
+  properties: {
+    turn: { ...(TURN as object), description: "The turn the run is on." } as Json,
+    tools: spendPart("Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet, and, as in `GET /runs/{run_id}/usage`, the calls of the end-of-run learning turn are not in it. A run with workflow decisions is `incomplete`: their spend is not read here.", ["turn", "charged_by", "usd"], { turn: TURN, charged_by: { type: ["string", "null"] }, usd: { type: "string" } }),
+    time: spendPart("Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length. Computer time of the end-of-run learning turn is included, as in `GET /runs/{run_id}/usage`.", ["turn", "provider", "resource", "gpu_type", "unit", "quantity", "unheld_quantity"], { turn: TURN, provider: { type: "string" }, resource: { type: "string" }, gpu_type: { type: ["string", "null"] }, unit: { type: "string" }, quantity: { type: "string" }, unheld_quantity: { type: "string" } }),
+  },
+  "x-agentrun-serve": "runslight/2",
 };
 
 /** Why each capability this server turns off answers 501, by the route's capability. */
@@ -3003,6 +3031,17 @@ const WORKSPACE_DISK_PATH = {
   description: "A path from the workspace disk's root, such as `desk/AGENTS.md`. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
+/** A host's sealed model login on the workspace's disk (model-login-store.ts). */
+const SEALED_LOGIN_MARK = { "x-agentrun-serve": "modelloginstore/1" };
+const CONNECTION_PATH = {
+  name: "connection_id", in: "path", required: true,
+  description: "The host's own id for its connection, as a run's `model_access.connection_id` names it. Not `.` or `..` alone, which HTTP clients take out of a path.",
+  schema: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$" },
+};
+const SEALED_LOGIN_IF_MATCH = { name: "If-Match", in: "header", required: false, description: "The version this one replaces or removes, as an ETag here answered it (or `*`, any version): another there, or none on a write, is `412 precondition_failed` with `details.reason` `version_mismatch` and `details.version` the one there (null for none). Read and applied in turn within one server process; two processes writing one connection at once can both pass it.", schema: { type: "string" } };
+const SEALED_LOGIN_ETAG = { ETag: { description: "The object's version: the SHA-256 of its bytes, quoted.", schema: { type: "string" } }, "X-Content-Type-Options": ref("headers/NoSniff") };
+const SEALED_LOGIN_FAILED = { description: "`upstream_failed`: the disk refused the call or was not reached.", content: { "application/json": { schema: ref("schemas/Error") } } };
+const SEALED_LOGIN_WHO = "Only this server's own token, sent for no person (no `AgentRun-Caller`): anything else is `403 forbidden` with `details.reason` `model_login_store_server_token`. The disk's file routes refuse the object's place for every verb.";
 const RAW = { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } }, "*/*": { schema: { type: "string" } } };
 const HOME_PATHS = "A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`.";
 const HOME_WRITES = "A path more than 16 directories deep, past where the list goes, is `400 invalid_file_path`. A path at or under one of `capabilities.home.host_owned` (`learning/`, `sign-ins/`) is `403 system_file_forbidden` with `details.reason` `host_owned`: matched on the path as normalized, by its first segment folded (compatibility form, any case, no combining marks), so `./Learning/x` too. A link on the way, or as the file, is `403 system_file_forbidden` with `details.reason` `link`: never followed. A path that names a directory, or runs through a file, is `400 invalid_file_path`. An archived agent's home is written as any other's. Where \`capabilities.home.writes\` is false (no /proc/self/fd, as on macOS), the write or delete is \`501 unsupported_here\`.";
@@ -3197,6 +3236,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         TO_PARAMETER,
         MODEL_PARAMETER,
         VIEW_PARAMETER,
+        SPEND_PARAMETER,
       ],
       responses: { "200": json(ref("schemas/RunList"), "One page of runs, newest first."), ...errors(400, 401, 429, 500) },
     },
@@ -4042,6 +4082,40 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [WORKSPACE_DISK_PATH],
       responses: { "204": { description: "The file is gone." }, ...errors(400, 401, 403, 404, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not remove the file.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/model-logins/{connection_id}": {
+    get: {
+      operationId: "readSealedModelLogin", tags: ["agents"], summary: "EXPERIMENTAL: a connection's sealed model login, raw, with its version",
+      description: `The bytes the host last wrote for this connection, as they were sent, with their version as the ETag. ${SEALED_LOGIN_WHO} 404 \`not_found\` with \`details.reason\` \`no_model_login\` when the connection has none, or \`no_workspace_disk\` when the workspace has no disk yet; 424 when the disk can't be read, or holds there what no write here made.`,
+      parameters: [CONNECTION_PATH],
+      responses: {
+        "200": { description: "The sealed login.", headers: SEALED_LOGIN_ETAG, content: { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } } } },
+        ...errors(400, 401, 403, 404, 429, 500, 503), "424": SEALED_LOGIN_FAILED,
+      },
+      ...SEALED_LOGIN_MARK,
+    },
+    put: {
+      operationId: "writeSealedModelLogin", tags: ["agents"], summary: "EXPERIMENTAL: keep a connection's sealed model login, replacing the one there",
+      description: `The raw body becomes the connection's one object, whole: a reader sees the old one or the new one. The host seals it: the server keeps the bytes as they are and holds no key to them. **Send ciphertext alone**: a pane mounts the workspace's whole disk read-only at \`/ws\`, so an agent's commands can read the object, and a runner can overwrite it or put an older one back. Name the workspace, the person, the provider, the connection, its generation and its version in the seal's authenticated data, and check them against the host's own record on opening. ${SEALED_LOGIN_WHO} 1 to ${SEALED_MODEL_LOGIN_MAX} bytes (\`capabilities.limits.sealed_model_login_max_bytes\`): empty is 400, over it 413. 404 with \`details.reason\` \`no_workspace_disk\` when the workspace has no disk yet; 424 when the disk did not take it: whether it landed is then unknown, so read before writing again.`,
+      parameters: [CONNECTION_PATH, SEALED_LOGIN_IF_MATCH],
+      requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } } } },
+      responses: {
+        "200": { ...json(closed({
+          connection_id: { type: "string" },
+          version: { type: "string", pattern: "^[0-9a-f]{64}$", description: "The SHA-256 of the bytes, as the ETag names it." },
+          size_bytes: { type: "integer", minimum: 1, maximum: SEALED_MODEL_LOGIN_MAX },
+        }), "The object as it is kept."), headers: SEALED_LOGIN_ETAG },
+        ...errors(400, 401, 403, 404, 412, 413, 429, 500, 503), "424": SEALED_LOGIN_FAILED,
+      },
+      ...SEALED_LOGIN_MARK,
+    },
+    delete: {
+      operationId: "deleteSealedModelLogin", tags: ["agents"], summary: "EXPERIMENTAL: remove a connection's sealed model login",
+      description: `204 once none is there, one that was not there included, with or without If-Match. ${SEALED_LOGIN_WHO} 404 with \`details.reason\` \`no_workspace_disk\` when the workspace has no disk; 424 when the disk did not remove it: ask again.`,
+      parameters: [CONNECTION_PATH, SEALED_LOGIN_IF_MATCH],
+      responses: { "204": { description: "The connection has no sealed login here." }, ...errors(400, 401, 403, 404, 412, 429, 500, 503), "424": SEALED_LOGIN_FAILED },
+      ...SEALED_LOGIN_MARK,
     },
   },
   "/workspace/disk/import": {
@@ -5575,6 +5649,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           cost: { type: "object", additionalProperties: false, required: ["usd", "cap_usd"], properties: { usd: { type: ["number", "null"], description: "The run's `cost.usd` as last listed; null while unknown." }, cap_usd: { type: ["number", "null"], description: "The run's `cost.cap_usd` as last listed; null for none." } } },
           behind: { type: "boolean", description: "The run moved since it was last listed: its status, state and cost may read otherwise now." },
           held: { type: "boolean", description: "A runner holds the run now. False between runners, and for a run no runner is left to take." },
+          spend: SPEND,
         },
       },
       description: "Present only with `view=light`: the runs last listed working, newest first.",
@@ -5583,6 +5658,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Limits: {
     fal_quote_max_body_bytes: { type: "integer", minimum: 1, description: `The largest body \`POST /v2/fal/quote\` takes, ${FAL_QUOTE_MAX_BODY} bytes (32 MiB), so a job's input can carry its media inline as data URIs. \`max_body_bytes\` is every other route's. Over it, 413 \`payload_too_large\` with \`details.limit\` \`fal_quote_max_body_bytes\`.`, "x-agentrun-serve": "falquote/2" },
+    sealed_model_login_max_bytes: { type: "integer", minimum: 1, description: `The largest sealed model login \`PUT /v2/workspace/disk/model-logins/{connection_id}\` takes, ${SEALED_MODEL_LOGIN_MAX} bytes. Over it, 413 \`payload_too_large\` with \`details.limit\` \`sealed_model_login_max_bytes\`.`, "x-agentrun-serve": "modelloginstore/1" },
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {
@@ -6069,8 +6145,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: {
         index: { type: "integer", minimum: 1, description: "The job's place among the media program's calls, 1 for its first call of any kind: a gap is a call that made no job (a search, an upload, a save)." },
         model: { type: "string", description: "The model the job was sent to, as the program named it." },
-        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
-        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
+        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`, or `content_policy` where the model provider's content policy refused it), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
+        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
         outputs: { type: "integer", minimum: 0, description: "A completed job's output files, counted. Absent otherwise." },
         meter: { enum: ["metered", "pending", "unknown", "none"], description: "The runner's own accounting of the job's charge, never a bill: `metered`, booked at the figure its record shows the runner was told; `pending`, admitted and not yet booked while the run is live; `unknown`, booked at no figure, cut, at its hold or at a figure its record can't tell from its hold, or left unbooked by the run's end; `none`, no charge admitted, or its hold given back unused." },
         runner_metered_usd: { type: ["number", "null"], minimum: 0, description: "With `meter` `metered` alone: the figure the runner booked, $0 included. This server never sends null; a host in front that bills the run itself may leave it out or send null." },
@@ -6475,7 +6551,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     route_prefix: { type: ["string", "null"], description: "With `source` `gateway`, the routing prefix this server puts before the gateway's model ids (`agent-model`): every tier's model and every harness's `default_model` here is the prefix, a slash and the gateway's own id. Null with any other source, where ids are shown whole.", "x-agentrun-serve": "model/2" },
     ready: { type: "boolean", description: "Whether a revision that names no model runs here: the host names a default (`AGENT_MODEL`), or a model provider's key is here, saved (`PUT /settings/tool-keys/{key_id}`, a `model` key) or the server's own, and gives its default model, the first of anthropic, openai, particle, openrouter that has one (Particle runs on Pi).", "x-agentrun-serve": "toolkeys/1" },
     needs: { enum: ["key", "model", null], description: "When `ready` is false, what would make it true: `key`, a model provider's key (none is here, or the default model's provider has none); `model`, another default model (`AGENT_MODEL` names one this server does not know). Null when ready.", "x-agentrun-serve": "toolkeys/1" },
-    priced: { type: ["boolean", "null"], description: "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.", "x-agentrun-serve": "pricing/1" },
+    priced: { type: ["boolean", "null"], description: "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` or `AGENT_MODEL_PRICES` entry that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.", "x-agentrun-serve": "pricing/1" },
   },
   Features: {
     tool_admission_v1: { type: "boolean", enum: [true], description: "The server supports pre-dispatch tool admission.", "x-agentrun-serve": "tooladmission/1" },
@@ -6499,6 +6575,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     run_onepassword: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take \`onepassword_token\` (RunCreate \`onepassword_token\`): the run's own 1Password service account token, handed to each of its shell commands as \`OP_SERVICE_ACCOUNT_TOKEN\`. The runner that claims a run reads it, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_ONEPASSWORD_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runonepassword/1" },
     github_operator: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): each shell command of the run handed a GitHub installation token the launch hook's host gives for it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).", "x-agentrun-serve": "githuboperator/1" },
     model_login: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. False or absent elsewhere, where the field is refused (422, or 503 while an earlier runner is there).", "x-agentrun-serve": "modellogin/1" },
+    model_login_store: { type: "boolean", description: "Whether a host keeps a sealed model login per connection on the workspace's own disk, with a server token: PUT, GET and DELETE /workspace/disk/model-logins/{connection_id}. True only while this server keeps workspace disks (Archil on); whether this workspace's disk is made is GET /workspace/disk's to say. Apart from `model_login`, which says a run may use a login. Absent on an earlier server, which has no such route (404).", "x-agentrun-serve": "modelloginstore/1" },
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },
@@ -6966,6 +7043,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   definition.properties.max_cost_usd = { ...definition.properties.max_cost_usd, "x-agentrun-serve-note": "The agent's default cap of each run started without a max_cost_usd of its own (a run's own wins), kept with its revision: above 0 sets it, 0 clears it (no default), and an edit that leaves the field out keeps the agent's, so leaving a field out never removes a spend limit. An agentic definition's or a workflow's alike." };
   definition.properties.output_schema = { ...definition.properties.output_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's output is its workflow's): the JSON Schema its final answer's json block meets (its last fenced one, or the whole answer when it is one JSON object), at most 64 KiB, refused at save when it does not compile. A completed run's result.output is that block's value when it meets the schema, else null. An edit that leaves the field out keeps the agent's. A template's answer schema (its manifest's `output`) is set here at apply. Over 32 KiB, a scheduled run is handed only the fields the producing run's schema names in `x-carried`; carried arrays lose entries from the front until they fit, and the run is told how many. A save refuses an `x-carried` that is not unique root property names. `x-artifact` names the string field holding the run's main artifact (`result.artifact`), a root property or one under object properties named with dots (`film.path`): a Markdown string is the report, any other string a run file's path; a save refuses one that names no string property." };
   definition.properties.input_schema = { ...definition.properties.input_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's input is its workflow's own schema): a JSON Schema object schema (`type: object`), at most 64 KiB, refused at save when it does not compile. Every run's `input` is checked against it with the full compiler, by POST /agents/{agent_id}/runs, a trigger's start_run target (at save and when it fires) and a template's triggers, and refused 422 `input_invalid` with an issue at each path (`input.company`, `input.topics.1`). `content` is reserved: named, it is `{type: string}`; it is always taken as text (the run's message). It is required when the schema has no field of its own; when the schema's own fields are all optional, a run gives `content` or one of them, and an input with none is refused at `input.content`. The run's first message is `content`, then the other fields as one fenced json block under the line `Input:`. Absent: `{content: string}`. An edit that leaves the field out keeps the agent's. A template's `inputs` are set here at apply." };
+  // A run held open between turns for an attached terminal (store-view.ts turnHeld): working and idle, with its turn's answer.
+  const runRead = schemas.Run as Json & { properties: Record<string, Json> };
+  runRead.properties.result = { ...runRead.properties.result, "x-agentrun-serve-note": "Also set on a run that is `working` and `idle` while a terminal attached to it keeps it open between turns, once a turn has ended: `output` is null and `final_answer` is that turn's answer, as a completed run's is. It is null again once the next turn starts, and when no runner holds the run. `agentrun runs wait` returns on it." };
   const runResult = schemas.RunResult as Json & { properties: Record<string, Json> };
   runResult.properties.output = { ...runResult.properties.output, "x-agentrun-serve-note": "A workflow run's output, as its workflow ended; an agentic run's, its final answer's json block (its last fenced one, or the whole answer when it is one JSON object) when it meets the agent's output_schema, else null (no schema, no block, not JSON, or a value the schema refuses). The runner gives the model the schema in its instructions on every harness, and asks once more, in the same session under the same cap, when the answer misses it; output_error says why one still missed." };
   // instructions XOR workflow (validate.ts): a workflow revision has none. version, skills and tools: this server
@@ -6987,8 +7067,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   timelineRow.properties.usage = { ...timelineRow.properties.usage, "x-agentrun-serve-note": "On the `usage` row, the run's cost so far. On a paid tool's charge row (a `phase` row, \"Tool cost: monid charged $0.0260 for monid:apollo/people/match\", `tool_name` the tool, `tool_use_id` the call), that charge alone. On a browser call's `tool_use` row (`tool_name` one of the browser's tools: snapshot, run, browser_read, ...), the browser session time booked under that call: what the session ran since its last charge, and, on the session's last call, its release's charge topped up to the provider's minimum. A browser charge has no row of its own. A charge booked after the row was served (a release after the answer) is served as a change of that row, with the same `id` and its new `usage`. `requests` is 0 on every row but the usage row; `usd` is null once a charge on the row has no price, with `so_far_usd` and `unpriced` saying what is known; on the usage row, `free` says a $0 is because every model request went to a free model (\"Cost: $0 · free model over 3 model requests\"). The run's cost counts each charge once, wherever it shows: summing every row's `usage` but the usage row's gives what its paid tools charged." };
   // ErrorBody.fields beyond `input_invalid`: a 409 agent_not_runnable names each thing that keeps the run from starting.
   const errorBody = schemas.ErrorBody as Json & { properties: Record<string, Json> };
-  errorBody.properties.fields = { ...errorBody.properties.fields, "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE for a capped run on a model with no price), as a 422 names each field." };
-  const noted = ["DefinitionInput.max_cost_usd", "DefinitionInput.input_schema", "DefinitionInput.output_schema", "RunResult.output", "DefinitionInput.instructions", "DefinitionInput.workflow", "DefinitionInput.version", "DefinitionInput.skills", "DefinitionInput.tools", "DefinitionInput.name", "DefinitionInput.description", "TimelineRow.usage", "ErrorBody.fields", "RunCreate.file_ids"];
+  errorBody.properties.fields = { ...errorBody.properties.fields, "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE or AGENT_MODEL_PRICES for a capped run on a model with no price), as a 422 names each field." };
+  const noted = ["DefinitionInput.max_cost_usd", "DefinitionInput.input_schema", "DefinitionInput.output_schema", "Run.result", "RunResult.output", "DefinitionInput.instructions", "DefinitionInput.workflow", "DefinitionInput.version", "DefinitionInput.skills", "DefinitionInput.tools", "DefinitionInput.name", "DefinitionInput.description", "TimelineRow.usage", "ErrorBody.fields", "RunCreate.file_ids"];
   // PUT .../definition takes the contract's body (the definition itself) or this server's own, POST /agents' body with a
   // note: exactly one, as only this server's holds `definition` and both are closed. If-Match is the contract's
   // precondition for its body; this server's own body may leave it out.
@@ -7180,7 +7260,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     }
     schema["x-agentrun-serve"] = "costbasis/1";
   }
-  costBasis.description = "How `usd` was reached. `charge`: what the account pays (hosted). On this server, by how the run's model requests were priced: `reported` when every request priced had its provider's or gateway's own figure (LiteLLM's `x-litellm-response-cost` header, OpenRouter's usage `cost`); `estimate` when any was priced from a price table (the model catalog, AGENT_MODEL_PRICE, a cut request counted at its hold; a native, SDK or imported run's figure, its harness's own); `unpriced` when no request was priced (none sent, refused at $0, or none with a known figure). A run's paid tool calls and decisions are charged at their own figures and do not change it. A streamed answer through LiteLLM states no cost in its headers, so such a run reads `estimate`.";
+  costBasis.description = "How `usd` was reached. `charge`: what the account pays (hosted). On this server, by how the run's model requests were priced: `reported` when every request priced had its provider's or gateway's own figure (LiteLLM's `x-litellm-response-cost` header, OpenRouter's usage `cost`); `estimate` when any was priced from a price table (the model catalog, AGENT_MODEL_PRICE, AGENT_MODEL_PRICES, a cut request counted at its hold; a native, SDK or imported run's figure, its harness's own); `unpriced` when no request was priced (none sent, refused at $0, or none with a known figure). A run's paid tool calls and decisions are charged at their own figures and do not change it. A streamed answer through LiteLLM states no cost in its headers, so such a run reads `estimate`.";
   usageBasis.description = "How the runs' costs were reached (Cost.basis over the runs in the window): `estimate` when any run's is, else `reported` when any run's is, else `unpriced`. `charge`: hosted.";
   // A workflow run pauses here (POST /runs/{run_id}/pause): its status reads `paused` until it is resumed.
   const runStatus = schemas.RunStatus as Json & { enum?: string[] };

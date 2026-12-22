@@ -74,6 +74,7 @@ export {
   QUERY_MAX,
   RESULTS_DEFAULT,
   RESULTS_MAX,
+  datedResults,
   resultsAfter,
   SEARCH_MAX_CHARS,
   SNIPPET_MAX,

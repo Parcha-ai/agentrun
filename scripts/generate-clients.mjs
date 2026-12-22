@@ -109,7 +109,7 @@ function bodyProperties(doc, schema) {
   // Preserve the other form's flags, all optional until a field is supplied.
   const named = variants.filter(variant => Object.keys(variant.properties).length);
   if (variants.length === 2 && named.length === 1) {
-    return Object.entries(named[0].properties).map(([name, value]) => property(name, value, false));
+    return bodyProperties(doc, named[0]).map(field => ({ ...field, branchRequired: field.required, required: false }));
   }
   const discriminated = Object.keys(variants[0].properties).some(name => {
     if (!variants.every(variant => variant.required?.includes(name))) return false;
@@ -357,7 +357,7 @@ export function commandsOf(ops, map) {
     // What a body made of flags alone carries besides them: each required field the document fixes to one value (its
     // const), and what the map fills (an MCP request's id). A whole --body is sent as given.
     const bodyFill = secretBody ? {} : {
-      ...Object.fromEntries((op.body?.properties ?? []).filter((p) => p.required && p.const !== undefined).map((p) => [p.name, p.const])),
+      ...Object.fromEntries((op.body?.properties ?? []).filter((p) => (p.required || p.branchRequired) && p.const !== undefined).map((p) => [p.name, p.const])),
       ...(map.bodyFill?.[op.operationId] ?? {}),
     };
     entries.push({

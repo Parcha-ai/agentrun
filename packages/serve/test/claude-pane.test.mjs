@@ -425,6 +425,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, ...["edit", "read", "write"].map((tool) => `mcp__${SANDBOX_MCP}__${tool}`)].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
   assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
+  // With its Bash offered, the CLI still tells the model to add no trailer of its own to a commit.
+  for (const r of model.messages()) assert.doesNotMatch(JSON.stringify(r.body), /co-authored-by/i);
   const proxyEnv = "ANTHROPIC_BASE_URL=";
   const proxy = new URL(environ.find((entry) => entry.startsWith(proxyEnv)).slice(proxyEnv.length));
   assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(proxy.hostname));

@@ -103,7 +103,7 @@ export type LedgerProof = { count: number; hostCount?: number; hash: string; aft
 export type LedgerCharge = { meter?: import("../turn-rates.js").Meter; entry: number; id: string; turnId: string; provider: string | null; providerMicros: number };
 
 // Only admission may use kept reservations for missing evidence. Live reads and follow-ups still require the cut.
-export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough"> & {
+export type AdmissionJournal = Pick<UsageSourceSample, "ledgerCharges" | "ledgerProof" | "journalThrough" | "absorbed"> & {
   readonly lines: readonly UsageCutLine[];
   readonly reserved: number;
   readonly overlap: Readonly<Record<string, number>>;
@@ -122,6 +122,9 @@ export interface PinnedUsageCut extends UsageHead {
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
   readonly journalThrough?: JournalThrough;
+  /** The providers the sample's journal prefixes were figured with (run-usage.ts runAbsorbed), frozen with them: the
+   *  claim budget leaves out only labels absorbed both then and now (store/turn-limits.ts). */
+  readonly absorbed?: readonly string[];
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
 }
@@ -142,6 +145,7 @@ export type UsageSourceSample = Omit<UsageTimeSample, "source" | "lines"> & {
   readonly lines: readonly UsageCutLine[];
   readonly unmatched: readonly UsageExposure[];
   readonly journalThrough?: JournalThrough;
+  readonly absorbed?: readonly string[];
   readonly ledgerProof?: LedgerProof;
   readonly ledgerCharges?: readonly LedgerCharge[];
 };
@@ -179,6 +183,7 @@ type Evidence = {
   lines: readonly UsageCutLine[];
   unmatched: readonly UsageExposure[];
   journalThrough?: JournalThrough;
+  absorbed?: readonly string[];
   ledgerProof?: LedgerProof;
   ledgerCharges?: readonly LedgerCharge[];
 };
@@ -302,6 +307,7 @@ function pinned(value: Saved, admissionLines?: UsageCutLine[]): PinnedUsageCut {
     unmatched: parts.flatMap(p => p.unmatched),
     ...(value.evidence.browser_time?.openBrowsers && { openBrowsers: value.evidence.browser_time.openBrowsers }),
     ...(value.evidence.journal?.journalThrough && { journalThrough: value.evidence.journal.journalThrough }),
+    ...(value.evidence.journal?.absorbed && { absorbed: value.evidence.journal.absorbed }),
     ...(value.evidence.journal?.ledgerProof && { ledgerProof: value.evidence.journal.ledgerProof }),
     ...(value.evidence.journal?.ledgerCharges && { ledgerCharges: value.evidence.journal.ledgerCharges }),
   };
@@ -327,6 +333,7 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
       unmatched.some(u => !u.callId || !amount(u.reservedProviderMicros))) throw new Error("Invalid usage amount or identity.");
   const keep = !sample.complete && previous;
   const journalThrough = keep ? keep.journalThrough : sample.source === "journal" ? sample.journalThrough : undefined;
+  const absorbed = keep ? keep.absorbed : sample.source === "journal" ? sample.absorbed : undefined;
   const ledgerProof = keep ? keep.ledgerProof : sample.source === "journal" ? sample.ledgerProof : undefined;
   const ledgerCharges = keep ? keep.ledgerCharges : sample.source === "journal" ? sample.ledgerCharges : undefined;
   return {
@@ -335,11 +342,14 @@ function evidenceOf(sample: Sample, digest: string, previous?: Evidence): Eviden
         ...sample.admissionJournal, ...(sample.ledgerProof && { ledgerProof: sample.ledgerProof }),
         ...(sample.ledgerCharges && { ledgerCharges: sample.ledgerCharges }),
         ...(!sample.admissionJournal.journalThrough && sample.journalThrough && { journalThrough: sample.journalThrough }),
+        // The projection's prefixes were figured with this sample's set, never the one an incomplete re-sample keeps.
+        ...(sample.absorbed && { absorbed: sample.absorbed }),
       } }),
     revision: sample.revision, digest, observedThrough: sample.observedThrough, complete: sample.complete,
     validUntil: new Date(Math.min(expiry, at + 15000)).toISOString(),
     ...(sample.source === "browser_time" && sample.openBrowsers && { openBrowsers: sample.openBrowsers }),
     ...(journalThrough && { journalThrough }),
+    ...(absorbed?.length && { absorbed }),
     ...(ledgerProof && { ledgerProof }),
     ...(ledgerCharges?.length && { ledgerCharges }),
     // Preserve the reason separately. Never replace a measured subtotal with an incomplete observation.
