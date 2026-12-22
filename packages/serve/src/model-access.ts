@@ -48,6 +48,9 @@ export interface ModelAccess {
   readonly connectionId: string;
   /** The generation the host holds the connection at: a later one replaces it, and the host refuses an earlier one. */
   readonly generation: number;
+  /** Set by the server that took the start, never by its body: it held a login's CLI to its provider (AGENTRUN_LOGIN_EGRESS
+   *  `required`), so whichever runner claims the run does too, its own setting off or not (login-egress.ts). */
+  readonly egress?: "required";
 }
 
 /** The typed codes of a refusal, each a field issue's `code`. */
@@ -104,7 +107,7 @@ export const endedOnModelLogin = (error: string | undefined): boolean => error !
  *  the run's error too, but no sign-in's fault, so its cause is the harness's. */
 export const endedOnLoginEgress = (error: string): boolean => error.startsWith(`${MODEL_ACCESS_CODES.egress}: `);
 
-/** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
+/** The model access `value` names (a create body's, snake_case), or undefined where it is not one. */
 export function modelAccessOf(value: unknown): ModelAccess | undefined {
   if (!isObject(value) || Object.keys(value).some((key) => !(ACCESS_KEYS as readonly string[]).includes(key))) return undefined;
   const { kind, provider, connection_id: id, generation } = value;
@@ -114,8 +117,17 @@ export function modelAccessOf(value: unknown): ModelAccess | undefined {
   return { kind, provider, connectionId: id, generation };
 }
 
-/** `access` as a launch body and a run's read keep it. */
-export const modelAccessBody = (access: ModelAccess): Json => ({ kind: access.kind, provider: access.provider, connection_id: access.connectionId, generation: access.generation });
+/** `access` as a launch body keeps it. A build before `egress` can't read a launch that holds one, so it fails the claim
+ *  and never runs the CLI on its open network. */
+export const modelAccessBody = (access: ModelAccess): Json => ({ kind: access.kind, provider: access.provider, connection_id: access.connectionId, generation: access.generation, ...(access.egress ? { egress: access.egress } : {}) });
+
+/** The model access a launch body keeps (modelAccessBody), or undefined where it is not one. */
+export function keptModelAccessOf(value: unknown): ModelAccess | undefined {
+  if (!isObject(value) || value.egress === undefined) return modelAccessOf(value);
+  const { egress, ...named } = value;
+  const access = modelAccessOf(named);
+  return access && egress === "required" ? { ...access, egress } : undefined;
+}
 
 const issue = (code: string, message: string, reason = "not_allowed", fix?: string): InputIssue => ({ field: MODEL_ACCESS_FIELD, reason, code, message, ...(fix ? { fix } : {}) });
 

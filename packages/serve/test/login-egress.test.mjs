@@ -14,7 +14,8 @@ const { loginEgressOf, loginEgressProblem } = await import("../dist/runner/login
 const { keepPresence, loginEgressUnkept, RUNNER_VERSION } = await import("../dist/runner/presence.js");
 const { staysInRunner } = await import("../dist/runner/run-child-host.js");
 const { modelAccessOf } = await import("../dist/model-access.js");
-const { launchBody } = await import("../dist/run-launch.js");
+const { prepareLaunch } = await import("../dist/runs-over-store.js");
+const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
 const { writeLearningJudge } = await import("../dist/learning-judge.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
 
@@ -64,6 +65,24 @@ test("a claim of a run on its host's login is refused where its CLI's network ca
     [{ AGENTRUN_LOGIN_EGRESS: "yes" }, /AGENTRUN_LOGIN_EGRESS is "yes", which is neither off nor required/],
   ]) await assert.rejects(claim(env), (error) => error.name === "ClaimRefused" && error.failure === "refused" && why.test(error.message));
   assert.deepEqual(await claim(required(standInJail(dir, HELD, 0))), taken);
+  // A run whose server held it is held by a runner without the setting too, or refused there.
+  const kept = { ...launch, modelAccess: { ...launch.modelAccess, egress: "required" } };
+  assert.deepEqual(readLaunchBody(launchBody(kept)).modelAccess, kept.modelAccess, "its launch keeps it");
+  await assert.rejects(claim({ AGENTRUN_SCRIPT_JAIL_PATH: NO_JAIL }, kept), (error) => error.name === "ClaimRefused" && error.failure === "refused" && /can't hold its network/.test(error.message));
+  assert.deepEqual(await claim({ AGENTRUN_SCRIPT_JAIL_PATH: standInJail(dir, HELD, 0) }, kept), taken);
+  assert.equal(modelAccessOf({ ...ACCESS, egress: "required" }), undefined, "a start's body can't name it");
+  assert.equal(readLaunchBody({ ...launchBody(launch), model_access: { ...ACCESS, egress: "maybe" } }), undefined, "one it can't read fails the claim");
+});
+
+test("a start the server takes under `required` keeps that on the run; one with the setting off keeps nothing", async () => {
+  const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: [] } };
+  const started = async (env) => (await prepareLaunch({
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues,
+    told: (error) => error, readyFiles: async () => {}, planeEnv: () => env, fallbackPlace: async () => ({ mode: "runner" }), runnable: async () => ({}),
+    toolSettings: () => ({}), modelOf: async () => ({ provider: "anthropic", modelId: "claude-sonnet-5-5" }), serverSecrets: () => [],
+  }, { agent: { id: "coder", name: "coder" }, revision, version: 1 }, { input: { content: "hi" }, subagents: { enabled: false }, model_access: ACCESS })).launch.modelAccess;
+  assert.deepEqual(await started({ AGENTRUN_LOGIN_EGRESS: "required" }), { ...modelAccessOf(ACCESS), egress: "required" });
+  assert.deepEqual(await started({}), modelAccessOf(ACCESS));
 });
 
 test("each runner says whether it holds it, and what the server makes of them", async (t) => {

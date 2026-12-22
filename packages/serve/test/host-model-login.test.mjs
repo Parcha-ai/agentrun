@@ -371,7 +371,7 @@ function standInHelper(dir) {
   return helper;
 }
 
-async function loginRun(t, connection) {
+async function loginRun(t, connection, kept = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
   const api = client(server.baseUrl, server.token);
@@ -383,7 +383,7 @@ async function loginRun(t, connection) {
   // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
   const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
   try {
-    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 }), runId);
+    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
   } finally {
     db.close();
   }
@@ -534,9 +534,9 @@ for (const [connection, refuses, code, answered] of [
 }
 
 const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
-test("under AGENTRUN_LOGIN_EGRESS=required the run's CLI starts in the network-only jail, and a provider on this machine's loopback hears nothing from it", { timeout: 120_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
-  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required" });
-  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
+for (const [where, set, kept] of [["under AGENTRUN_LOGIN_EGRESS=required", { AGENTRUN_LOGIN_EGRESS: "required" }, {}], ["on a runner without the setting, where the run's server had it", {}, { egress: "required" }]]) test(`${where}, the run's CLI starts in the network-only jail, and a provider on this machine's loopback hears nothing from it`, { timeout: 120_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
+  withEnv(t, set);
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok", kept);
   let heard = 0;
   const gate = createServer((_req, res) => res.writeHead(500).end()).on("connection", () => heard++);
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));

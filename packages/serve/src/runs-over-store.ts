@@ -44,6 +44,7 @@ import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js"
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
 import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
+import { loginEgressOf } from "./runner/login-egress.js";
 import { webModelSpends } from "./decisions.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
@@ -1699,7 +1700,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...caller,
     ...(from ? { inputOrigin: from } : {}),
     ...(pinnedModel ? { model: pinnedModel } : {}),
-    ...(modelAccess ? { modelAccess } : {}),
+    // Held at every claim as this server holds it now: the runner that claims it may not be there yet, or be set otherwise.
+    ...(modelAccess ? { modelAccess: { ...modelAccess, ...(loginEgressOf(deps.planeEnv()).mode === "required" ? { egress: "required" as const } : {}) } } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(pinWorkspace && checked?.paneDiskRegion && checked.paneDiskRegion !== archilDisk?.region ? { paneDiskRegion: checked.paneDiskRegion } : {}),
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).

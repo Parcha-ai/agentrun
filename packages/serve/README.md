@@ -6695,6 +6695,9 @@ The server, the store's relay and the runner carry ciphertext alone.
      `details.reason` `model_login_egress`, while a runner that claims says it can't hold the network, or while the
      server is set `required` and a runner that claims has not said that it does. A runner of an earlier build, or one
      without the setting, never says so: move the runners first, then set the server.
+   - **While queued.** A start the server took under `required` keeps that on the run, so each runner that claims it holds
+     the CLI's network or refuses the run, whatever its own setting. A runner of a build before the setting can't read
+     such a run's launch and fails the claim.
    - **During a turn.** The CLI's own retries can't pass a refusal, so the turn ends with `model_login_egress` as the
      first word of the run's error (cause `harness_error`) when the forwarder's key is used by another process, the CLI
      asks for another host, the name resolves to an address that is not public, or the forwarder ends. A caller without

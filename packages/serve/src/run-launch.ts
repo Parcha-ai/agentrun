@@ -5,7 +5,7 @@ import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
-import { type ModelAccess, modelAccessBody, modelAccessOf } from "./model-access.js";
+import { keptModelAccessOf, type ModelAccess, modelAccessBody } from "./model-access.js";
 // The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
 // to build the run spec with its input, placement, effort and spend cap.
 //
@@ -486,7 +486,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   // A model access kept that can't be read (a corrupt row, another version's) makes the whole launch unreadable: read as
   // none, the run would go on a key in its host's login's place.
-  const modelAccess = modelAccessOf(stored.model_access);
+  const modelAccess = keptModelAccessOf(stored.model_access);
   if (stored.model_access !== undefined && !modelAccess) return undefined;
   return {
     input: stored.input,

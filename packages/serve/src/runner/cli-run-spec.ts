@@ -541,7 +541,7 @@ function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLogin
   const seam = deps.sealKey === undefined ? runnerSeam() : undefined;
   if (!seam) throw new ClaimRefused("This run is on a model login its host supplies, which only a run's own process asks for and opens, and this claim runs in its runner.", { failure: "harness_signin" });
   // Read again here, where the CLI starts: a value the claim's check never saw starts none.
-  const egress = loginEgressOf(deps.env ?? {});
+  const egress = loginEgressOf(deps.env ?? {}, access.egress);
   if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
   const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
   return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };

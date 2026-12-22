@@ -10,11 +10,13 @@ export const LOGIN_EGRESS_ENV = "AGENTRUN_LOGIN_EGRESS";
 
 export type LoginEgressSetting = { readonly mode: "off" } | { readonly mode: "required"; readonly jail: string } | { readonly mode: "misset"; readonly value: string };
 
-/** What the setting says; the jail is the one scripts run in (AGENTRUN_SCRIPT_JAIL_PATH, else the image's). */
-export function loginEgressOf(env: NodeJS.ProcessEnv): LoginEgressSetting {
+/** What the setting says; the jail is the one scripts run in (AGENTRUN_SCRIPT_JAIL_PATH, else the image's). `asked` is the
+ *  run's own (its launch's `modelAccess.egress`): a run whose server held it is held where the setting here is off. */
+export function loginEgressOf(env: NodeJS.ProcessEnv, asked?: "required"): LoginEgressSetting {
   const value = env[LOGIN_EGRESS_ENV]?.trim() ?? "";
-  if (value === "" || value === "off") return { mode: "off" };
-  if (value === "required") return { mode: "required", jail: env.AGENTRUN_SCRIPT_JAIL_PATH?.trim() || PANE_JAIL };
+  const off = value === "" || value === "off";
+  if (off && asked === undefined) return { mode: "off" };
+  if (off || value === "required") return { mode: "required", jail: env.AGENTRUN_SCRIPT_JAIL_PATH?.trim() || PANE_JAIL };
   return { mode: "misset", value };
 }
 
@@ -23,10 +25,10 @@ export const missetEgress = (value: string): string => `${LOGIN_EGRESS_ENV} is $
 /** The jails that held a network once in this process: the kernel and the binary that made it so stay. */
 const held = new Set<string>();
 
-/** Why this runner can't hold a login's CLI to its provider as the setting asks, or undefined where it can, or where the
- *  setting is off. Asked of the jail itself, on a program that opens no connection. */
-export async function loginEgressProblem(env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  const setting = loginEgressOf(env);
+/** Why this runner can't hold a login's CLI to its provider as the setting or the run asks, or undefined where it can, or
+ *  where neither does. Asked of the jail itself, on a program that opens no connection. */
+export async function loginEgressProblem(env: NodeJS.ProcessEnv, asked?: "required"): Promise<string | undefined> {
+  const setting = loginEgressOf(env, asked);
   if (setting.mode === "off") return undefined;
   if (setting.mode === "misset") return missetEgress(setting.value);
   if (held.has(setting.jail)) return undefined;
