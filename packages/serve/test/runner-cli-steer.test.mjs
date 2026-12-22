@@ -197,7 +197,7 @@ test("ending is read live before arming the gate, and failed placements never en
   assert.deepEqual(claim.steeredIn, []);
 });
 
-// Characterize steer-placed-crash on the Claude stand-in, including the absence of a later model row. A client's steer (a
+// Characterize steer-placed-crash on the Claude stand-in: the model answers the steer once, after its one record. A client's steer (a
 // session with clients, its row's message_id the client's) is placed under the client's id by both runners, and its
 // record keeps the request id.
 async function steerPlacedCrash(t, client) {
@@ -255,7 +255,7 @@ async function steerPlacedCrash(t, client) {
   assert.deepEqual(receipts, [placedAs]);
   const messages = entries.filter(e => e.kind === "agentrun.message").map(e => e.data);
   const fromSteer = messages.slice(messages.findIndex(m => m.role === "steer"));
-  assert.deepEqual(fromSteer.map(m => [m.role, m.text, m.requestId]), [["steer", text, request]]);
+  assert.deepEqual(fromSteer.map(m => [m.role, m.text, m.requestId]), [["steer", text, request], ["model", text, undefined]]);
   const taken = await commandRow(server, "run", row.id);
   assert.ok(taken.takenAt !== null && taken.refused === null);
 }
