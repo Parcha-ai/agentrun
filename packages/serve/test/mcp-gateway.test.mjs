@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { FILED_LINE_MAX, LAYOUT_DEPTH_MAX, fileable, laidOut, layoutBound } from "../dist/filed-answer.js";
-import { HEADER_SCAN_DEPTH, MCP_CLIP, mcpGateway, mcpHeaderProblem, mcpPinOf } from "../dist/mcp-gateway.js";
+import { HEADER_SCAN_DEPTH, MCP_CLIP, mcpGateway, mcpHeaderProblem, mcpPinOf, unansweredResults } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { bookedServers } from "../dist/runner/pane-loop.js";
@@ -434,6 +434,30 @@ test("a server that ran a call and answers HTTP 500 in the words of an address r
   assert.doesNotMatch(textOf(said), /Nothing was sent/, "only the gateway's own refusal says nothing was sent");
   assert.equal(fake.log.filter((entry) => entry.method === "tools/call").length, 1, "the call reached the server");
   assert.equal(room.paid.spentUsd(), 0.05, "a call that may have run is booked at its price");
+});
+
+for (const status of [401, 405]) test(`a call whose answer stream drops is unanswered, whatever the server answers the client's try to read it again (HTTP ${status})`, { timeout: 30_000 }, async (t) => {
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  // The server takes the call and opens its answer's stream, which drops before the answer.
+  const spy = async (input, init) => {
+    if (init?.method === "GET") return new Response("{}", { status });
+    if (typeof init?.body !== "string" || !init.body.includes('"tools/call"')) return fetch(input, init);
+    const stream = new ReadableStream({ start: (at) => { at.enqueue(new TextEncoder().encode("id: ev1\nretry: 20\ndata: \n\n")); setTimeout(() => at.error(new Error("dropped")), 20); } });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const gateway = mcpGateway({ redact: keepText, pin: { fake: { url: fake.url, tools } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir(), fetch: spy, bounds: { callMs: 1_500 } });
+  const said = await gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
+  assert.equal(said.isError, true);
+  assert.equal(unansweredResults.has(said), true, textOf(said));
+  assert.doesNotMatch(textOf(said), /refused its credential/);
+});
+
+test("a workflow step's answer longer than result moderation reads is refused whole, never handed on cut", async (t) => {
+  const { gateway } = await setup(t, { resultGuard: { runId: "r", agentId: "a", labels: {}, mode: "gate", check: async () => ({ verdict: "allow" }), decider: { guard: async () => ({ wall: null, injection: 0 }) } } });
+  const said = await gateway.call("fake", "json", {}, { signal: signal(), whole: true });
+  assert.equal(said.isError, true);
+  assert.match(textOf(said), /^mcp:fake\/json ran, and its answer is \d+ characters, more than the \d+ checked here/);
 });
 
 test("a token refreshed while a call is out is scrubbed too: its request carries the new one, and a server that echoes it never shows it in the answer, the error or the run's files", async (t) => {

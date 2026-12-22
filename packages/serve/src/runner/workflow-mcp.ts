@@ -7,7 +7,8 @@ import type { Harness, ToolRegistration } from "@earendil-works/pi-durable";
 import { defineTool } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import { RecoveryError } from "@parcha/agentrun-dsl/recovery";
-import { bookedIn, type Ledger } from "../paid-calls.js";
+import { CapRefused } from "@parcha/agentrun-kernel/kernel/cap";
+import { bookedIn, type Ledger, type LedgerRefusal } from "../paid-calls.js";
 import { mcpValue } from "../mcp-value.js";
 import { unconnectedWords } from "../mcp-probe.js";
 import { isMcpName, mcpNameOf } from "../tool-names.js";
@@ -87,15 +88,22 @@ class Unanswered extends RecoveryError {
 
 /** A call node's call of MCP tool `name`: its answer's JSON (else `{text}`), its failure thrown in the server's words. A
  *  write no answer came back for is thrown as one of unknown outcome (the driver never sends it again); a read's is a
- *  failure like any other. */
+ *  failure like any other. A priced call the run's cap has no room for is thrown as the cap's refusal, nothing sent: only
+ *  the call itself knows its price (the server's owner sets one, or its meter quotes it). */
 export async function callMcpNode(mcp: ClaimMcp | undefined, name: string, input: Record<string, unknown>, call: { readonly callId: string; readonly signal: AbortSignal; readonly ledger?: Ledger }): Promise<unknown> {
   const tool = toolOfClaim(mcp, name);
   const context: McpCallContext = { callId: call.callId, signal: call.signal, whole: true };
-  const answer = (await bookedIn(call.ledger, () => tool.call(input, context))) as McpToolAnswer;
+  let noRoom: LedgerRefusal | undefined;
+  const answer = (await bookedIn(call.ledger && { ...call.ledger, pause: async (refusal) => void (noRoom = refusal) }, () => tool.call(input, context))) as McpToolAnswer;
+  if (answer.isError && noRoom && !noRoom.forGood) throw new CapRefused(noRoom.refuse, { forGood: false, spentUsd: null, ...(noRoom.figures ? { figures: noRoom.figures } : {}) });
   if (answer.unanswered && mcpEffectClass(mcp, name) === "write") throw new Unanswered(name, answer.text);
   if (answer.isError) throw new Error(answer.text);
   return mcpValue(answer.text);
 }
+
+/** What a model node's model reads after the words of a write no answer came back for: a call node's ends its run
+ *  (unknownOutcomeText), but a model can look before it decides what to do. */
+const mayHaveRun = (tool: string): string => `${tool} was sent and no answer came back, so it may have taken effect. Don't send it again unless you can see that it did not.`;
 
 /** A model node's MCP tool `name` as the node's conversation runs it, under its wire name; its gate, booking and redaction
  *  go around it as around any node tool (workflow-spec.ts). Never run again after a crash. */
@@ -108,8 +116,9 @@ export function mcpNodeTool(mcp: ClaimMcp | undefined, name: string): ToolRegist
     replay: "unsafe",
     outputLimits: HOST_TOOL_OUTPUT,
     execute: async (args: unknown, api, context: Context) => {
-      const answer = await tool.call(args ?? {}, { callId: api.callId, signal: context.abortSignal ?? new AbortController().signal });
-      return { output: [{ type: "text" as const, text: answer.text }], ...(answer.isError ? { isError: true } : {}) } as never;
+      const answer = (await tool.call(args ?? {}, { callId: api.callId, signal: context.abortSignal ?? new AbortController().signal })) as McpToolAnswer;
+      const text = answer.unanswered && mcpEffectClass(mcp, name) === "write" ? `${answer.text}\n${mayHaveRun(name)}` : answer.text;
+      return { output: [{ type: "text" as const, text }], ...(answer.isError ? { isError: true } : {}) } as never;
     },
   }) as unknown as ToolRegistration;
 }

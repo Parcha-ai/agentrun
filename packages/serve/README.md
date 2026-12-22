@@ -4606,10 +4606,13 @@ and the run's other tools load as they always do.
 "mcp:github/list_issues"`), and an `agent` node's `tools` offers it to that node's model, which gets that tool and no
 other of the server's. The save pins each tool a step names, as it pins an agent's. No step waits for a person, and an
 MCP tool asks by default, so allow each one in `definition.tool_settings` (`{"mcp:github/list_issues": {"permission":
-"allow"}}`): until then the save warns, and a run is refused with the tool's name. A `call` node's value is the tool's
+"allow"}}`): until then the save warns, and a run is refused with the tool's name. A tool its server lists as read-only
+needs no allow where that server's `allow_reads` is on. A `call` node's value is the tool's
 answer read as JSON, or `{text}` where it is not JSON; an answer past 500,000 characters fails the step rather than
-reaching the next one cut. A call that reads is made again after a restart. One that may write and
-got no answer is never made again: the run fails, saying which call may have happened.
+reaching the next one cut. An image or a file beside the JSON is no part of the value, and an answer that has one and no
+JSON fails the step. A call the run's cap has no room for waits for a raise, unsent. A call that reads is made again after
+a restart. One that may write and got no answer is never made again: a `call` node's run fails, saying which call may have
+happened, and an `agent` node's model is told that it may have.
 
 A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
 every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and

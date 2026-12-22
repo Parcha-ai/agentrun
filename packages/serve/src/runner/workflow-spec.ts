@@ -1025,7 +1025,8 @@ function reservedBooking(held: Reservation): PaidBooking {
  *     than its hold (an `llm` answer priced at its usage). On a run its host never raises (`raises` "never",
  *     RunLaunch.raises), a paid tool's call (a Parallel search or extract) refused for room ends as the call's failure
  *     instead, in words that name no raise (paid-calls.ts unraisedOf), and nothing parks; an `llm` call's hold, a model
- *     request's, is held and parks as ever.
+ *     request's, is held and parks as ever. An MCP tool's call is priced as it is sent, so its refusal for room comes from
+ *     the call itself, nothing sent, and ends held the same way.
  *   - `effect`, outside the driver: an effect this process ended held parks the run (`park`, as a model request's refusal
  *     does) once that end is durable (`flush`), and waits on the node's signal. One an earlier claim ended held (its
  *     receipt, replayed) is the park that claim made: the call goes again, a new effect judged at this claim's cap. */
@@ -1075,7 +1076,22 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
         const tool = params.node.tool;
         const paid = deps.paid();
         const hold = tool && paid ? deps.holdOf(tool, params.input ?? {}) : undefined;
-        if (!hold || hold.usd <= 0 || !paid) return inner(params);
+        /** The end of a call refused for room, nothing sent: an outcome a continuation never answers a call from
+         *  (`ok: false`, a returned failure). */
+        const heldFor = (refused: CapRefused) => {
+          const outcome = { ok: false, [CAP_HELD]: refused.message, held_at: Date.now() };
+          heldHere.set(outcome, refused);
+          return outcome;
+        };
+        if (!hold || hold.usd <= 0 || !paid) {
+          try {
+            return await inner(params);
+          } catch (error) {
+            // An MCP call is priced as it is sent (workflow-mcp.ts callMcpNode), so its refusal for room comes from inside.
+            if (error instanceof CapRefused && !error.forGood) return heldFor(error);
+            throw error;
+          }
+        }
         const call = `${params.node.label}@${params.executionPath ?? ""}`;
         // Keyed by the effect the driver admitted, so a later claim never writes a second hold under the same id.
         const id = `${call}#${params.effect?.id ?? `hold${(seq += 1)}`}`;
@@ -1088,10 +1104,7 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
             // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.
             const unraised = deps.raises === "never" && !hold.llm ? unraisedOf(error) : undefined;
             if (unraised !== undefined) return failed(params.node.label, unraised);
-            // Held, nothing sent: an outcome a continuation never answers a call from (`ok: false`, a returned failure).
-            const outcome = { ok: false, [CAP_HELD]: error.message, held_at: Date.now() };
-            heldHere.set(outcome, error);
-            return outcome;
+            return heldFor(error);
           }
           return failed(params.node.label, (error as Error)?.message ?? String(error));
         }
@@ -1205,7 +1218,7 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     // when it has one. No pause: a refusal inside an admitted effect fails the call, never parks the run there.
     const held = heldBooking();
     const paid = paidTools();
-    const ledger = held ? { call: held.call, record: async () => {}, paid: held.paid } : paid ? { call: `${node.label}@${executionPath ?? ""}`, record: async () => {}, paid } : undefined;
+    const ledger = held ? { call: held.call, record: async () => {}, paid: held.paid } : paid ? { call: `${node.label}@${executionPath ?? ""}`, record: async () => {}, paid, ...(claimed.raises ? { raises: claimed.raises } : {}) } : undefined;
     const effect = node.via === "tool" && node.tool ? toolOf(node.tool)?.effect : undefined;
     const mcpTool = node.via === "tool" && node.tool !== undefined && isMcpName(node.tool) ? node.tool : undefined;
     if (!effect && !mcpTool) throw new Error(`call node "${node.label}": agentrun-serve runs no tool ${node.tool ?? `via ${node.via}`}`);
@@ -1240,12 +1253,14 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
         // logged failed, the safe side, even for a cut that lands at or past deadlineAt during a hold. Its words are what
         // the cut threw (the sibling's failure, the stop's reason), never read for this.
         const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
-        const cut = abortedAt !== undefined && !timedOut && (deadlineAt === undefined || abortedAt < deadlineAt);
+        // One the cap has no room for is stopped too: nothing was sent, and the call goes again after a raise.
+        const noRoom = error instanceof CapRefused && !error.forGood;
+        const cut = noRoom || (abortedAt !== undefined && !timedOut && (deadlineAt === undefined || abortedAt < deadlineAt));
         // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
         // marked cut.
         await logged({ t: "effect.end", ...at, status: cut ? "stopped" : "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
         // A write no answer came back for is no failure to record: the driver keeps it unknown and never sends it again.
-        if (signal.aborted || (error as Error)?.name === "AbortError" || (error as { code?: unknown } | null)?.code === "FROZEN_EFFECT_UNKNOWN") throw error;
+        if (noRoom || signal.aborted || (error as Error)?.name === "AbortError" || (error as { code?: unknown } | null)?.code === "FROZEN_EFFECT_UNKNOWN") throw error;
         return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
       } finally {
         signal.removeEventListener("abort", onAbort);

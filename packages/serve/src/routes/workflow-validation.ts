@@ -4,7 +4,7 @@ import { type Approvals, APPROVALS } from "../approvals.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { invalid } from "../errors.js";
 import type { Blocker, RevisionShape } from "../runnable.js";
-import { mcpNameOf } from "../tool-names.js";
+import { mcpNameOf, mcpServerOf } from "../tool-names.js";
 import { settingsIssues, type ToolSettingsMap } from "../tool-plane.js";
 import { isObject, type Json, unknownFields } from "../validate.js";
 
@@ -37,7 +37,13 @@ export function workflowValidation({ bodyOf, getEnv, getSettings, unseen, blocke
     // What a save refuses on this host (a model node's tool, a code node where none runs), and what it lacks yet.
     if (!issues.length) {
       const unread = new Set<string>();
-      for (const blocker of await blockersOf(getEnv(), { kind: "workflow", workflow: body.workflow as never, ...own }, getSettings()).catch(() => [])) {
+      // What the operator set for a server the workspace can't see is left out with the server: an answer that differed by
+      // it would tell a shared server from none.
+      const settings = Object.fromEntries(Object.entries(getSettings()).filter(([tool]) => {
+        const server = mcpNameOf(tool)?.server ?? mcpServerOf(tool);
+        return server === undefined || !unseen(server);
+      }));
+      for (const blocker of await blockersOf(getEnv(), { kind: "workflow", workflow: body.workflow as never, ...own }, settings).catch(() => [])) {
         const server = blocker.host || blocker.tool === undefined ? undefined : mcpNameOf(blocker.tool)?.server;
         if (server !== undefined && unseen(server)) unread.add(server);
         else if (blocker.host) warnings.push(blocker.message);

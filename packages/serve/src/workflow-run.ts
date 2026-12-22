@@ -5,6 +5,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Storage } from "@earendil-works/pi-durable";
 import type { Workflow } from "@parcha/agentrun-dsl";
 import type { GraphDiff, NodeState, WorkflowGraph } from "@parcha/agentrun-dsl/graph";
+import { isMcpName } from "./tool-names.js";
 import type { createWorkflowExtension, WorkflowCaller, WorkflowOutcome } from "./workflow/task.js";
 
 /** A workflow run that can't be read here, in words. */
@@ -62,7 +63,8 @@ function secondLabelled(workflow: Workflow, label: string, inspect: (workflow: W
  * before any step (only once the DSL found nothing). The warnings: the DSL's, and, once the DSL found nothing, one
  * `TOOL_NOT_LISTED` for each call node `via: "tool"` whose tool `tools` does not list (`tools` undefined lists every
  * tool), written as the DSL writes a warning about one node (`TOOL_NOT_LISTED at <pointer>: <message>`, its pointer the
- * node's `tool`), so a reader draws it on that node. That one is never an issue: the run binds a call node's tool listed
+ * node's `tool`), so a reader draws it on that node. An MCP tool is never one: the agent's tool settings say whether its
+ * step may call it. That one is never an issue: the run binds a call node's tool listed
  * or not (tools.ts grantedTools), so a save takes it, and answers the same warnings. It writes nothing.
  */
 export async function workflowIssues(workflow: unknown, tools?: readonly string[]): Promise<{ issues: WorkflowIssue[]; warnings: string[] }> {
@@ -76,7 +78,7 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
       const node = nodeAt(workflow, entry.path);
-      if (node?.via === "tool" && !tools.includes(node.tool)) {
+      if (node?.via === "tool" && !tools.includes(node.tool) && !isMcpName(node.tool)) {
         const name = node.label?.trim() ? ` "${node.label}"` : "";
         warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node${name} uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
       }

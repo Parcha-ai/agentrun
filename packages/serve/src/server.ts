@@ -3753,7 +3753,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
     // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Its
     // warnings are validate's for the same tools, each at its pointer under definition.workflow (the whole workflow for
-    // one about no node): a call node's tool its tools leave out among them (TOOL_NOT_LISTED), which its run binds anyway
+    // one about no node): a call node's built-in tool its tools leave out among them (TOOL_NOT_LISTED), which its run binds anyway
     // (tools.ts grantedTools), so it never refuses a runnable workflow. A definition that names no tools is asked with
     // none, as validate is with no `tools`: every tool is listed.
     const workflowWarnings: InputIssue[] = [];

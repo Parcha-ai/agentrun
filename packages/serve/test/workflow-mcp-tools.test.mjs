@@ -2,8 +2,9 @@
 // an agent node is offered the ones it names and no other. Each runs only when the agent's settings allow it: no one
 // approves a call of a workflow.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { flowAgent, follow, serve } from "./support.mjs";
+import { flowAgent, follow, serve, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 
 const FAUX = new URL("./fixtures/faux-workflow-app.mjs", import.meta.url).pathname;
@@ -38,8 +39,8 @@ const saved = async (api, id, workflow, extra) => {
   assert.equal(made.status, 201, JSON.stringify(made.body));
   return made.body;
 };
-const ran = async (api, id, note = "buy milk") => {
-  const run = await api("POST", `/agents/${id}/runs`, { input: { note } });
+const ran = async (api, id, note = "buy milk", start = {}) => {
+  const run = await api("POST", `/agents/${id}/runs`, { input: { note }, ...start });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await follow(api, run.body.run_id, ["completed", "failed", "input_required"], { deadlineMs: 60_000 });
   return (await api("GET", `/runs/${run.body.run_id}`)).body;
@@ -138,25 +139,109 @@ test("an answer longer than a model reads reaches the next step whole", { timeou
   assert.equal(view.result.output.data.line.length, long.length);
 });
 
-test("a write no answer came back for is not sent again, and the run says so", { timeout: 60_000 }, async (t) => {
-  let dropped = 0;
+/** A lost answer: the call reaches the app, and its connection drops before anything comes back. */
+const losing = (fake) => () => (setImmediate(() => fake.drop()), new Promise(() => {}));
+const FILED = { file: { folder: "notes", show: [] } };
+
+for (const childRuns of [false, true]) {
+  const where = childRuns ? "a run in a process of its own" : "a run in the runner's process";
+  const options = childRuns ? { childRuns: {} } : {};
+  // A tool whose answers its setting files (`file`) loses one the same way: nothing was answered, so nothing was filed.
+  for (const [what, setting] of [["a write", {}], ["a write whose answers are filed", FILED]]) {
+    test(`${what} no answer came back for is not sent again, and the run says so: ${where}`, { timeout: 60_000 }, async (t) => {
+      const { api, fake, calls } = await connected(t, options);
+      fake.tools.save_note.run = losing(fake);
+      await saved(api, "lost", oneStep(callStep(WRITE, { line: "{note}" }, { retry: { attempts: 3, on: ["timeout", "http_5xx"] } }), SAVED), { tool_settings: { [WRITE]: { permission: "allow", ...setting } } });
+      const view = await ran(api, "lost");
+      assert.equal(view.status, "failed");
+      assert.match(view.error.message, /step "save" sent mcp:fake\/save_note and no answer came back.*not sent again/);
+      assert.equal(calls("save_note"), 1);
+    });
+  }
+
+  test(`an agent node's model is told that a write no answer came back for may have happened: ${where}`, { timeout: 60_000 }, async (t) => {
+    const { api, fake, calls } = await connected(t, options);
+    fake.tools.save_note.run = losing(fake);
+    await saved(api, "asked", oneStep(agentStep([WRITE], 'Use mcp__fake__save_note with {"line":"x"}.'), object({ answer: text })), allow(WRITE));
+    const view = await ran(api, "asked");
+    assert.match(JSON.stringify(view), /mcp:fake\/save_note was sent and no answer came back, so it may have taken effect/);
+    assert.equal(calls("save_note"), 1);
+  });
+
+  test(`a priced call the cap has no room for waits for a raise, unsent, and goes once the cap has room: ${where}`, { timeout: 60_000 }, async (t) => {
+    const { api, fake, calls } = await connected(t, options);
+    assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "none" }, prices: { save_note: 0.5 } })).status, 200);
+    await saved(api, "priced", oneStep(callStep(WRITE, { line: "{note}" }), SAVED), allow(WRITE));
+    const view = await ran(api, "priced", "buy milk", { max_cost_usd: 0.3 });
+    assert.deepEqual([view.status, view.pending?.kind, calls("save_note")], ["input_required", "budget", 0], JSON.stringify(view.error ?? view.pending));
+    assert.equal((await api("PATCH", `/runs/${view.run_id}`, { max_cost_usd: 1 })).status, 200);
+    await follow(api, view.run_id, ["completed", "failed"], { deadlineMs: 40_000 });
+    const raised = (await api("GET", `/runs/${view.run_id}`)).body;
+    assert.deepEqual([raised.status, raised.result?.output, calls("save_note")], ["completed", { successful: true, data: { line: "buy milk" } }, 1], JSON.stringify(raised.error));
+  });
+
+  test(`a step uses a tool of the model gateway's own MCP server, on the run's model key: ${where}`, { timeout: 60_000 }, async (t) => {
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+    const [listing, key] = ["not-a-secret-listing-key", "not-a-secret-run-key"];
+    const fake = await startFakeMcp({ token: (sent) => [`Bearer ${listing}`, `Bearer ${key}`].includes(sent) });
+    t.after(() => fake.close());
+    withEnv(t, { AGENT_MODEL_BASE_URL: new URL(fake.url).origin, AGENT_MODEL: "claude-sonnet-5-5" });
+    const { api } = await serve(t, { faux: undefined, harnesses: false, ...options });
+    assert.equal((await api("PUT", "/settings/mcp-servers/gw", { url: "/mcp", auth: { type: "gateway", headers: { authorization: `Bearer ${listing}` } } })).status, 200);
+    await saved(api, "gateway", oneStep(callStep("mcp:gw/add", { a: 1, b: 2 }), { type: "number" }), allow("mcp:gw/add"));
+    const view = await ran(api, "gateway", "buy milk", { model_key: key });
+    assert.deepEqual([view.status, view.result?.output], ["completed", 3], JSON.stringify(view.error));
+  });
+}
+
+test("a read no answer came back for fails its step in the server's words, never as a call that may have happened", { timeout: 60_000 }, async (t) => {
   const { api, fake, calls } = await connected(t);
-  fake.tools.save_note.run = () => { dropped += 1; setImmediate(() => fake.drop()); return new Promise(() => {}); };
-  await saved(api, "lost", oneStep(callStep(WRITE, { line: "{note}" }, { retry: { attempts: 3, on: ["timeout", "http_5xx"] } }), SAVED), allow(WRITE));
-  const view = await ran(api, "lost");
+  fake.tools.add.run = losing(fake);
+  await saved(api, "unread", oneStep(callStep(ADD, { a: 2, b: 3 }), { type: "number" }), allow(ADD));
+  const view = await ran(api, "unread");
   assert.equal(view.status, "failed");
-  assert.match(view.error.message, /step "save" sent mcp:fake\/save_note and no answer came back.*not sent again/);
-  assert.equal(calls("save_note"), 1);
-  assert.equal(dropped, 1);
+  assert.match(view.error.message, /mcp:fake\/add failed: The MCP server fake failed/);
+  assert.equal(calls("add"), 1);
 });
 
-test("a read no answer came back for is a failure a retry asks again", { timeout: 60_000 }, async (t) => {
-  let sent = 0;
-  const { api, fake, calls } = await connected(t);
-  const add = fake.tools.add.run;
-  fake.tools.add.run = (args) => { sent += 1; if (sent > 1) return add(args); setImmediate(() => fake.drop()); return new Promise(() => {}); };
-  await saved(api, "again", oneStep(callStep(ADD, { a: 2, b: 3 }), { type: "number" }), allow(ADD));
-  const view = await ran(api, "again");
-  assert.doesNotMatch(JSON.stringify(view.error ?? null), /not sent again/);
-  assert.ok(calls("add") >= 1);
+test("an answer with an image beside its JSON gives the step the JSON whole, and one with no JSON fails the step", { timeout: 60_000 }, async (t) => {
+  const { api, fake } = await connected(t);
+  const image = { type: "image", data: Buffer.from("x").toString("base64"), mimeType: "image/png" };
+  const line = "Buy milk and eggs, then call the plumber. ".repeat(2_200);
+  const answers = [JSON.stringify({ successful: true, data: { line } }), "Saved!"];
+  fake.tools.save_note.run = () => ({ content: [{ type: "text", text: answers.shift() }, image] });
+  await saved(api, "pictured", oneStep(callStep(WRITE, { line: "{note}" }), { type: "object" }), { tool_settings: { [WRITE]: { permission: "allow", ...FILED } } });
+  const whole = await ran(api, "pictured");
+  assert.equal(whole.status, "completed", JSON.stringify(whole.error));
+  assert.equal(whole.result.output.data.line.length, line.length);
+  const unread = await ran(api, "pictured");
+  assert.equal(unread.status, "failed", JSON.stringify(unread.result));
+  assert.match(unread.error.message, /save_note ran, and its answer is not JSON and holds 1 block that is not text/);
+});
+
+test("a tool that only reads runs without asking where its server's reads are allowed, and one that writes still asks", { timeout: 60_000 }, async (t) => {
+  const { api, calls } = await connected(t);
+  assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "ask", allow_reads: true } })).status, 200);
+  await saved(api, "reads", oneStep(callStep(ADD, { a: 2, b: 3 }), { type: "number" }));
+  const view = await ran(api, "reads");
+  assert.deepEqual([view.status, view.result?.output, calls("add")], ["completed", 5, 1], JSON.stringify(view.error));
+  await saved(api, "writes", oneStep(callStep(WRITE, { line: "{note}" }), SAVED));
+  assert.equal((await api("POST", "/agents/writes/runs", { input: { note: "buy milk" } })).status, 409);
+});
+
+test("a workspace's workflow check says the same of a server it can't see and of one that is not there", { timeout: 60_000 }, async (t) => {
+  const [scoped, operator] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
+  const first = await serve(t, { faux: FAUX, runner: false });
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  assert.equal((await first.api("PUT", "/settings/mcp-servers/shared", { url: fake.url, auth: { type: "none" } })).status, 200);
+  assert.equal((await first.api("PUT", "/settings/tools", { "mcp:shared/add": { permission: "deny" } })).status, 200);
+  await first.stop();
+  const { api } = await serve(t, { faux: FAUX, runner: false, apiOnly: true, data: first.data, tokens: [{ id: "scoped", token: scoped }, { id: "operator", token: operator }], workspaceTokens: ["scoped"] });
+  const said = async (server) => {
+    const { status, body } = await api("POST", "/workflows/validate", { workflow: oneStep(callStep(`mcp:${server}/add`, { a: 1, b: 2 }), { type: "number" }) }, { authorization: `Bearer ${scoped}`, "agentrun-workspace": "org:one" });
+    assert.equal(status, 200, JSON.stringify(body));
+    return JSON.stringify(body).replaceAll(server, "SERVER");
+  };
+  assert.equal(await said("shared"), await said("nowhere"));
 });

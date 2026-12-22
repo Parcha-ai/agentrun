@@ -18,7 +18,7 @@ import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceI
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
 import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import type { LeftOut } from "./default-tools.js";
-import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
+import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf, toolEffect } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
@@ -404,7 +404,11 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   const held = new Set<string>();
   const callable = (tool: string, does: string) => {
     if (held.has(tool)) return;
-    const permission = permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals));
+    // Its effect as its server lists it: the server's `allow_reads` lifts a read's ask here as it does at the call.
+    const at = mcpNameOf(tool);
+    const listed = at && mcp?.(at.server)?.find((one) => one.name === at.tool);
+    const effect = listed ? toolEffect((listed as { annotations?: unknown }).annotations) : undefined;
+    const permission = permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals), effect);
     if (permission !== "ask" && permission !== "deny") return;
     held.add(tool);
     const kind = does.slice(0, does.lastIndexOf(" "));
