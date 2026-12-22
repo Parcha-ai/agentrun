@@ -123,8 +123,9 @@ gh api --method PUT "repos/$R/pulls/<n>/artifacts/<name>" -f type=generic -F bod
 It prints the number in the artifact's URL, `https://github.com/$R/pull/<n>/artifacts/<number>`.
 Publishing the same name again replaces it.
 
-- **`Proof`:** add `-f commit_oid=<full head SHA it tested>`. GitHub then hides it from the default list
-  after a push. When the push did not change what it covers, publish it again with the new head.
+- **`Proof`:** name the commit it ran on in its first line, and add `-f commit_oid=<that full SHA>`.
+  GitHub then hides it from the default list after a push. When the push did not change what it covers,
+  publish it again with the new head as `commit_oid`, and keep the first line: the proof did not run again.
 - **`Code tour`** (`Code%20tour` in the path): leave `commit_oid` out, or every push hides it. Name the
   head it was written at in the text.
 
