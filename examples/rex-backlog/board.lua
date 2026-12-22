@@ -144,6 +144,6 @@ rex.block_type{
       cards.draw(f, card, math.floor(m.x + (to.x - m.x) * t + 0.5), math.floor(m.y + (to.y - m.y) * t + 0.5), w - 1, card.id == c.sel, false)
     end
     c.at = at
-    f:print(3, f.height, dim(c.offline and "The board is not answering. Trying again." or c.note or "←↑↓→ move    enter open the agent    a message it    alt+b back to the board"))
+    f:print(3, f.height, dim(c.offline and "The board is not answering. Trying again." or c.note or "←↑↓→ move    enter open the agent    a message it    alt+m main agent    alt+b back to the board"))
   end,
 }

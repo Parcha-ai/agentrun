@@ -51,7 +51,7 @@ function M.shell(label, command)
   return rex.layout.block{ flavor = "com.superlogical.terminal.shell", label = label, options = { command = command, shell = "none" } }
 end
 
--- The agent's own terminal, over the view and not over the main agent. One a run: opened again, it is the same one. `layers` keeps which is whose.
+-- The agent's own terminal, floating over the view. One a run: opened again, it is the same one. `layers` keeps which is whose.
 function M.open(session, card, layers, node)
   if not card.run then return "No agent has this ticket yet." end
   for _, w in ipairs(rex.session.view{ session_id = session }.windows) do
@@ -64,7 +64,7 @@ function M.open(session, card, layers, node)
   end
   -- Pi's terminal does not open on a run yet, and a finished run takes none: both show the run as it went.
   local command = (card.agent == "pi" or card.over) and { node, HERE .. "/follow.mjs", card.run } or { CLI, card.agent, "--run", card.run }
-  layers[card.run] = rex.session.new_layer{ session_id = session, bounds = { 0, 0, 1, 0.64 }, focus = true, layout = M.shell("#" .. card.id .. " " .. card.title, command) }.layer_id
+  layers[card.run] = rex.session.new_layer{ session_id = session, bounds = { 0.05, 0.06, 0.9, 0.86 }, focus = true, layout = M.shell("#" .. card.id .. " " .. card.title, command) }.layer_id
 end
 
 return M

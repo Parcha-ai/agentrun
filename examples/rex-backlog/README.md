@@ -2,7 +2,7 @@
 
 A live ticket board for [Rex](https://www.superlogical.com/rex) over your own AgentRun server, run by a main agent you talk to. The backlog is nine real bugs in a small shop, three each for Claude Code, Codex and Pi.
 
-Type to the main agent, under the board:
+The main agent floats over the board. `alt+m` puts it away and brings it back. Tell it:
 
 - "Get everyone working on our backlog": every ticket gets an agent, and its card moves to In progress.
 - "Pause everything": the agents stop and the cards go back to Backlog. "Back to work" carries them on where they were.
@@ -13,7 +13,7 @@ What happens in between:
 - **One ticket is one run**, in its own Docker sandbox, on a copy of its ticket's file. The main agent is a run too, and the only one that can reach the others.
 - **Blocked** means an agent asked you something, or its fix failed the check three times. The main agent asks you, and passes your answer on.
 - **In review** means the fix passed the ticket's check and waits on a git branch of its own. The main agent reads it, then merges it or sends it back with what to change.
-- **Enter opens a card's agent** over the board: the real Claude Code or Codex terminal, on that run. `alt+b` puts it away and the agent goes on. Pi's terminal cannot open on a run yet, so a Pi card, like a finished one, opens the run's transcript. `a` messages the agent from its card.
+- **Enter opens a card's agent** over the board: the real Claude Code or Codex terminal, on that run. `alt+b` puts away whatever floats, and the agents go on. Pi's terminal cannot open on a run yet, so a Pi card, like a finished one, opens the run's transcript. `a` messages the agent from its card.
 
 The board needs Rex 1.1.0-preview.2. Rex's API for blocks is experimental and undocumented, so a later preview can break this example. Blocks written in Lua take keys and no mouse clicks.
 
@@ -59,7 +59,7 @@ To run it again, stop the Rex server and the board, and start from step 2.
 | `backlog.mjs` | The shop's git side: checks a fix on a branch, merges it |
 | `cards.lua` | One card: draw it, open its agent. Use it to arrange cards another way |
 | `board.lua` | The Rex block: the cards in columns |
-| `init.lua` | The Rex config: loads the block, opens the main agent under it, adds `alt+b` |
+| `init.lua` | The Rex config: loads the block, floats the main agent over it, adds `alt+m` and `alt+b` |
 | `lead.mjs`, `follow.mjs` | The main agent's pane, and a run's transcript |
 | `tickets.json`, `shop/` | The backlog, and the shop's code with one check a ticket. Point them at files of your own |
 

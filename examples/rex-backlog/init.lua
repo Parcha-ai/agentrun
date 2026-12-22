@@ -5,26 +5,39 @@ local cli = os.getenv("BACKLOG_CLI") or "agentrun"
 
 rex.plugin{ name = "backlog", module = "board", env = { BACKLOG_DIR = here, BACKLOG_WORK = work, BACKLOG_CLI = cli } }
 
--- The board, with the main agent under it.
-rex.action{ name = "backlog", title = "Open the backlog", run = function(ctx)
-  local plan = rex.json.decode(rex.fs.read(work .. "/board.json"))
-  local made = rex.call("session.new_window", { session_id = ctx.session_id, window_label = "Backlog",
-    layout = rex.layout.block{ flavor = "dev.agentrun.backlog", options = { session = ctx.session_id } } })
-  rex.call("session.new_split", { session_id = ctx.session_id, block_id = made.block_id, direction = "vertical", side = "after", ratio = 0.64, focus = true,
-    layout = rex.layout.block{ flavor = "com.superlogical.terminal.shell", label = "Main agent", options = { command = { plan.node, here .. "/lead.mjs" }, shell = "none", env = { BACKLOG_WORK = work, BACKLOG_CLI = cli } } } })
-end }
-
--- Puts an open agent away. Its terminal, and its run, go on.
-rex.action{ name = "backlog_board", title = "Back to the board", run = function(ctx)
-  local view = rex.call("session.view", { session_id = ctx.session_id })
+local function floating(ctx)
+  local found, view = {}, rex.call("session.view", { session_id = ctx.session_id })
   for _, w in ipairs(view.windows) do
     if w.window_id == view.active_window_id then
-      for _, l in ipairs(w.layers) do
-        if l.kind == "floating" and l.state ~= "minimized" then
-          rex.call("session.set_layer_state", { session_id = ctx.session_id, layer_id = l.layer_id, state = "minimized" })
-        end
-      end
+      for _, l in ipairs(w.layers) do if l.kind == "floating" then found[#found + 1] = l end end
     end
   end
+  return found
+end
+local function set(ctx, layer, state)
+  rex.call("session.set_layer_state", { session_id = ctx.session_id, layer_id = layer.layer_id, state = state, focus = state == "normal" or nil })
+end
+
+-- The main agent, floating over the board. Again puts it away; it goes on.
+local function lead(ctx)
+  for _, l in ipairs(floating(ctx)) do
+    if l.blocks[1].label == "Main agent" then return set(ctx, l, l.state == "minimized" and "normal" or "minimized") end
+  end
+  local plan = rex.json.decode(rex.fs.read(work .. "/board.json"))
+  rex.call("session.new_layer", { session_id = ctx.session_id, bounds = { 0.2, 0.5, 0.6, 0.46 }, focus = true,
+    layout = rex.layout.block{ flavor = "com.superlogical.terminal.shell", label = "Main agent", options = { command = { plan.node, here .. "/lead.mjs" }, shell = "none", env = { BACKLOG_WORK = work, BACKLOG_CLI = cli } } } })
+end
+rex.action{ name = "backlog_lead", title = "Talk to the main agent", run = lead }
+rex.bind("alt+m", "backlog_lead")
+
+rex.action{ name = "backlog", title = "Open the backlog", run = function(ctx)
+  rex.call("session.new_window", { session_id = ctx.session_id, window_label = "Backlog",
+    layout = rex.layout.block{ flavor = "dev.agentrun.backlog", options = { session = ctx.session_id } } })
+  lead(ctx)
+end }
+
+-- Puts everything that floats away, the main agent too. Their terminals, and their runs, go on.
+rex.action{ name = "backlog_board", title = "Back to the board", run = function(ctx)
+  for _, l in ipairs(floating(ctx)) do if l.state ~= "minimized" then set(ctx, l, "minimized") end end
 end }
 rex.bind("alt+b", "backlog_board")
