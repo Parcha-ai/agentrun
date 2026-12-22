@@ -147,6 +147,19 @@ test("a child that forks a grandchild leaves none alive after close()", async (t
   assert.ok(left, 'the grandchild outlived the machine');
 });
 
+test("a child that holds the platform's stop signals outlives them, and the machine's own kill still ends it", { skip: process.platform !== 'linux' && 'held on Linux alone' }, async (t) => {
+  const { machine } = await machineAt(t, scratch());
+  const proc = await machine.spawn({ command: '/bin/sh', args: ['-c', 'echo $$; exec sleep 60'], holdStops: true });
+  let pid;
+  for await (const line of proc.lines()) { pid = Number(line); break; }
+  t.after(() => processAlive(pid) && process.kill(pid, 'SIGKILL'));
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.kill(pid, signal);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.ok(processAlive(pid), 'ended by a signal it holds');
+  proc.kill();
+  assert.equal((await proc.exited).signal, 'SIGKILL');
+});
+
 // Two runs on one host, each with its session machine. A client of run A that reads run B's address (a config or a
 // port that is not its own) still holds A's key: B's proxy refuses it by name before anything is booked or forwarded.
 const RECORDED_REQUEST = JSON.parse(readFileSync(new URL('./fixtures/responses-request-recorded.json', import.meta.url), 'utf8'));

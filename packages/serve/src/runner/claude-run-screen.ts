@@ -9,7 +9,9 @@
 // a held value is dropped. In, a client's `{event, ack}` alone, its event a turn (`user`) or a control request: anything
 // else is answered (its ack) or dropped, and never reaches the hub. Each ack is answered once before another under it,
 // and at most `askedMax` wait at once.
+import { claudeCapWords } from "./cap-terminal.js";
 import type { AttachableSession, AttachDoor } from "./codex-run-front.js";
+import { type CutAhead, frameQueue } from "./run-front-queue.js";
 
 type Frame = Record<string, unknown>;
 
@@ -20,10 +22,12 @@ const ACK = /^[A-Za-z0-9_-]{1,64}$/;
 /** The SDK messages a client is sent live, and those of a history (the hub's). */
 const LIVE = new Set(["user", "assistant", "result", "control_response"]);
 const PAST = new Set(["user", "assistant"]);
+/** The runner's own words as the hub says them (attach.ts notice), live and in a history: no other system message is sent. */
+const isNotice = (message: Frame): boolean => message.type === "system" && message.subtype === "informational";
 /** The fields a message keeps in its withheld shape: what names and places it, never words of the run's. */
-const KEPT = new Set(["type", "subtype", "uuid", "session_id", "parent_tool_use_id", "role", "id", "tool_use_id", "request_id", "stop_reason", "is_error"]);
+const KEPT = new Set(["type", "subtype", "level", "uuid", "session_id", "parent_tool_use_id", "role", "id", "tool_use_id", "request_id", "stop_reason", "is_error"]);
 /** The most one live message may take, as sent: past it, its words are withheld (it is sent in its shape). The hub sends
- *  a history no larger (HISTORY_MAX), and the front drops a client left this far past twice behind (ATTACH_SEND_MAX). */
+ *  a history far smaller (HISTORY_MAX), and the front drops a client left this far past twice behind (ATTACH_SEND_MAX). */
 export const CLAUDE_FRAME_MAX = 4 << 20;
 /** What a client is told in place of a history the run's redactor found a held value across (never in one message). */
 export const HISTORY_WITHHELD = "agentrun: the run's conversation was withheld: it carried a value the run holds. Attach again, or read it in the console";
@@ -64,6 +68,7 @@ export function withheldMessage(message: Frame, redact: (text: string) => string
 
 /** One message as a client is sent it: redacted whole, else in its withheld shape, else undefined. */
 const shown = (message: Frame, redact: (text: string) => string): Frame | undefined => {
+  message = claudeCapWords(message);
   const text = redactedWhole(message, redact);
   return text !== undefined ? (JSON.parse(text) as Frame) : withheldMessage(message, redact);
 };
@@ -73,7 +78,7 @@ const shown = (message: Frame, redact: (text: string) => string): Frame | undefi
  *  left no longer JSON. */
 export function claudeFrameOut(frame: Frame, redact: (text: string) => string, withheld: string): string | undefined {
   if (Array.isArray(frame.history) && typeof frame.open === "boolean") {
-    const history = frame.history.flatMap((one) => (isObject(one) && PAST.has(one.type as string) ? [shown(one, redact)].filter((kept): kept is Frame => kept !== undefined) : []));
+    const history = frame.history.flatMap((one) => (isObject(one) && (PAST.has(one.type as string) || isNotice(one)) ? [shown(one, redact)].filter((kept): kept is Frame => kept !== undefined) : []));
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
     const out = JSON.stringify({ history, open: frame.open, ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
     // Each message was redacted alone: the history whole is checked once more, and withheld whole when its redaction
@@ -84,8 +89,14 @@ export function claudeFrameOut(frame: Frame, redact: (text: string) => string, w
     return JSON.stringify({ history: [], open: frame.open, error: HISTORY_WITHHELD });
   }
   if (isObject(frame.message)) {
-    const message = frame.message;
-    if (!LIVE.has(message.type as string)) return undefined;
+    const message = claudeCapWords(frame.message);
+    // The run's background commands: rebuilt from its fields, each description redacted as any message is.
+    if (message.type === "system" && message.subtype === "background_tasks_changed") {
+      const tasks = Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: "local_bash", description: String(one.description) })) : [];
+      const text = redactedWhole({ message: { type: "system", subtype: "background_tasks_changed", tasks } }, redact);
+      return text ?? JSON.stringify({ message: { type: "system", subtype: "background_tasks_changed", tasks: tasks.map((one) => ({ ...one, description: "[redacted]" })) } });
+    }
+    if (!LIVE.has(message.type as string) && !isNotice(message)) return undefined;
     const text = redactedWhole({ message }, redact);
     if (text !== undefined && Buffer.byteLength(text) <= CLAUDE_FRAME_MAX) return text;
     // An answer the client waits on goes as an error under its request's id; any other message in its shape.
@@ -127,6 +138,11 @@ export interface ClaudeClientOptions {
   /** The run's door, bound to the person the server named at this client's attach (the front's). */
   readonly door: AttachDoor;
   readonly redact: (text: string) => string;
+  /** `redact`'s cut made off the event loop, for a large frame. Absent: every frame is cut here at once. */
+  readonly ahead?: CutAhead;
+  /** The most characters that may wait to be sent (run-front-queue.ts), past which `over` is called. */
+  readonly sendMax: number;
+  readonly over: () => void;
   /** The most acks one client may have unanswered at once. */
   readonly askedMax: number;
   /** An answer's words in place of ones the redactor withheld (the front's WITHHELD_ANSWER). */
@@ -144,12 +160,18 @@ export function claudeClient(opts: ClaudeClientOptions): { receive(data: unknown
   /** This client's acks the hub has not answered yet. */
   const waiting = new Set<string>();
   const refuse = (ack: string, message: string) => void opts.send(JSON.stringify({ ack, error: { message } }));
+  const sent = (frame: Frame, text: string | undefined) => {
+    if (text === undefined) return void opts.log?.("claude-run-front: a frame the screen does not allow was dropped");
+    if (typeof frame.ack === "string") waiting.delete(frame.ack);
+    opts.send(text);
+  };
+  const queue = frameQueue({ redact: opts.redact, ahead: opts.ahead, max: opts.sendMax, over: opts.over, log: opts.log });
   const attached = opts.session.attach({
     send: (frame) => {
-      const text = claudeFrameOut(frame, opts.redact, opts.withheld);
-      if (text === undefined) return void opts.log?.("claude-run-front: a frame the screen does not allow was dropped");
-      if (typeof frame.ack === "string") waiting.delete(frame.ack);
-      opts.send(text);
+      const chars = JSON.stringify(frame).length;
+      const out = (redact: ClaudeClientOptions["redact"]) => claudeFrameOut(frame, redact, opts.withheld);
+      if (!queue.waits(chars)) return sent(frame, out(opts.redact));
+      queue.add(chars, async () => sent(frame, await queue.cut(chars, out)));
     },
   }, opts.door);
   return {
@@ -172,6 +194,6 @@ export function claudeClient(opts: ClaudeClientOptions): { receive(data: unknown
         if (ack !== undefined) (waiting.delete(ack), refuse(ack, "agentrun: the message failed on the run's side and was not sent"));
       }
     },
-    close: () => attached.close(),
+    close: () => (queue.close(), attached.close()),
   };
 }

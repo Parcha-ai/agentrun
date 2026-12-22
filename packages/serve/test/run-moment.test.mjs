@@ -143,3 +143,11 @@ test("a desktop hand-back records finishing until the next computer comes up", a
   rows.push({ kind: "computer.hold", data: { up: true } });
   assert.equal(holdFinishingIn(rows), false);
 });
+
+test("a run paused with nothing to do reads working and idle, and as stopped from a person's stop on, no runner there yet to end it", async () => {
+  const { statusOf } = await import("../dist/run-view.js");
+  const said = (meta) => statusOf(run({ harness: "codex", rows: [user("0:3")], idlePaused: true, meta }), facts());
+  assert.deepEqual(said({}), { status: "working", state: "idle" });
+  assert.deepEqual(said({ stopped_after: 1 }), { status: "input_required", state: "idle" });
+  assert.deepEqual(said({ stopped_after: 0 }), { status: "working", state: "idle" }, "a stop of an earlier turn, answered since");
+});

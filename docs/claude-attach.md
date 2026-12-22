@@ -56,7 +56,7 @@ One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
 - `{"history": [...], "open": bool, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn runs now and
-  its result has not been sent.
+  its result has not been sent. The latest 128 KB, a tool result past 4,000 characters as its size alone.
 - `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 

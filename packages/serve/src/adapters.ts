@@ -20,7 +20,7 @@ import { commandData } from "./harness-owned.js";
 import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
-import { gatewayBilledCost, MODEL_PROVIDER, type ModelRef } from "./model.js";
+import { GATEWAY_OUTPUT, gatewayBilledCost, MODEL_PROVIDER, type ModelRef } from "./model.js";
 import { OLLAMA_PROVIDER } from "./ollama-provider.js";
 import { HarnessUnavailable, heldRefusedProvider, type InstallFix, type Provider, providerFor } from "./provider.js";
 import { keyShaped } from "./secret-cut.js";
@@ -221,7 +221,7 @@ export const CODEX_STANDIN_ENV = "AGENTRUN_SERVE_CODEX_STANDIN";
 
 /** A test's stand-in for Codex (CODEX_STANDIN_ENV), read: its command, and the bounds a test shortens (`idleMs`, the
  *  app-server's; `attachGraceMs`, `attachIdleMs` and `attachFirstMs`, the hold for clients, runner/codex-run-front.ts). */
-export const codexStandIn = (env: NodeJS.ProcessEnv): { command: string; args?: string[]; env?: Record<string, string>; idleMs?: number; attachGraceMs?: number; attachIdleMs?: number; attachFirstMs?: number } | undefined =>
+export const codexStandIn = (env: NodeJS.ProcessEnv): { command: string; args?: string[]; env?: Record<string, string>; idleMs?: number; attachGraceMs?: number; attachBackgroundMs?: number; attachIdleMs?: number; attachFirstMs?: number } | undefined =>
   env[CODEX_STANDIN_ENV] ? JSON.parse(env[CODEX_STANDIN_ENV]) : undefined;
 
 /** For tests: a JSON `{command, args?, env?}` that speaks `opencode serve`'s HTTP API in place of OpenCode. The OpenCode
@@ -336,6 +336,15 @@ export function routedLimits(provider: Pick<Provider, "fetch">, needs: AdapterNe
   const entry = needs.models.getModel(needs.model.provider, needs.model.modelId);
   const [window, ceiling] = [entry?.contextWindow, entry?.maxTokens];
   return { ...(whole(window) ? { contextWindow: window } : {}), ...(whole(ceiling) ? { maxOutputTokens: ceiling } : {}) };
+}
+
+/** The output ceiling of a gateway model that takes less than GATEWAY_OUTPUT (model.ts gatewayOutputCeiling), for an
+ *  adapter whose program asks its own output on Messages, straight to the gateway (claude-agent, goose): its proxy holds
+ *  each request to it, so no request asks more than the model takes, or than the cap holds. None for any other model. */
+export function loweredCeiling(needs: AdapterNeeds): { maxOutputTokens?: number } {
+  if (needs.model.provider !== MODEL_PROVIDER) return {};
+  const ceiling = needs.models.getModel(needs.model.provider, needs.model.modelId)?.maxTokens;
+  return typeof ceiling === "number" && ceiling > 0 && ceiling < GATEWAY_OUTPUT ? { maxOutputTokens: ceiling } : {};
 }
 
 /** Where a run's adapter sends its model's requests (providerFor), or, for a held run its model kept from running at its
@@ -535,7 +544,7 @@ export async function claudeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load
     const source = provider?.login ? { login: provider.login, price: () => null } : { provider: endpoint, price: priceOf(priced) };
     // Clients on the run's own session (docs/claude-attach.md): every claude-agent session takes the Claude Code TUI through
     // its front (runner/codex-run-front.ts, claude-run-screen.ts), as every Codex session takes Codex's.
-    adapter = claude.claudeAgentAdapter({ model: { default: provider?.modelId ?? native.model.modelId }, attach: true, ...source, log: harnessLog(claudeFacts.id, env, writeHarnessLine, needs.redact), sdk: sdk.sdk, sdkVersion: sdk.sdkVersion, cliPath: sdk.cliPath, mcp: sdk.mcp, ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(needs.skillArgs ? { skillArgs: true } : {}), ...(needs.now ? { now: needs.now } : {}), ...(needs.zone ? { zone: needs.zone } : {}), ...(provider?.fetch ? forward : nativeOptions(claudeFacts, env)) });
+    adapter = claude.claudeAgentAdapter({ model: { default: provider?.modelId ?? native.model.modelId }, attach: true, ...source, log: harnessLog(claudeFacts.id, env, writeHarnessLine, needs.redact), sdk: sdk.sdk, sdkVersion: sdk.sdkVersion, cliPath: sdk.cliPath, mcp: sdk.mcp, ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(needs.skillArgs ? { skillArgs: true } : {}), ...(needs.now ? { now: needs.now } : {}), ...(needs.zone ? { zone: needs.zone } : {}), ...loweredCeiling(needs), ...(provider?.fetch ? forward : nativeOptions(claudeFacts, env)) });
   } catch (error) {
     // The adapter's own install line is a project's; here Claude Code is installed into the data's harnesses directory.
     const message = (error as Error).message.split(claude.CLAUDE_AGENT_SDK_INSTALL).join(line);

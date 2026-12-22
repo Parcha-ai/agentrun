@@ -1412,6 +1412,14 @@ where `bash`'s setting came from:
   how many processes there can be.
 - A process whose runner ended before it did (its box was replaced, or the runner was killed) reads as gone, its exit
   code not known.
+- When a process ends and the model has not read how (no `bash_output`, `bash_signal` or `bash_list` answer said so), a
+  Claude or Codex run held open for its attached terminal, or with a turn in flight, is told once, in a message the
+  runner writes: the id, the command, how it ended, how long it ran and the last 2 KB of its log, marked as output from
+  the box and cut of secrets as a tool result is. The answer to the start says so while the run stays open for it. The
+  message starts the next turn between turns, steers the turn in flight where the harness steers and otherwise follows
+  it, goes through the run's cap like any turn, and shows in the terminal and the timeline as a notice from the server.
+  The look is one process listing every 5 seconds, made only while the run has a process running, never a model request;
+  the journal keeps which were told.
 - At most 8 run at once in a run's box: a ninth start is refused, saying so, until one ends. Each log keeps the first
   16 MiB of the output; later output is dropped while the process runs on, and `bash_output` says so.
 - `bash_background {command, tty: true}` runs the command on a terminal instead: `script -qfec` (util-linux) in the box

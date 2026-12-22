@@ -223,6 +223,10 @@ const fal422 = (pathname) => {
     return Response.json({ detail: [{ loc: ["body", "voice"], msg: "field required", input: { text: "private" } }] }, { status: 422 });
   }
 };
+// The same 422 where the detail's type is the provider's content policy: its input is refused for good, whatever its fields.
+const fal422Policy = (pathname) => pathname === "/fal-requests/demo/edit/requests/request-1"
+  ? Response.json({ detail: [{ loc: ["body", "prompt"], msg: "field required", type: "content_policy_violation", input: { text: "private" } }] }, { status: 422 })
+  : fal422(pathname);
 // A refused media call ends the run before its answer reaches the program: a try/catch around it never runs its catch,
 // and the call-level sentence says so (`ends`).
 const REFUSALS = [
@@ -239,6 +243,10 @@ const REFUSALS = [
   {
     name: "fal's 422 for the model's input", kind: "fal rejected this model's input (422)", usd: 0.125, private: "private", ends: true,
     code: 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', fal: fal422,
+  },
+  {
+    name: "the provider's content policy refusing the input", kind: "content policy refused this input (422). Do not retry it unchanged", usd: 0.125, private: "private", ends: true,
+    code: 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', fal: fal422Policy,
   },
   {
     name: "fal's 422 inside a try/catch", kind: "fal rejected this model's input (422)", usd: 0.125, private: "private|caught", ends: true,
@@ -284,6 +292,7 @@ for (const { name, kind, usd, private: secret, code, fal, ends, cause = "refused
     // A model fal does not serve was sent and refused after its intent: refused by its kind, its submit booked at $0.
     const jobs = {
       "fal's 422 for the model's input": [{ index: 1, model: "demo/edit", status: "failed", reason: "model_input", meter: "unknown" }],
+      "the provider's content policy refusing the input": [{ index: 1, model: "demo/edit", status: "failed", reason: "content_policy", meter: "unknown" }],
       "fal's 422 inside a try/catch": [{ index: 1, model: "demo/edit", status: "failed", reason: "model_input", meter: "unknown" }],
       "an unknown fal model": [{ index: 1, model: "demo/nope-private", status: "refused", reason: "model_unserved", meter: "metered", runner_metered_usd: 0 }],
     };

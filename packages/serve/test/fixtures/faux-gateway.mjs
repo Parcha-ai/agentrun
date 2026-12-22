@@ -54,7 +54,8 @@ export const RECORDED_HEADERS = Object.freeze(["authorization", "x-api-key", "an
  */
 export async function startFauxGateway(options = {}) {
   const requests = [];
-  const usage = { input: options.usage?.input ?? 10, output: options.usage?.output ?? 2, cacheRead: options.usage?.cacheRead ?? 0, cacheWrite: options.usage?.cacheWrite ?? 0 };
+  // Read at each answer, so a test may change what the next one reports.
+  const usage = { get input() { return options.usage?.input ?? 10; }, get output() { return options.usage?.output ?? 2; }, get cacheRead() { return options.usage?.cacheRead ?? 0; }, get cacheWrite() { return options.usage?.cacheWrite ?? 0; } };
   const textOf = (request) => {
     const verdict = graderAnswerOfBody(request.body);
     if (verdict !== undefined) return options.grader ? options.grader(request) : verdict;

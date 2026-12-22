@@ -466,8 +466,8 @@ test("Mode 2, a claim whose desktop is off loses its park's kept desktop to a la
     }
     return replaceIf(key, ...rest);
   };
-  const off = await one.claim(5, { turnedOff: "desktop", hadComputer: async () => true, ...b });
-  assert.deepEqual([off.computer, off.off], [undefined, true]);
+  // Claim 5 lost the run to claim 6: its end of the desktop is refused under its claim.
+  await assert.rejects(one.claim(5, { turnedOff: "desktop", hadComputer: async () => true, ...b }), /is no longer the run's/);
   assert.equal(later?.made, "desktop", "claim 6 took the kept desktop back");
   assert.deepEqual(deletes(one.account), [], "nothing deleted");
   // Claim 5 lost: archil-claim.ts lost() revokes.
@@ -579,6 +579,25 @@ test("reclaim after a stand-alone Archil region change ends the old box there an
   assert.equal(await resumed.park("approval"), true);
   assert.equal((await readKept(one.store.settings, "run-1")).region, "aws-us-west-2");
 });
+
+for (const [state, mark] of [["taking", { taking: 4 }], ["ending", { ending: true }]]) {
+  test(`reclaim after a region change leaves a kept row already ${state} as it is`, async () => {
+    const { archilProviderSettings } = await import("../dist/archil-settings.js");
+    const groups = ["exec", "files", "processes"];
+    const one = await server({ setting: { provider: "archil", kind: "sandbox" }, groups });
+    const east = one.account, west = vendor(scratch(), groups);
+    const providers = { archil: options => (options.region === "aws-us-east-1" ? east.provider : west.provider) };
+    const claim = (epoch, env) => one.claim(epoch, { providers, noFolder: true, startNow: true,
+      keyOf: async name => env[name], archilCleanup: () => ({ env }), settings: archilProviderSettings(undefined, env) });
+    const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: WEST_KEY });
+    assert.equal(await first.park("approval"), true);
+    const left = { ...(await readKept(one.store.settings, "run-1")), ...mark };
+    await one.store.settings.put(keptKeyOf("run-1"), left);
+    await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY });
+    assert.deepEqual(deletes(east), []);
+    assert.deepEqual(await readKept(one.store.settings, "run-1"), left);
+  });
+}
 
 for (const source of ["stand-alone", "legacy disk", "unchanged"]) {
   test(`run end checks the default Archil account when no disk region was recorded (${source})`, async () => {
@@ -1618,6 +1637,101 @@ test("a sandbox's park hold words and timeout words", () => {
 // there (store-claim-affinity.test.mjs, runner-claim-affinity.test.mjs).
 const RUNNER_A = { runner: "runner-a", incarnation: "inc-a" };
 const RUNNER_B = { runner: "runner-b", incarnation: "inc-b" };
+
+// A runner's shutdown keeps the run's computer for the next claim, as a park does (ParkCause "shutdown"): the run is handed
+// back at once and another runner takes it, so only a computer any runner reaches is kept (pinnedOf); one only this runner
+// reaches goes as at the run's end.
+test("a sandbox its runner's shutdown keeps is taken back by another runner's next claim with what runs on it: the row names no runner, no create, nothing let go, said to be the same sandbox", async () => {
+  // A Daytona sandbox (syncedServer): a vendor's, which any runner reaches.
+  const one = await syncedServer();
+  const first = await one.claim(3, {}, { holder: RUNNER_A });
+  assert.equal(first.keeps, "sandbox");
+  // A process the run started in the box before the shutdown (a dev server, a test suite), as the vendor's machine holds it.
+  one.account.computers.get("c1").running = ["postgres"];
+  assert.equal(await first.park("shutdown"), true, "kept for the next claim");
+  assert.deepEqual(one.account.calls.filter(([verb, id]) => verb === "release" && id === "c1"), [], "neither deleted nor paused");
+  assert.equal(one.mounts.revoked, 0, "its mount credential kept");
+  const row = await readKept(one.store.settings, "run-1");
+  assert.deepEqual([row?.provider, row?.id, row?.epoch, row?.until], ["daytona", "c1", 3, T0 + KEEP_MS]);
+  assert.deepEqual([row.runner, row.incarnation], [undefined, undefined], "pinned to no runner: any runner's claim takes it");
+
+  one.clock.now = T0 + 5_000;
+  const said = [];
+  const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) }, { holder: RUNNER_B });
+  assert.deepEqual(creates(one.account), ["c1"], "no create");
+  assert.deepEqual([resumed.replaced, resumed.keeps], [undefined, "sandbox"]);
+  assert.deepEqual(one.account.computers.get("c1").running, ["postgres"], "the process started before the shutdown still runs");
+  assert.equal(said.length, 1);
+  assert.match(computerReadyWords(said[0]), /It's the same sandbox, as the wait left it\.$/);
+  await resumed.release();
+  assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
+});
+
+test("a pinned box isn't moved at its runner's shutdown: a Docker sandbox, on that runner's engine alone, goes as at the run's end, no row written, and the next claim makes its own", async () => {
+  const one = await server(SANDBOX);
+  const first = await one.claim(3, {}, { holder: RUNNER_A });
+  assert.equal(first.keeps, "sandbox", "a park would keep it, pinned to runner-a");
+  assert.equal(await first.park("shutdown"), false, "the shutdown keeps nothing");
+  assert.deepEqual(deletes(one.account), ["c1"], "let go as at the run's end");
+  assert.equal(await one.store.settings.get(keptKeyOf("run-1")), undefined, "no row");
+  one.clock.now = T0 + 5_000;
+  const resumed = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
+  await resumed.release();
+});
+
+test("a box kept at a shutdown is driven by the newest claim alone: the shutting claim's connection closes at the keep and its late release lets nothing go, and a claim the run moved past before its take-back never attaches it", async () => {
+  const key = keptKeyOf("run-1");
+  const one = await syncedServer();
+  const first = await one.claim(3, {}, { holder: RUNNER_A });
+  assert.equal(await first.park("shutdown"), true);
+  assert.ok(one.account.calls.some(([verb, id]) => verb === "close" && id === "c1"), "the shutting claim's connection closed at the keep");
+  const written = await one.store.settings.get(key);
+  one.clock.now = T0 + 5_000;
+  // A claim at epoch 5 starts; before it marks the row, the run is claimed again at epoch 6 (its lease ran out).
+  const stale = one.claim(5, { hadComputer: async () => true });
+  one.store.runs.take("run-1", 6);
+  await assert.rejects(stale, Fenced, "the claim the run moved past ends at its refused take");
+  assert.equal(JSON.stringify(await one.store.settings.get(key)), JSON.stringify(written), "the row as the keep wrote it");
+  assert.deepEqual(one.account.calls.filter(([verb, id]) => (verb === "attach" || verb === "release") && id === "c1"), [], "never attached nor let go by the claim the run moved past");
+  assert.deepEqual(creates(one.account), ["c1"], "nor did it make one");
+  const newest = await one.claim(6, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.equal(newest.replaced, undefined, "the newest claim took it back");
+  assert.ok(one.account.calls.some(([verb, id]) => verb === "attach" && id === "c1"));
+  await first.release();
+  assert.deepEqual(deletes(one.account).filter((id) => id === "c1"), [], "the shutting claim's late release lets nothing go");
+  await newest.release();
+  assert.deepEqual(deletes(one.account).filter((id) => id === "c1"), ["c1"], "the newest claim's end does");
+});
+
+// The race's other order: the newest claim has taken the kept box back (its row gone) before a claim the run moved past
+// starts. That claim finds no row, and its release of the older claims' computers would read the box (still labelled with
+// the keeping claim's epoch, below its own) as one: each such release asks the store first (fencedReleases), so it is
+// refused (Fenced) and lets nothing go, at a shutdown's keep and a park's alike.
+for (const cause of ["shutdown", "approval"]) {
+  test(`a claim the run moved past, started after the newest claim took the ${cause} keep's box back, neither attaches nor deletes it, nor makes one: only the newest claim's end lets the box go`, async () => {
+    const one = await syncedServer();
+    const first = await one.claim(3, {}, { holder: RUNNER_A });
+    assert.equal(await first.park(cause), true);
+    one.clock.now = T0 + 5_000;
+    const newest = await one.claim(6, { hadComputer: async () => true }, { holder: RUNNER_B });
+    assert.equal(newest.replaced, undefined, "the newest claim took c1 back");
+    const attached = one.account.calls.filter(([verb, id]) => verb === "attach" && id === "c1").length;
+    // A claim at epoch 5, the store's run already at 6: its take of the run is the stale one, so the run is left as it is.
+    const take = one.store.runs.take;
+    one.store.runs.take = () => {};
+    // Its sandbox's first make (the claim's first call of it) is refused there, before any create.
+    await assert.rejects(one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_A }));
+    one.store.runs.take = take;
+    assert.equal(one.account.calls.filter(([verb, id]) => verb === "attach" && id === "c1").length, attached, "never attached by the claim the run moved past");
+    assert.deepEqual(deletes(one.account), [], "nothing deleted: c1 is the newest claim's");
+    assert.deepEqual(creates(one.account), ["c1"], "nor anything made");
+    await first.release();
+    assert.deepEqual(deletes(one.account), [], "nor by the keeping claim's late release");
+    await newest.release();
+    assert.deepEqual(deletes(one.account), ["c1"], "only the newest claim's end lets it go");
+  });
+}
 
 test("leak (b): another runner's janitor leaves a kept row pinned to a runner still there, whatever its time; that runner's own janitor ends it, and once it is gone any janitor does", async () => {
   const one = await server(SANDBOX);
@@ -3371,3 +3485,37 @@ test("after a final sync that failed, a moved project's sync still runs: a faile
   await a.syncProject();
   assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.log`)), "x", "the capture's sync landed what the final one did not");
 });
+
+// A kept row that cannot be read or taken may still be there: a delete of its machine could land after a later claim
+// took it back.
+const failsOnce = (settings, method) => {
+  const real = settings[method];
+  let failed = false;
+  settings[method] = async (key, ...rest) => {
+    if (failed || key !== keptKeyOf("run-1")) return real(key, ...rest);
+    failed = true;
+    throw new Error("the store did not answer");
+  };
+};
+// A claim of a runner lost mid-run: its sandbox is started at the claim.
+const RESUMED = { claim: { runId: "run-1", epoch: 5, from: "running" } };
+for (const [name, method, hadOne, options, launch = {}] of [
+  ["a desktop, its row's read failing", "get", true, {}],
+  ["a desktop, its row's take failing", "replaceIf", true, {}],
+  ["a resumed sandbox, its row's read failing", "get", true, { setting: SANDBOX.setting, groups: SANDBOX.groups, keys: {} }, RESUMED],
+  ["a sandbox made at its first call, its row's read failing", "get", false, { setting: SANDBOX.setting, groups: SANDBOX.groups, keys: {} }],
+]) {
+  test(`a claim that cannot tell whether a computer is kept lets no earlier claim's computer go: ${name}`, async () => {
+    const one = await server(options);
+    assert.equal(await (await one.claim(3)).park(), true, "kept");
+    const row = await readKept(one.store.settings, "run-1");
+    failsOnce(one.store.settings, method);
+    const logged = [];
+    const resumed = await one.claim(5, { hadComputer: async () => hadOne, log: (line) => void logged.push(line) }, launch);
+    assert.deepEqual(creates(one.account), ["c1", "c2"], "it goes on on a new one");
+    assert.deepEqual(deletes(one.account), [], "the earlier claim's computer is left");
+    assert.deepEqual(await readKept(one.store.settings, "run-1"), row, "its row as the park wrote it");
+    assert.ok(logged.some((line) => line.includes("lets no earlier claim's computer go")), logged.join("\n"));
+    await resumed.release();
+  });
+}

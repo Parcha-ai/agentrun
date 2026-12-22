@@ -40,7 +40,7 @@ const gooseBody = (extra = {}) => ({
 const gooseHeaders = (key, extra = {}) => ({ 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-beta': BETA, 'content-type': 'application/json', accept: '*/*', 'agent-session-id': '20261117_1', ...extra });
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake. */
-async function started(t, { cap, usage } = {}) {
+async function started(t, { cap, usage, maxOutputTokens } = {}) {
   const origin = await fakeAnthropic(usage ? { usage } : {});
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -52,7 +52,7 @@ async function started(t, { cap, usage } = {}) {
     onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
   });
   const halted = [];
-  const factory = gooseProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price });
+  const factory = gooseProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, ...(maxOutputTokens ? { maxOutputTokens } : {}) });
   const proxy = await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
   t.after(() => proxy.close());
   const url = proxy.env.ANTHROPIC_HOST;
@@ -174,4 +174,10 @@ test("the policy offers our tools under the start's server name: agentrun by def
   assert.doesNotThrow(() => applyGoose(tools('ar3f12ab__echo'), { model: MODEL, tools: ['echo'], server: 'ar3f12ab' }));
   assert.throws(() => applyGoose(tools('agentrun__echo'), { model: MODEL, tools: ['echo'], server: 'ar3f12ab' }), /a tool this session does not have/);
   assert.throws(() => applyGoose(tools('ar3f12ab__echo'), { model: MODEL, tools: ['echo'] }), /a tool this session does not have/);
+});
+
+test('a host\'s maxOutputTokens is the most a Goose request is sent asking', async (t) => {
+  const { origin, post } = await started(t, { maxOutputTokens: 16_384 });
+  for (const max_tokens of [128000, 512]) assert.equal((await post(gooseBody({ max_tokens }))).status, 200);
+  assert.deepEqual(origin.messages().map((sent) => sent.body.max_tokens), [16_384, 512]);
 });

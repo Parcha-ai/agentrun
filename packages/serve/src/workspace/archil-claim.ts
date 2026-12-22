@@ -53,7 +53,8 @@ export interface ArchilClaimOptions {
   /** A prefetch may read the disk before the runner admits its use at inputs. */
   readonly beforeDiskUse?: () => Promise<void>;
   /** Asked at the signal's abort: whether the claim's computer may be left running for its runner's next claim of the run
-   *  (a computer a leave keeps, and the runner's word that it lost the claim while it goes on: LoopDeps.claimLost). Then
+   *  (a computer a leave keeps, and the runner's word that it lost the claim while it goes on: LoopDeps.claimLost), or is
+   *  kept for another runner's claim at a shutdown (AdapterRun.shutDown). Then
    *  the credential is not removed at the abort: that computer's mount carries it, and the next claim takes it on when it
    *  takes the computer back (inherit), or its release or the left computer's drop (computer-left.ts) removes it. The
    *  values are dropped all the same. Absent: removed at the abort. */

@@ -1,0 +1,393 @@
+{
+ "longTurn": {
+  "method": "POST",
+  "path": "/v1/messages",
+  "headers": {
+   "anthropic-version": "2023-06-01",
+   "authorization": "Bearer <key>",
+   "content-type": "application/json",
+   "x-api-key": "<key>",
+   "x-grok-conv-group-id": "00000000-0000-4000-8000-000000000001",
+   "x-grok-conv-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-req-id": "00000000-0000-4000-8000-000000000003",
+   "x-grok-session-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-turn-idx": "2",
+   "user-agent": "Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "x-request-id": "00000000-0000-4000-8000-000000000003",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  },
+  "body": {
+   "model": "<model>",
+   "max_tokens": 128000,
+   "system": [
+    {
+     "type": "text",
+     "text": "<the agent's system prompt>",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<user_info></user_info>"
+      },
+      {
+       "type": "text",
+       "text": "<user_query>\nRun the steps.\n</user_query>"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "I will echo.",
+       "signature": "sig-1-0"
+      },
+      {
+       "type": "text",
+       "text": "Echoing first."
+      },
+      {
+       "type": "tool_use",
+       "id": "toolu_1_2",
+       "name": "CallMcpTool",
+       "input": {
+        "server": "agentrun",
+        "toolName": "echo",
+        "description": "Call echo",
+        "arguments": {
+         "text": "one"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_1_2",
+       "content": [
+        {
+         "type": "text",
+         "text": "ECHO:one"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "redacted_thinking",
+       "data": "opaque-redacted"
+      },
+      {
+       "type": "text",
+       "text": "Now a picture."
+      },
+      {
+       "type": "tool_use",
+       "id": "toolu_2_2",
+       "name": "CallMcpTool",
+       "input": {
+        "server": "agentrun",
+        "toolName": "pic",
+        "description": "Call pic",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_2_2",
+       "content": [
+        {
+         "type": "text",
+         "text": "a pixel"
+        },
+        {
+         "type": "image",
+         "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_3_0",
+       "name": "CallMcpTool",
+       "input": {
+        "server": "agentrun",
+        "toolName": "fail",
+        "description": "Call fail",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_3_0",
+       "content": [
+        {
+         "type": "text",
+         "text": "it failed"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "List them.",
+       "signature": "sig-4-0"
+      },
+      {
+       "type": "tool_use",
+       "id": "toolu_4_1",
+       "name": "GetMcpTools",
+       "input": {
+        "server": "agentrun"
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_4_1",
+       "content": [
+        {
+         "type": "text",
+         "text": "<the server's tools, as GetMcpTools lists them>"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_5_0",
+       "name": "CallMcpTool",
+       "input": {
+        "server": "agentrun",
+        "toolName": "echo",
+        "description": "Call echo",
+        "arguments": {
+         "text": "two"
+        }
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "toolu_5_1",
+       "name": "CallMcpTool",
+       "input": {
+        "server": "agentrun",
+        "toolName": "echo",
+        "description": "Call echo",
+        "arguments": {
+         "text": "three"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_5_0",
+       "content": [
+        {
+         "type": "text",
+         "text": "ECHO:two"
+        }
+       ]
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_5_1",
+       "content": [
+        {
+         "type": "text",
+         "text": "ECHO:three"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_6_0",
+       "name": "agentrun_refused_call",
+       "input": {}
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_6_0",
+       "content": "\"Tool not found: agentrun_refused_call. Available tools: GetMcpTools, CallMcpTool\""
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_7_0",
+       "name": "agentrun_refused_call",
+       "input": {}
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_7_0",
+       "content": "\"Tool not found: agentrun_refused_call. Available tools: GetMcpTools, CallMcpTool\"",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "Done.",
+       "signature": "sig-8-0"
+      },
+      {
+       "type": "text",
+       "text": "All steps done."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<user_query>\nSECOND_TURN say done\n</user_query>",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "GetMcpTools",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "server": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "toolName": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "pattern": {
+        "type": "string",
+        "description": "<description>"
+       }
+      }
+     }
+    },
+    {
+     "name": "CallMcpTool",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "server": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "toolName": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "description": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "arguments": {
+        "type": "object",
+        "description": "<description>"
+       }
+      },
+      "required": [
+       "server",
+       "toolName"
+      ]
+     }
+    }
+   ],
+   "tool_choice": {
+    "type": "auto"
+   },
+   "stream": true
+  }
+ }
+}

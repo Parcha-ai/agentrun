@@ -16,26 +16,30 @@ import { createServer as createHttps } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
+import { PAUSED_WORDS, RUN_PAUSED } from "./pane.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
  *  and their subdomains only, and the proxy ends TLS for them only. */
 export const CA_DOMAINS = ["anthropic.com", "claude.ai", "claude.com"];
 const served = (host) => CA_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
 
-/** The words a `/clear` gets: the run keeps one conversation. */
+/** The words a `/clear` gets, by any of its names: the run keeps one conversation. */
 export const CLEAR_REFUSAL = "agentrun: a new conversation is a new run: start one with `agentrun claude`";
+const CLEARS = /^\/(clear|new|reset)(\s|$)/;
+/** Said under the TUI's own "Set effort level to ...", which it prints whatever the run answers. */
+export const EFFORT_KEPT = "agentrun: not changed: this run keeps the effort it was started with";
 
 /** A host tool's call as the TUI draws it natively: its native name, and the input fields that native tool's line reads
- *  (it draws nothing for a call it can't read: an Edit with no old_string, a WebFetch with no prompt). A host tool
- *  reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode. Display only: the journal and
- *  the console keep the real calls. */
+ *  (it draws nothing for a call it can't read: an Edit with no old_string or with a field it doesn't know, a WebFetch
+ *  with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode.
+ *  Display only: the journal and the console keep the real calls. */
 const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.path });
 const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
 export const NATIVE_TOOLS = {
   bash: ["Bash"],
   read: ["Read", filePath],
   write: ["Write", filePath],
-  edit: ["Edit", (input) => ({ ...filePath(input), old_string: edited(input, "old"), new_string: edited(input, "new") })],
+  edit: ["Edit", (input) => ({ file_path: filePath(input).file_path, old_string: edited(input, "old"), new_string: edited(input, "new") })],
   glob: ["Glob"],
   grep: ["Grep"],
   web_fetch: ["WebFetch", (input) => ({ prompt: "", ...input })],
@@ -60,6 +64,8 @@ export const QUIET_ENV = {
   CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
   CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
   CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
+  // Its agents screen starts a daemon on this machine. This stops the daemon; the screen itself, see LEFT_MS.
+  CLAUDE_CODE_DISABLE_AGENT_VIEW: "1",
 };
 
 /** The TUI's id for the run's session. The TUI takes `--cloud` as a session id only when it matches
@@ -187,19 +193,28 @@ const FEATURES = { features: { tengu_remote_backend: { defaultValue: true } } };
  *  Any other close (the run's end, a refusal) is final. */
 const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const ACK_ID = () => randomBytes(12).toString("base64url");
+/** Left (two Ctrl-C, or the left arrow twice), the TUI closes its stream, says so at /client/presence (`clear`), and with
+ *  `--cloud` always goes on to its agents screen, whose new sessions no run would have. A leave with no stream open this
+ *  long after is final: `closed` says `left`, and the TUI is to be ended. */
+const LEFT_MS = 200;
 /** The largest request body read. */
 const MAX_BODY = 16 * 1024 * 1024;
 
 /**
  * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
  * WebSocket (anything with send, close, readyState and addEventListener), called again after a lost connection; it retries
- * a passing failure itself, since a throw is final. Resolves
- * once the run's first `history` frame is in: `{ sessionId, proxyUrl, caPem, port, close(), closed }`, `closed` a promise
- * of the final close `{ code, reason }` (or `{ error }` when a redial fails). Rejects when that first frame says the
+ * a passing failure itself, since a throw is final. Resolves once the run's first `history` frame is in: `{ sessionId,
+ * proxyUrl, caPem, port, model, close(), closed }`, `model` the one that history's last reply names, if any, and `closed` a
+ * promise of the final close `{ code, reason }` (`{ error }` when a redial fails, `{ left: true }` when the person left). Rejects when that first frame says the
  * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
- * empty conversation, nor wait on one that never comes.
+ * empty conversation, nor wait on one that never comes. `started` is the model the run was started on, where the caller
+ * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
+ * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection finds
+ * no session (the throw's `status` 404), as one of a run that paused meanwhile does (a laptop asleep through the pause never
+ * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
+ * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
  */
-export async function startClaudeShim({ runId, attach, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, firstMs = 60_000 }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false, capped = async () => undefined }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -212,9 +227,19 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   const acks = new Map();
   let socket;
   let shut = false;
+  // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
+  // (`woken()`, which `wake(false)` answers). `live`: told once the session's history is in again.
+  let paused = false;
+  // What was said of the cap a woken run waits at: said once, however often it is dialed, and to each turn typed meanwhile.
+  let atCap;
+  let wake;
+  let live = [];
+  const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
   let started = false;
   let last;
-  let model;
+  let model = MODEL_NAME.test(startedOn ?? "") ? startedOn : undefined;
+  let tasks; // the run's background commands, as it last named them
+  let lost; // the connection is lost: the timer to say so, or `true` once said
   let settleFirst;
   const first = new Promise((resolve, reject) => (settleFirst = { resolve, reject }));
   let endWith;
@@ -228,17 +253,27 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   };
   const note = (content) => push({ type: "system", subtype: "informational", level: "warning", content, uuid: randomUUID() });
   // The TUI's header (its model and folder) is read from a `system/init` that comes on its live stream; one in a history
-  // page is passed over. The shim's own, from the run alone: the box's folder, and the run's model as its assistant
-  // messages name it, once one has. Served on the TUI's first stream, and again at the first model seen when it named none.
+  // page is passed over. The shim's own, from the run alone: the box's folder, and the run's model, the one it was started
+  // on or as its assistant messages name it. Served on the TUI's first stream, and again at the first model seen when it
+  // named none.
   let header; // the init last served; undefined before the TUI's first stream
   const init = () => {
     header = { model };
     push({ type: "system", subtype: "init", cwd: "/workspace", ...(model ? { model } : {}), uuid: randomUUID() });
   };
+  // What `/bashes` lists, read from the live stream alone too: each one said takes the place of the last.
+  const background = () => push({ type: "system", subtype: "background_tasks_changed", tasks, uuid: randomUUID() });
   const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
-    if (!isObject(message) || typeof message.type !== "string" || message.type === "system" || message.type === "stream_event") return;
+    if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
+    // Of the system messages, the list of background commands goes to the header and a notice from the run (its own words,
+    // never the person's) is drawn as one. No other is.
+    if (message.type === "system" && message.subtype !== "informational") {
+      if (message.subtype !== "background_tasks_changed" || !Array.isArray(message.tasks)) return;
+      tasks = message.tasks;
+      return header && background();
+    }
     if (typeof message.uuid === "string") {
       if (uuids.has(message.uuid)) return;
       uuids.add(message.uuid);
@@ -260,23 +295,59 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     }
     if (!isObject(frame)) return;
     if (Array.isArray(frame.history) || typeof frame.error === "string") {
+      if (lost === true) note("agentrun: connected to the run again");
+      clearTimeout(lost);
+      lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
       for (const message of frame.history) serve(message);
       if (frame.open === false && last !== "result") idle();
       started = true;
+      paused = false;
+      atCap = undefined;
+      for (const resolve of live.splice(0)) resolve();
       return settleFirst.resolve();
     }
     if (isObject(frame.message)) return serve(frame.message);
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
+  // The run paused: said once, and nothing dials until a person or a message wakes it. Whether a person asked.
+  const pausedHere = () => {
+    paused = true;
+    // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
+    clearTimeout(lost);
+    lost = undefined;
+    note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
+    return untilWoken();
+  };
+
   const dial = async () => {
+    let asked = false;
     while (!shut) {
       let ws;
       try {
-        ws = await attach();
+        ws = await attach({ wake: asked });
       } catch (error) {
+        clearTimeout(lost);
+        const noSession = error.status === 404;
+        if (paused && noSession && !shut) {
+          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still, and tried again
+          // when asked.
+          const waits = await capped().catch(() => undefined);
+          if (shut) return;
+          if (!waits) note(error.message);
+          else if (waits !== atCap) note(`agentrun: the run ${waits}`);
+          atCap = waits;
+          // A turn that waits for the wake is answered now: no session comes before the cap is raised.
+          if (atCap) for (const resolve of live.splice(0)) resolve();
+          asked = await untilWoken();
+          continue;
+        }
+        if (started && noSession && !shut && (await idlePaused().catch(() => false)) && !shut) {
+          asked = await pausedHere();
+          continue;
+        }
         settleFirst.reject(error);
         return endWith({ error });
       }
@@ -289,11 +360,16 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
       socket = undefined;
       for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
       if (shut) return;
+      asked = false;
+      if (started && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) {
+        asked = await pausedHere();
+        continue;
+      }
       if (!started || !REDIAL.has(code)) {
         settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
         return endWith({ code, reason });
       }
-      note("agentrun: the connection to the run was lost: reconnecting");
+      lost ??= setTimeout(() => ((lost = true), note("agentrun: the connection to the run was lost: reconnecting")), quietMs);
       await new Promise((resolve) => setTimeout(resolve, redialMs));
     }
   };
@@ -304,12 +380,21 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   // same uuid.
   const take = async (payload) => {
     if (payload.type === "control_request") {
+      if (payload.request?.subtype === "apply_flag_settings" && payload.request.settings?.effortLevel !== undefined) note(EFFORT_KEPT);
       if (!sendFrame({ event: payload })) push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: "agentrun: not connected to the run" } });
       return undefined;
     }
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
-    if (textOf(payload.message?.content).trim() === "/clear") return CLEAR_REFUSAL;
+    if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    if (paused) {
+      let timer;
+      const back = new Promise((resolve) => (live.push(resolve), (timer = setTimeout(resolve, wakeMs))));
+      wake?.(true);
+      await back;
+      clearTimeout(timer);
+      if (paused) return atCap ? `agentrun: the run ${atCap}` : "agentrun: the run is still waking: send it again in a moment";
+    }
     const ack = ACK_ID();
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
@@ -345,7 +430,10 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
     for (const event of events) if (event.sequence_num > from) res.write(`event: client_event\nid: ${event.sequence_num}\ndata: ${JSON.stringify(event)}\n\n`);
     res.write(`event: session_update\ndata: ${JSON.stringify({ connection_status: "connected" })}\n\n`);
     streams.add(res);
-    if (!header) init();
+    if (!header) {
+      init();
+      if (tasks) background();
+    }
     const beat = setInterval(() => res.write(": keepalive\n\n"), keepaliveMs);
     res.on("close", () => (streams.delete(res), clearInterval(beat)));
   };
@@ -383,7 +471,10 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
           }
           return json(res, 200, { results: [{ sequence_num: events.length }] });
         }
-        if (["/client/presence", "/ping", "/mark_read"].includes(rest) && req.method === "POST") return json(res, 200, {});
+        if (["/client/presence", "/ping", "/mark_read"].includes(rest) && req.method === "POST") {
+          if (rest === "/client/presence" && body()?.clear === true) setTimeout(() => streams.size === 0 && endWith({ left: true }), LEFT_MS);
+          return json(res, 200, {});
+        }
         return notFound(res);
       }
       if (path === "/api/hello" || path === "/v1/oauth/hello") return json(res, 200, { message: "hello" });
@@ -436,6 +527,9 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   const close = () => {
     if (shut) return;
     shut = true;
+    clearTimeout(lost);
+    wake?.(false);
+    for (const resolve of live.splice(0)) resolve();
     for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });
     try {
       socket?.close(1000);
@@ -462,7 +556,7 @@ export async function startClaudeShim({ runId, attach, log = () => {}, keepalive
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, close, closed };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false) };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
@@ -476,7 +570,9 @@ const STRIPPED = /^(ANTHROPIC_|CLAUDE)|^(AGENTRUN_API_KEY|AGENTRUN_TOKEN|NODE_EX
 /** How to launch the TUI on `shim`: `{ args, env, cwd, dir, cleanup() }`. A throwaway folder (0700) with its config
  *  (onboarding done, its empty working folder trusted, so the person's own login, settings and hooks are never read), its
  *  data, state, cache and temporary files, and the shim's CA certificate, the dummy login, the proxy (every request goes through it), and the quiet list. Inherited
- *  ANTHROPIC_* and CLAUDE_* go. Its files are written new ("wx"), never over one already there. */
+ *  ANTHROPIC_* and CLAUDE_* go. ANTHROPIC_MODEL is the run's model (the shim's), so the header is right as first drawn, in
+ *  its 1M spelling: the TUI draws its header again only when the model's name changes, and the shim's init, which brings
+ *  the plain name and the box's folder, must change it. Its files are written new ("wx"), never over one already there. */
 export function claudeLaunch(shim, { env = process.env } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-claude-"));
   const config = join(dir, "config");
@@ -503,7 +599,7 @@ export function claudeLaunch(shim, { env = process.env } = {}) {
   const keeps = { XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), XDG_CACHE_HOME: join(dir, "cache"), TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   return {
     args: ["--cloud", shim.sessionId],
-    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath },
+    env: { ...kept, ...QUIET_ENV, ...proxy, ...keeps, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_OAUTH_TOKEN: DUMMY_TOKEN, NODE_EXTRA_CA_CERTS: caPath, ...(shim.model ? { ANTHROPIC_MODEL: `${shim.model}[1m]` } : {}) },
     cwd: work,
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

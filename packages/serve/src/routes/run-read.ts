@@ -2,6 +2,7 @@
 import type { ServerResponse } from "node:http";
 import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
+import { waitingForRunner } from "../capacity.js";
 import { runComputerRead } from "../computer-held-routes.js";
 import { ApiError } from "../errors.js";
 import type { KeptAnswers, Sources } from "../kept-answers.js";
@@ -119,6 +120,14 @@ export function runReadRoutes({
     }
   };
 
+  /** `run` with why no runner has it yet (capacity.ts). Added to this read alone, never to the run's view: a create's
+   *  answer, its replay and a kept answer are the same bytes whatever the runners do. Advice: a failed read says nothing. */
+  async function withWaiting(run: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (run.claim || (run.status !== "queued" && run.status !== "working")) return run;
+    const waiting = await waitingForRunner(readSources.store, String(run.run_id), Date.now() - Date.parse(String(run.updated_at))).catch(() => undefined);
+    return waiting ? { ...run, waiting } : run;
+  }
+
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
     let host_scope: HostScope | undefined;
     if (trusted) {
@@ -150,7 +159,7 @@ export function runReadRoutes({
               } }
             : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...run, ...budget, ...privateBudget(run.pending) });
+          return send(res, 200, { ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending) });
         }
       } catch (error) {
         if (error instanceof UsageCutUnavailable) throw usageUnavailable();
@@ -166,8 +175,9 @@ export function runReadRoutes({
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       return host_scope ? send(res, 200, { ...JSON.parse(kept.toString()), host_scope }) : sendJson(res, 200, kept);
     }
-    const run = await runRead(id, origin);
-    if (!run) throw new ApiError("not_found", `no run ${id}`);
+    const read = await runRead(id, origin);
+    if (!read) throw new ApiError("not_found", `no run ${id}`);
+    const run = await withWaiting(read);
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 
