@@ -7,7 +7,7 @@ import { type AnswerRule, answerRule, asksOutQuestions, callSchema, EMPTY_SCHEMA
 import { addQuestion } from "../lib/questions";
 import { ConditionField } from "./ConditionField";
 import { ArgsField, argsFit, argsSchemaOf } from "./ArgsField";
-import { type Completion, fillsPlaceholders, placeholderCompletions, unsetReads } from "../lib/stateNames";
+import { type Completion, fillsPlaceholders, placeholderCompletions, stepName, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
@@ -514,10 +514,7 @@ function MentionsNotice({ doc, renamed }: { doc: WorkflowDocument; renamed: Rena
   return (
     <span data-mentions="" className="block">
       {format(words.mentions, { name: renamed.from })}:{" "}
-      {renamed.mentions.map((mention, i) => {
-        const label = nodeAt(doc, mention)?.label;
-        return <span key={mention}>{i > 0 && ", "}{typeof label === "string" ? `${label} (${mention})` : mention}</span>;
-      })}
+      {renamed.mentions.map((mention, i) => <span key={mention}>{i > 0 && ", "}{stepName(doc, mention)}</span>)}
       .
     </span>
   );

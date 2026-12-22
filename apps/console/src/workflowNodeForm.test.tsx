@@ -265,7 +265,7 @@ describe("NodeForm, its edits", () => {
     const mentions = host.querySelector("[data-mentions]");
     expect(mentions?.textContent).toContain("draft");
     expect(mentions?.textContent).toContain("tally");
-    expect(mentions?.textContent).toContain("/root/steps/2");
+    expect(mentions?.textContent, "a step goes by its label, not its path").not.toContain("/root");
     expect(textControl(host, "label").value).toBe("note");
   });
   it("renames an `as` the node writes through renameKey, so its readers follow", async () => {
@@ -331,7 +331,7 @@ describe("NodeForm, its edits", () => {
     const [next] = onDoc.mock.calls[0]!;
     expect(at(next, "/root/steps/0")).toMatchObject({ label: "draft", as: "note" });
     expect(at(next, "/root/steps/1").state).toMatchObject({ text: "{note.summary}" });
-    expect(host.querySelector("[data-mentions]")?.textContent).toContain("tally (/root/steps/2)");
+    expect(host.querySelector("[data-mentions]")?.textContent).toMatch(/: tally\.$/);
   });
   it("keeps shut the `as` of a code node with none, which writes a result that is no record under its label", async () => {
     // The code node "tally" has no `as`, and the code after it reads {tally}.
@@ -1854,6 +1854,13 @@ describe("NodeForm, a node's state", () => {
     drop(agent);
     expect(buttonNamed(mount(setField(allKinds, "/root/steps/6", "state", { a: "{topic}" }).doc, "/root/steps/6"), "Use all available inputs")).toBeNull();
   });
+  it("names the step that sets a value by its label, with its path only where another step has the same label", () => {
+    const code = (label: string, as: string) => ({ node: "code", label, code: "s => 1", as });
+    const said = (...labels: [string, string]) => completions({ v: 2, name: "n", schemas: {}, root: { node: "chain", steps: [
+      code(labels[0], "a"), code(labels[1], "b"), { node: "agent", label: "read", instructions: "Read." }] } } as unknown as WorkflowDocument, "/root/steps/2", "state", "").map(({ from }) => from);
+    expect(said("Add up lines", "Sum")).toEqual(["Add up lines", "Sum"]);
+    expect(said("Sum", "Sum")).toEqual(["Sum (/root/steps/0)", "Sum (/root/steps/1)"]);
+  });
   it("leaves out a name no placeholder can hold: a code step's label with spaces in it", async () => {
     const doc = insert(allKinds, "/root", "steps", 1, placeholderNode(allKinds, "code")).doc;
     const labelled = setField(setField(doc, "/root/steps/1", "code", "s => 3").doc, "/root/steps/1", "label", "Add up lines").doc;
@@ -1902,10 +1909,10 @@ describe("NodeForm, a node's state", () => {
   it("completes a typed placeholder with paths only once a . is typed, saying each one's type", () => {
     expect(completions(paged, READ, "state", "ca").map(({ name }) => name)).toEqual(["call"]);
     expect(completions(paged, READ, "state", "call.p")).toEqual([
-      { name: "call.pages", from: "array, in call (/root/steps/0/body/steps/0)" },
-      { name: "call.pages.0", from: "object, in call (/root/steps/0/body/steps/0)" },
-      { name: "call.pages.0.page", from: "integer, in call (/root/steps/0/body/steps/0)" },
-      { name: "call.pages.0.image", from: "string, in call (/root/steps/0/body/steps/0)" },
+      { name: "call.pages", from: "array, in call" },
+      { name: "call.pages.0", from: "object, in call" },
+      { name: "call.pages.0.page", from: "integer, in call" },
+      { name: "call.pages.0.image", from: "string, in call" },
     ]);
     // A writer whose out names no schema of the workflow gives no paths.
     expect(completions(setField(paged, "/root/steps/0/body/steps/0", "out", "Nope").doc, READ, "state", "call.")).toEqual([]);
