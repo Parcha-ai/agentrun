@@ -175,6 +175,17 @@ function checkPast(definition: Json, current: number): void {
   }
 }
 
+/** Whether a workflow body's definition names a catalog tool, in its tools or on a node: read from its text, as a preview
+ *  only needs to know that a pin may differ. */
+const namesCatalogTool = (body: unknown): boolean => {
+  let found = false;
+  JSON.stringify([(body as WorkflowBody).tools, (body as WorkflowBody).workflow], (key, value) => {
+    if (typeof value === "string" && (key === "tool" || /^\d+$/.test(key)) && isCatalogName(value)) found = true;
+    return found ? undefined : value;
+  });
+  return found;
+};
+
 /** Whether committing `next` would leave the agent's current revision unchanged: the same kind and body (skills are in the
  *  body as their SHA-256, so equal files are an equal body — and equal pins an equal body, keys sorted by the validator),
  *  and the same pins: a save after a server changed a granted tool (or monid an endpoint) is a new revision, pinned anew
@@ -184,7 +195,7 @@ function compareRevision(current: RevisionRow, next: Draft, pins: "preview" | "c
   // A template's update that changes only the package is a new revision too.
   if (next.package !== undefined && canonical(current.package ?? null) !== canonical(next.package)) return "changed";
   // A preview cannot list granted tools. Only equal bodies can depend on the result.
-  if (pins === "preview" && next.kind === "agentic" && (next.body as AgenticBody).tools?.some(isCatalogName)) return "unlisted";
+  if (pins === "preview" && (next.kind === "agentic" ? (next.body as AgenticBody).tools?.some(isCatalogName) : namesCatalogTool(next.body))) return "unlisted";
   return canonical(current.mcpPin ?? null) === canonical(next.mcpPin ?? null) && canonical(current.monidPin ?? null) === canonical(next.monidPin ?? null)
     ? "current" : "changed";
 }

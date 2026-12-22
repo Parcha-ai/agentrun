@@ -15453,6 +15453,8 @@ class _ValidateWorkflowBodyRequired(TypedDict):
 
 class ValidateWorkflowBody(_ValidateWorkflowBodyRequired, total=False):
     tools: list[str]
+    tool_settings: dict[str, Any]
+    approvals: Literal["ask", "never"]
 
 
 class ValidateWorkflowResponse(TypedDict):

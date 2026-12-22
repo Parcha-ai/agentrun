@@ -6384,7 +6384,18 @@ export const COMMANDS = [
     "multiSegment": [],
     "query": [],
     "headers": [],
-    "bodyFlags": [],
+    "bodyFlags": [
+      {
+        "name": "approvals",
+        "type": "string",
+        "enum": [
+          "ask",
+          "never"
+        ],
+        "required": false,
+        "description": "The agent's own approvals, as its definition keeps them."
+      }
+    ],
     "hasBody": true,
     "bodyRequired": true,
     "bodyTypes": [

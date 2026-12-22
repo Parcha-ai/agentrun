@@ -3579,7 +3579,10 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "validateWorkflow", tags: ["agents"], summary: "Check a workflow definition without saving it",
       description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. One about a single node reads `CODE at <pointer>: <message>` (the DSL's `parsePointerWarning` reads it back), a `TOOL_NOT_LISTED` one's pointer that node's `tool`. A save of the workflow with the same tools answers the same warnings, each at its pointer under `definition.workflow`. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["workflow"], properties: { workflow: { type: "object" }, tools: { type: "array", items: { type: "string" } } } } } } },
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["workflow"], properties: { workflow: { type: "object" }, tools: { type: "array", items: { type: "string" } },
+        tool_settings: { type: "object", description: "The agent's own tool settings, checked as `definition.tool_settings` is. A tool a node uses that they leave at ask is a warning, since a workflow's node can't wait for an approval." },
+        approvals: { enum: ["ask", "never"], description: "The agent's own approvals, as its definition keeps them." },
+      } } } } },
       responses: { "200": json(VALIDATED, "The workflow's issues and warnings; ok when it has no issue."), ...errors(400, 401, 415, 422, 429, 500) },
     },
   },

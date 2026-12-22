@@ -4600,9 +4600,16 @@ fit with a hash of its catalog name after it, and its rows, settings and approva
 Two grants that would be called by one such name are `422`, naming both. pi, claude-agent and codex run them (`features.mcp_client.harnesses`); on
 another harness the save warns that they are not bound there yet, and a run is refused. On claude-agent, a run with MCP
 tools has the Claude CLI's own tool search on: the server's tools reach the model only once its ToolSearch finds them,
-and the run's other tools load as they always do. A workflow's nodes bind no MCP
-tool yet: a workflow that grants one, in its `tools` or on a node, is `422` ("a workflow's nodes don't bind MCP tools
-here yet; grant it to an agentic agent").
+and the run's other tools load as they always do.
+
+**In a workflow.** A step names an MCP tool the same way: a `call` node calls it (`via: "tool"`, `tool:
+"mcp:github/list_issues"`), and an `agent` node's `tools` offers it to that node's model, which gets that tool and no
+other of the server's. The save pins each tool a step names, as it pins an agent's. No step waits for a person, and an
+MCP tool asks by default, so allow each one in `definition.tool_settings` (`{"mcp:github/list_issues": {"permission":
+"allow"}}`): until then the save warns, and a run is refused with the tool's name. A `call` node's value is the tool's
+answer read as JSON, or `{text}` where it is not JSON; an answer past 500,000 characters fails the step rather than
+reaching the next one cut. A call that reads is made again after a restart. One that may write and
+got no answer is never made again: the run fails, saying which call may have happened.
 
 A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
 every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and

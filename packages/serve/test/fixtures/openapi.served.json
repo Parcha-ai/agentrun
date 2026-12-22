@@ -9735,6 +9735,17 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "tool_settings": {
+                    "type": "object",
+                    "description": "The agent's own tool settings, checked as `definition.tool_settings` is. A tool a node uses that they leave at ask is a warning, since a workflow's node can't wait for an approval."
+                  },
+                  "approvals": {
+                    "enum": [
+                      "ask",
+                      "never"
+                    ],
+                    "description": "The agent's own approvals, as its definition keeps them."
                   }
                 }
               }

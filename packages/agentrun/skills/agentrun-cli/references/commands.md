@@ -2157,6 +2157,7 @@ Check a workflow definition without saving it.
 
 Route: `POST /workflows/validate`.
 
+- `--approvals ask|never` (string, one of these): The agent's own approvals, as its definition keeps them.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json.
 

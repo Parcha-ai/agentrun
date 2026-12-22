@@ -44,6 +44,7 @@ import type { Plane } from "./tool-plane.js";
 import { ARGS_PREVIEW_BYTES, deniedText, type SettingFrom } from "./tool-gate.js";
 import type { DenyFrom } from "./refusal-words.js";
 import { allows, CALL_TOOLS, learnedDraftTools, toolOf, workflowTools } from "./tools.js";
+import { mcpValue } from "./mcp-value.js";
 import { isMcpName } from "./tool-names.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
@@ -166,15 +167,6 @@ export async function learnedMcpCalls(workflow: string): Promise<LearnedAction[]
     return [];
   }
 }
-
-/** A call node's MCP result as the workflow's value: its text as JSON when it parses, else `{ text }`. */
-const mcpValue = (text: string): unknown => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { text };
-  }
-};
 
 export const LEARNED_WORKFLOW_TOOL = "learned_workflow";
 

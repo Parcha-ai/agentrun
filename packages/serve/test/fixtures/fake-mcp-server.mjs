@@ -92,6 +92,8 @@ export async function startFakeMcp({ era = "modern", token, oauth = false, port 
   });
   await new Promise((resolve) => http.listen(port, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${http.address().port}${typeof path === "function" ? "/mcp" : path}`;
-  return { url, log, tools, close: () => new Promise((resolve) => (http.close(resolve), http.closeAllConnections())) };
+  /** `drop`: every open connection cut, its requests never answered: a server that went away mid-call. */
+  const drop = () => http.closeAllConnections();
+  return { url, log, tools, drop, close: () => new Promise((resolve) => (http.close(resolve), http.closeAllConnections())) };
 }
 

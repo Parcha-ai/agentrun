@@ -1171,6 +1171,13 @@ export async function grantedTools(revision: { kind: string; tools?: readonly st
   return [...new Set([...(revision.tools ?? []), ...named.nodes, ...named.calls])];
 }
 
+/** The tools a stored revision grants its run (grantedTools), read from its body; for a workflow the DSL cannot read, those
+ *  its `tools` list, and its save or run says what is wrong with it. */
+export async function grantedOf(revision: { readonly kind: string; readonly body: unknown }): Promise<string[]> {
+  const body = revision.body as { readonly tools?: readonly string[]; readonly workflow?: unknown };
+  return grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow }).catch(() => [...(body.tools ?? [])]);
+}
+
 /** Why `tool` does not run in `place`, or undefined where it does: the one place rule a save, a run and a run's default
  *  tools are held to (runnable.ts blockersOf, default-tools.ts): a runner-only tool in a sandbox place. None is marked
  *  so today; the browser runs beside a sandbox computer. */
