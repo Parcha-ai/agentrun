@@ -881,10 +881,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // test reaches the real control plane. MOUNT_TTL_MS is the credential's safety net (its computer's 24 h bound), not its lifetime.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimGone ? { claimGone: run.claimGone } : {}), leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
   const noExec = noExecRegionOf(archil);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go.
-  holds.hold({ archil });
+  // Keys a runner's close left for the park (archil-claim.ts RunnerClosing) go with the claim's release.
+  holds.hold({ archil, ...(archil ? { keys: { release: () => void (run.signal?.aborted && archil.release()) } } : {}) });
   // Its Archil settings and, in Mode 2, the claim's Archil disk held (the runner's, in a run's own process).
   mark("child.archil", at, { mode });
   at = stepNow();

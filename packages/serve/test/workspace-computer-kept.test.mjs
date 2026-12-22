@@ -643,7 +643,7 @@ for (const source of ["stand-alone", "legacy disk", "unchanged"]) {
 }
 
 // The real provider pauses a run's mounted box at its park. Only the SDK and the disk are fake.
-async function pausedArchilAccount(t, placed, persisted) {
+async function pausedArchilAccount(t, placed, persisted, timeouts) {
   const { writeFileSync } = await import("node:fs");
   const { ArchilProvider } = await import("@parcha/agentrun-computer/archil");
   const { fakeArchil } = await import("../../computer/test/fake-archil-sandbox.mjs");
@@ -663,7 +663,7 @@ async function pausedArchilAccount(t, placed, persisted) {
   const calls = [];
   const providers = { archil: (options, { ledger }) => {
     calls.push([options.region, options.apiKey]);
-    const provider = new ArchilProvider({ ...options, ledger, Archil: account.Archil, daemonPath });
+    const provider = new ArchilProvider({ ...options, ledger, Archil: account.Archil, daemonPath, ...(timeouts ? { timeouts } : {}) });
     // The SDK fake's daemon handles the mount, but lacks the files.list used to save its modes on park.
     const connect = provider.connect.bind(provider);
     provider.connect = async ref => {
@@ -734,6 +734,113 @@ for (const placed of [false, true]) {
     assert.equal(control.users.size, 0);
   });
 }
+
+// A first pause writes all of a box's memory and takes minutes, past its request: Archil then refuses a resume, a stop
+// and a delete (fake-archil-sandbox.mjs holdPauses, in its words).
+async function pausingBox(t, timeouts = {}, cause = "shutdown") {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  const paused = await pausedArchilAccount(t, false, undefined, { requestMs: 1_500, pollMs: 10, ...timeouts });
+  const { one, account, defaults, deps } = paused;
+  const { store, env, computers, sealKey, mountControl } = deps;
+  const claim = async (epoch, extra = {}) => {
+    const disk = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, env, signal: new AbortController().signal,
+      run: { agentId: "agent-1", store }, mount: { runId: "run-1", epoch, ttlMs: MOUNT_TTL_MS },
+      control: mountControl, makeDisk: () => Object.assign(new FakeArchilDisk(), { id: DISK }) });
+    const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: "run-1", archil: disk, redact: Object.assign(text => text, { heldValues: () => [] }) });
+    t.after(async () => { await opened.end(); disk.release(); });
+    return one.claim(epoch, { ...computers, workspace: opened.workspace, startNow: true, hadComputer: async () => epoch > 3,
+      settings: withArchilRegion({}, disk, env), ...archilMount(disk), inheritMount: () => disk.inherit(), revokeMount: () => disk.revoke(),
+      archilCleanup: () => ({ env, mountControl }), ...extra });
+  };
+  const logged = [];
+  const first = await claim(3, { log: (line) => void logged.push(line) });
+  account.holdPauses = true;
+  assert.equal(await first.park(cause), true);
+  account.holdPauses = false;
+  const kept = await store.settings.get(keptKeyOf("run-1"));
+  assert.equal(account.records.get(kept.id).status, "pausing");
+  assert.deepEqual(logged.filter((line) => line.includes("pause failed")), [], "a pause past its request is not a failed one");
+  const janitor = () => sweepKeptComputers({ ...deps, now: () => one.clock.now, leftStart: {} });
+  return { ...paused, claim, kept, janitor };
+}
+const soon = () => new Promise((done) => setTimeout(done, 200));
+
+test("a claim of a run whose kept box is still being paused says it is getting it back, waits, and takes the same box; the janitor meanwhile ends nothing", async t => {
+  const { account, deps, claim, kept, janitor } = await pausingBox(t);
+  const said = [];
+  const next = claim(5, { onComputerNote: (words) => void said.push(words) });
+  await soon();
+  assert.deepEqual(said, ["Getting your sandbox back…"]);
+  const during = await janitor();
+  assert.deepEqual([during.ended, during.failed], [[], []]);
+  account.endPause(kept.id);
+  await next;
+  assert.equal(account.records.get(kept.id).status, "running");
+  assert.equal(account.named("create").length, 1, "the same box: none made");
+  assert.deepEqual([account.named("delete"), account.named("stop")], [[], []]);
+  assert.equal(await readKept(deps.store.settings, "run-1"), undefined);
+});
+
+test("a claim of a box still being paused past the wait spends none of the turn's tries: it goes on on a new box, and the janitor deletes the old one once it can", async t => {
+  const { account, one, claim, kept, janitor } = await pausingBox(t, { parkedMs: 200 });
+  const next = await claim(5);
+  assert.deepEqual(next.replaced, { kind: "sandbox", folderKept: true }, "the agent is told its sandbox is new");
+  assert.equal(account.named("create").length, 2);
+  assert.equal(account.records.get(kept.id).status, "pausing", "left as it is");
+  assert.deepEqual(account.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 1, "the new box forces the old one's hold on the folder off");
+  one.clock.now += KEEP_MS + 1;
+  const during = await janitor();
+  assert.deepEqual([during.ended, during.failed.length], [[], 1], "a delete Archil would refuse keeps the row for the next pass");
+  account.endPause(kept.id);
+  assert.deepEqual((await janitor()).ended, [kept.name]);
+  assert.equal(account.records.get(kept.id).status, "deleted");
+});
+
+test("a wait for a pause cut by a shutdown or a stop leaves the box kept as it was, for the next claim", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  const cut = new AbortController();
+  const next = claim(5, { signal: cut.signal });
+  await soon();
+  cut.abort(new Error("the runner is closing"));
+  await assert.rejects(next);
+  assert.deepEqual(await deps.store.settings.get(keptKeyOf("run-1")), kept, "neither taken nor marked ending");
+  assert.deepEqual(account.named("delete"), []);
+  account.endPause(kept.id);
+  await claim(7);
+  assert.equal(account.named("create").length, 1);
+  assert.equal(account.records.get(kept.id).status, "running");
+});
+
+test("a stop or a shutdown that comes after the box was resumed pauses it again and leaves it kept for the next claim", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  account.endPause(kept.id);
+  const cut = new AbortController();
+  account.onResume = () => cut.abort(new Error("the runner is closing"));
+  await assert.rejects(claim(5, { signal: cut.signal }));
+  account.onResume = undefined;
+  assert.equal(account.named("resume").length, 1);
+  assert.equal(account.records.get(kept.id).status, "paused", "not left running with no claim");
+  assert.deepEqual(await deps.store.settings.get(keptKeyOf("run-1")), kept);
+  assert.deepEqual(account.named("delete"), []);
+  await claim(7);
+  assert.equal(account.named("create").length, 1);
+  assert.equal(account.records.get(kept.id).status, "running");
+});
+
+test("an idle pause that outlasts its request counts as parked, and the next message's claim waits for it and takes the same box", async t => {
+  const { account, deps, claim, kept, janitor } = await pausingBox(t, {}, "idle");
+  const said = [];
+  const next = claim(5, { onComputerNote: (words) => void said.push(words) });
+  await soon();
+  assert.deepEqual(said, ["Getting your sandbox back…"]);
+  assert.deepEqual(account.named("delete"), []);
+  assert.deepEqual((await janitor()).ended, []);
+  account.endPause(kept.id);
+  assert.equal((await next).replaced, undefined);
+  assert.equal(account.named("create").length, 1);
+  assert.equal(account.records.get(kept.id).status, "running");
+  assert.equal(await deps.store.settings.get(keptKeyOf("run-1")), undefined);
+});
 
 // The provider also keeps an agent's unmounted sandbox across runs. Serve still rejects a
 // persistent run mount, so exercise that separate contract at the provider boundary.

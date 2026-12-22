@@ -85,7 +85,7 @@ import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
-import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
+import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeKept, untakeKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -540,8 +540,9 @@ async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity,
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
   const labels = { [RUN_SERVER_LABEL]: claim.server, [RUN_START_LABEL]: String(claim.startedAt) };
-  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, ...(signal ? { signal } : {}) });
+  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, leaveParking: true, ...(signal ? { signal } : {}) });
   if (!older.ok) throw failed(older.error);
+  for (const ref of older.value.parking ?? []) stderrLog(`run ${claim.runId}'s computer ${ref.name} is still being paused, so this claim goes on without it and leaves it for the janitor`);
   return older.value.released;
 }
 
@@ -1571,9 +1572,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
  *  `refused`, the provider's words, when it refuses to attach it or reads it gone though there (a vendor's stop); or undefined when its provider no longer has it or it
  *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, onParking?: () => void): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
-  const found = await provider.attach({ id: ref.id }, signal ? { signal } : {});
+  const found = await provider.attach({ id: ref.id }, { ...(signal ? { signal } : {}), ...(onParking ? { onParking } : {}) });
   if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" ? { refused: found.error.message } : undefined;
   const connected = await provider.connect(ref);
   if (!connected.ok) {
@@ -2259,6 +2260,7 @@ export async function computerForClaim(
       let marked = false;
       /** The machine, once reached: closed here when this claim goes on without it. */
       let reached: ProviderComputer | undefined;
+      let vendor: ComputerProvider | undefined;
       // Taken and not used here: the row turns ending (restoreKept), whoever is there: this claim goes on on a new
       // machine, so no claim takes that one back as the run's. A runner still there (refusing claims or not, or one whose
       // word was only late) ends it at its time (endKept finishes a row so marked) or at its janitor's pass; once it is
@@ -2302,7 +2304,9 @@ export async function computerForClaim(
         }
         marked = true;
         const provider = await vendorProvider(entry, keys, configuration);
-        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches);
+        vendor = provider;
+        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => deps.onComputerNote?.(returningWords(record.kind)));
+        if (!taken) signal?.throwIfAborted();
         if (!taken || "refused" in taken) {
           // The provider's words name host paths and its settings: the runner's log alone hears them.
           if (taken) {
@@ -2342,6 +2346,17 @@ export async function computerForClaim(
         // A claim the run moved past (its take refused by its fence) makes nothing and lets nothing go: the kept machine is
         // the newest claim's to take back, never deleted here as an older claim's.
         if (error instanceof Fenced) throw error;
+        // A shutdown or a stop cut the wait: the box is still the run's, so its row goes back as the park wrote it. The cut can
+        // come after attach resumed the box, so it is paused again first, while the row still reads taking and no claim
+        // takes it. A box never resumed reads paused already, and nothing is sent.
+        if (signal?.aborted && taking) {
+          if (vendor?.capabilities().parks === "pause") {
+            const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
+            if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
+          }
+          await untakeKept(settings, launch.runId, taking).catch(() => false);
+          throw error;
+        }
         // Never marked taking (its clock read or its take threw): its row may still be taken by a later claim.
         if (!marked) unsureOfKept();
         // Taken off its row, and not reached here: lost to this claim where it was pinned to another runner, its row given

@@ -463,6 +463,7 @@ export class ArchilHost implements MachineHost {
 			labels: { ...(sandbox.labels ?? {}) },
 			state: state ?? "stopped",
 			...(sandbox.status === "paused" || sandbox.status === "pausing" ? { parked: true as const } : {}),
+			...(sandbox.status === "pausing" ? { parking: true as const } : {}),
 			...(why === undefined ? {} : { why }),
 			...(created ? { createdAt: created } : {}),
 			...(Object.keys(resources).length > 0 ? { resources } : {}),

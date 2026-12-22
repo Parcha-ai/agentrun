@@ -250,6 +250,8 @@ export interface HostedTimeouts {
 	listedStableMs: number;
 	/** Each root step of an Archil mount (the preflight, mount or revoke, serve), and its checkin at release. */
 	mountMs: number;
+	/** How long attach waits for a pause still under way to end before it resumes the machine. */
+	parkedMs: number;
 }
 
 export interface HostedOptions {
@@ -366,6 +368,8 @@ const DEFAULTS: HostedTimeouts = {
 	listedMs: 15_000,
 	listedStableMs: 1_000,
 	mountMs: 120_000,
+	// A first pause writes all of the memory: up to 229 s measured on an Archil 4 vCPU / 8 GB box with 6 GB in use.
+	parkedMs: 300_000,
 };
 /** The adapter's timeouts, the caller's over its defaults: what a host reads for its own requestMs or pollMs. */
 export const timeoutsOf = (timeouts: Partial<HostedTimeouts> = {}): HostedTimeouts => ({ ...DEFAULTS, ...timeouts });
@@ -2215,7 +2219,7 @@ export class HostedProvider implements ComputerProvider {
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			holders: async () => {
@@ -2731,7 +2735,7 @@ export class HostedProvider implements ComputerProvider {
 		return this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`);
 	}
 
-	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim }: AttachContext = {}): Promise<Result<AttachedComputer>> {
+	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim, onParking }: AttachContext = {}): Promise<Result<AttachedComputer>> {
 		const given = (typeof ref === "object" && ref !== null ? ref : {}) as { id?: unknown; labels?: unknown };
 		if ((given.id === undefined) === (given.labels === undefined)) return this.#fail("invalid", "attach takes { id } or { labels }, one of them");
 		if (given.id !== undefined) {
@@ -2740,7 +2744,7 @@ export class HostedProvider implements ComputerProvider {
 			const found = await this.#get(id, signal);
 			if (!found.ok) return found;
 			if (found.value === undefined || !ours(found.value.labels)) return this.#fail("not_found", `no ${this.#label} computer has the id ${id}`);
-			return this.#attached(found.value, signal, claim);
+			return this.#attached(found.value, signal, claim, false, onParking);
 		}
 		const problem = filterProblem(given.labels);
 		if (problem) return this.#fail("invalid", problem);
@@ -2753,7 +2757,7 @@ export class HostedProvider implements ComputerProvider {
 		if (listed.value.length > 1) return this.#fail("invalid", `${listed.value.length} computers match the labels ${text}: ${listed.value.map((info) => info.ref.name).join(", ")}`);
 		const found = await this.#own((listed.value[0] as ComputerInfo).ref, signal);
 		if (!found.ok) return found;
-		return this.#attached(found.value, signal, claim);
+		return this.#attached(found.value, signal, claim, false, onParking);
 	}
 
 	/**
@@ -2796,10 +2800,10 @@ export class HostedProvider implements ComputerProvider {
 		}
 	}
 
-	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false): Promise<Result<AttachedComputer>> {
+	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void): Promise<Result<AttachedComputer>> {
 		if (!this.#ledger || read.labels[OWNER_LABEL] === undefined) {
 			if (this.#ledger && claim) return this.#fail("refused", `${read.labels[NAME_LABEL]} is a run's computer: no other run takes it under a claim`);
-			return this.#checked(read, signal);
+			return this.#checked(read, signal, undefined, false, onParking);
 		}
 		const ref = { id: read.id, name: read.labels[NAME_LABEL] as string };
 		return this.#holding(read, "attach", claim, async (lease) => {
@@ -2813,7 +2817,7 @@ export class HostedProvider implements ComputerProvider {
 			}
 			const woke = machine.state === "stopped" && machine.parked;
 			if (!woke && machine.state !== "running") return this.#fail("gone", `${ref.name} is ${machine.state}: its processes are gone, so attach does not start it again`);
-			const attached = await this.#checked(machine, signal, lease, !retry);
+			const attached = await this.#checked(machine, signal, lease, !retry, onParking);
 			if (attached.ok || !woke) return attached;
 			// A failed attach that woke it leaves it paused again, even on abort, while this attach still holds it.
 			const renewed = await renewEntry(this.#ledger!, ref, lease, "being paused after a failed attach");
@@ -2827,16 +2831,25 @@ export class HostedProvider implements ComputerProvider {
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false): Promise<Result<AttachedComputer>> {
+	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void): Promise<Result<AttachedComputer>> {
 		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
 		// its deadline, which is the janitor's to end.
 		let machine = read;
 		if (machine.state === "stopped" && machine.parked && this.#parks && ours(machine.labels)) {
 			const ends = deadlineOf(machine);
 			if (!lease && (ends === undefined || ends.getTime() <= Date.now())) return this.#fail("refused", `the computer ${machine.labels[NAME_LABEL]} is paused past its deadline (${ends?.toISOString() ?? "none read"}), so attach does not resume it, and it is left as it is for the janitor`);
-			const resumed = await this.#resumed(machine, signal);
-			if (!resumed.ok) return resumed;
-			machine = resumed.value;
+			if (machine.parking) {
+				onParking?.();
+				const ended = await this.#pauseEnded(machine, signal);
+				if (!ended.ok) return ended;
+				machine = ended.value;
+			}
+			// A pause the vendor gave up on leaves it running: nothing to resume.
+			if (machine.state !== "running") {
+				const resumed = await this.#resumed(machine, signal);
+				if (!resumed.ok) return resumed;
+				machine = resumed.value;
+			}
 		}
 		const name = machine.labels[NAME_LABEL] as string;
 		const ref = { id: machine.id, name };
@@ -3188,6 +3201,8 @@ export class HostedProvider implements ComputerProvider {
 			return ok(undefined);
 		}
 		if (!ours(found.value.labels, ref.name)) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id}): the machine is not this provider's, so it is left as it is`);
+		// Nothing of it is let go or revoked while it is being paused: the vendor would refuse the delete.
+		if (found.value.parking) return this.#stillParking(ref.name);
 		if (claimed) {
 			const machine = found.value;
 			if (machine.labels[OWNER_LABEL] === undefined) return this.#fail("refused", `${ref.name} is a run's computer: only an agent's own computer is deleted under a claim`);
@@ -3231,7 +3246,31 @@ export class HostedProvider implements ComputerProvider {
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
-		return paused.ok ? ok(undefined) : paused;
+		if (paused.ok) return ok(undefined);
+		// A pause can outlast the request, and goes on at the vendor: what the machine reads says whether it took.
+		const read = await this.#get(ref.id);
+		return read.ok && read.value?.parked ? ok(undefined) : paused;
+	}
+
+	#stillParking(name: string): Result<never> {
+		const failed = this.#fail("timeout", `${name} is still being paused, so it was left as it is`);
+		return failed.ok ? failed : { ok: false, error: { ...failed.error, parking: true } };
+	}
+
+	/** A machine whose pause is still under way, read until it ends, within parkedMs: the machine as read then. */
+	async #pauseEnded(machine: Machine, signal?: AbortSignal): Promise<Result<Machine>> {
+		const name = machine.labels[NAME_LABEL] as string;
+		const until = Date.now() + this.#timeouts.parkedMs;
+		for (let delay = this.#startPollMs(); ; delay = Math.min(delay * 2, RELEASE_POLL_MAX_MS)) {
+			if (signal?.aborted) return this.#fail("aborted", `the wait for the pause of ${name} was aborted`);
+			if (Date.now() >= until) return this.#stillParking(name);
+			await pause(Math.min(delay, until - Date.now()), signal);
+			// A read that fails is read again: the pause goes on whatever this server hears of it.
+			const read = await this.#get(machine.id, signal);
+			if (!read.ok) continue;
+			if (read.value === undefined) return this.#fail("not_found", `${name} was gone after its pause`);
+			if (!read.value.parking) return ok(read.value);
+		}
 	}
 
 	/**

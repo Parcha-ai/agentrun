@@ -578,6 +578,8 @@ export function requestIdProblem(requestId: unknown): string | undefined {
 /** attach's context: with a claim, an agent's computer is brought back and taken by that run, under that epoch. */
 export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
+	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
+	onParking?: () => void;
 }
 
 /**
