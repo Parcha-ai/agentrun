@@ -63,7 +63,7 @@ local function grid(ctx)
   local shop, old, cells, columns = plan(), window(ctx, "Grid"), {}, {}
   local board = rex.json.decode(rex.exec{ "curl", "-sf", "-m", "5", "-H", "@" .. work .. "/header", shop.url .. "/board" }.stdout)
   for _, c in ipairs(board.cards) do
-    if c.run then
+    if c.run or c.column == "working" then -- one that starts has no run yet; its pane waits for it
       cells[#cells + 1] = pane(ctx, (c.who and c.who.name .. " " or "") .. "#" .. c.id .. " " .. c.title, { shop.node, here .. "/agent.mjs", c.id })
     end
   end

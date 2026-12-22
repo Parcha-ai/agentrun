@@ -31,6 +31,7 @@ async function ask(card, question) {
 
 for (;;) {
   const card = (await board("/board")).cards.find((c) => c.id === id);
+  if (!card?.run && card?.column === "working") { await pause(300); continue; }
   if (!card?.run) { console.error(`No agent has #${id} yet.`); break; }
   const { status, pending } = await read(card.run);
   process.stdout.write(`\x1b[0m\x1b[2J\x1b[H\n\x1b[2m  ${card.who.name} is on #${id} ${card.title}\x1b[0m\n\n`);

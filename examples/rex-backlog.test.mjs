@@ -396,11 +396,11 @@ test("everyone in the team has a face, and nobody shares a handle", () => {
 
 test("an agent's pane takes your answer, then opens its terminal", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rex-backlog-pane-")), told = [];
-  let status = "input_required";
+  let status = "input_required", asks = 0;
   const server = createServer(async (req, res) => {
     let text = ""; for await (const chunk of req) text += chunk;
     if (req.url === "/message") { told.push(JSON.parse(text)); status = "working"; }
-    res.end(JSON.stringify(req.url === "/board" ? { cards: [{ id: "4", run: "run-4", agent: "claude", who: { name: "Maybe" } }] } : { status, pending: { question: "Which\x1b[2J price?" } }));
+    res.end(JSON.stringify(req.url === "/board" ? { cards: [{ id: "4", column: "working", run: asks++ ? "run-4" : undefined, agent: "claude", who: { name: "Maybe" } }] } : { status, pending: { question: "Which\x1b[2J price?" } }));
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
