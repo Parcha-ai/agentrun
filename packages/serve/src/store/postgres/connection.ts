@@ -581,10 +581,12 @@ function typed(error: unknown, deadlineMs?: number): Error {
 
 type Queryable = Pick<pg.PoolClient, "query">;
 
-/** Whether `sql` only reads, so running it twice changes nothing: one SELECT (no second statement), taking no row lock,
- *  calling none of Postgres's functions that act (pg_notify, pg_advisory_lock, set_config, nextval, setval and the like,
- *  all named pg_*, set_* or *val). Anything else (INSERT ... RETURNING, a writing WITH, VACUUM) is not one. */
-export const pureRead = (sql: string): boolean => /^\s*SELECT\b/i.test(sql) && !sql.includes(";") && !/\bFOR\s+(UPDATE|NO\s+KEY|SHARE|KEY)\b/i.test(sql) && !/\b(pg_\w+|set_\w+|nextval|setval|lo_\w+|dblink\w*)\s*\(/i.test(sql);
+/** Whether `sql` only reads, so running it twice changes nothing: one SELECT (no second statement), making no table
+ *  (INTO), taking no row lock, calling none of Postgres's functions that act (pg_notify, pg_advisory_lock, set_config,
+ *  nextval, setval and the like, all named pg_*, set_* or *val) nor any function by a quoted name. Anything else
+ *  (INSERT ... RETURNING, a writing WITH, VACUUM) is not one. A check of the text, written for this store's own
+ *  statements, not a proof: a function of the schema's own that writes, called by a bare name, would pass it. */
+export const pureRead = (sql: string): boolean => /^\s*SELECT\b/i.test(sql) && !sql.includes(";") && !/\bINTO\b/i.test(sql) && !/\bFOR\s+(UPDATE|NO\s+KEY|SHARE|KEY)\b/i.test(sql) && !/\b(pg_\w+|set_\w+|nextval|setval|lo_\w+|dblink\w*)\s*\(/i.test(sql) && !/"\s*\(/.test(sql);
 
 /** Postgres's codes for a session it ended (57P01 an admin shutdown, 57P02 a crash shutdown) and Node's for a socket
  *  reset or broken under a write. */
