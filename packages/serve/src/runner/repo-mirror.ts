@@ -81,10 +81,10 @@ madekib=$(g config --get agentrun.madekib 2>/dev/null) || { g config agentrun.ma
 printf '%s %s %s %s %s\\n' "$made" "$branch" "$kib" "$packs" "$madekib"
 `;
 
-/** Repository `repo`'s mirror made or fetched in `workspace`, a Workspace rooted at its mirrorKey on the workspace's
- *  disk. Never throws for a mirror that could not be kept (a stop's abort aside). */
-export async function keepRepoMirror(options: Omit<AgentRepoOptions, "repo"> & { readonly repo: string }): Promise<MirrorKept> {
-  const { workspace, repo } = options;
+/** Repository `repo`'s mirror made or fetched in `workspace`, rooted at its mirrorKey on the workspace's disk.
+ *  Resolve a generation only after this run has a token, inside the same revoke guard as the fetch. */
+export async function keepRepoMirror(options: Omit<AgentRepoOptions, "repo" | "workspace"> & { readonly repo: string; readonly workspace: Workspace | (() => Promise<Workspace>) }): Promise<MirrorKept> {
+  const { repo } = options;
   if (mirrorKey(repo) === undefined) return { ok: false, why: `${JSON.stringify(repo)} is no GitHub repository as owner/name` };
   if (!options.mint) return { ok: false, why: "this server has no GitHub App, so no mirror is kept" };
   const got = await tokenFor(options.mint, repo, { contents: "read" });
@@ -94,6 +94,8 @@ export async function keepRepoMirror(options: Omit<AgentRepoOptions, "repo"> & {
   const timeoutMs = options.timeoutMs ?? CHECKOUT_MS;
   let result: Awaited<ReturnType<Workspace["exec"]>>;
   try {
+    const workspace = typeof options.workspace === "function" ? await options.workspace() : options.workspace;
+    options.signal?.throwIfAborted();
     result = await workspace.exec(["sh", "-c", MIRROR_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (options.signal?.aborted) throw error;
@@ -135,6 +137,15 @@ export const generationKey = (repo: string, gen: number): string => `repos/${rep
  *  did, in words. */
 export type MirrorsKept = { readonly current?: string; readonly said: readonly string[] };
 
+/** Generations of one repository in its owner's folder, oldest first. */
+async function mirrorGenerations(folder: Workspace, name: string): Promise<number[]> {
+  const listed = await folder.list("").catch(() => []);
+  return listed.flatMap((entry) => {
+    const found = entry.kind === "dir" ? new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.git(?:@([1-9][0-9]{0,5}))?$`).exec(entry.name) : null;
+    return found ? [Number(found[1] ?? 0)] : [];
+  }).sort((a, b) => a - b);
+}
+
 /** The mirror's generations kept, made or removed (above), on the disk whose folders `open` opens as Workspaces (a key from
  *  its root). Never throws (a stop's abort aside). */
 export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "workspace"> & { readonly repo: string; readonly open: (key: string) => Workspace }): Promise<MirrorsKept> {
@@ -142,19 +153,22 @@ export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "work
   const said: string[] = [];
   if (mirrorKey(repo) === undefined) return { said: [`no mirror: ${JSON.stringify(repo)} is no GitHub repository as owner/name`] };
   const [owner = "", name = ""] = repo.split("/");
-  const folder = open(`repos/${owner}`);
-  const listed = await folder.list("").catch(() => []);
-  const gens = listed.flatMap((entry) => {
-    const found = entry.kind === "dir" ? new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.git(?:@([1-9][0-9]{0,5}))?$`).exec(entry.name) : null;
-    return found ? [Number(found[1] ?? 0)] : [];
-  }).sort((a, b) => a - b);
-  const keep = async (gen: number): Promise<MirrorKept> => {
-    const kept = await keepRepoMirror({ ...options, workspace: open(generationKey(repo, gen)) });
+  let gens: number[] = [];
+  const keep = async (generation?: number): Promise<MirrorKept> => {
+    let gen = generation ?? 0;
+    const workspace = async () => {
+      if (generation === undefined) {
+        gens = await mirrorGenerations(open(`repos/${owner}`), name);
+        gen = gens.at(-1) ?? 0;
+      }
+      return open(generationKey(repo, gen));
+    };
+    const kept = await keepRepoMirror({ ...options, workspace });
     said.push(kept.ok ? `${kept.made ? "made" : "fetched"} ${generationKey(repo, gen)} (${kept.branch}, ${kept.kib} KiB in ${kept.packs} packs, ${kept.madeKib} KiB when made)` : `${generationKey(repo, gen)} not kept: ${kept.why}`);
     return kept;
   };
+  const kept = await keep();
   const newest = gens.at(-1) ?? 0;
-  const kept = await keep(newest);
   let current: number | undefined = kept.ok ? newest : undefined;
   if (kept.ok && kept.kib > MIRROR_GROWTH * kept.madeKib) {
     const next = await keep(newest + 1);
@@ -167,6 +181,7 @@ export async function keepMirrors(options: Omit<AgentRepoOptions, "repo" | "work
   if (current !== undefined) {
     const old = gens.filter((gen) => gen < current! - 1);
     if (old.length > 0) {
+      const folder = open(`repos/${owner}`);
       const named = await borrowersOf(open);
       for (const gen of old) {
         const key = generationKey(repo, gen);
