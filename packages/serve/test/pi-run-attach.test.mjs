@@ -416,11 +416,10 @@ for (const [where, more] of MODES) {
 
   test(`${where}: Esc on a sandbox pi run's terminal stops the turn: the stop is answered, the turn ends as stopped, and its answer never comes`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const { api, url, token, store } = await sandboxServe(t, more);
-    const run = await api("POST", "/agents/box/runs", { input: { content: "Hello there" } });
-    assert.equal(run.status, 202, JSON.stringify(run.body));
-    const id = run.body.run_id;
-    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
+    // Attached before the first turn: a run no terminal holds ends with its turn, under one that joins just then.
+    const id = await blankRun(api, store);
     const tui = await attachPi(t, url, token, id);
+    tui.send({ event: { type: "prompt", message: "Hello there" }, ack: "a0" });
     await until(() => answered(tui, "On Hello there: done."), "the run's first turn", 120_000);
     tui.send({ event: { type: "prompt", message: "Slowly, please." }, ack: "a1" });
     await until(() => transcript(tui).includes("user: Slowly, please."), "the slow turn going", 60_000);
@@ -437,6 +436,24 @@ for (const [where, more] of MODES) {
     assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text?.includes("Done slowly.")), "the stopped turn's answer on the timeline");
   });
 }
+
+test("a terminal joins a pi run the API started, mid-turn: it is sent the run's input as history, and its Esc stops that turn", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, url, token, store } = await sandboxServe(t);
+  const run = await api("POST", "/agents/box/runs", { input: { content: "Take your time" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
+  const tui = await attachPi(t, url, token, id);
+  await until(() => transcript(tui).includes("user: Take your time"), "the run's input", 30_000);
+  assert.ok(!answered(tui, "Done slowly."), "its turn still going");
+  tui.send({ event: { type: "abort" }, ack: "a1" });
+  await until(() => events(tui, "agent_settled").some((event) => event.aborted), "the stopped turn's end", 30_000);
+  await until(() => tui.answer("a1"), "the stop answered", 30_000);
+  await tui.close();
+  const { rows } = await follow(api, id, ["completed", "failed", "cancelled", "stopped"], { deadlineMs: 60_000 });
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Take your time"]);
+  assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text?.includes("Done slowly.")), "the stopped turn's answer on the timeline");
+});
 
 // A deployment closes the runner mid-turn: a pi run its terminal is attached to is drained, never handed on with its turn
 // cut (adapter-run-spec.ts, no onClients), which its next claim would end failed.

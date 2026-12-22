@@ -38,6 +38,8 @@ import { type CutAhead, frameQueue } from "./run-front-queue.js";
 import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
 
 type RpcMessage = Record<string, unknown>;
+/** The rules a client's frames are screened by, by its protocol (RunFrontOptions `screen`): none for Codex's JSON-RPC. */
+const SCREENS: Record<"codex" | "claude" | "pi", ScreenRules | undefined> = { codex: undefined, claude: CLAUDE_SCREEN, pi: PI_SCREEN };
 
 /** The session's side, as the Codex adapter gives it with `attach` on (CodexAttachHub.join). */
 export interface AttachableSession {
@@ -323,7 +325,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
     ws.on("pong", alive).on("ping", alive).on("message", () => ((joined = true), alive()));
-    if (opts.screen === "claude" || opts.screen === "pi") return joinScreened(ws, caller, opts.screen === "pi" ? PI_SCREEN : CLAUDE_SCREEN);
+    const rules = opts.screen && SCREENS[opts.screen];
+    if (rules) return joinScreened(ws, caller, rules);
     /** This client's `!command`s running (by the turn the front made for each): at most USER_SHELLS_MAX at once. */
     const active = new Set<string>();
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
