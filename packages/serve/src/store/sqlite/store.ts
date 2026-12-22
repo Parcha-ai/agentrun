@@ -9,6 +9,8 @@ import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
+import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
+import { KINDS } from "../../runner/journal-kinds.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
@@ -29,7 +31,7 @@ import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effect
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
-  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
+  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
@@ -94,6 +96,16 @@ async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly M
     if (!row || row.url !== guard.url || row.auth !== guard.auth || row.credential_changed_at !== guard.credentialChangedAt
       || canonical(JSON.parse(row.tools)) !== canonical(guard.tools) || !sameSealed)
       throw new StoreConstraint("An MCP server changed before the revision was saved. Prepare its tools and credentials again.");
+  }
+}
+
+/** A runner ledger row's `mismatches` as read, or null when it is not a list of records: that run's row is unread. */
+function mismatchList(text: string): RunBookings["mismatches"] {
+  try {
+    const list: unknown = JSON.parse(text);
+    return Array.isArray(list) && list.every((one) => typeof one === "object" && one !== null) ? (list as NonNullable<RunBookings["mismatches"]>) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -2234,6 +2246,105 @@ class SqliteStore implements Store, LeaseStore {
           more: rows.length > limit,
         };
       },
+      bookings: async (runIds) => {
+        const out = new Map(runIds.map((id) => [id, { entries: [] as RunBookings["entries"][number][], operator: undefined as RunBookings["operator"], mismatches: [] as RunBookings["mismatches"] }]));
+        if (runIds.length === 0) return out;
+        const { runnerLedgerKey } = await import("../../runner/runner-ledger.js");
+        const marks = runIds.map(() => "?").join(", ");
+        const model = d.jsonText(readableJson(d, "f.record"), ["data", "model"]);
+        let unread = false;
+        // One snapshot, as GET /usage reads them: a redirected report and its mismatch land apart, and read at two moments
+        // they could drop a charge that is its call's own.
+        try {
+          await db.transaction(async (tx) => {
+            // Two reads, each by index in either database (one join reads whole transcripts on one of them): first each
+            // side conversation's first entry, then the entries of the paid-tools ones. CROSS JOIN holds SQLite to that order.
+            const firsts = await tx.all<{ run_id: string; record: string }>(
+              `SELECT f.run_id, f.record FROM pi_conversations c CROSS JOIN pi_entries f
+                WHERE c.run_id IN (${marks}) AND c.id <> 1
+                  AND f.run_id = c.run_id AND f.id = (SELECT id FROM pi_entries WHERE run_id = c.run_id AND conversation_id = c.id ORDER BY id LIMIT 1)
+                  AND (${model} LIKE 'paid:%' OR ${model} LIKE 'decision:%')`,
+              ...runIds,
+            );
+            const paid: (string | number)[] = [];
+            for (const row of firsts) {
+              const first = JSON.parse(row.record);
+              if (String(first.data.model).startsWith("paid:")) paid.push(row.run_id, first.conversationId);
+              else out.get(row.run_id)!.entries.push(first);
+            }
+            if (paid.length > 0) {
+              const pairs = Array(paid.length / 2).fill("(run_id = ? AND conversation_id = ?)").join(" OR ");
+              for (const row of await tx.all<{ run_id: string; record: string }>(`SELECT run_id, record FROM pi_entries WHERE ${pairs} ORDER BY run_id, id`, ...paid)) out.get(row.run_id)!.entries.push(JSON.parse(row.record));
+            }
+            const keys = new Map(runIds.map((id) => [jevAllowanceKey(id), id]));
+            for (const row of await tx.all<{ key: string; value: string }>(`SELECT key, value FROM settings WHERE key IN (${marks})`, ...keys.keys())) {
+              out.get(keys.get(row.key)!)!.operator = JSON.parse(row.value).decisions;
+            }
+            // A mismatch amends only a call that kept a receipt, so no other run's ledger row is read (as GET /usage does).
+            // Only the mismatches are taken from it: the rest of the row grows with the run's paid steps.
+            const receipted = [...out].filter(([, one]) => one.entries.some((e) => (e.data as { awaitingCharge?: unknown } | undefined)?.awaitingCharge));
+            const ledgers = new Map(receipted.map(([id]) => [runnerLedgerKey(id), id]));
+            if (ledgers.size > 0) {
+              try {
+                const rows = await tx.all<{ key: string; mismatches: string | null }>(`SELECT key, ${d.jsonText("value", ["mismatches"])} AS mismatches FROM settings WHERE key IN (${Array(ledgers.size).fill("?").join(", ")})`, ...ledgers.keys());
+                for (const row of rows) if (row.mismatches !== null) out.get(ledgers.get(row.key)!)!.mismatches = mismatchList(row.mismatches);
+              } catch (error) {
+                for (const id of ledgers.values()) out.get(id)!.mismatches = null;
+                unread = true;
+                throw error;
+              }
+            }
+          }, { read: true });
+        } catch (error) {
+          // The ledger's read is the last: what came before it stands. Its failure ends the transaction (on Postgres no
+          // further statement would run in it), so it is left to fail.
+          if (!unread) throw error;
+        }
+        return out;
+      },
+      reflectInputs: async (runIds) => {
+        const out = new Map<string, { type?: string; requestId?: string; entry?: unknown }[]>();
+        if (runIds.length === 0) return out;
+        // A pi run writes its learning turn's input submission before the turn's first call (pi-durable admitSubmission),
+        // so one with none has nothing to find. The CLI, SDK and native loops write the prompt entry first. Only a launch
+        // read as pi's (the harness a claim goes by, dispatch.ts) is passed over: none, or one not readable, is read.
+        const field = (name: string) => d.jsonText(readableJson(d, "l.body"), [name]);
+        const piLoop = `${field("place")} IS NOT NULL AND COALESCE(${field("harness")}, 'pi') = 'pi' AND ${field("sdk")} IS NULL AND ${field("cli_learning")} IS NULL AND ${field("native")} IS NULL`;
+        // request_id is kept as its JSON (src/store/journal/storage.ts encodeIndexedString).
+        const rows = await db.all<{ run_id: string; record: string | null }>(`SELECT r.id AS run_id, s.record FROM runs r LEFT JOIN run_launch l ON l.run_id = r.id LEFT JOIN pi_submissions s ON s.run_id = r.id AND s.conversation_id = 1 AND s.request_id LIKE ? WHERE r.id IN (${runIds.map(() => "?").join(", ")}) AND (s.run_id IS NOT NULL OR NOT (${piLoop}))`, `"${REFLECT_PREFIX}%`, ...runIds);
+        for (const row of rows) out.set(row.run_id, [...(out.get(row.run_id) ?? []), ...(row.record === null ? [] : [JSON.parse(row.record)])]);
+        return out;
+      },
+      rootMarks: async (cursors) => {
+        const out = new Map<string, RootMarks>();
+        if (cursors.size === 0) return out;
+        const asked = [...cursors];
+        // Each part reads one run by the conversation index; the first from that index alone.
+        const heads = await db.all<{ run_id: string; n: number | string; last: number | string; behind: number | string }>(
+          asked.map(() => "SELECT run_id, COUNT(*) AS n, MAX(id) AS last, SUM(CASE WHEN id <= ? THEN 1 ELSE 0 END) AS behind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 GROUP BY run_id").join(" UNION ALL "),
+          ...asked.flatMap(([id, cursor]) => [cursor?.last ?? 0, id]),
+        );
+        const head = new Map(heads.map((row) => [row.run_id, row]));
+        const parts: (string | number)[] = [];
+        for (const [id, cursor] of asked) {
+          const now = head.get(id);
+          const again = cursor !== undefined && Number(now?.behind ?? 0) !== cursor.count;
+          const after = again ? 0 : (cursor?.last ?? 0);
+          out.set(id, { again, last: Number(now?.last ?? 0), count: Number(now?.n ?? 0), marks: [] });
+          if (now && Number(now.last) > after) parts.push(id, after, Number(now.last));
+        }
+        if (parts.length === 0) return out;
+        const kind = d.jsonText(readableJson(d, "record"), ["kind"]);
+        const rows = await db.all<{ run_id: string; record: string }>(
+          Array(parts.length / 3).fill(`SELECT run_id, record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id > ? AND id <= ? AND ${kind} IN ('${KINDS.end}', '${KINDS.endOfRunTurn}')`).join(" UNION ALL "),
+          ...parts,
+        );
+        for (const row of rows) {
+          const { id, kind: name, data } = JSON.parse(row.record);
+          (out.get(row.run_id)!.marks as RootMarks["marks"][number][]).push({ id, kind: name, data: { role: data?.role, requestId: data?.requestId } });
+        }
+        return out;
+      },
       // The same columns `listed` reads beside a row, for the runs named: one read, whatever their journals. A purged run
       // is a tombstone, as it is to `listed`: it keeps no listing, and none is built for it.
       listings: async (runIds) => {
@@ -3335,6 +3446,17 @@ class SqliteStore implements Store, LeaseStore {
       },
       forRun: async (runId) =>
         (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id = ? ORDER BY started_at, provider, provider_id", runId)).map(intervalOf),
+      forRuns: async (runIds) => {
+        const out = new Map<string, ComputerIntervalRow[]>();
+        if (runIds.length === 0) return out;
+        const rows = await db.all<ComputerIntervalRecord>(`SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms FROM computer_intervals WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY started_at, provider, provider_id`, ...runIds);
+        for (const row of rows.map(intervalOf)) {
+          const own = out.get(row.runId);
+          if (own) own.push(row);
+          else out.set(row.runId, [row]);
+        }
+        return out;
+      },
       owe: async (provider, providerId, from, to, priced) => {
         if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from) return false;
         // Only for a computer with a row (one made before intervals were kept is owed by no run), and only while its run

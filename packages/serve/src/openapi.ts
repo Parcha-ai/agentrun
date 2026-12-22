@@ -248,6 +248,33 @@ const VIEW_PARAMETER: Json = {
   "x-agentrun-serve": "runslight/1",
 };
 
+/** runslight/2: what each working run of the light view has booked so far on paid tools and computer time. */
+const SPEND_PARAMETER: Json = {
+  name: "spend", in: "query", required: false,
+  description: "`true`, with `view=light` only: each entry of `working` also carries `spend`, what the run has booked so far on paid tools and computer time, under `tools` and `time` as `GET /runs/{run_id}/usage` names them. Browser time and model tokens are not in it. A server of an earlier build refuses the request (400).",
+  schema: { type: "string", enum: ["true"] },
+  "x-agentrun-serve": "runslight/2",
+};
+
+const spendPart = (description: string, required: string[], properties: Record<string, Json>): Json => ({
+  type: "object", additionalProperties: false, required: ["lines", "incomplete"], description,
+  properties: {
+    lines: { type: "array", items: { type: "object", additionalProperties: false, required, properties } },
+    incomplete: { type: "boolean", description: "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known." },
+  },
+});
+const TURN: Json = { type: "integer", minimum: 1 };
+const SPEND: Json = {
+  type: "object", additionalProperties: false, required: ["turn", "tools", "time"],
+  description: "Present only with `spend=true`. Decimal figures are strings.",
+  properties: {
+    turn: { ...(TURN as object), description: "The turn the run is on." } as Json,
+    tools: spendPart("Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet, and, as in `GET /runs/{run_id}/usage`, the calls of the end-of-run learning turn are not in it. A run with workflow decisions is `incomplete`: their spend is not read here.", ["turn", "charged_by", "usd"], { turn: TURN, charged_by: { type: ["string", "null"] }, usd: { type: "string" } }),
+    time: spendPart("Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length. Computer time of the end-of-run learning turn is included, as in `GET /runs/{run_id}/usage`.", ["turn", "provider", "resource", "gpu_type", "unit", "quantity", "unheld_quantity"], { turn: TURN, provider: { type: "string" }, resource: { type: "string" }, gpu_type: { type: ["string", "null"] }, unit: { type: "string" }, quantity: { type: "string" }, unheld_quantity: { type: "string" } }),
+  },
+  "x-agentrun-serve": "runslight/2",
+};
+
 /** Why each capability this server turns off answers 501, by the route's capability. */
 export const UNSUPPORTED: Readonly<Record<string, string>> = {
   quotes: "This server has no billing, so it gives no quotes.",
@@ -3211,6 +3238,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         TO_PARAMETER,
         MODEL_PARAMETER,
         VIEW_PARAMETER,
+        SPEND_PARAMETER,
       ],
       responses: { "200": json(ref("schemas/RunList"), "One page of runs, newest first."), ...errors(400, 401, 429, 500) },
     },
@@ -5624,6 +5652,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           behind: { type: "boolean", description: "The run moved since it was last listed: its status, state and cost may read otherwise now." },
           held: { type: "boolean", description: "A runner holds the run now. False between runners, and for a run no runner is left to take." },
           idle_paused: { ...(IDLE_PAUSED as object), description: "`true` for a run paused with nothing to do (the run's `idle_paused`), read from its row: current whatever `behind` says, and listed from the moment it pauses. Absent otherwise." },
+          spend: SPEND,
         },
       },
       description: "Present only with `view=light`: the runs last listed working, newest first.",
@@ -6133,8 +6162,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: {
         index: { type: "integer", minimum: 1, description: "The job's place among the media program's calls, 1 for its first call of any kind: a gap is a call that made no job (a search, an upload, a save)." },
         model: { type: "string", description: "The model the job was sent to, as the program named it." },
-        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
-        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
+        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`, or `content_policy` where the model provider's content policy refused it), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
+        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
         outputs: { type: "integer", minimum: 0, description: "A completed job's output files, counted. Absent otherwise." },
         meter: { enum: ["metered", "pending", "unknown", "none"], description: "The runner's own accounting of the job's charge, never a bill: `metered`, booked at the figure its record shows the runner was told; `pending`, admitted and not yet booked while the run is live; `unknown`, booked at no figure, cut, at its hold or at a figure its record can't tell from its hold, or left unbooked by the run's end; `none`, no charge admitted, or its hold given back unused." },
         runner_metered_usd: { type: ["number", "null"], minimum: 0, description: "With `meter` `metered` alone: the figure the runner booked, $0 included. This server never sends null; a host in front that bills the run itself may leave it out or send null." },

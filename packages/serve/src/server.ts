@@ -4110,6 +4110,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
+    runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,

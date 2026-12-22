@@ -3840,6 +3840,19 @@
               ]
             },
             "x-agentrun-serve": "runslight/1"
+          },
+          {
+            "name": "spend",
+            "in": "query",
+            "required": false,
+            "description": "`true`, with `view=light` only: each entry of `working` also carries `spend`, what the run has booked so far on paid tools and computer time, under `tools` and `time` as `GET /runs/{run_id}/usage` names them. Browser time and model tokens are not in it. A server of an earlier build refuses the request (400).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true"
+              ]
+            },
+            "x-agentrun-serve": "runslight/2"
           }
         ],
         "responses": {
@@ -72910,6 +72923,124 @@
                   ],
                   "description": "`true` for a run paused with nothing to do (the run's `idle_paused`), read from its row: current whatever `behind` says, and listed from the moment it pauses. Absent otherwise.",
                   "x-agentrun-serve": "idlepause/1"
+                },
+                "spend": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "turn",
+                    "tools",
+                    "time"
+                  ],
+                  "description": "Present only with `spend=true`. Decimal figures are strings.",
+                  "properties": {
+                    "turn": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "The turn the run is on."
+                    },
+                    "tools": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "lines",
+                        "incomplete"
+                      ],
+                      "description": "Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet, and, as in `GET /runs/{run_id}/usage`, the calls of the end-of-run learning turn are not in it. A run with workflow decisions is `incomplete`: their spend is not read here.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "turn",
+                              "charged_by",
+                              "usd"
+                            ],
+                            "properties": {
+                              "turn": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "charged_by": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "usd": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "incomplete": {
+                          "type": "boolean",
+                          "description": "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known."
+                        }
+                      }
+                    },
+                    "time": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "lines",
+                        "incomplete"
+                      ],
+                      "description": "Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length. Computer time of the end-of-run learning turn is included, as in `GET /runs/{run_id}/usage`.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "turn",
+                              "provider",
+                              "resource",
+                              "gpu_type",
+                              "unit",
+                              "quantity",
+                              "unheld_quantity"
+                            ],
+                            "properties": {
+                              "turn": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "provider": {
+                                "type": "string"
+                              },
+                              "resource": {
+                                "type": "string"
+                              },
+                              "gpu_type": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "unit": {
+                                "type": "string"
+                              },
+                              "quantity": {
+                                "type": "string"
+                              },
+                              "unheld_quantity": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "incomplete": {
+                          "type": "boolean",
+                          "description": "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known."
+                        }
+                      }
+                    }
+                  },
+                  "x-agentrun-serve": "runslight/2"
                 }
               }
             },
@@ -74916,11 +75047,11 @@
                   "stopped",
                   "unknown"
                 ],
-                "description": "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went."
+                "description": "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`, or `content_policy` where the model provider's content policy refused it), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went."
               },
               "reason": {
                 "type": "string",
-                "description": "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise."
+                "description": "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise."
               },
               "outputs": {
                 "type": "integer",
