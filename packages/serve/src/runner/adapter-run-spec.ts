@@ -68,7 +68,7 @@ import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { diskRecordings } from "../recordings-disk.js";
-import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
+import { attachedIn, runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { handedSignInReadsBack, signInReads } from "../sign-ins-store.js";
 import { UNREADABLE_SIGN_IN } from "../run-view.js";
@@ -943,9 +943,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     deps.store,
     { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, turnedOff: "computer", hadComputer: async () => true, ...(run.stopped ?? run.signal ? { signal: run.stopped ?? run.signal } : {}), revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) },
   ));
-  const skillTexts: Readonly<Record<string, string | Uint8Array>> = agentless ? {} : movedProject
-    ? await movedSkills(deps.store, runRow, launch, skillsIn, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
-    : await layOwnSkills(skillsIn, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
+  const laySkills = async (into: typeof ws.workspace): Promise<Readonly<Record<string, string | Uint8Array>>> => agentless ? {} : movedProject
+    ? await movedSkills(deps.store, runRow, launch, into, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
+    : await layOwnSkills(into, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
+  const skillTexts = await laySkills(skillsIn);
   const currentSkills = Object.keys(skillTexts);
   mark("child.skills", at, { count: currentSkills.length });
   at = stepNow();
@@ -1049,6 +1050,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;
+  // Taking a kept computer back copies its synced folder over the disk, its own copy of each skill with it: lay them
+  // again, through the computer (the run's tools' own Workspace shuts .agents/), so both hold the revision's.
+  const inside = kept?.folder === "sync" ? await attachedIn(ws.workspace, computer.computer, run.stopped ?? run.signal) : undefined;
+  if (inside) await laySkills(inside);
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
   const written = tools.filed;

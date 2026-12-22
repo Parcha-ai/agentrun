@@ -17,6 +17,8 @@
 // On the old order (the lay after computerForClaim) the first test's build fails with the disk's 409, after the
 // Workspace's 60 s queue.
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -102,20 +104,25 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     }
   }
 
-  // A synced folder refuses no write of the disk's, so the claim lays over the disk and keeps the computer.
+  // A synced folder refuses no write of the disk's, so the claim keeps the computer; its copy of the folder comes back over
+  // the disk, so the skills are laid again through it.
   for (const parked of ["shutdown", "approval"]) {
-    test(`${name} in Mode 2: a synced folder's computer kept at a park (${parked}) is taken back when a skill was changed, with what runs on it`, async (t) => {
+    test(`${name} in Mode 2: a synced folder's computer kept at a park (${parked}) is taken back when the run changed a skill, with what runs on it, and holds the revision's skill again`, async (t) => {
       const disk = new FakeArchilDisk();
       const run = await mode2Run(t, { harness, disk, synced: true });
       const first = await run.claimNext(build, { leaseMs: 5_000, run: { incarnation: "inc-a" } });
       await firstToolCall(first.spec);
+      const inBox = join(run.scratch, ".agents/skills/cite/SKILL.md");
+      writeFileSync(inBox, "Edited in the computer.\n");
       await first.spec.release({ parked });
-      disk.files.set(SKILL_KEY, Buffer.from("changed"));
+      assert.equal(Buffer.from(disk.files.get(SKILL_KEY)).toString("utf8"), "Edited in the computer.\n", "the park kept the edit on the disk");
       run.time.skewMs += 6_000;
       const second = await run.claimNext(build, { run: { incarnation: "inc-b" } });
       await firstToolCall(second.spec);
       assert.equal(run.mounts.length, 1, "the same computer");
       assert.equal(run.mounts[0].releasedAt, undefined, "never ended, so what runs on it still does");
+      assert.equal(readFileSync(inBox, "utf8"), SKILL, "the revision's skill in the computer");
+      assert.equal(Buffer.from(disk.files.get(SKILL_KEY)).toString("utf8"), SKILL, "and on the disk");
     });
   }
 
