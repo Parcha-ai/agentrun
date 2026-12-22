@@ -50,6 +50,27 @@ test("a page stops at the limit with has_more, and the next one from its cursor 
   assert.equal(log.page(Date.now() * 1000 - 10 ** 9, 2).reset, true);
 });
 
+test("a cursor another server handed out resets, though it falls inside this server's own numbers", () => {
+  // Two servers on one store, both up, read the same run: each numbers the changes it saw.
+  const [one, two] = [new RowLog(new ChangeClock(1)), new RowLog(new ChangeClock(2))];
+  one.sync([row("a")]);
+  two.sync([row("a"), row("b"), row("c")]);
+  one.sync([row("a"), row("b")]);
+  const cursor = one.page(0, 100).next_after;
+  two.sync([row("a"), row("b"), row("c"), row("d")]);
+  assert.ok(two.base < cursor && cursor < two.last, "the cursor is inside the other server's range");
+  const page = two.page(cursor, 100);
+  assert.deepEqual([page.reset, page.rows.map((r) => r.id)], [true, ["a", "b", "c", "d"]], "every row, none skipped");
+  assert.equal(two.page(page.next_after, 100).unchanged, true, "its own cursor is read as before");
+});
+
+test("change numbers stay microseconds since 1970, below the bits a client may keep its own count in", () => {
+  const before = Date.now() * 1000;
+  const log = new RowLog(new ChangeClock(4095));
+  log.sync([row("a")]);
+  assert.ok(log.last < 2 ** 51 && Math.abs(log.last - before) < 60 * 10 ** 6, `${log.last} against ${before}`);
+});
+
 test("a row `keep` names stays served when the rows no longer hold it; any other missing row is dropped", () => {
   const log = new RowLog(new ChangeClock());
   const row = (id, summary) => ({ id, kind: "user_message", summary, timestamp: "2026-01-01T00:00:00.000Z" });

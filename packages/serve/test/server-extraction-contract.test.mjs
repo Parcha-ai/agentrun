@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { PRE_ROUTES } from "../dist/pre-routes.js";
 import { ROUTES } from "../dist/server.js";
+import { change, withChanges } from "./fixtures/timeline-changes.mjs";
 import { checkServedOpenapi, response, servedOpenapi } from "./served-openapi.mjs";
 import { answerFlow, serve } from "./support.mjs";
 
@@ -105,7 +106,7 @@ test("the handlers ahead of dispatch keep their precedence and paths", () => {
 // by replaying one named request with the fixed inputs above.
 async function page(server, path, sha256) {
   const bytes = await response(server, path, 200);
-  assert.equal(digest(bytes), sha256, path);
+  assert.equal(digest(withChanges(bytes.toString(), now)), sha256, path);
   return JSON.parse(bytes);
 }
 
@@ -155,7 +156,7 @@ async function checkRuns(server) {
 
 async function checkTimeline(server) {
   // The server numbers changes from its start time. Follow the actual
-  // cursor while checking the literal value on each page, including the
+  // cursor while checking the change it names on each page, including the
   // gap between the last row's change and the page's state watermark.
   const pages = [
     ["user_message", 1782864000000002, "27c19535d83ed0c0ce741b61435ff8a72c84eb31564d073a5f9c281f05610a7a"],
@@ -168,7 +169,7 @@ async function checkTimeline(server) {
     const path = `/runs/run-1/timeline?limit=1${after}`;
     const current = await page(server, path, hash);
     assert.deepEqual(current.rows.map((row) => row.kind), [kind], path);
-    assert.equal(current.next_after, next, path);
+    assert.equal(change(current.next_after, now), next, path);
     assert.equal(current.reset, index === 0, path);
     assert.equal(current.has_more, index < pages.length - 1, path);
     after = `&after=${current.next_after}`;
@@ -191,7 +192,7 @@ async function checkTimeline(server) {
   assert.equal(whole.reset, true);
   assert.equal(Object.hasOwn(reset.rows[1], "tool_input"), false);
   assert.deepEqual(whole.rows[1].tool_input, { url: "https://example.test" });
-  assert.equal(whole.next_after, 1782864000000012);
+  assert.equal(change(whole.next_after, now), 1782864000000012);
 }
 
 async function checkHead(server, restricted) {

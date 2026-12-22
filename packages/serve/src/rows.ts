@@ -7,24 +7,33 @@
 // moves after that one (a new seq, as a change), so a live log and a fresh read of the same rows agree. The usage row is
 // the run's running total, its time the latest entry's, so it is always the last row, and moves to the end (a new seq,
 // as a change) when a row is served after it.
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import type { TimelineEvent } from "./timeline/index.js";
 
 export type Row = TimelineEvent & { seq: number };
 
 let latest = 0;
 
-/** One server's change numbers: they start at its start time in microseconds, so a cursor from before a restart is below
- *  every number it hands out, and increase strictly across its runs. */
+/** How many marks a change number can carry. */
+const MARKS = 4096;
+
+/** One server's change numbers. Each is a count times MARKS plus the server's mark, and starts at the server's start time in
+ *  microseconds: they increase strictly across its runs, and a cursor another server on the store handed out, whose numbers
+ *  name other changes, is told by its mark (ours) however the two servers' numbers overlap. They stay in microseconds since
+ *  1970 because a client may keep its own bits above them: below 2 ** 51 until 2041. */
 export class ChangeClock {
-  readonly base = Math.max(Date.now() * 1000, latest + 1);
-  private counter = this.base;
+  private count = Math.max(Math.floor((Date.now() * 1000) / MARKS), latest);
+  constructor(private readonly mark = randomInt(MARKS)) {}
   next(): number {
-    latest = Math.max(latest, ++this.counter);
-    return this.counter;
+    latest = Math.max(latest, ++this.count);
+    return this.current;
+  }
+  /** Whether this server handed out `cursor`, as far as its mark says. */
+  ours(cursor: number): boolean {
+    return cursor % MARKS === this.mark;
   }
   get current(): number {
-    return this.counter;
+    return this.count * MARKS + this.mark;
   }
 }
 
@@ -173,10 +182,10 @@ export class RowLog {
     return [...this.slots.values()].filter((s) => !s.dropped).map((s) => s.row).sort((a, b) => a.seq - b.seq);
   }
 
-  /** The changes after `after`, at most `limit` rows. A cursor from before this log (this.base), ahead of this run, or 0
-   *  answers every row with `reset`. */
+  /** The changes after `after`, at most `limit` rows. A cursor from before this log (this.base), from another server,
+   *  ahead of this run, or 0 answers every row with `reset`. */
   page(after: number, limit: number): Page {
-    const reset = after <= 0 || after < this.base || after > this.last;
+    const reset = after <= 0 || after < this.base || after > this.last || !this.clock.ours(after);
     const slots = [...this.slots.values()];
     const changed = slots.filter((s) => !s.dropped && (reset || s.change > after)).sort((a, b) => a.change - b.change);
     const has_more = changed.length > limit;
