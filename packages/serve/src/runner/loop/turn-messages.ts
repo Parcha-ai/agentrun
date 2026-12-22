@@ -115,15 +115,20 @@ export function createTurnMessages(live: {
   /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
    *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
    *  and starts the session's next turn. A person's that a stop left unread in an open turn is carried by that turn's
-   *  recovery. A turn that ends without the model taking it is that end: its row stays untaken. */
+   *  recovery; another stop before the model read it stops that turn, not the message, which is the next turn again. A
+   *  turn that ends without the model taking it is that end: its row stays untaken. */
   const cliSteerAnswered = async (theSession: AdapterSession, steerId: string): Promise<TurnEnd> => {
     const steer = cliSteers.get(steerId);
     if (!steer) return theSession.turnEnd();
     if (!takenIds.has(steerId)) await theSession.steer!(steer.text, steerId, "steer", steer.origin ? { origin: steer.origin } : undefined);
     // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then.
-    if (!takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server") await theSession.recover();
+    const leftUnread = () => !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
+    if (leftUnread()) await theSession.recover();
     const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
-    if (end !== undefined && !takenIds.has(steerId)) return end;
+    if (end !== undefined && !takenIds.has(steerId)) {
+      if (end.status === "interrupted" && leftUnread()) steeredIn.unshift(steerId);
+      return end;
+    }
     await steer.recorded;
     cliSteers.delete(steerId);
     return theSession.turnEnd();

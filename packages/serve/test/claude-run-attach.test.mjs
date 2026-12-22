@@ -603,7 +603,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 
   // A message typed while a turn runs waits in the CLI until its next step. An Esc before that stops the turn, not the
   // message: it is the next turn, on the same open run, so what the run holds (its background commands) lives on.
-  test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes is the run's next turn, once, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read," : ""} is the run's next turn, once, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("typed before the Esc") ? { text: "Claude read it." } : { hold: held, then: { text: "too late" } }) });
@@ -622,6 +622,13 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
     const attaches = JSON.stringify(await store.agentAttaches.of(id));
     tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+    if (twice) {
+      // As the message's turn starts, before its CLI has read it. On a machine so slow that it has, this Esc finds the
+      // answer given: runner-cli-steer.test.mjs pins the case with no clock.
+      await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
+    }
     await until(() => said(tui, "assistant", "Claude read it.") && results(tui) >= 2, "the message's own turn", 120_000);
     await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
     assert.equal(JSON.stringify(await store.agentAttaches.of(id)), attaches, "the same session all along: the run never ended");

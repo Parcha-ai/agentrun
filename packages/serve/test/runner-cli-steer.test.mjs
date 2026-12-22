@@ -155,6 +155,22 @@ for (const [name, by, has, want] of [
   });
 }
 
+for (const [name, by, state, again] of [
+  ["a person's message is given back, to be the next turn", undefined, "open_turn", id],
+  ["the runner's own text is not", { kind: "server" }, "open_turn", undefined],
+  ["nor a message whose session holds no open turn", undefined, "idle", undefined],
+]) {
+  test("after another stop before the model read it, " + name, async () => {
+    const claim = createTurnMessages({});
+    await place(claim, async () => {}, id, session, by);
+    const stopped = { status: "interrupted" };
+    const on = { state: "open_turn", async steer() {}, async recover() {}, turnEnd: async () => ((on.state = state), stopped) };
+    assert.equal(claim.steerAfterStop(), id);
+    assert.equal(await claim.cliSteerAnswered(on, id), stopped);
+    assert.equal(claim.steerAfterStop(), again);
+  });
+}
+
 for (const during of [false, true]) {
   test("the answer waits for the write when receipt comes " + (during ? "as the turn ends" : "before the race"), async () => {
     const claim = createTurnMessages({});
