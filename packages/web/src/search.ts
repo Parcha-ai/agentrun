@@ -302,6 +302,17 @@ export function publishedDay(published: string | undefined): string | undefined 
   return ms === undefined ? undefined : new Date(ms).toISOString().slice(0, 10);
 }
 
+/** `answer` with each result's `published` written again from the day read in it (publishedDay, a real calendar day),
+ *  and gone where it names none: a provider's own words there reach no one. */
+export function datedResults(answer: Search): Search {
+  if ("error" in answer) return answer;
+  const results = answer.results.map(({ published, ...hit }) => {
+    const day = isoDay(publishedDay(published));
+    return day ? { ...hit, published: day } : hit;
+  });
+  return { ...answer, results };
+}
+
 /** The hosts an X status is served from, and its path: /<user>/status/<id>, any tail after the id. */
 const STATUS_HOSTS = new Set(["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]);
 const STATUS_PATH = /^\/[^/]+\/status\/(\d{1,20})(?:\/|$)/;

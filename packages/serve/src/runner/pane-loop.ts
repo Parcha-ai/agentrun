@@ -120,7 +120,7 @@ const SESSIONS = "sessions";
 
 /** The pane's web tools, the server's own on the claim's `env` (pane-web.ts), loaded at the first search or page. */
 const serverWeb = (env: NodeJS.ProcessEnv, redact: (text: string) => string): NonNullable<PaneMcpOptions["web"]> => ({
-  web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal),
+  web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal, redact),
   web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal, redact),
 });
 

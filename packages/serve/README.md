@@ -3441,6 +3441,17 @@ available. In `gate`, it checks the title even for an empty body, plus the retur
 chunks, in successive windows of up to 16,000 characters. A clean verdict covers only the checked selection.
 A new offset or selection gets its own check. A positive score withholds the entire cached page.
 
+`web_search` asks the same question of each result's web URL, title and snippet, and of any prose the provider wrote,
+one request each, at the same time as the result check below. It logs `page_guard` with `tool=web_search`, and for
+every checked search, clean ones too, one such line counting `checks`, `requests`, `unjudged` and `marked`. In `gate`, a
+result with a positive or missing score shows only the withheld line, with no URL or title, and the other results stand.
+A result's URL that is not a web URL, or is over 4,096 characters, is left out. With no score for any
+of them, the search answers one line and can be retried. A result's published date is written again as `YYYY-MM-DD`,
+and left out where it names no day. `warn` puts
+the warning before a marked snippet. `shadow` logs after the results are delivered. Each request is priced and booked
+as a fetch's page check is. The requests share the run's operator check allowance with search ranking, in `shadow`
+too.
+
 For `browser_read`, the judge sees the redacted title and requested representation, including
 comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
 successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
