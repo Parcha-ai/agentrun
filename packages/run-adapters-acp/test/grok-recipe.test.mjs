@@ -37,7 +37,8 @@ test("a run's recipe: Grok's file with the runtime, a model table on the proxy's
   assert.equal(recipe.work, 'fresh');
   assert.ok(recipe.helpers.length <= 32);
   assert.ok(recipe.helpers.every((h) => !JSON.stringify(h).includes('..')));
-  for (const model of ['grok"\n[x]', '', 'a b']) assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }), /not a model name/);
+  for (const model of ['a~v1', 'z'.repeat(200)]) assert.ok(grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }).files['.grok/config.toml'].includes(`model = "${model}"`));
+  for (const model of ['grok"\n[x]', '', 'a b', 'a\\', '${HOME}', 'z'.repeat(201)]) assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }), /not a model name/);
   // Its git is the one on the PATH Grok is started with.
   const bin = scratch();
   writeFileSync(join(bin, 'git'), '');

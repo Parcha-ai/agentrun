@@ -3,10 +3,6 @@
 // No real model, no spend. The install is the folder AGENTRUN_TEST_GROK names (`grok` and `runtime/`, as installGrok
 // lays them), and nothing else; without it every test here skips and says why. Run it with no network, loopback up:
 //   unshare -rn sh -c 'ip link set lo up && AGENTRUN_TEST_GROK=<install> node --test test/grok-binary.test.mjs'
-// What it proves: the model is offered GetMcpTools and CallMcpTool alone, a call reaches our tool once through our MCP
-// server, side calls never reach the origin, each request forwarded is booked, every process Grok starts is one of its
-// helpers and none is left after the close, a turn goes on from its model's own summary, and a project's `.grok/` and
-// `AGENTS.md` load nothing, on a new session or a resumed one (GROK_FOLDER_TRUST=1).
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';

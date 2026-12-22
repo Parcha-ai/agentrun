@@ -38,8 +38,8 @@ import { recipeProblems, type AcpRecipe } from "./recipe.js";
 const SET_ELSEWHERE: ReadonlySet<string> = new Set([...Object.values(GROK_PROXY_ENV), "GROK_AGENT_HOST_RUNTIME_DIR", "GROK_HOME", "GROK_FOLDER_TRUST"]);
 /** The model table's name in Grok's config: its agent host is started with it (`--model-id`). */
 const MODEL_KEY = "agentrun";
-/** A model name as a gateway gives one, safe inside a TOML string. */
-const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+/** A model name as a gateway gives one: printable ASCII but `"`, `\` (TOML's) and `$` (Grok expands a variable there). */
+const MODEL_NAME = /^[!#%-[\]-~]{1,200}$/;
 /** The most UTF-8 bytes of a tool's result Grok 2.0.25 hands its model: a longer one it writes to a file under HOME and
  *  gives the model the path alone, which no tool here reads. Measured: 40,000 whole, 40,004 a file. */
 const RESULT_MAX_BYTES = 40_000;

@@ -185,11 +185,12 @@ test("Grok's summary of a conversation near its model's window goes to the model
   const { origin, post, key, booking } = await started(t);
   const { tools: _, tool_choice: __, ...turn } = recorded('turn');
   const summary = { ...turn, temperature: 1, max_tokens: 500_000, system: [{ type: 'text', text: `${GROK_COMPACTION} You MUST follow the instructions.` }], messages: [{ role: 'user', content: [{ type: 'text', text: 'the transcript', cache_control: { type: 'ephemeral' } }] }] };
-  const other = [{ temperature: 0.5 }, { system: turn.system }, { messages: [...summary.messages, ...summary.messages] }, { tools: [{ type: 'web_search_20250305', name: 'web_search' }] }, { tool_choice: { type: 'auto' } }, { model: 'claude-opus-5-5' }, { thinking: { type: 'enabled' } }, { messages: [{ role: 'user', content: [{ type: 'document' }] }] }];
+  const other = [{ temperature: 0.5 }, { system: turn.system }, { messages: [...summary.messages, ...summary.messages] }, { tools: [{ type: 'web_search_20250305', name: 'web_search' }] }, { tool_choice: { type: 'auto' } }, { model: 'claude-opus-5-5' }, { thinking: { type: 'enabled' } }, { messages: [{ role: 'user', content: [{ type: 'document' }] }] }, { messages: [{ role: 'assistant', content: [{ type: 'text', text: 'x' }] }] }];
   for (const change of other) assert.equal((await post({ ...summary, ...change }, headersOf('turn', key))).status, 403, JSON.stringify(change));
   assert.equal((await post(summary, headersOf('turn', key))).status, 200);
   assert.deepEqual(origin.messages().map((r) => ({ temperature: 1, ...r.body, had: r.body.temperature })), [{ ...summary, max_tokens: 128_000, had: undefined }]);
   assert.equal(booking.turns(), 1);
+  assert.deepEqual([summary, recorded('turn')].map(grokPolicy({ model: MODEL, tools: ['echo'] }).answers), [false, true], 'the host\'s one-time note goes on a step, never on the summary');
 });
 
 test('what Grok may not send is refused before the provider is asked: a beta, another model, a tool beside its MCP pair, one of the pair missing, a hosted tool, an unstreamed or unknown body, a foreign key', async (t) => {

@@ -143,7 +143,7 @@ export function applyGrok(sent: unknown, options: GrokPolicyOptions): Record<str
   if (!isPlain(sent)) return refuse(400, "the body is not an object");
   // Grok's summary offers no tools and names a temperature, the API's own default: left out here.
   const { temperature, ...rest } = sent;
-  const summing = temperature === 1 && sent.tools === undefined && sent.tool_choice === undefined && Array.isArray(sent.messages) && sent.messages.length === 1 && textOf(sent.system).startsWith(GROK_COMPACTION);
+  const summing = temperature === 1 && sent.tools === undefined && sent.tool_choice === undefined && Array.isArray(sent.messages) && sent.messages.length === 1 && sent.messages[0]?.role === "user" && textOf(sent.system).startsWith(GROK_COMPACTION);
   const body = summing ? rest : sent;
   const side = grokSideCall(body);
   if (side) refuse(400, `Grok's ${side} side call is not sent to the model`);
@@ -559,6 +559,8 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
       if (context?.host === undefined && context?.headers?.["anthropic-version"] !== API_VERSION) refuse(403, `the pinned Grok sends anthropic-version ${API_VERSION}`);
       return applyGrok(body, options);
     },
+    // Grok's summary offers no tools: no step of the turn, so the host's one-time note waits for the next step.
+    answers: (body) => body.tools !== undefined,
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),
