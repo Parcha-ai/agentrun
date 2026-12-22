@@ -64,6 +64,7 @@ import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { routedGeminiId } from "./provider.js";
+import { absorbedProviders } from "./absorbed.js";
 import { modelChargedBy } from "./model-charger.js";
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
@@ -566,12 +567,16 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
     const host = booking?.servedHost;
     if (host !== undefined) servedHosts.set(turnOf(e), host);
   }
+  const absorbed = absorbedProviders(process.env);
   const modelGroup = (e: EntryLike, name: string | null, provider: string | null): Group => {
     const group = { meter: "tokens" as const, name, provider };
     if (planByTurn.get(turnOf(e)) ?? billedToPlan(e.data)) {
       return { ...group, billing: "plan", at: { ...at(e), billable: false } };
     }
-    const chargedBy = e.kind === RUNNER_RECORDS.request && chargedByOf(name, provider, servedHosts.get(turnOf(e)), launch);
+    // A request admitted against a provider this server absorbs is the server's to pay whatever deployment served it: its
+    // line keeps that provider, as the run's cap does.
+    const admitted = named((e.data as { charged_by?: unknown } | undefined)?.charged_by);
+    const chargedBy = e.kind === RUNNER_RECORDS.request && (admitted && absorbed.has(admitted) ? { provider: admitted, fallback: false } : chargedByOf(name, provider, servedHosts.get(turnOf(e)), launch));
     return { ...group, ...(chargedBy ? { chargedBy } : {}), at: at(e) };
   };
   for (const e of entries) {

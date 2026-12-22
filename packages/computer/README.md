@@ -3378,7 +3378,8 @@ the API's control URL) is a later change: `platform: "ios"` is refused in words.
 - **adb** is an option too: a transport, `{ run(args, { input }), server(service) }` (tests give a fake), or the path of
   the `adb` CLI (Android platform-tools; default `adb` on PATH, which the phone's descriptor names as its
   `hostCommand`, so a server says it is missing before any phone is rented), whose server it starts and speaks to on
-  the loopback (port 5037, adb's own, or `adbCli(path, { port })`). Every spawned adb names that port with `-P`, so the CLI and the
+  the loopback: one of the provider's own, on a free port, stopped once its last phone connection is let go, so the end
+  of one run never takes another run's phone along. `adbCli(path, { port })` uses the server on that port instead, and never stops it. Every spawned adb names that port with `-P`, so the CLI and the
   socket requests reach one server. `adbCli(path, { env })` spawns adb with only the names in `ADB_ENV_NAMES`
   taken from the environment given (`adbEnv(env)`): the base names (`PATH`, `HOME`, `TMPDIR`, locale) and the SDK's
   `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_USER_HOME`, `ANDROID_SDK_HOME`. Nothing else reaches adb or the server it

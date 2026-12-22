@@ -11,12 +11,14 @@
 // (pane.mjs startPaneRun), on the claude-agent harness.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, call, cancelUnattached, endOf, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -47,11 +49,29 @@ export async function claudeToRun({ given, env, io, platform = `${process.platfo
   return programToRun({ given, env, io, name: "claude", variable: "CLAUDE_BIN", version: CLAUDE_VERSION, peer: "the run's harness", platform, cached, pinned: () => pinnedClaude({ env, io, platform, get }) });
 }
 
-/** How many times attachOf tries a passing failure, the first wait between tries (doubled at each), and how long a
- *  closed socket waits for the server's side. */
+/** The model a plain `claude` of this person's starts on, as Claude Code reads it: ANTHROPIC_MODEL, else `model` in their
+ *  user settings; for none, or `default`, ANTHROPIC_DEFAULT_MODEL. Those settings' `env` goes over the shell's. Its
+ *  long-context mark (`[1m]`) is off. */
+export function ownModel(env) {
+  const named = (value) => {
+    const id = typeof value === "string" ? value.replace(/\[1m\]$/i, "").trim() : "";
+    return id && id !== "default" ? id : undefined;
+  };
+  let settings;
+  try {
+    settings = JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json"), "utf8"));
+  } catch {
+    // No settings, or none that read: none named.
+  }
+  const over = { ...env, ...settings?.env };
+  return named(over.ANTHROPIC_MODEL || settings?.model) ?? named(over.ANTHROPIC_DEFAULT_MODEL);
+}
+
+/** How many times attachOf tries a passing failure before the run's first socket, and the first wait between tries
+ *  (doubled at each, to ATTACH_WAIT_MS at most). */
 const ATTACH_TRIES = 4;
 const ATTACH_BACKOFF_MS = 1_000;
-const CLOSE_MS = 1_000;
+const ATTACH_WAIT_MS = 5_000;
 
 /** A client's WebSocket frame: final, masked. */
 function frameOf(op, payload) {
@@ -91,18 +111,20 @@ const refusal = (status) => status >= 400 && status < 500 && status !== 408 && s
 /** The shim's `attach` (startClaudeShim) for the route at `path`: the run's WebSocket, its handshake pane.mjs probe's
  *  with this CLI's token in its header (the TUI never sees it), the socket kept. A refusal (a 4xx but 408 and 429) throws
  *  at once, in the server's words (attachRefusal); a passing failure (no connection, a 5xx, no answer in time) is tried
- *  again, `tries` times in all, `backoffMs`, then twice that, apart, then throws. The shim takes a throw as final. */
+ *  again, `backoffMs`, then twice that, apart: `tries` times in all before the first socket, then throws; after one, for as
+ *  long as the TUI is open (a network gone for a minute, a laptop asleep). The shim takes a throw as final. */
 export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTACH_BACKOFF_MS, signal } = {}) {
   const base = new URL(target.base);
+  let attached = false;
   return async () => {
     for (let n = 1; ; n++) {
       // `signal`, once the TUI has exited: no try left out, and no wait between, to hold the command.
       if (signal?.aborted) throw new Error("the TUI has exited.");
       const { status, message, socket, rest } = await probe(base, path, target.token, signal, { refusal, keep: true });
-      if (socket) return socketOf(socket, rest);
+      if (socket) return (attached = true), socketOf(socket, rest);
       if (refusal(status)) throw new Error(attachRefusal(status, message));
-      if (n >= tries) throw new Error(`the server did not take the run's connection after ${tries} tries${status ? ` (its last answer HTTP ${status})` : ""}.`);
-      await sleep(backoffMs * 2 ** (n - 1), undefined, signal ? { signal } : {}).catch(() => {});
+      if (!attached && n >= tries) throw new Error(`the server did not take the run's connection after ${tries} tries${status ? ` (its last answer HTTP ${status})` : ""}.`);
+      await sleep(Math.min(backoffMs * 2 ** (n - 1), Math.max(backoffMs, ATTACH_WAIT_MS)), undefined, signal ? { signal } : {}).catch(() => {});
     }
   };
 }
@@ -125,7 +147,7 @@ export const CLAUDE = {
   summary: "The Claude Code TUI, pinned and unmodified, as a client of a new run on the claude-agent harness (its loop and tools run in AgentRun)",
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude",
   help: [
-    ["--agent AGENT_ID", "the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none)"],
+    ["--agent AGENT_ID", "the agent to start a run of, on the claude-agent harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude; on AgentRun cloud, AGENTRUN_CLAUDE_AGENT, else the claude agent made for you in the workspace, made when there is none, on the model your Claude Code settings name when the server offers it)"],
     ["--run RUN_ID", "attach to a run on the claude-agent harness that is still going, at its conversation"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message)"],
     ["--max-cost-usd USD", "the run's cap"],
@@ -150,8 +172,9 @@ export const CLAUDE = {
     let runId = values.run;
     if (values.run !== undefined && values.task !== undefined) io.stderr.write(`${say}: --task is not sent with --run: send it with agentrun runs message RUN_ID --content TEXT\n`);
     let agent;
+    let model;
     let made = false;
-    if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT" }));
+    if (runId === undefined) ({ runId, made, agent, model } = await startPaneRun({ cli, target, io, values, env, name: "claude", harness: "claude-agent", label: "Claude Code", variable: "AGENTRUN_CLAUDE_AGENT", model: ownModel(env) }));
     const capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
     const path = attachPath(target, runId, "claude");
     // A run this command started whose TUI never comes to it is cancelled while it holds no work but this command's (as
@@ -169,7 +192,7 @@ export const CLAUDE = {
     // 429), but for its 404: a session not up yet.
     const waitRefusal = (status) => status !== 404 && refusal(status);
     try {
-      await paneUp({ cli, target, io, runId, path, name: "claude", label: "Claude Code session", refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli, target, io, runId, path, name: "claude", label: "Claude Code session", flags: targetFlags(values), refusal: waitRefusal, ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       throw error;
@@ -178,7 +201,8 @@ export const CLAUDE = {
     let shim;
     const attaching = new AbortController();
     try {
-      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }) });
+      // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
+      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
       attaching.abort();
@@ -197,12 +221,14 @@ export const CLAUDE = {
     // Ctrl-C is the TUI's; a SIGTERM or SIGHUP is passed on to it, and its folder is removed once it has exited.
     const signals = childSignals(tui);
     starting?.off();
-    // Why the TUI was closed here: the run's end (`{ status }`, from a read), or the socket's final close (closedWords).
+    // Why the TUI was closed here: the run's end (`{ status }`, from a read), the socket's final close (closedWords), or
+    // the person left it.
     let ended;
     let closed;
+    let left = false;
     let exited = false;
     const close = () => endChild(tui);
-    shim.closed.then((how) => !exited && !ended && ((closed = how), close()));
+    shim.closed.then((how) => !exited && !ended && (how.left ? (left = true) : (closed = how), close()));
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     // Each watching read has WATCH_MS, and any still out when the TUI exits is dropped: a server gone quiet never holds
     // the shell.
@@ -235,21 +261,23 @@ export const CLAUDE = {
     if (signal) terminal?.restore();
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
-    // A socket the server closed with 1000: the run's end when its read says so (read for its words alone, END_READ_MS),
-    // or the server's close said it.
-    if (closed?.code === 1000) {
-      const status = endOf((await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
-      if (status || closed.reason === "the run ended") ended = { status };
+    // A session closed for good: the run's end when its read says so (read for its words alone, END_READ_MS), or the
+    // server's close said it; else a run that waits at its cap.
+    const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
+    if (closed) {
+      const status = endOf(read);
+      if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };
     }
     if (ended) {
-      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it\n`);
+      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, runId, targetFlags(values))}\n`);
       return 0;
     }
     if (closed) {
-      io.stderr.write(`${say}: ${closedWords(closed)}\n  To attach again: ${back}\n`);
+      const waits = atCap(read, runId, targetFlags(values));
+      io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId}${targetFlags(values)} --content TEXT, or the console\n`);
-    return code === 0 ? 0 : 1;
+    return left || code === 0 ? 0 : 1;
   },
 };

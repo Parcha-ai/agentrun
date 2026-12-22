@@ -45,9 +45,9 @@ test("the Particle gateway request fits both provider catalogs", async () => {
   assert.equal(gatewayOutputCeiling(catalog, "gpt-6.1-sol", undefined), GATEWAY_OUTPUT_MOST);
   assert.equal(catalogOutput(catalog, "cap-model", undefined), undefined);
   assert.equal(gatewayOutputCeiling(catalog, "cap-model", undefined), GATEWAY_OUTPUT, "unlisted: never a guess");
-  // A catalog that lists less than GATEWAY_OUTPUT never lowers what a gateway model had; the vendor's entry wins over others.
+  // The vendor's entry wins over others; with no vendor, the least every entry says, below GATEWAY_OUTPUT too.
   const listed = new Map([["m", [{ provider: "a", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, maxTokens: 8_192 }, { provider: "b", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, maxTokens: 48_000 }]]]);
-  assert.equal(gatewayOutputCeiling(listed, "m", undefined), GATEWAY_OUTPUT, "no vendor: the least every entry says, never below 32,000");
+  assert.equal(gatewayOutputCeiling(listed, "m", undefined), 8_192, "no vendor: the least every entry says");
   assert.equal(gatewayOutputCeiling(listed, "b/m", undefined), 48_000, "the vendor's own entry");
 });
 

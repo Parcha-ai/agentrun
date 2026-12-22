@@ -95,6 +95,9 @@ test("an upper-bound cost reads as at most, on a usage row and on the final page
 });
 
 test("a line is cut at its limit with an ellipsis; a row with no time, summary or text still prints its kind", () => {
+  // The joiners are part of the text (Persian, joined emoji); a zero-width space, a direction mark and a tag are not.
+  const joined = "\u0645\u06cc\u200c\u0631\u0648\u0645 \u{1f469}\u200d\u{1f4bb}";
+  assert.equal(rowLine(row({ id: "j", seq: 9, kind: "final_answer", summary: `${joined} a\u200bb\u200ec\u{e0041}d` })), `12:34:56  final_answer  ${joined} a b c d`);
   const long = rowLine(row({ id: "e", seq: 5, kind: "final_answer", summary: "x".repeat(500) }));
   assert.equal(long.length, 200);
   assert.ok(long.startsWith("12:34:56  final_answer  xxx") && long.endsWith("…"), long);

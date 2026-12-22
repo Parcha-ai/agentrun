@@ -13,7 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { STATUS_CODES } from "node:http";
-import { createConnection } from "node:net";
+import { type AddressInfo, createConnection, createServer } from "node:net";
 import type { Duplex } from "node:stream";
 import { basename, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -283,17 +283,35 @@ export interface AdbTransport {
 	 * words never hold the service.
 	 */
 	open(service: string, options: { timeoutMs: number; transport: string }): Promise<Result<Duplex>>;
+	/**
+	 * Stops the adb server this transport started for itself, if it did; the next request starts another. The provider
+	 * calls it once no connection to any of its phones is left. A transport over a server of someone else's has none.
+	 */
+	stop?(options: { timeoutMs: number }): Promise<void>;
 }
 
 /** One adb call on a connected phone: the args after its -t <transport id>, a bound, and stdin. */
 type AdbRun = (args: string[], options?: { timeoutMs?: number; signal?: AbortSignal }) => Promise<Result<AdbResult>>;
 
-/** The adb server's port when none is given: adb's own default. */
-export const ADB_SERVER_PORT = 5037;
+/** A loopback port nothing listens on: the system picks it. */
+const freePort = () =>
+	new Promise<number>((resolve, reject) => {
+		const probe = createServer();
+		probe.on("error", reject);
+		probe.listen(0, "127.0.0.1", () => {
+			const { port } = probe.address() as AddressInfo;
+			probe.close(() => resolve(port));
+		});
+	});
 
 /**
- * The adb CLI (Android platform-tools) at path, by execFile, never a shell, and the adb server it starts, on the
- * loopback at port (adb's own default), spoken to by its socket protocol.
+ * The adb CLI (Android platform-tools) at path, by execFile, never a shell, and the adb server it starts on the
+ * loopback, spoken to by its socket protocol.
+ *
+ * Without port the server is this transport's own, on a free port picked at its first use, and stop() ends it: an adb
+ * server runs as the user of whoever started it, so on a host that ends a run by ending its user's processes, one
+ * shared by several runs would end with the run that started it and take every other run's phone along. With port it is
+ * the server there, started if need be and never stopped here.
  *
  * env is the environment the host passes: a spawned adb, and the adb server it starts, hold its ADB_ENV_NAMES alone
  * (adbEnv), never a key, and none of the variables that point adb at another server or device (ADB_SERVER_SOCKET,
@@ -301,12 +319,24 @@ export const ADB_SERVER_PORT = 5037;
  * its own: the provider passes its env, the conformance module process.env. Without env, adb starts with none, and a
  * bare "adb" is found only on the default path: pass env, or adb's absolute path.
  */
-export function adbCli(path = "adb", { port = ADB_SERVER_PORT, env }: { port?: number; env?: Readonly<Record<string, string | undefined>> } = {}): AdbTransport {
+export function adbCli(path = "adb", { port: given, env }: { port?: number; env?: Readonly<Record<string, string | undefined>> } = {}): AdbTransport {
 	// Every spawned adb names the server the socket requests go to: without -P it would take its own default, 5037 or
 	// ANDROID_ADB_SERVER_PORT, and start or ask another server.
 	const spawnEnv = adbEnv(env);
-	const run: AdbTransport["run"] = (args, { timeoutMs, signal, input }) =>
-		new Promise((resolve) => {
+	let picked: Promise<number> | undefined;
+	const portNow = () => (given === undefined ? (picked ??= freePort()) : Promise.resolve(given));
+	const run: AdbTransport["run"] = async (args, options) => {
+		let port: number;
+		try {
+			port = await portNow();
+		} catch (error) {
+			picked = undefined;
+			return vendorFail("phone-harness", `no free loopback port for the adb server: ${(error as Error).message}`);
+		}
+		return spawned(port, args, options);
+	};
+	const spawned = (port: number, args: string[], { timeoutMs, signal, input }: Parameters<AdbTransport["run"]>[1]) =>
+		new Promise<Result<AdbResult>>((resolve) => {
 			const child = execFile(path, ["-P", String(port), ...args], { encoding: "buffer", env: spawnEnv, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024, ...(signal ? { signal } : {}) }, (error, stdout, stderr) => {
 				const code = (error as NodeJS.ErrnoException | null)?.code;
 				if (code === "ENOENT") {
@@ -328,6 +358,7 @@ export function adbCli(path = "adb", { port = ADB_SERVER_PORT, env }: { port?: n
 		const start = await started;
 		if (!start.ok || start.value.exitCode !== 0) {
 			started = undefined;
+			picked = undefined; // Another program may have taken the port meanwhile: the next start picks again.
 			return start.ok ? vendorFail("phone-harness",`adb start-server failed: ${start.value.stderr.trim().split("\n")[0] || `exit code ${start.value.exitCode}`}`) : start;
 		}
 		return ok(undefined);
@@ -337,6 +368,7 @@ export function adbCli(path = "adb", { port = ADB_SERVER_PORT, env }: { port?: n
 		const what = serviceWords(service);
 		const up = await serverUp(timeoutMs);
 		if (!up.ok) return up;
+		const port = await portNow();
 		return new Promise((resolve) => {
 			let buffer = Buffer.alloc(0);
 			let settled = false;
@@ -374,6 +406,7 @@ export function adbCli(path = "adb", { port = ADB_SERVER_PORT, env }: { port?: n
 		const what = serviceWords(service);
 		const up = await serverUp(timeoutMs);
 		if (!up.ok) return up;
+		const port = await portNow();
 		return new Promise((resolve) => {
 			let buffer = Buffer.alloc(0);
 			let settled = false;
@@ -427,7 +460,15 @@ export function adbCli(path = "adb", { port = ADB_SERVER_PORT, env }: { port?: n
 			socket.on("close", onClose);
 		});
 	};
-	return { run, server, open };
+	if (given !== undefined) return { run, server, open };
+	const stop: AdbTransport["stop"] = async ({ timeoutMs }) => {
+		if (started === undefined) return;
+		await started;
+		await run(["kill-server"], { timeoutMs });
+		started = undefined;
+		picked = undefined;
+	};
+	return { run, server, open, stop };
 }
 
 /** A service as error words name it: its kind and first word, never the rest (a shell command's code, an endpoint). */
@@ -558,6 +599,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #holders = new Map<string, number>();
 	/** Each endpoint's host:disconnect still on its way: a connect to that endpoint waits for it before its own. */
 	readonly #leaving = new Map<string, Promise<unknown>>();
+	/** The adb server's stop once no endpoint is held or leaving: a connect waits for it, then starts the server anew. */
+	#stopping: Promise<unknown> | undefined;
 	/**
 	 * Each endpoint's phoned, started by its first connection and shared by all of them, as its adb transport is: a phone
 	 * has one accessibility connection to give. The last holder's release ends it before the disconnect.
@@ -1226,10 +1269,11 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		// The adb server keeps one transport per endpoint, and a second connect reuses it ("already connected"): every
 		// connection to the phone holds it, and only the last to let go disconnects it (live run 4). The count and the
 		// disconnect are one critical section:
-		// - a disconnect still on its way is waited for first, so this connect never reuses a transport it is dropping;
+		// - a disconnect still on its way is waited for first, so this connect never reuses a transport it is dropping, and
+		//   so is a stop of the adb server, which would take this connect's transport with it;
 		// - the hold is taken before host:connect, with no await in between, so a last release meanwhile sees this holder
 		//   and keeps the transport.
-		while (this.#leaving.has(endpoint)) await this.#leaving.get(endpoint);
+		while (this.#leaving.has(endpoint) || this.#stopping) await (this.#leaving.get(endpoint) ?? this.#stopping);
 		this.#holders.set(endpoint, (this.#holders.get(endpoint) ?? 0) + 1);
 		let held = true;
 		const release = async () => {
@@ -1252,6 +1296,10 @@ export class PhoneHarnessProvider implements ComputerProvider {
 				});
 			this.#leaving.set(endpoint, leaving);
 			await leaving;
+			if (this.#holders.size === 0 && this.#leaving.size === 0 && this.#adb.stop) {
+				this.#stopping ??= this.#adb.stop({ timeoutMs: ADB_TIMEOUT_MS }).catch(() => undefined).finally(() => (this.#stopping = undefined));
+			}
+			await this.#stopping;
 		};
 		const letGo = async <T>(failed: Result<T>): Promise<Result<T>> => {
 			await release();

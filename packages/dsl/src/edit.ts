@@ -1,7 +1,7 @@
 // Edits to a workflow document, each a pure function from one document to the next, so a visual editor, a CLI and a
 // server can share them and the JSON stays the source of truth. A node is named by its JSON Pointer, the path
-// `workflowGraph` gives it. This module imports only the graph and the vocabulary, which import nothing, so a browser
-// bundles it.
+// `workflowGraph` gives it. This module imports only the graph and the vocabulary, which import nothing, and the code
+// step reader, which imports a parser with no dependencies, so a browser bundles it.
 //
 // Every operation takes the document and returns `{ doc, moved, added, removed, changed }`. It never mutates its input,
 // and a subtree it did not touch is shared with the input, so it keeps its bytes. `moved` maps each node whose path
@@ -94,10 +94,12 @@
 //   and `item_index`, and every key whose readers include it, with that key's `<key>$answers` and `<key>$verify`. A
 //   map's `resultPath`, a loop's `until`, a `verify` (the node's own `as` and `submission`), a pick's or sift's
 //   `describe` (its own `item`) and a child's `output.path` see more than the node's other fields, so namesInScope
-//   takes the field. It cannot list a key only a code node's returned record writes, nor the keys of an
-//   input whose schema lists no properties; the validator does not flag a read of either.
+//   takes the field. A code node's record keys are the ones its source names (code-output.ts). It cannot list a key the
+//   source does not name, nor the keys of an input whose schema lists no properties; the validator does not flag a read
+//   of either.
 // - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
+import { codeOutput } from "./code-output.js";
 import { workflowGraph } from "./graph.js";
 import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, isPrototypeName, NODE_FIELDS, PROSE_ARTIFACT_TYPES, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
 
@@ -580,6 +582,13 @@ const keysWritten = (node: Json): string[] => [
   ...(labelIsKey(node) && typeof node.label === "string" ? [node.label] : []),
   ...(typeof node.failedAs === "string" ? [node.failedAs] : []),
 ];
+/** The state keys a reader can find after a node runs: `keysWritten`, and for a code node with no `as` the record keys its
+ *  source names. Its label is a key only while the source could return something other than those records. */
+const keysRead = (node: Json): string[] => {
+  if (node.node !== "code" || node.as !== undefined || typeof node.code !== "string") return keysWritten(node);
+  const { keys, closed } = codeOutput(node.code);
+  return [...new Set([...keys, ...(closed ? [] : keysWritten(node))])];
+};
 /** The literal sources of a code node or a call: never interpolated, never rewritten. */
 const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node === "call" ? ["code", "command"] : []).flatMap((field) => typeof node[field] === "string" ? [node[field] as string] : []);
 /** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
@@ -1249,6 +1258,9 @@ const inMapBody = (entries: Entry[], target: Entry): boolean => {
   }
 };
 
+/** Whether a path can read the state key `name`: a path splits at each `.`, so it never names a key that holds one. */
+const readable = (name: string): boolean => !name.includes(".");
+
 /** The names the node at `path` may read, each with what gives it, by the scope rules rename carries a key along: its
  *  workflow's input keys, a map body's `item` and `item_index`, and the keys (with their `<key>$answers` and
  *  `<key>$verify`) of each node whose write it runs after and sees. With `field`, the names that one field of the node
@@ -1262,7 +1274,7 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
   const child = field === "workflow" && target.node.node === "workflow";
   const out: NameInScope[] = [];
   const seen = new Set<string>();
-  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
+  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (readable(name) && !seen.has(key)) { seen.add(key); out.push({ name, from }); } };
   for (const key of inputKeys(before, entries, child ? target.path : target.scope)) add(key, "input");
   // A map's body, and its resultPath, read the item; so does a pick's or sift's describe, its own candidate. A verifier
   // reads the node's result as `submission` too.
@@ -1272,7 +1284,7 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
   const modes: ReadMode[] = child ? ["childOutput"] : ["own", ...(field === "resultPath" || field === "until" || field === "verify" ? [field as ReadMode] : [])];
   const reads = (readers: { entry: Entry; mode: ReadMode }[]): boolean => readers.some(({ entry, mode }) => entry === target && modes.includes(mode));
   for (const writer of entries) {
-    const keys = keysWritten(writer.node);
+    const keys = keysRead(writer.node);
     if (!keys.length) continue;
     // A key a node writes reaches its readers. Its own `as` also reaches a route's branches, which run after the route
     // wrote its choice and answers, and the node's verifier, which runs before its verdict is written.
@@ -1291,11 +1303,11 @@ export function outputNames(doc: WorkflowDocument): NameInScope[] {
   const entries = entriesOf(before);
   const out: NameInScope[] = [];
   const seen = new Set<string>();
-  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
+  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (readable(name) && !seen.has(key)) { seen.add(key); out.push({ name, from }); } };
   for (const key of inputKeys(before, entries, "")) add(key, "input");
   const terminalKeys = (node: Json): string[] => node.node === "report" || (node.node === "artifact" && (PROSE_ARTIFACT_TYPES as readonly unknown[]).includes(node.type)) ? ["report_markdown"] : node.node === "artifact" ? ["artifact"] : [];
   for (const writer of entries) {
-    const names = [...keysWritten(writer.node).flatMap((key) => [key, ...sidecarsOf(writer.node, key)]), ...terminalKeys(writer.node)];
+    const names = [...keysRead(writer.node).flatMap((key) => [key, ...sidecarsOf(writer.node, key)]), ...terminalKeys(writer.node)];
     if (names.length && readersOf(entries, writer).output) for (const name of names) add(name, writer.path);
   }
   return out;

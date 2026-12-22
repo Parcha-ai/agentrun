@@ -7,11 +7,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { withLocalModels } from "../dist/local-models.js";
+import { VERTEX_GEMINI_WRITES_FROM, withLocalModels } from "../dist/local-models.js";
 import { MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { freePort } from "./fixtures/ports.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"];
@@ -30,7 +35,8 @@ const PRICES = {
 /** Each id as a run names it: bare (the host's AGENT_MODEL), and under the gateway's prefix (a revision's model). */
 const FORMS = Object.keys(PRICES).flatMap((id) => [{ id, env: { AGENT_MODEL: id }, ref: undefined }, { id, env: {}, ref: `${MODEL_PROVIDER}/${id}` }]);
 
-test("every Gemini 4 model through the gateway, bare and under agent-model/, is priced at Vertex's non-global price, the higher of its two, and nothing calls it unpriced", async () => {
+test("every Gemini 4 model through the gateway, bare and under agent-model/, is priced at Vertex's non-global price, the higher of its two, and nothing calls it unpriced", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   for (const { id, env, ref } of FORMS) {
     const what = ref ?? id;
     const { models, model, unpriced } = await runModels({ ...GATEWAY, ...env }, ref);
@@ -42,7 +48,8 @@ test("every Gemini 4 model through the gateway, bare and under agent-model/, is 
   }
 });
 
-test("on Google's providers each Gemini 4 model has Google's price (google the list price, google-vertex the non-global one) at Google's 1M context and 64K output or less, and OpenRouter's Google's list price", () => {
+test("on Google's providers each Gemini 4 model has Google's price (google the list price, google-vertex the non-global one) at Google's 1M context and 64K output or less, and OpenRouter's Google's list price", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const models = withLocalModels(builtinModels());
   for (const [provider, price] of [["google", "list"], ["google-vertex", "vertex"]]) {
     for (const id of Object.keys(PRICES)) {
