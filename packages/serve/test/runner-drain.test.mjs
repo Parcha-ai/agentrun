@@ -69,12 +69,12 @@ function heldTurns({ clients = false } = {}) {
 }
 
 /** A runner over its own store with run-1 queued and claimed, its loop's turn in flight. */
-async function holding(t, drainMs, { clients, wrap = (createLoop) => createLoop, liveView = false } = {}) {
+async function holding(t, drainMs, { clients, wrap = (createLoop) => createLoop, liveView = false, timing = {} } = {}) {
   const { server, runners: [store] } = await stores();
   await queue(server, "run-1");
   const turns = heldTurns({ clients });
   const events = [];
-  const runner = startRunner({ store: { ...observed(store, recorder()), ...(liveView ? { live: store.live } : {}) }, createLoop: wrap(turns.createLoop), name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING });
+  const runner = startRunner({ store: { ...observed(store, recorder()), ...(liveView ? { live: store.live } : {}) }, createLoop: wrap(turns.createLoop), name: "runner-a", onEvent: (event) => events.push(event), drainMs, ...TIMING, ...timing });
   t.after(() => {
     for (const loop of turns.loops) loop.finishTurn();
     return runner.close();
@@ -172,3 +172,15 @@ test("a held run behind the dispatch and the live ticker is still handed back at
   assert.deepEqual(events.filter((event) => event.type === "drained"), [], "nothing was drained");
   assert.deepEqual([(await server.runs.get("run-1")).state, (await server.runs.get("run-1")).runner], ["running", null]);
 });
+
+for (const kind of ["stop", "cancel"]) {
+  test(`a person's ${kind} saved just before the runner closes, which no delivery had handed on, ends a run held for clients: never handed back running`, async (t) => {
+    // No command poll comes: the row is still untaken when the close begins.
+    const { server, runner, loop } = await holding(t, 600_000, { clients: true, timing: { commandPollMs: 600_000 } });
+    const row = await sendCommand(server, "run-1", { kind });
+    assert.deepEqual(loop.stopCalls, [], "nothing has handed it on yet");
+    await within(runner.close(), 20_000, "the close resolved at once");
+    assert.deepEqual(loop.stopCalls, [{ kind: "command", commandId: row.id, ...(kind === "cancel" ? { cancel: true } : {}) }], "stopped by the person's row, never for a shutdown");
+    assert.equal((await server.runs.get("run-1")).state, "stopped");
+  });
+}

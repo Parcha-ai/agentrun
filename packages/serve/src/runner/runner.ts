@@ -2683,12 +2683,24 @@ export function startRunner(options: RunnerOptions): Runner {
       // claim (spec-holds.ts), which its clients reconnect to. A turn in flight is cut and resumed there.
       const going = [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending);
       const handedOn = shutdown.draining ? going.filter((held) => !held.fence.state.stopping && held.loop.heldForClients?.() === true) : [];
-      for (const held of handedOn) stopLoop(held, { kind: "shutdown" });
+      // A stop or cancel a person sent that no delivery has handed on yet is such a run's end, never a hand-back: read first,
+      // beside the drain and inside its bound (a read still out there is left to the one after it).
+      const handingOn = closingEnds(handedOn).then((ends) => {
+        for (const held of handedOn) {
+          if (!shutdown.draining || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost) continue;
+          const end = ends.get(held.claim.runId);
+          if (end) {
+            held.cursor = Math.max(held.cursor, end.id);
+            stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
+          }
+          if (!held.fence.state.stopping) stopLoop(held, { kind: "shutdown" });
+        }
+      });
       const drained = going.filter((held) => !handedOn.includes(held));
       const drainFrom = Date.now();
-      if (shutdown.draining && drained.length > 0) {
+      if (shutdown.draining && going.length > 0) {
         let bound: NodeJS.Timeout | undefined;
-        await Promise.race([Promise.all(drained.map((held) => held.done)), new Promise<void>((resolve) => (bound = setTimeout(resolve, drainMs)))]);
+        await Promise.race([Promise.all([handingOn, ...drained.map((held) => held.done)]), new Promise<void>((resolve) => (bound = setTimeout(resolve, drainMs)))]);
         clearTimeout(bound);
       }
       shutdown.endDrain();

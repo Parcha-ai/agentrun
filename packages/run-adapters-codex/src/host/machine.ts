@@ -161,10 +161,10 @@ function inside(base: string, rel: string): string {
 }
 
 /** In front of a child that holds the platform's stop signals (MachineSpawn.holdStops): env blocks them and execs the
- *  child in place, the same pid. Codex keeps the mask for itself and starts its own commands with none blocked. */
+ *  child in place, the same pid. A command Codex starts itself has them blocked too, so this is for one that starts none. */
 const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
 let canHoldStops: boolean | undefined;
-const holdsStops = () => (canHoldStops ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"]).status === 0);
+const holdsStops = () => (canHoldStops ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: {} }).status === 0);
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
