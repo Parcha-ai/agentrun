@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun
+kind: feature
+---
+`AGENT_MODEL_PRICES` prices every model on the model gateway from one setting: a JSON object of the gateway's model id to its price in USD per million tokens (`input`, `output`, and optionally `cacheRead`, `cacheWrite` and the catalog's long-prompt `tiers`). A model the catalog does not list now has a price and runs under a spend cap once the map names it, so a new model on the gateway needs no change to AgentRun. A model's own single price (`AGENT_MODEL_PRICE` for `AGENT_MODEL`) still wins over the map, the map wins over the catalog, and with the map unset every price is what it was. A run's model finds its price by its own id in each form a run carries it (`<id>`, `agent-model/<id>`, `vendor/<id>`) and by no other id. A map that does not read stops the server's start and fails a run on the gateway, in words that never quote the map.
+- A runner prices its runs from its own environment, so it needs the same map. `AGENT_MODEL_PRICES` is deliberately not one of the names a server lists for `agentrun-serve runner --check`, which a runner of an earlier release refuses to start without: the server says how many models its map holds and a fingerprint of it beside them, and the check says `ok`, `bad` or `missing` when the runner's map is not the server's, or a warning when the server is of an earlier release. Releases can roll out in either order.
+- `agentrun service install --env AGENT_MODEL_PRICES=<json>` sets it for a service.

@@ -95,7 +95,7 @@ async function refusedBy(env: NodeJS.ProcessEnv, harness: string, model: ModelRe
 /** The reason a warning gives: the revision runs once this host has what it names. */
 export const NOT_SET_UP = "not_set_up_here";
 /** How a capped run on a model with no price is made to run: the price, where AgentRun starts, or no cap. */
-const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) where AgentRun starts, or run without a spend cap.";
+const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) for the default model, or the model's price in AGENT_MODEL_PRICES (a JSON object of model id to price), where AgentRun starts, or run without a spend cap.";
 
 /** The kind of an agentic `revision`'s computer setting when every tool that computer serves is set to deny under the
  *  server's tool `settings` (tool-gate.ts computerDenied), with its shell where `shellOf` puts it: a run of it never

@@ -2421,7 +2421,9 @@ model with no price set that the catalog does not list in any form; null while `
   other than claude-agent's goes there, never in `AGENT_MODEL`. Unset, pi runs on `AGENT_MODEL`. For a
   gateway that wants the id alone, `AGENT_MODEL_GATEWAY_IDS=bare` sends a revision's model without its provider. Either way, a model named `agent-model/<id>` (the form `/v2/capabilities` advertises) goes to the gateway as `<id>`, a namespaced one (`fireworks/kimi-k3`) whole: `agent-model/` is AgentRun's route prefix, never part of the gateway's id. `AGENT_MODEL_API_KEY` is its key when it needs one. `AGENT_MODEL_PRICE` is `input,output,cacheRead[,cacheWrite]`
   in USD per million tokens, so a run's cost estimate has a price; `AGENT_MODEL_FAST_PRICE` and `AGENT_MODEL_STRONG_PRICE`
-  price their tier's model, and default to it. `AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached` says the gateway bills an
+  price their tier's model, and default to it. `AGENT_MODEL_PRICES` prices every model on the gateway at once: one JSON
+  object of the gateway's model id to its price, in USD per million tokens, so a model added to the gateway needs no
+  change to AgentRun (below). `AGENT_MODEL_GATEWAY_CACHE_WRITES=uncached` says the gateway bills an
   answer's uncached input as cache writes on OpenAI's Responses API, as a LiteLLM proxy whose deployments set
   `cache_creation_input_token_cost` does while the usage it streams back reports no writes: such an answer's uncached input
   is then priced at the model's cache-write price where that is above its input price (gpt-6-sol: $2.50 against $2). Unset,
@@ -2429,7 +2431,28 @@ model with no price set that the catalog does not list in any form; null while `
   record of a stream its client stopped: a stopped request on it then counts the tokens seen of it, not the stop's
   allowance, a stop before the first token included (its input counted by the provider through the gateway where the wire
   can, else its byte bound). Unset, only a response's own LiteLLM call id says so, and a stop before the first token keeps
-  its bound. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
+  its bound. `AGENT_MODEL_PRICES` is
+  `{"claude-sonnet-5-6": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "tiers": [{"inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]}, "fireworks/qwen4-max": {"input": 1.2, "output": 6}}`:
+  each key the id the gateway serves, a namespaced one whole, and `tiers` optional, the catalog's own long-prompt prices
+  (a request whose input passes `inputTokensAbove` is priced at that tier whole). `cacheRead` left out is 0 and
+  `cacheWrite` the input price, as in `AGENT_MODEL_PRICE`. A run's model finds its price by its own id in each form a run
+  carries it (`claude-sonnet-5-6`, `agent-model/claude-sonnet-5-6`, `fireworks/qwen4-max`, and `qwen4-max` where a revision
+  named `fireworks/qwen4-max` and the gateway takes ids bare) and by no other: never the last segment of a namespaced
+  key, another vendor's model of the same name, or the id with its version written the other way. The order: a model's own
+  single price (`AGENT_MODEL_PRICE` for `AGENT_MODEL`, a tier's or a harness's for the model it names), then the map, then
+  `AGENT_MODEL_PRICE`, `AGENT_MODEL_FAST_PRICE` and `AGENT_MODEL_STRONG_PRICE` for any other model, as they always applied, then the catalog. Unset, every
+  price is what it was. A model the catalog does not list that the map prices runs under a spend cap and shows
+  `models.priced: true`; the model's window (128,000 tokens), output ceiling (32,000) and thinking levels are the ones any
+  gateway model the catalog does not list has. A map that does not read (not JSON, an id with a space or under
+  `agent-model/`, a price that is not a number from 0 to 100,000, a field it does not know, an entry with no `input` or
+  `output`) stops the server's start and fails a run on the gateway, in words that name the model and the field and never
+  quote the map. A runner prices its runs from its own environment, so it needs the same map; `AGENT_MODEL_PRICES` is not
+  one of the names a server lists for `agentrun-serve runner --check` (a runner of an earlier release refuses to start
+  for a name it lacks), so the server says beside them how many models its map holds and a fingerprint of it, and the
+  check says: `ok` for the same map, `bad` for another map or one side without it, `missing` for a runner with none beside a server that holds one, and a `warn`, not a failure,
+  for a server that says nothing (an earlier release). Roll a new release out in any order: an earlier runner
+  beside a new server prices from its own catalog and `AGENT_MODEL_PRICE` until it is replaced, and a new runner beside an
+  earlier server warns and prices from the map. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
   takes the catalog's list price; one it lists only with its version's separators written the other way (a gateway's
   `gpt-6-1-terra` for the catalog's `gpt-6.1-terra`, `claude-haiku-5.5` for `claude-haiku-5-5`) takes that entry's price,
   only when every entry of that form lists one price (else none), and the id sent to the gateway stays as named; any
@@ -2439,7 +2462,7 @@ model with no price set that the catalog does not list in any form; null while `
   price any provider lists (one entry's whole price, the most input plus output; a $0 entry never wins over a paid one),
   as the gateway does not say whose model answers. A run with `max_cost_usd` on a model with no price is refused before it
   starts: 409 `agent_not_runnable`, whose `error.fields` entry names `definition.model`, the reason `not_set_up_here`, "The
-  model <id> has no price here, so a run's spend cap cannot be kept on it." and the `fix` naming `AGENT_MODEL_PRICE`, as
+  model <id> has no price here, so a run's spend cap cannot be kept on it." and the `fix` naming `AGENT_MODEL_PRICE` and `AGENT_MODEL_PRICES`, as
   every 409 `agent_not_runnable` names each thing that keeps a run from starting; an agent saved with a default cap on one
   gets that as a warning. One
   without a cap runs, on every harness, with each request's cost unknown: codex's and opencode's proxy books it unknown,
@@ -2459,7 +2482,7 @@ model with no price set that the catalog does not list in any form; null while `
   `AGENT_MODEL_GATEWAY_IDS` set where AgentRun starts wins over its saved field. A saved key goes only to the origin it
   was saved for: changing the address to another origin asks for the key again (or `api_key: null`, no key). With no key
   saved, each run brings its own (`model_key`, below). Prices are read as for `AGENT_MODEL_BASE_URL`
-  (`AGENT_MODEL_PRICE`, else the catalog). Removing it puts the provider keys back in force.
+  (`AGENT_MODEL_PRICE`, `AGENT_MODEL_PRICES`, else the catalog). Removing it puts the provider keys back in force.
 - A ChatGPT plan signed in here ([below](#on-a-chatgpt-plan)), with no provider's key: `source` is `chatgpt`, and pi
   and codex run on the plan's models (`chatgpt/<model-id>`) with no key.
 - Otherwise pi-ai's providers serve them, each with its key from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
@@ -8544,7 +8567,7 @@ AgentRun does not count them yet: they are in no run's cost and are not held aga
 Under a cap, whatever cannot be priced is refused, never passed as $0, and the run ends `failed` with
 `spend_cap_reached`, since no cap would send it:
 
-- A model serve has no price for (a gateway id pi-ai's catalog does not know, with no `AGENT_MODEL_PRICE`): its first
+- A model serve has no price for (a gateway id pi-ai's catalog does not know, with no `AGENT_MODEL_PRICE` and no `AGENT_MODEL_PRICES` entry): its first
   request is refused before anything is sent, and the run ends `spend_cap_reached` at $0. With no cap its run's cost
   reads `null`. A model the catalog lists at $0 is a known $0, and passes any cap.
 - A model whose output is priced and that names no output ceiling (no max output tokens and no context window): nothing
