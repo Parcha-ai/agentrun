@@ -40,6 +40,9 @@ const SET_ELSEWHERE: ReadonlySet<string> = new Set([...Object.values(GROK_PROXY_
 const MODEL_KEY = "agentrun";
 /** A model name as a gateway gives one, safe inside a TOML string. */
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+/** The most UTF-8 bytes of a tool's result Grok 2.0.25 hands its model: a longer one it writes to a file under HOME and
+ *  gives the model the path alone, which no tool here reads. Measured: 40,000 whole, 40,004 a file. */
+const RESULT_MAX_BYTES = 40_000;
 /** The `-c` settings Grok's agent host runs git with, as recorded. */
 const SAFE_GIT = ["safe.bareRepository=explicit", "core.fsmonitor=", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", "submodule.recurse=false", "fetch.recurseSubmodules=false", "diff.submodule=short", "status.submoduleSummary=false", "log.showSignature=false", "log.diffMerges=separate", "gpg.openpgp.program=/dev/null", "gpg.x509.program=/dev/null", "gpg.ssh.program=/dev/null"].flatMap((c) => ["-c", c]);
 /** The config Grok's agent host hands that git in its environment besides, as recorded: a loader variable Grok itself is
@@ -113,6 +116,8 @@ export interface GrokRecipeOptions {
   contextWindow?: number;
   /** The pinned release the runtime is: its runtime folder's name. Default this platform's in GROK_PIN. */
   release?: GrokRelease;
+  /** The PATH Grok is started with: its git is the first there. Default this process's. */
+  path?: string;
 }
 
 /** Grok Build's recipe for one run: its file, with the binary, the runtime, the run's model table and its helpers. Refused
@@ -134,7 +139,7 @@ export function grokRecipe(options: GrokRecipeOptions): AcpRecipe {
     // `.grok/` (MCP servers, hooks, agents, plugins) and `AGENTS.md` load nothing.
     env: { ...file.env, GROK_AGENT_HOST_RUNTIME_DIR: runtime, GROK_FOLDER_TRUST: "1" },
     files: { ...file.files, ".grok/config.toml": grokConfig(options.model, options.contextWindow ?? 200_000) },
-    helpers: grokHelpers(join(runtime, release.runtime.hash)),
+    helpers: grokHelpers(join(runtime, release.runtime.hash), GROK_PIN.scripts, options.path),
   };
   const problems = recipeProblems(recipe);
   if (problems.length) throw new Error(`acp: the grok recipe cannot run: ${problems.join("; ")}`);
@@ -166,7 +171,7 @@ export async function grokAgentHost(pid: number, rt: string, script: string, wai
   return undefined;
 }
 
-export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart">, Omit<GrokProxyOptions, "log" | "caller"> {
+export interface GrokAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes">, Omit<GrokProxyOptions, "log" | "caller"> {
   /** The grok binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Grok
    *  process, and it is never run for the check. */
   binary: string;
@@ -191,10 +196,12 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
   const release = GROK_PIN.releases[acpPlatform() ?? "linux-x86_64"];
   if (!release?.runtime || !acpPlatform()) throw unpinned("Grok Build", GROK_PIN.version);
   verifyPinnedBinary(binary, release.sha256);
-  const recipe = grokRecipe({ command: binary, runtime, model, release, ...(contextWindow ? { contextWindow } : {}) });
+  const recipe = grokRecipe({ command: binary, runtime, model, release, ...(contextWindow ? { contextWindow } : {}), ...(rest.env ? { path: rest.env.PATH ?? "" } : {}) });
   const rt = join(resolve(runtime), release.runtime.hash);
   return acpAdapter({
     ...rest,
+    ...(contextWindow ? { contextWindow } : {}),
+    resultMaxBytes: RESULT_MAX_BYTES,
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
     beforeStart: async (command) => {

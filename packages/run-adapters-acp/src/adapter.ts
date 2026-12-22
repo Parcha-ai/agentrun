@@ -48,6 +48,8 @@ export interface AcpAdapterOptions {
    *  resultMaxChars), under HOST_RESULT_MAX_CHARS. A session's own (SessionSpec.contextWindow) wins. Absent, and none on
    *  the session: the host's bound alone. */
   contextWindow?: number;
+  /** The most UTF-8 bytes of one tool result the agent hands its model (ResultBudget.maxBytes). Absent: no such bound. */
+  resultMaxBytes?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** Log each call the agent announces, ids and names only (AcpHarnessOptions.debug). */
   debug?: boolean;
@@ -134,6 +136,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         recipe,
         tools: spec.tools.map((tool) => bridgeTool(tool)),
         ...budget,
+        ...(options.resultMaxBytes ? { resultBudget: { ...budget.resultBudget, maxBytes: options.resultMaxBytes } } : {}),
         ...(instructions ? { instructions } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         dir,

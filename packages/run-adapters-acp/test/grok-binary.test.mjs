@@ -116,6 +116,27 @@ test('a runtime this process can write is refused before Grok starts: nothing ru
   assert.equal(grokProcesses().length, 0);
 });
 
+test("a host's own PATH, a window, and a result past what Grok hands its model: git there is Grok's helper, and the model gets each result cut, never a file's path", async (t) => {
+  const bin = scratch();
+  cpSync('/usr/bin/git', join(bin, 'git'), { dereference: true });
+  // Cut by the window's share alone (30,000 characters of 40,000 tokens), then by Grok's 40,000 bytes alone.
+  for (const [key, window, result, least, most] of [['w', { contextWindow: 40_000 }, 'x'.repeat(35_000), 29_000, 30_000], ['b', {}, 'é'.repeat(50_000), 19_000, 20_000]]) {
+    const origin = await fakeAnthropic({ step });
+    t.after(() => origin.close());
+    const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async () => ({ text: result }) };
+    const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, ...window, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: `${bin}:/usr/bin:/bin`, LANG: 'C.UTF-8' } });
+    const writer = await memorySessionStore().open(key);
+    const booking = await modelPortFor(writer, { key });
+    const session = await adapter.open({ key, label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    t.after(() => session.close());
+    await session.send('CALL_ECHO please');
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'completed', end.error);
+    const kept = /[xé]{100,}/.exec(JSON.stringify(origin.messages().at(-1).body.messages))?.[0].length ?? 0;
+    assert.ok(kept > least && kept < most, `${key}: the model was handed ${kept} characters of the result`);
+  }
+});
+
 /** What a project would plant in Grok's work folder: rules, an agent file under our agent's name, an MCP server and a
  *  hook, the last two each writing its own mark in `marks` when it runs. */
 function plant(work, marks) {

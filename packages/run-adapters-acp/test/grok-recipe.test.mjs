@@ -38,6 +38,11 @@ test("a run's recipe: Grok's file with the runtime, a model table on the proxy's
   assert.ok(recipe.helpers.length <= 32);
   assert.ok(recipe.helpers.every((h) => !JSON.stringify(h).includes('..')));
   for (const model of ['grok"\n[x]', '', 'a b']) assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }), /not a model name/);
+  // Its git is the one on the PATH Grok is started with.
+  const bin = scratch();
+  writeFileSync(join(bin, 'git'), '');
+  const own = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: RELEASE, path: `${bin}:/usr/bin` });
+  assert.deepEqual(own.helpers.filter((h) => h.argv[0] === 'git').map((h) => h.program), [join(bin, 'git'), join(bin, 'git')]);
   // A release with no runtime pinned is refused; aarch64's runtime is pinned (taken out of its binary, not run).
   assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: { ...GROK_PIN.releases['linux-aarch64'], runtime: undefined } }), /ACP_BINARY_UNPINNED/);
   const arm = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: GROK_PIN.releases['linux-aarch64'] });

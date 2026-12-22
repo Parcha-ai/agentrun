@@ -128,6 +128,9 @@ test("installed and baked from the stand-in: downloaded and checked, its runtime
   utimesSync(join(rt, "grok-host-server.node"), 1, 1);
   const moved = await owned.missing(env);
   assert.match(moved.missing?.message, /ACP_BINARY_MISMATCH: .*holds grok-host-server\.node at another size or time than its list says/);
+  // And the install its refusal asks for lays it again: never "already" there.
+  assert.equal((await owned.install(data, { fetch })).installed, "now");
+  assert.equal((await owned.missing(env)).missing, undefined);
 });
 
 test("a platform whose runtime the pin does not hold (the binary alone) is not installed, not baked, and says where Grok runs; the real pin's whole platforms are those with a runtime", async (t) => {

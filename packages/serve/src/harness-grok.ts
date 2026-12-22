@@ -31,7 +31,8 @@ function grokLaying(acp: AcpPackage, release: GrokRelease | undefined): OwnedLay
   const at = (root: string) => join(root, "runtime", runtime.hash);
   return {
     lay: async (download, into) => void (await acp.installGrok!({ binary: download, release, into })),
-    tree: (root) => acp.grokRuntimeDigest!(at(root)),
+    // An install in place is asked as a run asks: one whose file times moved is laid again, never "already" there.
+    tree: async (root) => (await acp.checkGrokRuntime!(at(root), release), runtime.treeSha256),
     check: (root) => acp.checkGrokRuntime!(at(root), release),
     programs: ["grok", `runtime/${runtime.hash}/node/bin/node`],
   };

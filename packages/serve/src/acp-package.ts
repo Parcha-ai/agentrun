@@ -49,7 +49,6 @@ export type AcpPackage = {
   readonly GROK_NOT_INSTALLED?: string;
   readonly GROK_DEFAULT_MODEL?: string;
   installGrok?(options: { binary: string; release: GrokRelease; into: string }): Promise<{ binary: string; runtime: string }>;
-  grokRuntimeDigest?(dir: string): Promise<string>;
   checkGrokRuntime?(dir: string, release: GrokRelease): Promise<void>;
   grokAdapter?(options: Record<string, unknown>): AgentAdapter;
   readonly CURSOR_INSTALL: string;
