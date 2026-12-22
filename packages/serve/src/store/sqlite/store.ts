@@ -2264,11 +2264,12 @@ class SqliteStore implements Store, LeaseStore {
         const out = new Map<string, { type?: string; requestId?: string; entry?: unknown }[]>();
         if (runIds.length === 0) return out;
         // A pi run writes its learning turn's input submission before the turn's first call (pi-durable admitSubmission),
-        // so one with none has nothing to find. The CLI, SDK and native loops write the prompt entry first.
+        // so one with none has nothing to find. The CLI, SDK and native loops write the prompt entry first. Only a launch
+        // read as pi's (the harness a claim goes by, dispatch.ts) is passed over: none, or one not readable, is read.
         const field = (name: string) => d.jsonText(readableJson(d, "l.body"), [name]);
-        const promptFirst = `COALESCE(${field("harness")}, 'pi') <> 'pi' OR ${field("sdk")} IS NOT NULL OR ${field("cli_learning")} IS NOT NULL OR ${field("native")} IS NOT NULL`;
+        const piLoop = `${field("place")} IS NOT NULL AND COALESCE(${field("harness")}, 'pi') = 'pi' AND ${field("sdk")} IS NULL AND ${field("cli_learning")} IS NULL AND ${field("native")} IS NULL`;
         // request_id is kept as its JSON (journal/storage.ts encodeIndexedString).
-        const rows = await db.all<{ run_id: string; record: string | null }>(`SELECT l.run_id, s.record FROM run_launch l LEFT JOIN pi_submissions s ON s.run_id = l.run_id AND s.conversation_id = 1 AND s.request_id LIKE ? WHERE l.run_id IN (${runIds.map(() => "?").join(", ")}) AND (s.run_id IS NOT NULL OR ${promptFirst})`, `"${REFLECT_PREFIX}%`, ...runIds);
+        const rows = await db.all<{ run_id: string; record: string | null }>(`SELECT r.id AS run_id, s.record FROM runs r LEFT JOIN run_launch l ON l.run_id = r.id LEFT JOIN pi_submissions s ON s.run_id = r.id AND s.conversation_id = 1 AND s.request_id LIKE ? WHERE r.id IN (${runIds.map(() => "?").join(", ")}) AND (s.run_id IS NOT NULL OR NOT (${piLoop}))`, `"${REFLECT_PREFIX}%`, ...runIds);
         for (const row of rows) out.set(row.run_id, [...(out.get(row.run_id) ?? []), ...(row.record === null ? [] : [JSON.parse(row.record)])]);
         return out;
       },

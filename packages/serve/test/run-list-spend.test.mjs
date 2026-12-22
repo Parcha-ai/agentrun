@@ -1,6 +1,7 @@
 // GET /runs?status=working&view=light&spend=true (runslight/2): what each working run has booked so far on paid tools and
 // computer time, written here by the writers a runner books with.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -13,7 +14,7 @@ import { PgConnection } from "../dist/store/postgres/connection.js";
 import { Connection } from "../dist/store/sqlite/connection.js";
 import { workingSpend } from "../dist/working-spend.js";
 import { schemaProblems } from "./schema-support.mjs";
-import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
+import { atTestEnd, dropSchema, freshSchema, PG_URL, raw } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const LIGHT = "/runs?status=working&view=light";
@@ -397,22 +398,26 @@ test("more runs than one statement reads each have their learning turn left out"
   assert.deepEqual(answer.body.working.map((run) => run.spend.tools.lines.map((line) => line.usd).join()), ids.map(() => "0.01"));
 });
 
-test("a pi run with no learning input has no root entries read; a CLI, SDK or native run has", { timeout: 120_000 }, async (t) => {
-  const { api, store, served, listingSettled } = await server(t);
+test("a pi run with no learning input has no root entries read; a CLI, SDK or native run has, and one whose launch cannot be read", { timeout: 120_000 }, async (t) => {
+  const { api, store, served, data, listingSettled } = await server(t);
   const read = [];
   const real = served.runs.rootMarks;
   t.mock.method(served.runs, "rootMarks", async (cursors) => {
     read.push(...cursors.keys());
     return real.call(served.runs, cursors);
   });
-  const launches = { pi: {}, named: { harness: "pi" }, cli: CLI, sdk: { sdk: {} }, hooked: { cli_learning: {} }, native: { native: {} } };
+  const launches = { pi: {}, named: { harness: "pi" }, cli: CLI, sdk: { sdk: {} }, hooked: { cli_learning: {} }, native: { native: {} }, unplaced: { place: undefined }, emptied: {}, gone: {} };
   for (const [id, launch] of Object.entries(launches)) {
     const run = await working(store, id, 1, launch);
     await run.book((paid) => call(paid, "a", 0.01));
   }
   await listingSettled();
+  const db = await raw(PG_URL ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"), { timeout: 30_000 });
+  await db.run("UPDATE run_launch SET body = 'null' WHERE run_id = ?", "emptied");
+  await db.run("DELETE FROM run_launch WHERE run_id = ?", "gone");
+  await db.close();
   await spendOf(api, "pi");
-  assert.deepEqual(read.sort(), ["cli", "hooked", "native", "sdk"]);
+  assert.deepEqual(read.sort(), ["cli", "emptied", "gone", "hooked", "native", "sdk", "unplaced"]);
 });
 
 test("two first polls at once read each run from the start once, and a read that fails keeps the ten runs read before it", { timeout: 120_000 }, async (t) => {
