@@ -8,11 +8,11 @@ import { DraftText } from "./DraftText";
 // A tool call's `args` as a field for each argument its tool takes, from the tool's input schema as the server serves it
 // (GET /v2/capabilities, `tools[].input_schema`). An argument is picked among the names the node may read, written as
 // the placeholder "{name}" the run fills by value, or among an enum's values; or a value is typed, read as the schema's
-// type says (a number, yes or no, text). Each change hands the whole args on, for the form to write as one edit.
+// type says (a number, yes or no, a list or an object as JSON, text). Each change hands the whole args on, for the form to write as one edit.
 
 /** What the form reads of a tool's input schema: its arguments, and the ones it needs. */
 export type ArgsSchema = { properties: Record<string, ArgSchema>; required?: readonly string[] };
-type ArgSchema = { type?: string | string[]; enum?: unknown[]; description?: string; minimum?: number; maximum?: number; default?: unknown };
+type ArgSchema = { type?: string | string[]; anyOf?: unknown; oneOf?: unknown; enum?: unknown[]; description?: string; minimum?: number; maximum?: number; default?: unknown };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -23,11 +23,27 @@ export function argsSchemaOf(schema: unknown): ArgsSchema | undefined {
   return { properties: schema.properties as Record<string, ArgSchema>, required };
 }
 /** Whether `value` can be drawn as this form: no args yet, or an object of the arguments the schema lists, each a text,
- *  a number or yes or no. Anything else stays the JSON it is, so the form never loses what the document holds. */
+ *  a number, yes or no, or a list or an object where its argument takes one. Anything else stays the JSON it is, so the
+ *  form never loses what the document holds. */
 export const argsFit = (schema: ArgsSchema, value: unknown): boolean => value === undefined || (isObject(value)
-  && Object.entries(value).every(([name, one]) => Object.hasOwn(schema.properties, name) && ["string", "number", "boolean"].includes(typeof one)));
+  && Object.entries(value).every(([name, one]) => Object.hasOwn(schema.properties, name)
+    && (["string", "number", "boolean"].includes(typeof one) || (typeof one === "object" && one !== null && takesJson(types(schema.properties[name]!), one)))));
 
-const types = (arg: ArgSchema): string[] => (typeof arg.type === "string" ? [arg.type] : Array.isArray(arg.type) ? arg.type : []);
+/** The types an argument takes, those of its alternatives where it names none itself; none said is any. */
+const types = (arg: ArgSchema): string[] => {
+  if (arg.type !== undefined) return typeof arg.type === "string" ? [arg.type] : arg.type;
+  const either = [arg.anyOf, arg.oneOf].flatMap((all) => (Array.isArray(all) ? all.filter(isObject) : []));
+  return either.every((one) => one.type !== undefined) ? [...new Set(either.flatMap((one) => types(one as ArgSchema)))].filter((kind) => kind !== "null") : [];
+};
+/** Whether an argument of these types takes this list or object. */
+const takesJson = (kinds: readonly string[], value: object): boolean => kinds.length === 0 || kinds.includes(Array.isArray(value) ? "array" : "object");
+/** A list or an object typed as JSON, or undefined for any other text. */
+function jsonOf(text: string): object | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null ? value : undefined;
+  } catch { return undefined; }
+}
 /** The picker's values: a name's is its placeholder, with braces; an enum's value follows a quote; a typed value is TYPED. */
 const TYPED = "*", LITERAL = '"';
 
@@ -36,6 +52,12 @@ const TYPED = "*", LITERAL = '"';
 function readArg(name: string, arg: ArgSchema, text: string, words: Labels): { ok: true; value: unknown } | { ok: false; message: string } {
   const kinds = types(arg);
   if (text.trim() === "") return { ok: true, value: undefined };
+  const json = jsonOf(text);
+  if (json && takesJson(kinds, json)) return { ok: true, value: json };
+  // One placeholder alone is filled by the value it names, of any type; other text is no list or object.
+  if (kinds.length && kinds.every((kind) => kind === "array" || kind === "object") && !/^\s*\{[^{}"\s]+\}\s*$/.test(text)) {
+    return { ok: false, message: format(kinds.includes("array") ? words.arrayError : words.objectError, { name }) };
+  }
   if (text.includes("{") || kinds.length === 0 || kinds.includes("string")) return { ok: true, value: text };
   if (kinds.includes("boolean") && (text === "true" || text === "false")) return { ok: true, value: text === "true" };
   const number = Number(text);
@@ -95,8 +117,8 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
             {choice === TYPED && (
               // Text may run to several lines (an llm call's prompt): Shift with Enter breaks the line, and Enter writes it,
               // as leaving it does, without a line break it ends on (a path's stray one would name another file).
-              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={format(words.typed, { name: format(words.argument, { name }) })} value={current === undefined ? "" : String(current)}
-                placeholder={kinds.includes("string") ? words.argText : kinds.join(` ${words.or} `)}
+              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={format(words.typed, { name: format(words.argument, { name }) })} value={current === undefined ? "" : typeof current === "object" ? JSON.stringify(current) : String(current)}
+                placeholder={kinds.includes("string") ? words.argText : kinds.includes("array") ? '["…"]' : kinds.join(` ${words.or} `)}
                 onCommit={(text) => {
                   const read = readArg(name, arg, text, words);
                   if (!read.ok) { onError(read.message); return false; }

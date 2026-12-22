@@ -667,6 +667,17 @@ describe("Workflows, a step's app tools", () => {
     expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ web_search: { permission: "deny" } });
   });
 
+  it("turns a tool off for an agent that never asks: a call of it is refused, not run", async () => {
+    const { v2, writes } = appServer({ approvals: "never" });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    const allow = () => page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked");
+    expect(allow()).toBe("true");
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(allow()).toBe("false");
+    await page.click(/^Save revision$/);
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "deny" } });
+  });
+
   it("can't allow a tool the server refuses to every agent, and says so", async () => {
     const wipes = { ...sends, root: { ...sends.root, steps: [WF.root.steps[0], { ...sends.root.steps[1], tool: "mcp:mail/WIPE" }] } };
     const page = await mount({ v2: appServer({ workflow: wipes, tool_settings: { "mcp:mail/WIPE": { permission: "allow" } } }).v2, go: vi.fn(), workflow: "mailer" });

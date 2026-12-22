@@ -676,6 +676,33 @@ describe("NodeForm, choices from the server", () => {
     drop(odd);
     expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
   });
+  it("takes a list or an object an app's tool needs, typed as JSON and drawn again, and refuses one that is not", async () => {
+    const LABELS_IN = { type: "object", required: ["labels"], properties: { labels: { type: "array", items: { type: "string" } }, extra: { type: "object" }, cc: { anyOf: [{ type: "array" }, { type: "null" }] } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: LABELS_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const typed = async (name: string, text: string) => {
+      await pick(picker(fieldOf(host, "args"), `${name} argument`)!, "*");
+      await type(labelled(host, `${name} argument, typed`) as HTMLInputElement, text);
+      await enter(labelled(host, `${name} argument, typed`)!);
+    };
+    await typed("labels", "INBOX");
+    expect(errorOf(host, "args")).toBe("labels takes a JSON array.");
+    expect(onDoc).not.toHaveBeenCalled();
+    await typed("labels", '["INBOX", "{topic}"]');
+    await typed("extra", '{"kind": "{topic}"}');
+    await typed("cc", '["a@example.com"]');
+    const next = setField(doc, CALL, "args", { labels: ["INBOX", "{topic}"], extra: { kind: "{topic}" }, cc: ["a@example.com"] }).doc;
+    expect(onDoc.mock.calls.at(-1)![0]).toEqual(next);
+    await typed("extra", '{"kind": ');
+    expect(errorOf(host, "args")).toBe("extra takes a JSON object.");
+    drop(host);
+    const again = mount(next, CALL, { options: { capabilities: served } });
+    expect(fieldOf(again, "args").getAttribute("data-choice")).toBe("args");
+    expect((labelled(again, "labels argument, typed") as HTMLInputElement).value).toBe('["INBOX","{topic}"]');
+  });
   it("saves a typed path argument on Enter, a stray trailing line break dropped: never `inputs/x.pdf\\n`", async () => {
     const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." } } };
     const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: PAGES_IN } : tool) };
