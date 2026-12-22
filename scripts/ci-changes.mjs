@@ -13,23 +13,27 @@ import { parseArgs } from 'node:util';
 import { isMain } from './is-main.mjs';
 
 const MANIFEST = /^packages\/[^/]+\/package\.json$/;
+// How the jobs that run the server's image build, load and start it.
+const IMAGE_SCRIPTS = ['scripts/ci-docker-classic-store.sh', 'scripts/ci-server-image.sh', 'scripts/ci-at-once.sh'];
 
 /** ci.yml's gated jobs, and `packages` and `source`, the test job's package consumers: each to the paths that start it on a
- *  pull request. A string ending in `/` is a folder, any other string one file. */
+ *  pull request: what only that job tests, and the scripts and test files its steps run. A string ending in `/` is a folder,
+ *  any other string one file. */
 export const JOBS = {
   console: ['apps/console/', 'packages/workflow-ui/'],
-  'computer-docker': ['packages/computer/daemon/', 'packages/computer/box/', 'packages/computer/test/docker/'],
-  'deploy-compose': ['deploy/', 'compose.yaml', 'render.yaml', '.dockerignore', 'packages/serve/docker/'],
-  runas: ['packages/serve/runas/'],
-  'pane-jail': ['packages/serve/runas/'],
-  'image-custody': ['packages/serve/docker/', '.dockerignore'],
+  'computer-docker': ['packages/computer/daemon/', 'packages/computer/box/', 'packages/computer/test/docker/', 'scripts/ci-docker-hub-mirror.sh'],
+  'deploy-compose': ['deploy/', 'compose.yaml', 'render.yaml', '.dockerignore', 'packages/serve/docker/', ...IMAGE_SCRIPTS],
+  runas: ['packages/serve/runas/', 'packages/run-adapters-codex/test/trusted-layout-check.mjs',
+    /^packages\/serve\/test\/(?:script-jail|codemode-python|meta-tools|codemode-computer|codemode-computer-served|script-host-headroom|mcp-code|remote-script|pack-stage|baked-userns)\.test\.mjs$/],
+  'pane-jail': ['packages/serve/runas/', 'packages/serve/test/codex-pane-jail.test.mjs', 'packages/serve/test/codex-pane-leak.test.mjs'],
+  'image-custody': ['packages/serve/docker/', '.dockerignore', ...IMAGE_SCRIPTS],
   'real-chrome': ['packages/pi-browser/'],
   phoned: ['packages/computer/test/phoned/', 'packages/computer/scripts/build-phoned.mjs', 'packages/computer/daemon-android/'],
   'console-e2e': ['apps/console/e2e/'],
-  'python-client': ['python/', 'connector/', 'examples/computers/'],
+  'python-client': ['python/', 'connector/', 'examples/computers/', 'scripts/generate-clients.mjs', 'scripts/python-release-lock.mjs'],
   stranger: ['scripts/stranger/', 'scripts/stranger.mjs', MANIFEST],
   'macos-local-run': ['packages/serve/src/workspace/', 'packages/serve/test/beneath-flags.test.mjs', 'packages/serve/test/workspace-local.test.mjs'],
-  binary: ['packages/import/', '.bun-version'],
+  binary: ['packages/import/', '.bun-version', 'scripts/build-binary.mjs', 'scripts/build-binary.test.mjs'],
   'receipts-spec': ['spec/receipts/'],
   // The lean pool's shards (the DSL's, Jev's, the examples' and the workflow tests) and the lean job that reads them.
   lean: ['packages/dsl/', 'packages/jev/', 'spec/lean/', 'examples/', /^packages\/serve\/test\/(?:durable-|node-|record-|pi-runner|typed-submit-contract)[^/]*\.test\.mjs$/],

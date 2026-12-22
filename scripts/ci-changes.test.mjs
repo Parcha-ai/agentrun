@@ -46,6 +46,8 @@ test('a change to what a job alone tests starts that job', () => {
     'packages/serve/package.json': ['stranger', 'packages'],
     'pnpm-lock.yaml': ['packages'],
     'scripts/verify-source.mjs': ['source'],
+    'scripts/build-binary.mjs': ['binary'],
+    'scripts/ci-at-once.sh': ['deploy-compose', 'image-custody'],
   })) assert.deepEqual(on(['changes/a-fix.md', path]).sort(), jobs.sort(), path);
 });
 
@@ -53,6 +55,23 @@ test('an unreadable or empty diff and any event but a pull request run every job
   assert.deepEqual(on(Object.assign([], { error: 'bad revision' })), every);
   assert.deepEqual(on([]), every);
   for (const event of ['merge_group', 'push', 'workflow_dispatch', '']) assert.deepEqual(on(['changes/a-fix.md'], event), every, event || 'no event');
+});
+
+test("a job starts for a change to any script or test file its own steps run, but the two every job shares", () => {
+  const { jobs } = parse(readFileSync(join(repo, '.github/workflows/ci.yml'), 'utf8'));
+  const shared = ['scripts/ci-build-output.mjs', 'packages/serve/test/fixtures/sqlite-guard-register.mjs'];
+  const seen = [];
+  for (const job of every.filter((name) => jobs[name])) {
+    const steps = JSON.stringify(jobs[job]);
+    const folders = ['', ...[...steps.matchAll(/"working-directory":"([^"$]+)"/g)].map((match) => `${match[1]}/`)];
+    for (const [named] of steps.matchAll(/(?:scripts|packages|apps|deploy|python|spec|examples|test)\/[\w./-]+\.(?:mjs|sh|py)/g)) {
+      const path = folders.map((folder) => folder + named).find((path) => existsSync(join(repo, path)) && !path.includes('/dist/'));
+      if (path === undefined || shared.includes(path)) continue;
+      seen.push(path);
+      assert.ok(on([path]).includes(job), `${job} runs ${path}`);
+    }
+  }
+  assert.ok(seen.length >= 20, `${seen.length} files found in the jobs' steps`);
 });
 
 test("each path a job names is in the checkout, and the lean job's workflow tests are the lean pool's", () => {

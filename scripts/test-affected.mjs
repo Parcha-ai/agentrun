@@ -433,7 +433,8 @@ export function selectNear(root, changed, { sets = readTestSets(root), packages 
   // Parsing is the slow part, so a test is parsed only where it can import a changed file: it writes the file's name in a path
   // or a string (`/one.js`, 'one.js'), or the name of the package whose manifest exports the file.
   const quoted = (words) => words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  const stems = [...new Set(names.map(({ stem }) => stem))];
+  // A folder's index file is imported by the folder's name ('../fixtures', '@/fixtures').
+  const stems = [...new Set(names.flatMap(({ path, stem }) => (stem === 'index' ? [stem, basename(posix.dirname(path))] : [stem])))];
   const exporters = [...new Set(names.filter(({ stem, pkg }) => pkg?.name && JSON.stringify([pkg.manifest.exports, pkg.manifest.main]).includes(`/${stem}.`)).map(({ pkg }) => pkg.name))];
   const importable = paths.length ? new RegExp(`[/'"\`](?:${quoted(stems)})(?:\\.\\w|['"\`])${exporters.length ? `|['"\`](?:${quoted(exporters)})['"\`/]` : ''}`) : /$^/;
   const picks = new Map(), counts = new Map(paths.map((path) => [path, {}])), slow = [];

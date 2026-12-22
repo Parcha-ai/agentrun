@@ -286,6 +286,15 @@ test('near: a source change picks the tests that import it directly, not those t
   assert.deepEqual(near(root, ['packages/a/package.json', 'packages/a/tsconfig.json']).files, {}, 'a manifest picks no whole package');
 });
 
+test("near: a folder's index file is picked by the tests that import the folder", (t) => {
+  const root = fixture(t);
+  mkdirSync(join(root, 'packages/a/src/lists'), { recursive: true });
+  writeFileSync(join(root, 'packages/a/src/lists/index.ts'), 'export const list = [];\n');
+  writeFileSync(join(root, 'packages/a/test/folder.test.ts'), "import { list } from '../src/lists';\n");
+  writeFileSync(join(root, 'packages/a/package.json'), FILES['packages/a/package.json'].replace("'test/*.test.mjs'", "'test/*.test.mjs' 'test/*.test.ts'"));
+  assert.deepEqual(near(root, ['packages/a/src/lists/index.ts']).files, { 'packages/a/test/folder.test.ts': ['import'] });
+});
+
 test('near: a file read by path is picked by the tests that name it; a name many files share needs its own folder written', (t) => {
   const root = fixture(t);
   assert.deepEqual(near(root, ['packages/a/test/fixtures/data.json']).files, { 'packages/a/test/reads.test.mjs': ['fallback'] });
