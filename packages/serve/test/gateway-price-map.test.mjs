@@ -32,12 +32,16 @@ const costOf = async (vars, ref, tiers = ["default"], tierRefs = undefined) => {
 };
 const flat = (cost) => (cost ? [cost.input, cost.output, cost.cacheRead, cost.cacheWrite] : undefined);
 
-test("the map reads: prices, cache prices and tiers come out as the catalog's ModelCost; a price left out reads as AGENT_MODEL_PRICE reads it", () => {
+test("the map reads: prices, cache prices and tiers come out as the catalog's ModelCost; a cache price left out is the input price, an explicit 0 stays 0", () => {
   const held = hostModelPrices(env());
   assert.ok("prices" in held, JSON.stringify(held));
   assert.deepEqual(held.prices.get("acme-1"), { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1.5, tiers: TIERS });
-  assert.deepEqual(held.prices.get("fireworks/qwen9"), { input: 0.5, output: 1.5, cacheRead: 0, cacheWrite: 0.5 });
+  assert.deepEqual(held.prices.get("fireworks/qwen9"), { input: 0.5, output: 1.5, cacheRead: 0.5, cacheWrite: 0.5 });
   assert.deepEqual(held.prices.get("free-model"), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  // Base, tier and explicit 0: a left-out cacheRead is the input price in each, a written 0 stays 0.
+  const cache = hostModelPrices({ [MODEL_PRICES_ENV]: JSON.stringify({ a: { input: 3, output: 9, tiers: [{ inputTokensAbove: 10, input: 6, output: 18 }] }, z: { input: 3, output: 9, cacheRead: 0, cacheWrite: 0, tiers: [{ inputTokensAbove: 10, input: 6, output: 18, cacheRead: 0, cacheWrite: 0 }] } }) }).prices;
+  assert.deepEqual(cache.get("a"), { input: 3, output: 9, cacheRead: 3, cacheWrite: 3, tiers: [{ inputTokensAbove: 10, input: 6, output: 18, cacheRead: 6, cacheWrite: 6 }] });
+  assert.deepEqual(cache.get("z"), { input: 3, output: 9, cacheRead: 0, cacheWrite: 0, tiers: [{ inputTokensAbove: 10, input: 6, output: 18, cacheRead: 0, cacheWrite: 0 }] });
   assert.equal(hostModelPrices({}), undefined);
   assert.equal(hostModelPrices({ [MODEL_PRICES_ENV]: "  " }), undefined);
 });
@@ -91,7 +95,7 @@ test("the order: a model's own single price wins, then the map, then the single 
   assert.deepEqual(flat((await costOf(env({ AGENT_MODEL: "acme-1" }), undefined)).cost), [1, 2, 0.1, 1.5]);
   // A revision that names another model than the default is priced by the map, not the default's own price.
   const other = await costOf(env({ AGENT_MODEL: "acme-1", AGENT_MODEL_PRICE: "9,9,9,9" }), "agent-model/fireworks/qwen9");
-  assert.deepEqual(flat(other.cost), [0.5, 1.5, 0, 0.5]);
+  assert.deepEqual(flat(other.cost), [0.5, 1.5, 0.5, 0.5]);
   // A model the map does not list takes the single price, as it always did.
   const unlisted = await costOf(env({ AGENT_MODEL: "acme-1", AGENT_MODEL_PRICE: "9,9,9,9" }), "agent-model/not-in-the-map");
   assert.deepEqual(flat(unlisted.cost), [9, 9, 9, 9]);
@@ -131,16 +135,16 @@ test("the id matches in every form a run carries it: bare, agent-model/<id>, nam
   // A namespaced id, whole, with the route prefix or without it, and in AGENT_MODEL itself.
   for (const ref of ["agent-model/fireworks/qwen9", "fireworks/qwen9"]) {
     const priced = await costOf(vars, ref);
-    assert.deepEqual([priced.id, flat(priced.cost), priced.unpriced], ["fireworks/qwen9", [0.5, 1.5, 0, 0.5], false], ref);
+    assert.deepEqual([priced.id, flat(priced.cost), priced.unpriced], ["fireworks/qwen9", [0.5, 1.5, 0.5, 0.5], false], ref);
     assert.deepEqual(await unpricedModels(vars, ref), [], `${ref} is priced at launch`);
   }
-  assert.deepEqual(flat((await costOf(env({ AGENT_MODEL: "fireworks/qwen9" }), undefined)).cost), [0.5, 1.5, 0, 0.5]);
+  assert.deepEqual(flat((await costOf(env({ AGENT_MODEL: "fireworks/qwen9" }), undefined)).cost), [0.5, 1.5, 0.5, 0.5]);
   assert.deepEqual(flat((await costOf(env({ AGENT_MODEL: "agent-model/acme-1" }), undefined)).cost), [1, 2, 0.1, 1.5]);
   // A gateway that takes ids bare is sent the id without its provider, which the ref still names: the id as the
   // revision wrote it is the map's.
   const bare = env({ AGENT_MODEL: "free-model", AGENT_MODEL_GATEWAY_IDS: "bare" });
   const cut = await costOf(bare, "fireworks/qwen9");
-  assert.deepEqual([cut.id, flat(cut.cost), cut.unpriced], ["qwen9", [0.5, 1.5, 0, 0.5], false]);
+  assert.deepEqual([cut.id, flat(cut.cost), cut.unpriced], ["qwen9", [0.5, 1.5, 0.5, 0.5], false]);
   assert.deepEqual(await unpricedModels(bare, "fireworks/qwen9"), []);
 });
 
@@ -167,7 +171,7 @@ test("a price for one id is never applied to another model by a loose match", as
   for (const id of ["constructor", "__proto__", "toString", "hasOwnProperty"]) await miss(`agent-model/${id}`);
   // And the prices of two models in one map stay apart in one run's tiers.
   const both = await runModels(vars, undefined, ["default", "fast"], undefined, { fast: "agent-model/fireworks/qwen9" });
-  assert.deepEqual(flat(both.models.getModel(MODEL_PROVIDER, "fireworks/qwen9").cost), [0.5, 1.5, 0, 0.5]);
+  assert.deepEqual(flat(both.models.getModel(MODEL_PROVIDER, "fireworks/qwen9").cost), [0.5, 1.5, 0.5, 0.5]);
   assert.equal(both.unpriced.size, 0);
   // hostPriceOf, itself: exact forms only.
   const { prices } = hostModelPrices(vars);

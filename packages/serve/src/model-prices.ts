@@ -8,7 +8,8 @@
 //    "fireworks/qwen4-max": {"input": 1.2, "output": 6}}
 //
 // `tiers` is the model catalog's own (ModelCost): a request whose input passes `inputTokensAbove` is priced at that tier
-// whole. A price left out is read as AGENT_MODEL_PRICE reads it: `cacheRead` 0, `cacheWrite` the input price.
+// whole. A cache price left out is the input price (`cacheRead` and `cacheWrite`), in the base price and in each tier, so a forgotten field
+// never bills cached input at $0; an explicit 0 stays 0. (AGENT_MODEL_PRICE's own rule is cacheRead 0.)
 //
 // A map that does not read is an issue, in words, never "no prices": the server's start refuses it, the runner's check
 // says it, and a run on the gateway fails with it. The words never quote the map's text (a JSON parser's own message
@@ -55,7 +56,7 @@ function costOf(id: string, value: unknown): ModelCost | string {
   const output = rate(value.output, `${at}: output`, undefined);
   if (typeof input === "string") return input;
   if (typeof output === "string") return output;
-  const cacheRead = rate(value.cacheRead, `${at}: cacheRead`, 0);
+  const cacheRead = rate(value.cacheRead, `${at}: cacheRead`, input);
   const cacheWrite = rate(value.cacheWrite, `${at}: cacheWrite`, input);
   if (typeof cacheRead === "string") return cacheRead;
   if (typeof cacheWrite === "string") return cacheWrite;
@@ -74,7 +75,7 @@ function costOf(id: string, value: unknown): ModelCost | string {
     const tierOutput = rate(tier.output, `${where}: output`, undefined);
     if (typeof tierInput === "string") return tierInput;
     if (typeof tierOutput === "string") return tierOutput;
-    const tierRead = rate(tier.cacheRead, `${where}: cacheRead`, 0);
+    const tierRead = rate(tier.cacheRead, `${where}: cacheRead`, tierInput);
     const tierWrite = rate(tier.cacheWrite, `${where}: cacheWrite`, tierInput);
     if (typeof tierRead === "string") return tierRead;
     if (typeof tierWrite === "string") return tierWrite;

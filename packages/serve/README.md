@@ -2434,8 +2434,7 @@ model with no price set that the catalog does not list in any form; null while `
   its bound. `AGENT_MODEL_PRICES` is
   `{"claude-sonnet-5-6": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "tiers": [{"inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]}, "fireworks/qwen4-max": {"input": 1.2, "output": 6}}`:
   each key the id the gateway serves, a namespaced one whole, and `tiers` optional, the catalog's own long-prompt prices
-  (a request whose input passes `inputTokensAbove` is priced at that tier whole). `cacheRead` left out is 0 and
-  `cacheWrite` the input price, as in `AGENT_MODEL_PRICE`. A run's model finds its price by its own id in each form a run
+  (a request whose input passes `inputTokensAbove` is priced at that tier whole). A cache price left out (`cacheRead`, `cacheWrite`) is the input price, in the base price and in each tier, so a forgotten field never bills cached input at $0; an explicit `0` stays 0. (`AGENT_MODEL_PRICE` keeps its own rule: `cacheRead` 0.) A run's model finds its price by its own id in each form a run
   carries it (`claude-sonnet-5-6`, `agent-model/claude-sonnet-5-6`, `fireworks/qwen4-max`, and `qwen4-max` where a revision
   named `fireworks/qwen4-max` and the gateway takes ids bare) and by no other: never the last segment of a namespaced
   key, another vendor's model of the same name, or the id with its version written the other way. The order: a model's own
