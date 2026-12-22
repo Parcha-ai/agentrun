@@ -387,7 +387,7 @@ test('the chart push is tried again while the registry does not find what it too
   try {
     const fake = (name, body) => writeFileSync(join(dir, name), `#!/bin/sh\n${body}`, { mode: 0o755 });
     fake('sleep', 'exit 0\n');
-    fake('helm', 'echo "$1 $2" >> "$CALLS"\n[ "$1" = push ] || exit 0\n[ "$(grep -c ^push "$CALLS")" -gt "$FAILS" ]\n');
+    fake('helm', 'echo "$1 $2" >> "$CALLS"\n[ "$2" != login ] || cat > /dev/null\n[ "$1" = push ] || exit 0\n[ "$(grep -c ^push "$CALLS")" -gt "$FAILS" ]\n');
     const push = fails => {
       const calls = join(dir, `calls-${fails}`);
       const done = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', run], {
