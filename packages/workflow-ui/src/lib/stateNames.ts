@@ -110,6 +110,10 @@ const saidOf = (doc: WorkflowDocument, name: string, from: string, words: typeof
   return from === "input" ? words.workflowInput : from === "engine" ? (name === "item_index" ? words.itemIndex : words.currentItem) : typeof label === "string" ? `${label} (${from})` : from;
 };
 
+/** The completions a `{placeholder}` can hold: the run leaves `{Add up lines}`, a name outside the grammar, as text. */
+export const placeholderCompletions = (...args: Parameters<typeof completions>): Completion[] =>
+  completions(...args).filter(({ name }) => /^[A-Za-z0-9_.$]+$/.test(name));
+
 /** The names `field` of the node at `path` may read that begin with `prefix`, once each, in the order the edits give
  *  them, with what sets each: the workflow's input, the engine (an item), or the node that writes it, by its label.
  *  `deep` (by default, once a `.` is typed): each name followed by the paths into it that its schema lists (`call.text`,

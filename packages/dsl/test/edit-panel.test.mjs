@@ -186,6 +186,8 @@ test('namesInScope lists the record keys a code node\'s source names, and its la
   assert.deepEqual(until({ code: 's => s.a + 1' }), ['tick'], 'a value that is no record is written under the label');
   assert.deepEqual(until({ code: 's => (' }), ['tick'], 'source that does not parse names no key');
   assert.deepEqual(until({ code: 's => ({ settled: true })', as: 'kept' }), ['kept'], 'an `as` holds the whole record');
+  assert.deepEqual(until({ code: 's => ({ "invoice.ready": true, settled: true })' }), ['settled'], 'a path splits at a dot, so no path reads a key that holds one');
+  assert.deepEqual(names(edit.outputNames(loopOf({ code: 's => ({ "invoice.ready": true, settled: true })' }))), ['settled <- /root/body']);
   assert.deepEqual(names(edit.outputNames(loopOf({ code: 's => ({ settled: true })' }))), ['settled <- /root/body']);
 });
 

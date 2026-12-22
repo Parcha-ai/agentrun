@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-dsl, @parcha/agentrun-workflow-ui
+kind: fix
+---
+The workflow editor offers only names a workflow can read. A key with a dot in it (`"invoice.ready"`, returned by a code step) is no longer offered in conditions, placeholders or the output path: a path splits at each dot, so a condition on it could never be true. A code step's label with a space in it ("Add up lines") is no longer offered as a `{placeholder}`, which the run left as text. Conditions still offer it. `namesInScope` and `outputNames` in `@parcha/agentrun-dsl/edit` leave out names with a dot.

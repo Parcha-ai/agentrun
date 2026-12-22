@@ -20,7 +20,7 @@ import { Checkbox, Field, Input, Textarea } from "@/workflow-ui/ui/field";
 import { Picker } from "@/workflow-ui/ui/picker";
 import { Switch } from "@/workflow-ui/ui/switch";
 import { editField, nodeFields, writesUnderLabel } from "@/workflow-ui/lib/nodeFields";
-import { completions } from "@/workflow-ui/lib/stateNames";
+import { completions, placeholderCompletions } from "@/workflow-ui/lib/stateNames";
 import { optionsOf, pick, picker, wordsOf } from "@/test/picker";
 import * as stories from "@/components/WorkflowNodeForm.stories";
 // The edit module's own fixtures, read as text so the console's build never reads them (a `?raw` read in a test is
@@ -1853,6 +1853,14 @@ describe("NodeForm, a node's state", () => {
     expect(stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1")).toEqual({ topic: "{topic}" });
     drop(agent);
     expect(buttonNamed(mount(setField(allKinds, "/root/steps/6", "state", { a: "{topic}" }).doc, "/root/steps/6"), "Use all available inputs")).toBeNull();
+  });
+  it("leaves out a name no placeholder can hold: a code step's label with spaces in it", async () => {
+    const doc = insert(allKinds, "/root", "steps", 1, placeholderNode(allKinds, "code")).doc;
+    const labelled = setField(setField(doc, "/root/steps/1", "code", "s => 3").doc, "/root/steps/1", "label", "Add up lines").doc;
+    const reader = "/root/steps/7";
+    expect(completions(labelled, reader, "state", "").map(({ name }) => name)).toContain("Add up lines");
+    expect(placeholderCompletions(labelled, reader, "state", "").map(({ name }) => name)).toEqual(
+      completions(labelled, reader, "state", "").map(({ name }) => name).filter((name) => name !== "Add up lines"));
   });
   it("offers a map body's item and its place, and writes the name picked as its placeholder", async () => {
     // What the server's check makes of these documents (an import of the validator would pull typebox into the console)
