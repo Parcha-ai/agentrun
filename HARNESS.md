@@ -683,7 +683,8 @@ and its digest matches. Its recipe is `packages/run-adapters-acp/recipes/muse.js
 
 - **Its models**: one of `agent-model/muse-spark-1.3` (the default), `muse-ember-1.1` and `muse-ember-1.0`, on the
   gateway at `AGENT_MODEL_BASE_URL` with its key, over the Responses API. Any other model is refused before anything
-  starts.
+  starts. Capabilities offer these three whatever models the host names. Muse asks 128,000 output tokens of each; its
+  proxy holds a request to the model's ceiling on the server's gateway.
 - **Its settings and proxy**: each start writes Muse's `settings.json` once its proxy is up: the proxy's URL with
   `auth: "bearer"` (Muse sends `META_API_KEY`, a key that only opens the proxy), the run's model alone in its catalog,
   its toolset AgentRun's tools alone (`mcp__<server>__*`), and its telemetry, web search and fetch, feedback, contributor
@@ -720,7 +721,8 @@ user for each run needs that folder on a read-only mount.
 
 - **Its models**: any model the gateway lists at `GET /v1/models`, named `agent-model/<id>`, and `grok-4.7` when the
   agent names none. A model the gateway does not list is refused before anything starts. No xAI key of the host's is
-  read. Without a gateway (`AGENT_MODEL_BASE_URL`) a run of it is refused, and says so.
+  read. Without a gateway (`AGENT_MODEL_BASE_URL`) a run of it is refused, and says so. Grok asks 128,000 output tokens
+  of a model; its proxy holds a request to the model's ceiling on the server's gateway.
 - **Its proxy**: Grok's model table points at a proxy of its own on the run's booking, as Goose's does. Grok's 19 own
   tools are taken out of each request, so its model is offered AgentRun's tools alone, through GetMcpTools and
   CallMcpTool. Grok's title and summary calls are answered with a 400, never sent or booked.

@@ -68,6 +68,11 @@ export async function grokModel(env: NodeJS.ProcessEnv, ref: string | undefined)
   return { model: { provider: MODEL_PROVIDER, modelId: id } };
 }
 
+/** The models a person may pick for Grok: its default, then the host's own models as the gateway's (`agent-model/<id>`,
+ *  the one form grokModel takes). Each is offered only where grokModel takes it: the gateway lists it. */
+export const grokOffers = (env: NodeJS.ProcessEnv): string[] =>
+  [...new Set([grokDefault(), env.AGENT_MODEL, env.AGENT_MODEL_FAST, env.AGENT_MODEL_STRONG].filter((id): id is string => Boolean(id)).map((id) => (id.startsWith(`${MODEL_PROVIDER}/`) ? id : `${MODEL_PROVIDER}/${id}`)))];
+
 /** What its owner reads before running it (capabilities' card). */
 export function grokCard(): string {
   return [

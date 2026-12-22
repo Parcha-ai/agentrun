@@ -13,6 +13,7 @@
 // stand-in through by themselves.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -173,6 +174,44 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
   assert.deepEqual(await walk(env, "debug"), expect(true));
   assert.deepEqual(await walk(env, undefined), expect(false));
   assert.deepEqual(await walk(env, "quiet"), expect(false));
+});
+
+test("Muse on a gateway of other models: its proxy is given the model's own output ceiling here, and a person is offered the models Muse runs", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const data = join(await scratch(t), "agents");
+  await standIn(data, "muse", recording.MUSE_PIN, "muse");
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-sol", AGENT_MODEL_FAST: "openai/gpt-6-luna" };
+  const calls = (globalThis[RECORDS] ??= []);
+  // Muse asks 128,000 of every model: held to what the gateway's model takes here, the most a model of it does included.
+  for (const maxTokens of [16_384, 32_000, 64_000, undefined]) {
+    calls.length = 0;
+    await harnessTable(env).muse.adapter(env, { model: META, models: { getModel: () => ({ maxTokens }) } });
+    assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens]), [["museAdapter", maxTokens]]);
+  }
+  const { harnessOffers } = await import("../dist/harness.js");
+  const offer = (await harnessOffers(env)).find((one) => one.id === "muse");
+  const runs = ["agent-model/muse-spark-1.3", "agent-model/muse-ember-1.1", "agent-model/muse-ember-1.0"];
+  assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
+});
+
+test("Grok on the gateway: its proxy is given the model's own output ceiling here, and a person is offered its default and the host's models the gateway lists", { timeout: 60_000 }, async (t) => {
+  const gateway = createServer((_request, response) => response.setHeader("content-type", "application/json").end(JSON.stringify({ data: ["grok-4.7", "openai/gpt-6.1-sol"].map((id) => ({ id })) })));
+  await new Promise((up) => gateway.listen(0, "127.0.0.1", up));
+  t.after(() => gateway.close());
+  withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
+  const data = join(await scratch(t), "agents");
+  await grokStandIn(data);
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gateway.address().port}`, AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-sol", AGENT_MODEL_FAST: "openai/not-listed" };
+  const calls = (globalThis[RECORDS] ??= []);
+  for (const maxTokens of [16_384, 32_000, 64_000, undefined]) {
+    calls.length = 0;
+    await harnessTable(env).grok.adapter(env, { model: GROK, models: { getModel: () => ({ maxTokens }) } });
+    assert.deepEqual(calls.map((call) => [call.factory, call.maxOutputTokens]), [["grokAdapter", maxTokens]]);
+  }
+  const { harnessOffers } = await import("../dist/harness.js");
+  const offer = (await harnessOffers(env)).find((one) => one.id === "grok");
+  const runs = ["agent-model/grok-4.7", "agent-model/openai/gpt-6.1-sol"];
+  assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
 });
 
 test("a stand-in whose files no longer match its pin is refused by serve's own check before any adapter is made: Goose's binary changed after its sha256 was pinned, a file of Cursor's tree changed after its digest was pinned", { timeout: 60_000 }, async (t) => {
