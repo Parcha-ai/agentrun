@@ -70,6 +70,7 @@ import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } 
 import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
+import { lettingKeptGo } from "./kept-folder.js";
 import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
@@ -755,9 +756,16 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // a phone (the revision's computer setting), in the harness's skill list beside the revision's, exactly: nothing else
   // stays there. The texts the harness gets are the revision's (a moved project's pinned snapshot's), never the run
   // folder's.
+  // A later claim's folder may still be mounted by a computer the last one kept: a lay that has to write lets that computer
+  // go first (kept-folder.ts), its mount credential with it, as a claim whose computer was turned off does (turnedOff).
+  const skillsIn = archil === undefined || claim.epoch === 1 ? ws.workspace : lettingKeptGo(ws.workspace, () => deps.computerForClaim(
+    { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
+    deps.store,
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, turnedOff: "computer", hadComputer: async () => true, ...(run.stopped ?? run.signal ? { signal: run.stopped ?? run.signal } : {}), revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) },
+  ));
   const skillTexts: Readonly<Record<string, string | Uint8Array>> = agentless ? {} : movedProject
-    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
-    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
+    ? await movedSkills(deps.store, runRow, launch, skillsIn, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
+    : await layOwnSkills(skillsIn, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
   const currentSkills = Object.keys(skillTexts);
   // A learning run's seed read as the pi spec reads it (runner/learning-seed.ts): its learned workflows, the ones
   // learned_workflow runs.

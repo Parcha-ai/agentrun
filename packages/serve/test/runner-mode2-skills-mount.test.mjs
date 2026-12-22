@@ -9,6 +9,8 @@
 //   - the claim lays the revision's skills, and the build writes nothing the delegation refuses;
 //   - a second claim (epoch 2) of the same run, its folder already holding the skills (one edited by the run since),
 //     writes back the edited file alone, before the new mount takes the delegation, and the folder is the revision's.
+//   - a computer the first claim kept is taken back where the folder's skills are right, and let go before the lay where
+//     they are not (kept-folder.ts), so no write waits on its mount;
 //   - a learning run reads its seed from the store's learning rows and writes nothing of it to the disk: no write is
 //     refused, nothing goes under .learning/, the disk sees no learning call, and the spec says what it handed the run
 //     (learningLaid).
@@ -60,6 +62,37 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.ok(disk.calls.indexOf(puts.at(-1)) < run.mounts[1].at, "before the second claim's mount took the delegation");
     assert.equal(Buffer.from(disk.files.get(SKILL_KEY)).toString("utf8"), SKILL, "the revision's skill again");
   });
+
+  // The computer kept at the first claim's park still mounts the folder, so the disk refuses every write over its file API.
+  for (const parked of ["shutdown", "approval"]) {
+    const PYCACHE = `${KEY}/.agents/skills/cite/scripts/__pycache__/a.cpython-312.pyc`;
+    for (const [left, change, keeps] of [
+      ["as they were laid", () => {}, true],
+      ["with one edited", (disk) => disk.files.set(SKILL_KEY, Buffer.from("changed")), false],
+      ["with a file its scripts made beside them", (disk) => disk.files.set(PYCACHE, Buffer.from("x")), false],
+    ]) {
+      test(`${name} in Mode 2: a computer kept at a park (${parked}) with the run's skills ${left} is ${keeps ? "taken back" : "let go before the skills are laid again"}`, async (t) => {
+        const disk = new FakeArchilDisk();
+        const run = await mode2Run(t, { harness, disk });
+        const first = await run.claimNext(build, { leaseMs: 5_000, run: { incarnation: "inc-a" } });
+        await firstToolCall(first.spec);
+        change(disk);
+        await first.spec.release({ parked });
+        assert.equal(run.mounts[0].releasedAt, undefined, "the park kept the computer, its mount with it");
+        run.time.skewMs += 6_000;
+        const second = await run.claimNext(build, { run: { incarnation: "inc-b" } });
+        assert.equal(second.claim.epoch, 2);
+        await firstToolCall(second.spec);
+        assert.deepEqual(disk.refusedByDelegation, [], "no write was refused by the kept computer's mount, so none waited for it");
+        assert.equal(Buffer.from(disk.files.get(SKILL_KEY)).toString("utf8"), SKILL, "the revision's skill");
+        assert.equal(disk.files.has(PYCACHE), false, "nothing beside it");
+        assert.equal(run.mounts.length, keeps ? 1 : 2, keeps ? "the same computer" : "a new computer");
+        if (!keeps) assert.ok(run.mounts[0].releasedAt !== undefined, "the kept one was ended");
+        await second.spec.release();
+        assert.deepEqual([...run.control.users?.values?.() ?? []], [], "no mount credential stands after the run's release");
+      });
+    }
+  }
 
   test(`${name} in Mode 2: a learning run reads its seed from the store and writes none of it to the disk`, async (t) => {
     const disk = new FakeArchilDisk();
