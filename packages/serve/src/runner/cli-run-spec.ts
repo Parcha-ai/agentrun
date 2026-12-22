@@ -987,7 +987,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // its front, once the session is open, and the hold it gives the loop between turns. One front a session; a session
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
-  const attachCli = runAttachCliOf(name);
+  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
   let frontSession: AttachableSession | undefined;
   // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
   // in it: such a run stays held (idle-pause.ts).

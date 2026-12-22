@@ -190,6 +190,7 @@ test("a message cannot request a media launch and admission requires the run's o
     runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
     inputIssuesOf: async () => [], explainRun: async issues => issues,
     told: error => error, readyFiles: async () => {}, mediaReady: async () => false,
+    fallbackPlace: async () => ({ mode: "runner" }),
   };
   const launch = { media_program: program, input: { content: "Media program" } };
   const capped = { ...launch, max_cost_usd: 1 };
