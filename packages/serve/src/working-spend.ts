@@ -77,7 +77,7 @@ function timeOf(rows: readonly ComputerIntervalRow[], at: number, spans: ReturnT
         incomplete = true;
         continue;
       }
-      const line = { turn: one.attempt ?? 1, provider: named(one.provider!), resource: one.resource!, gpu_type: one.gpu_type ?? null, unit: one.unit };
+      const line = { turn: one.attempt ?? 1, provider: named(one.provider!), resource: one.resource!, gpu_type: one.gpu_type == null ? null : named(one.gpu_type), unit: one.unit };
       const key = JSON.stringify(line);
       const sum = sums.get(key) ?? { line, quantity: 0, unheld: 0 };
       sum.quantity += one.quantity;

@@ -216,10 +216,11 @@ test("a held value in a charger's or a computer provider's name is redacted", { 
   const { api, store, listingSettled } = await server(t);
   const run = await working(store, "one");
   await run.book((paid) => call(paid, "a", 0.01, { chargedBy: held }));
-  await store.computerIntervals.opened(computer("one", "c", Date.now() - 1000, { provider: held }));
+  await store.computerIntervals.opened(computer("one", "c", Date.now() - 1000, { provider: held, gpuType: held, gpuCount: 1 }));
   await listingSettled();
   const spend = await spendOf(api, "one");
   assert.deepEqual(spend.tools.lines.map((line) => line.charged_by), ["[redacted]"]);
   assert.deepEqual([...new Set(spend.time.lines.map((line) => line.provider))], ["[redacted]"]);
+  assert.deepEqual(spend.time.lines.filter((line) => line.resource === "gpu").map((line) => line.gpu_type), ["[redacted]"]);
   assert.ok(!JSON.stringify(spend).includes(held));
 });

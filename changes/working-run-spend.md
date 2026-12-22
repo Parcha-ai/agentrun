@@ -6,5 +6,6 @@ kind: feature
 - `GET /v2/runs?status=working&view=light&spend=true` adds to each working run what it has booked so far on paid tools and
   computer time (`runslight/2`), in one read for the page and without reading any run's transcript. Browser time and model
   tokens are not included. `incomplete: true` marks a list with something left out. Computer time gives both all of it and
-  the part not booked yet: while a run works, the booked part lags by up to 300 seconds per computer. Without `spend` the
-  answer is unchanged.
+  the part not booked yet: while a run works, the booked part lags by up to 300 seconds per computer. Summed over all turns
+  it is never over what it ends at; one turn's figure can be over or under, since time not booked yet is spread over all the
+  turns by their length. Without `spend` the answer is unchanged.
