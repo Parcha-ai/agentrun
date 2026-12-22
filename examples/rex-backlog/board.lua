@@ -263,7 +263,7 @@ local function issue(c, f, hit)
   local function add(left, right) body[#body + 1] = { left, right } end
   local function text(s, color, bold) for _, l in ipairs(rex.text.wrap(s, w - 6)) do add({ { "   " .. l, color, bold } }) end end
   add({})
-  add({ { "   ● ", C[card.column] }, { NAMES[card.column], C[card.column], true }, { "    " .. agent.mark .. " " .. agent.name, agent.color, true }, { "  " .. cards.model(card.model), DIM } }, { { cards.clock(card.seconds) .. "  " .. cards.money(card.usd) .. "   ", DIM } })
+  add({ { "   ● ", C[card.column] }, { NAMES[card.column], C[card.column], true }, { "    " .. agent.mark .. " " .. cards.who(card), agent.color, true }, { "  " .. agent.name .. " " .. cards.model(card.model), DIM } }, { { cards.clock(card.seconds) .. "  " .. cards.money(card.usd) .. "   ", DIM } })
   add({})
   text(card.about, INK)
   if card.question then add({}); text(card.question, C.blocked, true) end
@@ -313,7 +313,7 @@ end
 local function prompt(c, f)
   local card, w = find(c, c.typing.id), f.width - 4
   local agent = cards.AGENT[card.agent]
-  local head, tail = " " .. agent.mark .. " " .. agent.name .. " #" .. card.id .. " ❯ ", "⏎ send   esc "
+  local head, tail = " " .. agent.mark .. " " .. cards.who(card) .. " #" .. card.id .. " ❯ ", "⏎ send   esc "
   local text, room = c.typing.text, w - rex.text.width(head) - #tail - 4
   while rex.text.width(text) > room do text = text:gsub("^[^\128-\191][\128-\191]*", "") end -- the end of it stays in view
   local bg = mix(PANEL, agent.color, 0.3)

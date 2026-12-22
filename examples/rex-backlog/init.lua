@@ -64,8 +64,7 @@ local function grid(ctx)
   local board = rex.json.decode(rex.exec{ "curl", "-sf", "-m", "5", "-H", "@" .. work .. "/header", shop.url .. "/board" }.stdout)
   for _, c in ipairs(board.cards) do
     if c.run then
-      local terminal = c.agent ~= "pi" and not c.over
-      cells[#cells + 1] = pane(ctx, "#" .. c.id .. " " .. c.title, terminal and { cli, c.agent, "--run", c.run } or { shop.node, here .. "/follow.mjs", c.run })
+      cells[#cells + 1] = pane(ctx, (c.who and c.who.name .. " " or "") .. "#" .. c.id .. " " .. c.title, { shop.node, here .. "/agent.mjs", c.id })
     end
   end
   columns[1] = pane(ctx, "Main agent", { shop.node, here .. "/lead.mjs" })

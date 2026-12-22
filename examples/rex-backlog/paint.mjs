@@ -1,7 +1,7 @@
 // A brush: text, icons, the agents' faces, and the picture on a fix's card. Everything is drawn here; no vendor's logo is used.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createCanvas, GlobalFonts, Path2D } from "@napi-rs/canvas";
+import { createCanvas, GlobalFonts, loadImage, Path2D } from "@napi-rs/canvas";
 
 const need = createRequire(import.meta.url);
 const face = (family, weight) => GlobalFonts.registerFromPath(need.resolve(`@fontsource/${family}/files/${family}-latin-${weight}-normal.woff2`), `${family} ${weight}`);
@@ -13,8 +13,14 @@ export const AGENT = {
   lead: { name: "Main agent", color: "#1f1f1f", dark: "#ffffff" },
   claude: { name: "Claude Code", color: "#d97757", dark: "#3b1a0f", paper: "#f9e9cc", inks: ["#1d2f66", "#e2532f"] },
   codex: { name: "Codex", color: "#8b7cf6", dark: "#17123b", paper: "#e6e1fa", inks: ["#2b1a6b", "#e0508f"] },
+  you: { name: "You", color: "#3a3f47", dark: "#ffffff" },
   pi: { name: "Pi", color: "#ec5fa4", dark: "#3b0b22", paper: "#fbdfea", inks: ["#0f4a56", "#e2456b"] },
 };
+
+/** The agents' pictures of themselves, by handle. */
+const faces = new Map();
+const album = new URL("./faces/", import.meta.url);
+for (const file of readdirSync(album)) faces.set(file.replace(/\.\w+$/, ""), await loadImage(readFileSync(new URL(file, album))));
 
 const icons = new Map();
 function icon(name) {
@@ -41,6 +47,7 @@ function mark(ctx, id, d) {
   if (id === "claude") { ctx.lineWidth = d * 0.075; for (let i = 0; i < 12; i++) { const t = (i * Math.PI) / 6 + 0.13, far = i % 2 ? 0.27 : 0.33; line([Math.cos(t) * 0.06, Math.sin(t) * 0.06], [Math.cos(t) * far, Math.sin(t) * far]); } }
   if (id === "codex") { ctx.lineWidth = d * 0.09; line([-0.24, -0.17], [-0.06, 0], [-0.24, 0.17]); line([0.04, 0.18], [0.25, 0.18]); }
   if (id === "pi") { ctx.lineWidth = d * 0.1; line([-0.24, -0.16], [0.24, -0.16]); line([-0.1, -0.16], [-0.12, 0.21]); line([0.11, -0.16], [0.13, 0.21]); }
+  if (id === "you") { dot(0, -0.12, 0.15); ctx.beginPath(); ctx.arc(0, d * 0.34, d * 0.27, Math.PI, 0); ctx.fill(); }
   if (id === "lead") { ctx.lineWidth = d * 0.065; for (const [x, y] of [[0, -0.24], [-0.22, 0.17], [0.22, 0.17]]) { line([0, 0], [x, y]); dot(x, y, 0.09); } dot(0, 0, 0.105); }
 }
 
@@ -100,8 +107,14 @@ export function brush(ctx) {
       while (last && g.width(`${last}…`) > w) last = last.slice(0, -1);
       return [...lines.slice(0, most - 1), `${last}…`];
     },
-    /** A line whose #tickets and `code` read as links. */
-    rich(s, x, y) { for (const part of s.split(/(`[^`]*`|#\d+)/)) x = g.text(part.replaceAll("`", ""), x, y, /^(`.*`|#\d+)$/.test(part) ? C.link : C.ink); },
+    /** A line whose #tickets, @names, `code` and `links` read as links. `at(x, width, link)` is told where each of `links` is. */
+    rich(s, x, y, links, at) {
+      for (const part of s.split(/(`[^`]*`|(?<![\w.])[@#]\w+|\S+\u2060)/)) {
+        const link = links?.get(part), from = x;
+        x = g.text(part.replace(/[`\u2060]/g, ""), x, y, link || /^(`.*`|[@#]\w+)$/.test(part) ? C.link : C.ink);
+        if (link) at?.(from, x - from, link);
+      }
+    },
     box(x, y, w, h, r, fill, stroke, thick = 1) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); if (fill) { ctx.fillStyle = fill; ctx.fill(); } if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = thick; ctx.stroke(); } },
     fill(x, y, w, h, color) { ctx.fillStyle = color; ctx.fillRect(x, y, w, h); },
     dot(x, y, r, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); },
@@ -111,9 +124,13 @@ export function brush(ctx) {
       if (solid) ctx.fill(icon(name));
       ctx.stroke(icon(name)); ctx.restore();
     },
-    /** An agent's face: a disc for a worker, a square for the main agent. */
-    face(id, x, y, d) {
-      const a = AGENT[id];
+    /** An agent's face: a disc for a worker, a square for the main agent. One with a picture wears its harness as a badge. */
+    face(id, x, y, d, handle) {
+      const a = AGENT[id], own = faces.get(handle);
+      if (own) {
+        ctx.save(); ctx.beginPath(); ctx.arc(x + d / 2, y + d / 2, d / 2, 0, 7); ctx.clip(); ctx.drawImage(own, x, y, d, d); ctx.restore();
+        const b = d * 0.42; g.dot(x + d * 0.86, y + d * 0.86, b / 2 + 2, "#000"); return g.face(id, x + d * 0.86 - b / 2, y + d * 0.86 - b / 2, b);
+      }
       g.box(x, y, d, d, id === "lead" ? d * 0.1 : d / 2, a.color);
       ctx.save(); ctx.translate(x + d / 2, y + d / 2); ctx.strokeStyle = ctx.fillStyle = a.dark; mark(ctx, id, d); ctx.restore();
     },

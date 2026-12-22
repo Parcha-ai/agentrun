@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,8 +7,9 @@ import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check, merge, openShop, prompt, propose } from "./rex-backlog/backlog.mjs";
-import { Board, mcp, spoken, steps, tools } from "./rex-backlog/board.mjs";
+import { Board, keep, mcp, plainPath, spoken, steps, tools } from "./rex-backlog/board.mjs";
 import { openGitHub } from "./rex-backlog/github.mjs";
+import { MOST, persona, social, Timeline } from "./rex-backlog/timeline.mjs";
 
 const at = new URL("./rex-backlog/", import.meta.url);
 const tickets = JSON.parse(readFileSync(new URL("tickets.json", at), "utf8"));
@@ -307,4 +310,106 @@ test("the timeline's screen sends a tile once, moves it for free, and knows what
   const heard = [];
   screen.hear("\x1b[<0;5;6M\x1b[<0;5;6m\x1b[<65;1;1M\x1b[<35;2;2Mj", (e) => heard.push(e));
   assert.deepEqual(heard, [{ kind: "press", x: 4, y: 5 }, { kind: "wheel", by: 1, x: 0, y: 0 }, { kind: "move", x: 1, y: 1 }, { kind: "key", key: "j" }]);
+});
+
+const people = [{ id: "lead", handle: "main", name: "Main agent" }, { id: "you", handle: "you", name: "You" }, { id: "8", handle: "slug", name: "Slug" }, { id: "9", handle: "nickel", name: "Nickel" }];
+const feed = (more) => { const told = []; return { told, t: new Timeline({ people, tell: (id, text) => told.push([id, text]), fetch: async () => Buffer.from("x"), keep: async (post) => ({ files: [`${post.id}.jpg`] }), ...more }) }; };
+
+test("a mention and a reply each reach whom they name, once, and nobody else", async () => {
+  const { t, told } = feed();
+  await t.post("8", { text: "@nickel is $5.5 a price? mail me@slug.example, @Nickel" });
+  assert.deepEqual(told.map(([id]) => id), ["9"]);
+  await t.post("9", { text: "@slug no", reply_to: "p1" });
+  assert.deepEqual(told.map(([id]) => id), ["9", "8"]);
+  assert.match(told[1][1], /@nickel replied to your post p1 in p2: @slug no/);
+  assert.deepEqual([t.posts[0].replies, t.posts[1].to], [1, "slug"]);
+  await assert.rejects(t.post("9", { text: "@codex hi" }), /nobody here is @codex.*@slug/);
+  await assert.rejects(t.post("9", { text: "x".repeat(281) }), /280/);
+  await assert.rejects(t.post("9", { text: "hm", reply_to: "p99" }), /no post p99/);
+  assert.equal(t.posts.length, 2);
+});
+
+test("two agents cannot answer each other for ever, and the person is answered all the same", async () => {
+  const { t } = feed();
+  for (let i = 0; i < MOST; i++) await t.post("8", { text: "@nickel again" });
+  await assert.rejects(t.post("8", { text: "@nickel again" }), /posted enough/);
+  await t.post("you", { text: "@slug still there?" });
+  await t.post("8", { text: "@you yes" });
+});
+
+test("a post is up while its picture is made, and stays when that fails", async () => {
+  let done;
+  const { t } = feed({ draw: () => new Promise((resolve, reject) => { done = { resolve, reject }; }) });
+  const one = await t.post("8", { text: "look", picture: "a road" });
+  assert.deepEqual(one.media, { wait: true });
+  done.resolve(Buffer.from("x")); await t.drawing;
+  assert.deepEqual(one.media, { files: ["p1.jpg"] });
+  const two = await t.post("8", { text: "look", picture: "a road" });
+  done.reject(new Error("no paint")); await t.drawing;
+  assert.deepEqual([two.media, t.posts.length], [undefined, 2]);
+  await assert.rejects(feed().t.post("8", { text: "look", picture: "a road" }), /no model here makes pictures/);
+});
+
+test("an agent posts and likes over MCP as itself", async () => {
+  const { t } = feed(), call = (by, name, args) => mcp(t, { id: 1, method: "tools/call", params: { name, arguments: args } }, social, by);
+  assert.match((await call("8", "tweet", { text: "hello" })).result.content[0].text, /Posted as p1[\s\S]*@slug: hello/);
+  await call("9", "like", { post: "p1" }); await call("9", "like", { post: "p1" });
+  assert.deepEqual(t.posts[0].likes, ["9"]);
+  assert.equal((await call("8", "like", { post: "p1" })).result.isError, true);
+  assert.match(persona({ ...people[2], bio: "b", likes: "l" }, people), /You are Slug, @slug[\s\S]*@nickel/);
+});
+
+test("mail waits while an agent waits on the person, and reaches one whose ticket is done", async (t) => {
+  const w = world(t), mail = () => w.calls.filter(([, path, said]) => path === "/runs/run-8/messages" && said?.includes("@nickel")).length;
+  w.board.start();
+  await w.board.tick();
+  Object.assign(w.runs.get("run-8"), { status: "input_required", pending: { kind: "question", question: "Which?", asked_at: "1" } });
+  w.board.mail("8", "@nickel mentioned you in p1: use dashes");
+  await w.board.tick(); await w.board.tick();
+  assert.equal(mail(), 0, "a teammate's post is not the person's answer");
+  Object.assign(w.runs.get("run-8"), { status: "completed", pending: undefined });
+  await w.board.tick();
+  assert.equal(w.columns()[0], "review");
+  await w.board.tick();
+  assert.equal(mail(), 1);
+  assert.equal(w.columns()[0], "review", "an agent that chats keeps its fix in review");
+  w.board.mail("lead", "@nickel mentioned you in p2: hi");
+  await w.board.tick();
+  assert.match(w.told.join(), /\[timeline\] @nickel mentioned you in p2/);
+});
+
+test("what an agent attaches is an image of its own run", async (t) => {
+  assert.equal(plainPath("media/a b.jpg"), "media/a%20b.jpg");
+  for (const path of ["../x", "/etc/passwd", "media/../../x", "", "a?b"]) assert.throws(() => plainPath(path), /in your run/);
+  const dir = mkdtempSync(join(tmpdir(), "rex-backlog-media-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.deepEqual(await keep(dir, "p1", Buffer.from("ffd8ffe000104a46494600010100", "hex")), { files: ["p1.jpg"] });
+  await assert.rejects(keep(dir, "p2", Buffer.from("<svg onload=x>")), /not an image/);
+});
+
+test("everyone in the team has a face, and nobody shares a handle", () => {
+  const team = JSON.parse(readFileSync(new URL("team.json", at), "utf8"));
+  assert.equal(new Set(team.map((p) => p.handle)).size, tickets.length);
+  for (const { handle } of team) assert.ok(existsSync(new URL(`faces/${handle}.jpg`, at)), handle);
+});
+
+test("an agent's pane takes your answer, then opens its terminal", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-backlog-pane-")), told = [];
+  let status = "input_required";
+  const server = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    if (req.url === "/message") { told.push(JSON.parse(text)); status = "working"; }
+    res.end(JSON.stringify(req.url === "/board" ? { cards: [{ id: "4", run: "run-4", agent: "claude", who: { name: "Maybe" } }] } : { status, pending: { question: "Which\x1b[2J price?" } }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const url = `http://127.0.0.1:${server.address().port}`, cli = join(dir, "agentrun");
+  writeFileSync(join(dir, "board.json"), JSON.stringify({ url })); writeFileSync(join(dir, "header"), "Authorization: Bearer x\n");
+  writeFileSync(cli, '#!/bin/sh\necho "opened $*"\n', { mode: 0o755 });
+  const pane = spawn(process.execPath, [new URL("agent.mjs", at).pathname, "4"], { env: { ...process.env, AGENTRUN_BASE_URL: url, AGENTRUN_API_KEY: "x", BACKLOG_WORK: dir, BACKLOG_CLI: cli }, timeout: 20_000 });
+  let shown = "";
+  pane.stdout.setEncoding("utf8").on("data", (d) => { if (!shown.includes("❯") && (shown + d).includes("❯")) pane.stdin.write("they keep $9\n"); shown += d; });
+  await new Promise((r) => pane.on("close", r));
+  assert.deepEqual(told, [{ ticket: "4", text: "they keep $9" }]);
+  assert.match(shown, /Maybe is waiting on you[\s\S]*Which \[2J price\?[\s\S]*opened claude --run run-4/);
 });

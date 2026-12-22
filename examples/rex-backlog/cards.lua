@@ -76,6 +76,7 @@ function M.model(id)
   if number then return "GPT-" .. number .. (kind ~= "" and " " .. kind:sub(1, 1):upper() .. kind:sub(2) or "") end
   return id
 end
+function M.who(card) return card.who and card.who.name or M.AGENT[card.agent].name end
 function M.clock(s) return s and ("%d:%02d"):format(math.floor(s / 60), math.floor(s % 60)) or "" end
 function M.money(usd) return usd and usd > 0 and ("$%.2f"):format(usd) or "" end
 function M.spin() return SPIN[math.floor(rex.time.now() * 10) % #SPIN + 1] end
@@ -132,7 +133,7 @@ function M.draw(f, card, x, y, w, h, on, hit)
     hit(x, y, w, 1, "issue")
     if h > 2 then M.row(f, x, y + 1, w, bg, { { " " .. card.about, M.FAINT } }) end
     local foot = card.column == "backlog" and card.run and { { "paused ", M.COLOR.blocked } } or { { M.money(card.usd) .. " ", M.FAINT } }
-    if h > 1 then M.row(f, x, y + h - 1, w, bg, { { " " .. agent.mark .. " ", over and M.FAINT or agent.color }, { agent.name .. "  " .. M.model(card.model), over and M.FAINT or M.DIM } }, foot) end
+    if h > 1 then M.row(f, x, y + h - 1, w, bg, { { " " .. agent.mark .. " ", over and M.FAINT or agent.color }, { M.who(card) .. "  " .. agent.name, over and M.FAINT or M.DIM } }, foot) end
     return
   end
   -- A small terminal: its title bar, the issue, what the agent last did, and a line that says how it stands.
@@ -140,7 +141,7 @@ function M.draw(f, card, x, y, w, h, on, hit)
   local tint = asks and color or agent.color
   local bar = on and tint or M.mix(M.PANEL, tint, asks and 0.42 or 0.24)
   local name, side = on and "#0b0d10" or (asks and "#fde68a" or tint), on and "#0b0d10" or M.DIM
-  M.row(f, x, y, w, bar, { { " " .. agent.mark .. " ", name, true }, { agent.name, name, true }, { "  " .. M.model(card.model), side } }, { { M.clock(card.seconds) .. " ", side } })
+  M.row(f, x, y, w, bar, { { " " .. agent.mark .. " ", name, true }, { M.who(card), name, true }, { "  " .. agent.name .. " " .. M.model(card.model), side } }, { { M.clock(card.seconds) .. " ", side } })
   M.row(f, x, y + 1, w, M.PANEL, { { " " .. title, M.INK, true } })
   hit(x, y + 1, w, 1, "issue")
   local open = on and { { "⏎ open terminal ", tint, true } } or { { M.money(card.usd) .. " ", M.FAINT } }
@@ -185,9 +186,7 @@ end
 -- The agent's own terminal, floating over the view. One a run: opened again, it is the same one. `layers` keeps which is whose.
 function M.open(session, card, layers, node)
   if not card.run then return "No agent has this ticket yet." end
-  -- Pi's terminal does not open on a run yet, and a finished run takes none: both show the run as it went.
-  local command = (card.agent == "pi" or card.over) and { node, HERE .. "/follow.mjs", card.run } or { CLI, card.agent, "--run", card.run }
-  layers[card.run] = M.float(session, function(l) return l.layer_id == layers[card.run] end, { 0.05, 0.06, 0.9, 0.86 }, M.shell("#" .. card.id .. " " .. card.title, command))
+  layers[card.run] = M.float(session, function(l) return l.layer_id == layers[card.run] end, { 0.05, 0.06, 0.9, 0.86 }, M.shell("#" .. card.id .. " " .. card.title, { node, HERE .. "/agent.mjs", card.id }, { BACKLOG_WORK = WORK, BACKLOG_CLI = CLI }))
 end
 
 function M.lead(session, node)
