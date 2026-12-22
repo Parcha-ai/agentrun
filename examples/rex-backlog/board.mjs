@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { merge, openShop, prompt, propose } from "./backlog.mjs";
+import { openGitHub } from "./github.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HOST = "127.0.0.1"; // key-gate: loopback-rule the board listens on this machine only
@@ -18,9 +19,9 @@ const over = (run) => run.status === "completed" || (run.status === "working" &&
 const ended = (run) => ["completed", "failed", "cancelled"].includes(run.status);
 
 export class Board {
-  /** `api(method, path, body)` answers AgentRun's JSON; `fix(card)` reads the file its agent wrote; `tell(text)` is a message to the main agent. */
-  constructor({ tickets, shop, batch, api, fix, tell, now = Date.now }) {
-    Object.assign(this, { shop, batch, api, fix, tell, now, news: [], runs: new Map(), since: null });
+  /** `api(method, path, body)` answers AgentRun's JSON; `fix(card)` reads the file its agent wrote; `tell(text)` is a message to the main agent; `github`, if there is one, opens and merges pull requests. */
+  constructor({ tickets, shop, batch, api, fix, tell, github, now = Date.now }) {
+    Object.assign(this, { shop, batch, api, fix, tell, github, now, news: [], runs: new Map(), since: null });
     this.cards = tickets.map((t) => ({ ...t, want: "backlog", stage: null, says: "", feed: [], steps: 0, tries: 1, hold: 0 }));
   }
 
@@ -34,11 +35,11 @@ export class Board {
   }
 
   view() {
-    return { since: this.since, lead: this.lead, cards: this.cards.map((c) => {
+    return { since: this.since, github: this.github?.repo, lead: this.lead, cards: this.cards.map((c) => {
       const run = this.runs.get(c.run), column = this.column(c);
       const question = column === "blocked" ? run?.pending?.question : undefined;
       const last = c.stage || !run ? c.settled : ended(run) ? Date.parse(run.ended_at) : this.now();
-      return { id: c.id, title: c.title, about: c.about, agent: c.agent, model: c.model, column, run: c.run, feed: c.feed, steps: c.steps, diff: c.diff,
+      return { id: c.id, title: c.title, about: c.about, file: c.file, agent: c.agent, model: c.model, column, run: c.run, feed: c.feed, steps: c.steps, messages: c.messages, words: c.words, diff: c.diff, pr: c.pr, by: c.by,
         usd: run?.cost?.usd, seconds: run && last ? Math.max(0, Math.round((last - Date.parse(run.created_at)) / 1000)) : undefined, over: run ? over(run) || ended(run) : false, question, said_at: c.said_at, says: column === "backlog" && c.run ? "paused" : question ? `? ${question}` : column === "blocked" && !c.stage ? run.status === "input_required" ? "stopped" : run.status : c.says };
     }) };
   }
@@ -71,7 +72,7 @@ export class Board {
     const [card] = this.pick([id], []);
     if (card.want !== "work" || !card.run || card.stage === "done") fail(`#${card.id} has no agent at work: it is ${this.column(card)}`);
     await this.api("POST", `/runs/${card.run}/messages`, { content: text });
-    Object.assign(card, { stage: null, hold: this.now() + SETTLE_MS, says: `told: ${text}`, said_at: this.now() });
+    Object.assign(card, { stage: null, messages: (card.messages ?? 0) + 1, hold: this.now() + SETTLE_MS, says: `told: ${text}`, said_at: this.now() });
     return `Sent to #${card.id}.`;
   }
 
@@ -88,12 +89,18 @@ export class Board {
     return `#${card.id} ${card.title}. ${card.says}.\n\nWhat the ticket asks for, as its check:\n${readFileSync(join(this.shop, "check", `${card.file}.mjs`), "utf8")}\nThe fix:\n${card.diff}`;
   }
 
-  approve(id) {
+  /** Merges a fix, on GitHub first where the board has one. `by` is who approved it. */
+  async approve(id, by = "Main agent") {
     const [card] = this.pick([id], []);
-    if (this.column(card) !== "review") fail(`#${card.id} is not in review: it is ${this.column(card)}`);
-    merge(this.shop, card);
-    Object.assign(card, { stage: "done", says: "merged", said_at: this.now() });
+    if (this.column(card) !== "review" || card.merging) fail(`#${card.id} is not in review: it is ${card.merging ? "being merged" : this.column(card)}`);
+    card.merging = true;
+    try {
+      if (card.pr) await this.github.merge(card);
+      merge(this.shop, card);
+    } finally { card.merging = false; }
+    Object.assign(card, { want: "work", stage: "done", by, says: "merged", said_at: this.now() });
     this.api("POST", `/runs/${card.run}/cancel`).catch(() => {}); // an open terminal would keep its sandbox
+    if (by !== "Main agent") this.news.push(`The person merged #${card.id}. There is nothing left to do on it.`);
     if (this.cards.every((c) => ["done", "cancelled"].includes(this.column(c)))) this.news.push("Every ticket is done or cancelled.");
     return `#${card.id} merged.`;
   }
@@ -154,6 +161,8 @@ export class Board {
   /** The agent's own latest steps and the model that answered, for its card. */
   async read(card) {
     const { rows } = await this.api("GET", `/runs/${card.run}/timeline`);
+    const words = spoken(rows);
+    if (words) card.words = words;
     const feed = steps(rows), says = feed.findLast((step) => step.kind !== "out")?.text;
     Object.assign(card, { feed: feed.slice(-6), steps: feed.length });
     if (says && says !== card.says) Object.assign(card, { says, said_at: this.now() });
@@ -169,6 +178,10 @@ export class Board {
     await this.read(card).catch(() => {});
     card.says = result.line;
     if (result.ok) {
+      if (this.github) card.pr = await this.github.open(card).catch((error) => {
+        Object.assign(card, { says: "its pull request did not open; trying again", hold: this.now() + 30_000 });
+        throw error;
+      });
       Object.assign(card, { stage: "review", diff: result.diff, settled: this.now() });
       this.ready(card);
     } else if (card.tries++ < TRIES) await this.message(card.id, `The check still fails: ${result.line}. Fix it.`);
@@ -178,6 +191,9 @@ export class Board {
     }
   }
 }
+
+/** The last thing an agent said, whole. */
+export const spoken = (rows) => rows.findLast((row) => ["text_block", "final_answer"].includes(row.kind) && row.text?.trim())?.text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 2000);
 
 /** What an agent said and ran, and what came back, one line each. */
 export function steps(rows) {
@@ -239,7 +255,7 @@ Keep every reply under 25 words. No lists, no headings.` },
 ];
 
 async function main() {
-  const { AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: token, BACKLOG_WORK: work = join(here, ".work"), BACKLOG_PORT: port = "7345" } = process.env;
+  const { AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: token, BACKLOG_WORK: work = join(here, ".work"), BACKLOG_PORT: port = "7345", BACKLOG_GITHUB: repo } = process.env;
   if (!base || !token) throw new Error("set AGENTRUN_BASE_URL and AGENTRUN_API_KEY to the lines agentrun printed at its start");
   const call = async (method, path, { body, raw, key } = {}) => {
     const res = await fetch(base + path, { method, body: raw ?? (body && JSON.stringify(body)), signal: AbortSignal.timeout(20_000), headers: { authorization: `Bearer ${token}`, "content-type": raw ? "application/octet-stream" : "application/json", ...(key && { "idempotency-key": key }) } });
@@ -252,6 +268,7 @@ async function main() {
   mkdirSync(work, { recursive: true, mode: 0o700 });
   const shop = join(work, "shop");
   openShop(join(here, "shop"), shop);
+  const batch = randomBytes(4).toString("hex"), github = repo && (await openGitHub(shop, repo, batch));
   const upload = async (path) => (await (await call("POST", `/files?path=${encodeURIComponent(`shop/${path}`)}`, { raw: readFileSync(join(shop, path)) })).json()).file.file_id;
   const tickets = await Promise.all(JSON.parse(readFileSync(join(here, "tickets.json"), "utf8")).map(async (t) => ({
     ...t, model: MODELS[t.agent]?.split("/").pop() || undefined, body: { input: { content: prompt(t) }, file_ids: await Promise.all([upload(`src/${t.file}.mjs`), upload(`check/${t.file}.mjs`)]) },
@@ -265,7 +282,7 @@ async function main() {
     return lead;
   };
   const board = new Board({
-    tickets, shop, batch: randomBytes(4).toString("hex"), api,
+    tickets, shop, batch, api, github,
     fix: async (card) => Buffer.from(await (await call("GET", `/runs/${card.run}/files/inputs/shop/src/${card.file}.mjs`)).arrayBuffer()),
     tell: async (text) => {
       if (!lead) return false;
@@ -286,6 +303,7 @@ async function main() {
       for await (const chunk of req) if ((text += chunk).length > 100_000) return send(413);
       const said = JSON.parse(text);
       if (req.url === "/message") return send(200, { said: await board.answer(said.ticket, said.text) });
+      if (req.url === "/approve") return send(200, { said: await board.approve(said.ticket, "You") });
       if (req.url === "/lead") return send(200, { run: await openLead() });
       if (req.url !== "/mcp") return send(404);
       return said.id === undefined ? send(202) : send(200, await mcp(board, said));
@@ -311,7 +329,8 @@ async function main() {
   const hear = async () => { // the main agent's last words, for when its terminal is put away
     if (!lead) return;
     const [run, { rows }] = await Promise.all([api("GET", `/runs/${lead}`), api("GET", `/runs/${lead}/timeline`)]);
-    board.lead = { busy: run.status === "working" && run.state !== "idle", says: rows.findLast((row) => ["text_block", "final_answer"].includes(row.kind) && row.text?.trim())?.text.trim().split("\n")[0] };
+    const words = spoken(rows), had = board.lead;
+    board.lead = { busy: run.status === "working" && run.state !== "idle", says: words?.split("\n")[0], words, said_at: words === had?.words ? had?.said_at : Date.now() };
   };
   for (;;) {
     const pass = Promise.all([board.tick(), hear()].map((work) => work.catch((error) => { console.error(error.message); })));

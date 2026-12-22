@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check, merge, openShop, prompt, propose } from "./rex-backlog/backlog.mjs";
-import { Board, mcp, steps, tools } from "./rex-backlog/board.mjs";
+import { Board, mcp, spoken, steps, tools } from "./rex-backlog/board.mjs";
+import { openGitHub } from "./rex-backlog/github.mjs";
 
 const at = new URL("./rex-backlog/", import.meta.url);
 const tickets = JSON.parse(readFileSync(new URL("tickets.json", at), "utf8"));
@@ -63,7 +64,7 @@ test("a ticket's prompt names its file, its check and its question", () => {
 });
 
 /** A board over an AgentRun that is only its runs: the test sets each run's state, and the calls move it as the server would. */
-function world(t, fix = right) {
+function world(t, fix = right, github) {
   const shop = shopCopy(t), runs = new Map(), calls = [], told = [];
   let clock = 0;
   const api = async (method, path, body) => {
@@ -81,7 +82,7 @@ function world(t, fix = right) {
     return {};
   };
   const two = [slug, { ...slug, id: "9" }].map((c) => ({ ...c, body: {} }));
-  const board = new Board({ tickets: two, shop, batch: "b", api, fix: async () => fix, tell: async (text) => told.push(text), now: () => (clock += 10_000) });
+  const board = new Board({ tickets: two, shop, batch: "b", api, github, fix: async () => fix, tell: async (text) => told.push(text), now: () => (clock += 10_000) });
   return { board, runs, calls, told, shop, columns: () => board.view().cards.map((c) => c.column) };
 }
 
@@ -110,7 +111,7 @@ test("a finished run is reviewed, then merged; cancel ends the rest and leaves w
   assert.deepEqual(w.columns(), ["review", "working"]);
   assert.match(w.told.join(), /#8 .* is ready for review/);
   assert.match(w.board.review("8"), /What the ticket asks for[\s\S]*The fix:[\s\S]*normalize/);
-  w.board.approve("8");
+  await w.board.approve("8");
   assert.equal(source(w.shop), right);
   w.board.cancel();
   await w.board.tick();
@@ -208,4 +209,102 @@ test("the main agent's tools answer over MCP, and a refused one says why", async
   assert.equal(refused.result.isError, true);
   assert.match(refused.result.content[0].text, /not in review/);
   assert.equal((await call("toString", {})).error.code, -32601);
+});
+
+test("a view gets what an agent last said whole, and when", async (t) => {
+  assert.equal(spoken([{ kind: "text_block", text: "First.\n\nThen \u001b[31mred" }, { kind: "tool_use", text: "x" }]), "First.\n\nThen  [31mred");
+  assert.equal(spoken([{ kind: "tool_use" }]), undefined);
+  const w = world(t);
+  w.board.start();
+  await w.board.tick(); await w.board.tick();
+  const [card] = w.board.view().cards, at = card.said_at;
+  assert.equal(card.words, "Reading the file");
+  assert.ok(at > 0);
+  await w.board.tick();
+  assert.equal(w.board.view().cards[0].said_at, at, "the same words again are not news");
+});
+
+/** A GitHub that is only its pull requests. */
+const pulls = (over = {}) => { const opened = [], merged = []; return { opened, merged, repo: "you/shop", open: async (card) => { opened.push(card.id); return { number: 7, url: "u" }; }, merge: async (card) => { merged.push(card.pr.number); }, ...over }; };
+
+test("with a GitHub repository, a fix in review has a pull request, and merging it merges that first", async (t) => {
+  const github = pulls(), w = world(t, right, github);
+  w.board.start();
+  await w.board.tick();
+  w.runs.get("run-8").status = "completed";
+  await w.board.tick(); await w.board.tick();
+  assert.deepEqual(w.board.view().cards[0].pr, { number: 7, url: "u" });
+  const both = await Promise.allSettled([w.board.approve("8", "You"), w.board.approve("8")]);
+  assert.deepEqual(both.map((r) => r.status), ["fulfilled", "rejected"]);
+  assert.deepEqual([github.opened, github.merged], [["8"], [7]]);
+  assert.equal(source(w.shop), right);
+  assert.equal(w.board.view().cards[0].by, "You");
+  await w.board.tick();
+  assert.match(w.told.join(), /The person merged #8/);
+});
+
+test("a merge GitHub refuses leaves the fix in review, and the shop as it was", async (t) => {
+  const w = world(t, right, pulls({ merge: async () => { throw new Error("not mergeable"); } })), before = source(w.shop);
+  w.board.start();
+  await w.board.tick();
+  w.runs.get("run-8").status = "completed";
+  await w.board.tick(); await w.board.tick();
+  await assert.rejects(w.board.approve("8"), /not mergeable/);
+  assert.deepEqual([w.columns()[0], source(w.shop)], ["review", before]);
+});
+
+test("a pull request that does not open keeps its card out of review, and is tried again", async (t) => {
+  let down = true;
+  const w = world(t, right, pulls({ open: async () => { if (down) throw new Error("GitHub is down"); return { number: 8, url: "u" }; } }));
+  w.board.start();
+  await w.board.tick();
+  w.runs.get("run-8").status = "completed";
+  await w.board.tick();
+  assert.equal(w.columns()[0], "working");
+  down = false;
+  for (let i = 0; i < 5; i++) await w.board.tick();
+  assert.equal(w.columns()[0], "review");
+});
+
+test("pull requests go to branches of this start alone, and one ticket keeps one", { skip: process.platform === "win32" }, async (t) => {
+  const shop = shopCopy(t), bin = mkdtempSync(join(tmpdir(), "rex-backlog-bin-")), log = join(bin, "log"), path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; rmSync(bin, { recursive: true, force: true }); });
+  for (const [name, answer] of [["git", ""], ["gh", '{"number":12,"html_url":"https://github.com/you/shop/pull/12"}']]) {
+    writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s ' ${name} "$@" >> '${log}'\necho >> '${log}'\nprintf '%s' '${answer}'\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  process.env.PATH = bin + delimiter + path;
+  await assert.rejects(openGitHub(shop, "you/shop/x", "b1"), /OWNER\/REPOSITORY/);
+  const github = await openGitHub(shop, "you/shop", "b1"), card = { ...slug, about: "Links break." };
+  card.pr = await github.open(card);
+  assert.deepEqual(card.pr, { number: 12, url: "https://github.com/you/shop/pull/12" });
+  await github.open(card);
+  await github.merge(card);
+  const lines = readFileSync(log, "utf8").trim().split("\n");
+  assert.deepEqual(lines.filter((l) => l.startsWith("git ")).map((l) => l.trim().split(" ").pop()), ["main:refs/heads/backlog/b1", "ticket-8:refs/heads/backlog/b1-ticket-8", "ticket-8:refs/heads/backlog/b1-ticket-8"]);
+  assert.deepEqual(lines.filter((l) => l.startsWith("gh ")).map((l) => /-X (\S+ \S+)/.exec(l)[1]), ["POST repos/you/shop/pulls", "PUT repos/you/shop/pulls/12/merge"]);
+});
+
+// The timeline draws with packages of its own: `npm install` in examples/rex-backlog, then this runs too.
+test("the timeline's screen sends a tile once, moves it for free, and knows what is under the pointer", { skip: !existsSync(new URL("node_modules/@napi-rs/canvas", at)) && "npm install in examples/rex-backlog first" }, async () => {
+  const { Screen } = await import("./rex-backlog/pixels.mjs");
+  const sent = [], screen = Object.assign(new Screen({}, { columns: 40, rows: 10, write: (s) => sent.push(s) }), { cell: { w: 10, h: 20 } });
+  let drawn = 0;
+  const tile = (y, look = "a") => [{ key: "t", x: 20, y, w: 100, h: 60, look, draw: (ctx, hit) => { drawn++; hit(0, 0, 100, 60, "open", "8"); hit(0, 40, 50, 20, "like", "8"); } }];
+  screen.frame(tile(40));
+  assert.deepEqual(screen.under(3, 2), { tile: "t", x: 0, y: 0, w: 100, h: 60, what: "open", id: "8" });
+  assert.equal(screen.under(3, 4).what, "like");
+  assert.equal(screen.under(30, 4).what, undefined);
+  screen.frame(tile(40));
+  assert.equal(sent.length, 1, "the same frame sends nothing");
+  screen.frame(tile(-25));
+  assert.deepEqual([drawn, /a=t/.test(sent[1]), /a=p/.test(sent[1])], [1, false, true]);
+  assert.equal(screen.under(3, 1).what, "like", "what is under the pointer moved with it");
+  screen.frame(tile(-25, "b"));
+  assert.equal(drawn, 2);
+  screen.frame([]);
+  assert.equal(screen.under(3, 1).what, undefined);
+  const heard = [];
+  screen.hear("\x1b[<0;5;6M\x1b[<0;5;6m\x1b[<65;1;1M\x1b[<35;2;2Mj", (e) => heard.push(e));
+  assert.deepEqual(heard, [{ kind: "press", x: 4, y: 5 }, { kind: "wheel", by: 1, x: 0, y: 0 }, { kind: "move", x: 1, y: 1 }, { kind: "key", key: "j" }]);
 });

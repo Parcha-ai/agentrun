@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-function git(shop, ...args) {
+export function git(shop, ...args) {
   const run = spawnSync("git", ["-C", shop, "-c", "user.name=Backlog", "-c", "user.email=backlog@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" });
   if (run.status !== 0) throw new Error(`git ${args[0]}: ${run.stderr.trim()}`);
   return run.stdout;
