@@ -655,10 +655,11 @@ async function strayProgram(at: string, set: ReadonlySet<string>): Promise<strin
  *  outside that set, so a harness that grows one fails the build until its set names it. */
 const sealExecOnly = (entry: HarnessInstallEntry, at: string, pins: HarnessPins): Promise<Record<string, SealedExecOnly>> => sealPrograms(entry.id, at, entry.execOnly?.(at, pins) ?? []);
 
-/** sealExecOnly for harness `id`'s install at `at`, its exec-only programs `programs` (paths inside it). */
-async function sealPrograms(id: string, at: string, programs: readonly string[]): Promise<Record<string, SealedExecOnly>> {
+/** sealExecOnly for harness `id`'s install at `at`, its exec-only programs `programs` (paths inside it), and the programs
+ *  it holds that stay readable (`readable`: neither made exec-only nor stray). */
+async function sealPrograms(id: string, at: string, programs: readonly string[], readable: readonly string[] = []): Promise<Record<string, SealedExecOnly>> {
   const set = new Set(programs);
-  const stray = await strayProgram(at, set);
+  const stray = await strayProgram(at, new Set([...programs, ...readable]));
   if (stray) throw new Error(`the install of ${id} at ${at} holds a program its exec-only set does not name: ${stray}`);
   const sealed: Record<string, SealedExecOnly> = {};
   for (const rel of [...set].sort()) {
@@ -983,9 +984,11 @@ export async function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins
 /** Seals the install of harness `id` an image's build laid at `at` from its pinned archive (harness-owned.ts bake): its
  *  programs made exec-only (`programs`, by their paths inside it; any other program in it fails the build), the install
  *  held alone, then the seal written beside it, the archive's pinned sha256 standing for the lock an npm install's seal
- *  names. */
-export async function sealArchiveBake(id: string, at: string, programs: readonly string[], archive: string): Promise<void> {
-  const execOnly = await sealPrograms(id, at, programs);
+ *  names. `readable`: its programs left readable, held by the tree's digest alone: Grok Build's, whose agent host opens
+ *  Grok's binary through /proc/<pid>/exe and whose process watch reads the agent host's there. A process started from a
+ *  program its user can't read can't be read there either. */
+export async function sealArchiveBake(id: string, at: string, programs: readonly string[], archive: string, readable: readonly string[] = []): Promise<void> {
+  const execOnly = await sealPrograms(id, at, programs, readable);
   const tree = await heldTreeDigest(at);
   if (tree === undefined) throw new Error(`the install of ${id} at ${at} is not held alone (someone other than root or this user can write to it, or it holds a link out of it)`);
   const seal: BakeSeal = { tree, lock: archive, execOnly };

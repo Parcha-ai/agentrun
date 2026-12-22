@@ -16,13 +16,18 @@ export function streamingSandbox(folder) {
   computer.overrides["process.start"] = ({ argv, cwd, env }) => {
     const id = `p${(next += 1)}`;
     const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { PATH: process.env.PATH, ...env } });
-    const proc = { child, out: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }, exit: undefined, waiters: new Set() };
+    const proc = { child, argv, out: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }, exit: undefined, waiters: new Set() };
     const wake = () => { for (const resolve of proc.waiters) resolve(); proc.waiters.clear(); };
     for (const stream of ["stdout", "stderr"]) child[stream].on("data", (chunk) => { proc.out[stream] = Buffer.concat([proc.out[stream], chunk]); wake(); });
     child.on("close", (code, signal) => { proc.exit = { exitCode: code, signal: signal ? signal.replace(/^SIG/, "") : null }; wake(); });
     procs.set(id, proc);
     return { id, pid: child.pid };
   };
+  computer.overrides["process.list"] = () => ({
+    processes: [...procs].map(([id, proc]) => ({ id, pid: proc.child.pid, argv: proc.argv, argvClipped: false, pty: false, startedAt: 0, endedAt: null, running: proc.exit === undefined, exitCode: proc.exit?.exitCode ?? null, signal: proc.exit?.signal ?? null })),
+    truncated: false,
+    next: procs.size,
+  });
   computer.overrides["process.read"] = async ({ id, stream, offset, waitMs = 0 }) => {
     const proc = procs.get(id);
     if (proc.out[stream].length <= offset && proc.exit === undefined && waitMs > 0) {

@@ -634,6 +634,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       args: [...codex.args, 'app-server', '--stdio'],
       cwd,
       signal: ctx.signal,
+      // A platform stopping the host's container signals every process in it, and an app-server that exits takes a running
+      // script's output with it: this one is ended by the drive alone, after the host's drain. Not with the
+      // built-ins on: a command Codex starts would hold the signals too, and outlive it.
+      holdStops: !builtinsOn,
       env: {
         ...(spec.env ?? {}),
         ...(spec.appServerEnv ?? {}),
@@ -1776,6 +1780,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary.clientIds);
+        // The host takes a steer's row on `message_taken`, and a crash may have come before it was said: the steers Codex
+        // already has are said here, those this recovery's turn carries once they are placed with it. Nothing is re-sent.
+        const sayTaken = (ids: readonly string[]) => {
+          const steers = ids.filter((id) => ctx.state().submissions.some((s) => s.id === id && s.kind === 'steer'));
+          if (steers.length) ctx.live({ type: 'message_taken', ids: steers });
+        };
+        sayTaken(note.turn.placed.filter((id) => !owed.some((s) => s.id === id)));
         if (resume && summary.dangling.length > 0) {
           // Calls the rollout has no output for get theirs from the log.
           const items = summary.dangling.map((c) => ({ type: 'function_call_output', call_id: c.callId, output: repairOutput(ctx.state(), c) }));
@@ -1811,6 +1822,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;
           journal.message({ type: 'message', role: 'user', text: notes ? `${notes}\n\n${text}` : text, synthetic: 'recovery' } satisfies TranscriptEntry);
           await placeSubmissions(ctx, note.pending);
+          sayTaken([...owed, ...note.pending].map((s) => s.id));
           // Codex answers again from the interrupted step: what a reader saw of its reply is replaced by what the log kept.
           ctx.live(restartEvent(note.turn));
           // Its client id names the submissions the note carries: once Codex has recorded it, they are not owed again.
@@ -1861,11 +1873,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (s.kind === 'steer') ctx.live({ type: 'message_taken', ids: [s.id] });
         await turn(s.text ?? '', s.id);
       }
+      // The clients' hub lets app-server go before app-server is let go: a client that joins while this drive ends waits
+      // for the next one, never asked of an app-server that is exiting. (`finally` covers a drive that ends otherwise.)
+      if (linked) options.attach?.unlink(linked, ctx.signal);
       // A model step a crash left open that no request of this drive made again: closed.
       await guard(steps.settleAbandoned());
 
       // Done: let app-server exit, keep whatever it wrote last (its exit is no failure now).
       finishing = true;
+      // A client that comes from here on waits for the next drive: this app-server answers nothing more.
+      if (linked) options.attach?.unlink(linked, ctx.signal);
       child.end();
       await Promise.race([child.exited, sleep(2000)]);
       if (!ctx.signal.aborted && !machine.signal.aborted) {

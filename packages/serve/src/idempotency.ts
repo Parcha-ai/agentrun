@@ -57,7 +57,7 @@ interface IdempotencyDeps {
   /** On Postgres: the store's replay rows (store/replay-records.ts), every server's, which answer every keyed request in
    *  place of the map: a pending row while a request works (renewed every third of `leaseMs`, taken over once that long
    *  passes unrenewed), then its answer. The map and its file are still written, so a build that reads only the file
-   *  replays this one's answers after a rollback. `kept`: a test's seam, awaited once an answer is kept in the store. */
+   *  replays this one's answers after a rollback. The request's answer does not wait for that write. `kept`: a test's seam, awaited once an answer is kept in the store. */
   replays?: { readonly records: ReplayRecords; readonly leaseMs: number; readonly kept?: (path: string) => void | Promise<void> };
 }
 
@@ -79,16 +79,35 @@ export function createIdempotency({
     void replays.records.sweep(window).catch(() => undefined);
   };
   const said = (what: string) => (error: unknown) => void process.stderr.write(`agentrun-serve: idempotency ${what}: ${error instanceof Error ? error.message : String(error)}\n`);
-  // A failed save rejects only its own caller: the next save starts from a settled chain and writes every kept key.
-  let saving: Promise<void> = Promise.resolve();
-  const keep = () =>
-    (saving = saving
+  // The file is written whole, one write at a time. A write reads the map when it starts, so a caller's change is in any
+  // write that starts after its call: every caller that comes while one write runs shares the one write queued behind it,
+  // and N keyed requests at once cost two writes, not N. A failed write rejects the callers that shared it; the next
+  // starts from a settled chain and writes every kept key.
+  let writing: Promise<void> | undefined;
+  let queued: Promise<void> | undefined;
+  const keep = (): Promise<void> => {
+    if (queued) return queued;
+    const next: Promise<void> = (writing ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
+        // From here a new caller queues behind this write: the map is read below, before the first wait.
+        queued = undefined;
+        writing = next;
         const entries = [...idempotency].filter(([, v]) => v.answer);
         await writeFile(`${keptFile}.partial`, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
         await rename(`${keptFile}.partial`, keptFile);
-      }));
+      })
+      .finally(() => {
+        if (writing === next) writing = undefined;
+      });
+    queued = next;
+    return next;
+  };
+  /** Settles once no write of the file is running or queued: a server's stop waits for it, so the file holds the last
+   *  answer it gave. */
+  const keepSettled = async (): Promise<void> => {
+    while (queued || writing) await (queued ?? writing)!.catch(() => undefined);
+  };
 
   /** The runs and agents a delete forgot the kept answers of (forgetKept), as "run:<id>" or "agent:<id>", with when: kept
    *  as long as a request under a key could still be at work (IDEMPOTENCY_TTL_S). */
@@ -185,7 +204,7 @@ export function createIdempotency({
   /** idempotent() on Postgres: the slot taken in the store, so one request under the key works at a time on every server
    *  and a retry anywhere replays its answer. The answer is kept in the store in one transaction once the work is done; a
    *  work that commits its own receipt with its effect (a run's origin, a pause's command, a guarded message's receipt)
-   *  needs none to be recognized after a crash between the two. The map and the file are written after it, for a rollback. */
+   *  needs none to be recognized after a crash between the two. The map and the file are written after it, for a rollback, and the answer does not wait for the file. */
   async function durably(req: IncomingMessage, path: string, slot: string, text: string, fingerprint: string, now: number, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
     const { records, kept } = replays!;
     const row = rowOf(slot);
@@ -254,10 +273,13 @@ export function createIdempotency({
       return answer;
     }
     // Kept in memory and in the file whatever the store said: a save the store refused still replays here while this
-    // server's pending row holds the slot (unkept), and the file is what a rollback reads.
+    // server's pending row holds the slot (unkept), and the file is what a rollback reads. An answer the store kept does
+    // not wait for the file: a whole-file write per request would make every keyed request on the server wait in one
+    // line. One the store refused waits: the file is then its only record past a crash (the start's import keeps it).
     if (outcome === "failed") unkept.set(slot, take.owner);
     idempotency.set(slot, { fingerprint, at: now, answer: { ...answered, headers: { ...answered.headers } } });
-    await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
+    const saved = keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
+    if (outcome === "failed") await saved;
     return answer;
   }
 
@@ -522,5 +544,5 @@ export function createIdempotency({
    *  start); none elsewhere. */
   const storedTriggers = async (): Promise<string[]> => (replays ? replays.records.namesOf("trigger") : []);
 
-  return { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept };
+  return { keep, keepSettled, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept };
 }

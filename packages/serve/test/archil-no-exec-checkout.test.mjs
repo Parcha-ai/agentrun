@@ -26,6 +26,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { checkoutWhereNoExec, prCheckout, CHECKOUT_DIR } = await import("../dist/runner/pr-checkout.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
+const { SpecHolds } = await import("../dist/runner/spec-holds.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 
 const GCP = "gcp-us-central1";
@@ -271,4 +272,20 @@ test("a checkout through a computer's exec (an attached Workspace) carries the A
   assert.ok(!/extraheader|x-access-token|credential/i.test(config), config);
   await made.end();
   assert.deepEqual(await readdir(root), [], "the end removed the checkout, through the computer");
+});
+
+// The release removes the checkout, and the next claim makes one only on a computer it starts: at a shutdown a computer
+// it was made inside is not kept.
+test("a shutdown lets go of a computer the run's pull request was checked out inside, and keeps it at a park, or with a repository's checkout", { timeout: 60_000 }, async (t) => {
+  const deps = { store: { triggerSettings: { get: async () => [] }, runs: { workspace: async () => null } }, sealKey: Buffer.alloc(32, 1) };
+  const workspace = Object.assign(localWorkspace(await scratch(t)), { exec: async () => ({ code: 0, signal: null, stdout: new Uint8Array(), stderr: "", timedOut: false, truncated: false }) });
+  const named = pullRepo(join(await scratch(t), "gh"), "acme/widgets");
+  for (const [kind, parked, outcome] of [["pull_request", "shutdown", "released"], ["pull_request", "approval", "kept"], ["repository", "shutdown", "kept"]]) {
+    const holds = new SpecHolds();
+    holds.hold({ computer: { keeps: "sandbox", park: async () => true, release: async () => {} } });
+    const made = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: true }, KINDS[kind](named).launch, { hold: () => {} }, undefined, (part) => holds.hold({ checkout: part }), kind);
+    // As the spec builders do: the checkout's answer held after its part.
+    holds.hold({ checkout: made });
+    assert.deepEqual(await holds.release({ parked }), { kind: outcome }, `${kind}, ${parked}`);
+  }
 });

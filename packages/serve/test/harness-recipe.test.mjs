@@ -202,6 +202,19 @@ test("the loader refuses a recipe with the title tie and no announces field, in 
   assert.deepEqual(parseRecipe(JSON.stringify(recipeOf(undefined, TIED))).quirks, { permissionTie: "title" }, "with the field it loads");
 });
 
+test("an owner's recipe file sets no helpers, nor what the built-in Muse recipe alone may: the toolCallId tie, the kinds it allows (tieKinds), a work marker, a bare binary", () => {
+  const helpers = refusalOf(recipeOf(undefined, { helpers: ["/usr/bin/node"] }));
+  assert.equal(helpers.code, RECIPE_CODES.invalid, helpers.message);
+  assert.match(helpers.message, /"helpers" is not a recipe field/);
+  for (const quirks of [{ permissionTie: "toolCallId" }, { permissionTie: "toolCallId", tieKinds: { write: "edit" } }, { permissionTie: "title", tieKinds: { write: "edit" } }, { tieKinds: { bash: "execute" } }, { workMarker: ".git" }]) {
+    const refused = refusalOf(recipeOf(undefined, { ...TIED, quirks, ownTools: "refused", work: "fresh" }));
+    assert.equal(refused.code, RECIPE_CODES.invalid, refused.message);
+  }
+  const bare = recipeOf();
+  bare.release.archives[PLATFORM].format = "binary";
+  assert.equal(refusalOf(bare).code, RECIPE_CODES.binary);
+});
+
 test("the loader refuses an announces path that starts at the update's title, toolCallId, kind, status, rawOutput, content, locations or sessionUpdate: one through them would let a title name a call again", () => {
   // Before: any dotted path loaded, so `{ "tool": "title" }` named a call by a title of exactly `agentrun__write`.
   for (const said of [{ tool: "title" }, { tool: "title.text" }, { tool: "toolCallId" }, { tool: "toolCallId.x" }, { tool: "kind.name" }, { tool: "status" }, { tool: "rawInput.toolName", server: "kind" }, { tool: "rawInput.toolName", args: "status" }]) {

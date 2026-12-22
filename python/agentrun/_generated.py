@@ -1342,6 +1342,11 @@ __all__ = [
     "RunList",
     "RunListWorkingItem",
     "RunListWorkingItemCost",
+    "RunListWorkingItemSpend",
+    "RunListWorkingItemSpendTime",
+    "RunListWorkingItemSpendTimeLinesItem",
+    "RunListWorkingItemSpendTools",
+    "RunListWorkingItemSpendToolsLinesItem",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -1409,6 +1414,7 @@ __all__ = [
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
+    "RunWaiting",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -3954,6 +3960,7 @@ class _RunSummaryRequired(TypedDict):
 
 
 class RunSummary(_RunSummaryRequired, total=False):
+    idle_paused: Literal[True]
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4411,7 +4418,7 @@ class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=Fa
     draft: Literal[True]
 
 
-class RunListWorkingItem(TypedDict):
+class _RunListWorkingItemRequired(TypedDict):
     run_id: str
     agent_id: str
     status: Literal["working"]
@@ -4421,9 +4428,46 @@ class RunListWorkingItem(TypedDict):
     held: bool
 
 
+class RunListWorkingItem(_RunListWorkingItemRequired, total=False):
+    idle_paused: Literal[True]
+    spend: RunListWorkingItemSpend
+
+
 class RunListWorkingItemCost(TypedDict):
     usd: float | None
     cap_usd: float | None
+
+
+class RunListWorkingItemSpend(TypedDict):
+    turn: int
+    tools: RunListWorkingItemSpendTools
+    time: RunListWorkingItemSpendTime
+
+
+class RunListWorkingItemSpendTools(TypedDict):
+    lines: list[RunListWorkingItemSpendToolsLinesItem]
+    incomplete: bool
+
+
+class RunListWorkingItemSpendToolsLinesItem(TypedDict):
+    turn: int
+    charged_by: str | None
+    usd: str
+
+
+class RunListWorkingItemSpendTime(TypedDict):
+    lines: list[RunListWorkingItemSpendTimeLinesItem]
+    incomplete: bool
+
+
+class RunListWorkingItemSpendTimeLinesItem(TypedDict):
+    turn: int
+    provider: str
+    resource: str
+    gpu_type: str | None
+    unit: str
+    quantity: str
+    unheld_quantity: str
 
 
 class SetSourceSyncBody(TypedDict):
@@ -7869,6 +7913,8 @@ class Run(_RunRequired, total=False):
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    idle_paused: Literal[True]
+    waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
@@ -8084,6 +8130,9 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
 
 class RunToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
 class RunPaidCallsRefusedItem(TypedDict):
@@ -15710,7 +15759,7 @@ OPERATIONS: dict[str, Operation] = {
     "handBackRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/hand-back", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearning": Operation(method="GET", path="/runs/{run_id}/learning", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearningDiff": Operation(method="GET", path="/runs/{run_id}/learning/diff", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model", "view"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model", "view", "spend"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "sendMessage": Operation(method="POST", path="/runs/{run_id}/messages", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -16568,9 +16617,9 @@ class RunsResource(Group):
         """What the run proposed, file by file (GET /runs/{run_id}/learning/diff)."""
         return self._call("getRunLearningDiff", (run_id,), None, None, timeout=timeout)
 
-    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
+    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, spend: Literal["true"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
         """Every agent's runs, newest first (GET /runs)."""
-        return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model, "view": view}, timeout=timeout)
+        return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model, "view": view, "spend": spend}, timeout=timeout)
 
     def message(self, run_id: str, body: SendMessageBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> SendMessageResponse:
         """Send the run a message (POST /runs/{run_id}/messages)."""

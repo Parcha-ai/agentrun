@@ -156,7 +156,7 @@ async function job(t, ready, mode = "ok", child) {
     };
     return {
       ...base,
-      modelKey: { fresh: async () => {} },
+      modelKey: { fresh: async () => {}, everHeld: () => true },
       release: async (how) => { live.delete(claim.epoch); releases.push(how?.parked ?? null); },
       ...(mode === "owner" ? { held: { minutes: 30 } } : {}),
       ...(mode === "held" ? { keptWords: () => "Kept computer" } : {}),

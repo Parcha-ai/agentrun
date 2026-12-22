@@ -72,6 +72,23 @@ test("a park whose computer was turned off by then keeps nothing, and says nothi
   assert.equal(rows.some((r) => String(r.summary ?? "").includes(KEPT)), false, JSON.stringify(rows.map((r) => [r.kind, r.summary])));
 });
 
+test("a park for having nothing to do says its computer is kept, and asks no one to decide", async (t) => {
+  const script = [{ say: "done" }];
+  const releases = [];
+  const specOf = (sent) => {
+    const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
+    return async (claim, run) => {
+      const spec = await base(claim, run);
+      return { ...spec, attached: { held: () => false, used() {}, idle: () => true }, keptWords: () => "The sandbox is kept for 10 minutes while you decide.", release: async (how) => { releases.push(how); await spec.release?.(how); } };
+    };
+  };
+  const { row, store } = await capRun(t, { script, specOf, cap: specCap(100), runCap: ({ capUsd: () => 100, modelOf: () => SONNET }) });
+  assert.equal(row.state, "parked", JSON.stringify(row));
+  assert.deepEqual(releases, [{ parked: "idle" }]);
+  const said = timelineOf(await rootEntries(store), { settled: true }).map((r) => String(r.summary ?? ""));
+  assert.deepEqual(said.filter((summary) => summary.includes("is kept")), ["The sandbox is kept for 10 minutes."], JSON.stringify(said));
+});
+
 for (const persistent of [false, true]) test(`model admission waits for fresh usage, persistent=${persistent}`, async t => {
   let reads = 0;
   const { row, sent, store } = await capRun(t, {

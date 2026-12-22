@@ -243,9 +243,36 @@ const MODEL_PARAMETER: Json = {
 /** runslight/1: GET /runs' light view, for a host that polls which runs still work. */
 const VIEW_PARAMETER: Json = {
   name: "view", in: "query", required: false,
-  description: "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
+  description: "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it; a run paused with nothing to do is, from the moment it pauses, with `idle_paused`. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
   schema: { type: "string", enum: ["light"] },
   "x-agentrun-serve": "runslight/1",
+};
+
+/** runslight/2: what each working run of the light view has booked so far on paid tools and computer time. */
+const SPEND_PARAMETER: Json = {
+  name: "spend", in: "query", required: false,
+  description: "`true`, with `view=light` only: each entry of `working` also carries `spend`, what the run has booked so far on paid tools and computer time, under `tools` and `time` as `GET /runs/{run_id}/usage` names them. Browser time and model tokens are not in it. A server of an earlier build refuses the request (400).",
+  schema: { type: "string", enum: ["true"] },
+  "x-agentrun-serve": "runslight/2",
+};
+
+const spendPart = (description: string, required: string[], properties: Record<string, Json>): Json => ({
+  type: "object", additionalProperties: false, required: ["lines", "incomplete"], description,
+  properties: {
+    lines: { type: "array", items: { type: "object", additionalProperties: false, required, properties } },
+    incomplete: { type: "boolean", description: "Something the run has booked is left out of `lines` (they are what is known), so its total is not all known." },
+  },
+});
+const TURN: Json = { type: "integer", minimum: 1 };
+const SPEND: Json = {
+  type: "object", additionalProperties: false, required: ["turn", "tools", "time"],
+  description: "Present only with `spend=true`. Decimal figures are strings.",
+  properties: {
+    turn: { ...(TURN as object), description: "The turn the run is on." } as Json,
+    tools: spendPart("Paid tool calls booked so far, by turn and who charged them. A call still out is not booked yet, and, as in `GET /runs/{run_id}/usage`, the calls of the end-of-run learning turn are not in it. A run with workflow decisions is `incomplete`: their spend is not read here.", ["turn", "charged_by", "usd"], { turn: TURN, charged_by: { type: ["string", "null"] }, usd: { type: "string" } }),
+    time: spendPart("Computer time up to now, by turn, provider and resource. `quantity` is all of it. `unheld_quantity` is the part not (or not yet) booked against the run, so `quantity` less `unheld_quantity` is what the run is held to. While a computer works, its time is booked in stretches of up to 300 seconds, so the held figure lags by that much (longer while the run's start is still being prepared). Summed over all turns it is never over what it ends at. One turn's figure can be over or under: time not booked yet is spread over all the turns by their length. Computer time of the end-of-run learning turn is included, as in `GET /runs/{run_id}/usage`.", ["turn", "provider", "resource", "gpu_type", "unit", "quantity", "unheld_quantity"], { turn: TURN, provider: { type: "string" }, resource: { type: "string" }, gpu_type: { type: ["string", "null"] }, unit: { type: "string" }, quantity: { type: "string" }, unheld_quantity: { type: "string" } }),
+  },
+  "x-agentrun-serve": "runslight/2",
 };
 
 /** Why each capability this server turns off answers 501, by the route's capability. */
@@ -1928,6 +1955,8 @@ const TRIGGER_FIRING_REF = {
 };
 /** A trigger whose firings could not carry the keys its agent's runs owe under AGENTRUN_RUN_KEYS=1 (run-keys.ts firingsOwe). */
 const TRIGGER_RUN_KEYS = "on a server started with AGENTRUN_RUN_KEYS=1, a target whose runs must each bring a tool key this server does not hold (`keys`) is 409 `agent_not_runnable` naming each key at `keys.<NAME>`, and nothing is made or changed: a start_run target's, unless the launch hook is set (each firing then goes to the backend, which starts the run with its keys), and a message_run target's, hook or not.";
+/** idlepause/1: on Run and on RunSummary alike (idle-pause.ts). */
+const IDLE_PAUSED: Json = { type: "boolean", enum: [true], description: "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.", "x-agentrun-serve": "idlepause/1" };
 /** A run's `trigger`, on Run and on RunSummary alike. */
 const RUN_TRIGGER: Json = {
   oneOf: [closed({ id: { type: "string", description: "The trigger (GET /triggers/{trigger_id}); it may have been deleted since." }, firing_key: { type: "string", pattern: "^fir_[0-9a-f]{32}$", description: "The firing that started it." } }), { type: "null" }],
@@ -3209,6 +3238,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         TO_PARAMETER,
         MODEL_PARAMETER,
         VIEW_PARAMETER,
+        SPEND_PARAMETER,
       ],
       responses: { "200": json(ref("schemas/RunList"), "One page of runs, newest first."), ...errors(400, 401, 429, 500) },
     },
@@ -5621,6 +5651,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           cost: { type: "object", additionalProperties: false, required: ["usd", "cap_usd"], properties: { usd: { type: ["number", "null"], description: "The run's `cost.usd` as last listed; null while unknown." }, cap_usd: { type: ["number", "null"], description: "The run's `cost.cap_usd` as last listed; null for none." } } },
           behind: { type: "boolean", description: "The run moved since it was last listed: its status, state and cost may read otherwise now." },
           held: { type: "boolean", description: "A runner holds the run now. False between runners, and for a run no runner is left to take." },
+          idle_paused: { ...(IDLE_PAUSED as object), description: "`true` for a run paused with nothing to do (the run's `idle_paused`), read from its row: current whatever `behind` says, and listed from the moment it pauses. Absent otherwise." },
+          spend: SPEND,
         },
       },
       description: "Present only with `view=light`: the runs last listed working, newest first.",
@@ -5865,6 +5897,19 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     egress: { type: "string", enum: ["open"], description: "On the run read alone, never a list's: `open` when its start opened its computer's egress (RunCreate `egress`); absent when it did not.", "x-agentrun-serve": "runegress/1" },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
+    idle_paused: IDLE_PAUSED,
+    waiting: {
+      type: "object",
+      required: ["for", "ahead", "message"],
+      additionalProperties: false,
+      properties: {
+        for: { enum: ["runner"], description: "What it waits for." },
+        ahead: { type: "integer", minimum: 0, description: "The waiting runs that started before it." },
+        message: { type: "string", description: "The same in words, to print." },
+      },
+      description: "On the run read alone, never a list's: why a run that no runner holds is not working yet. Absent for a run a runner holds, a run nothing would start now, and one a free slot is about to take.",
+      "x-agentrun-serve": "runwaiting/1",
+    },
     paid_calls_refused: {
       type: "array",
       description: "The paid tool calls the run went on without, on a run started with `raises: \"never\"`: each a call of the agent's own that its cap had no room for, answered to the agent in words that say so (nothing sent, nothing charged), after which the run went on. One item per provider and what its allowance lacked, in the order each was first refused, each call once (a replay is the same call); its end-of-run learning turn's calls are not counted. These calls are no wind-down for the cap: `stopped_for` and `budget_refused_calls` never count them. Empty for every other run: one that may be raised pauses at its cap (`pending.kind` `budget`) instead, and a workflow run or a pane keeps none. Sent on the run read by a server that keeps it (`paidrefused/1`); absent from an earlier one's answer and from list items.",
@@ -5960,6 +6005,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     example: { description: "A value the field accepts, said in `message` too: the operation's documented request body's value there, else the schema's example, const or option, else one made from its type; each is suggested only once the route's own check of the body takes it in place (else the schema, for a value the document gives), so this server never suggests a value it refuses. Absent when there is none. For a field the body does not keep that an object inside it does, the body with the field where it belongs, as `fix` shows it: `{\"definition\": {\"name\": \"Due diligence\"}}`.", "x-agentrun-serve": "explain/1" },
   },
   RunSummary: {
+    idle_paused: IDLE_PAUSED,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
@@ -6116,8 +6162,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: {
         index: { type: "integer", minimum: 1, description: "The job's place among the media program's calls, 1 for its first call of any kind: a gap is a call that made no job (a search, an upload, a save)." },
         model: { type: "string", description: "The model the job was sent to, as the program named it." },
-        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
-        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
+        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`, or `content_policy` where the model provider's content policy refused it), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
+        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise." },
         outputs: { type: "integer", minimum: 0, description: "A completed job's output files, counted. Absent otherwise." },
         meter: { enum: ["metered", "pending", "unknown", "none"], description: "The runner's own accounting of the job's charge, never a bill: `metered`, booked at the figure its record shows the runner was told; `pending`, admitted and not yet booked while the run is live; `unknown`, booked at no figure, cut, at its hold or at a figure its record can't tell from its hold, or left unbooked by the run's end; `none`, no charge admitted, or its hold given back unused." },
         runner_metered_usd: { type: ["number", "null"], minimum: 0, description: "With `meter` `metered` alone: the figure the runner booked, $0 included. This server never sends null; a host in front that bills the run itself may leave it out or send null." },

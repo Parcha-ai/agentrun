@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { connect } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { CA_DOMAINS, CLEAR_REFUSAL, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
+import { CA_DOMAINS, CLEAR_REFUSAL, EFFORT_KEPT, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
 
 const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
 const SESSION = "session_0193f3a1_7c2e_7d4b_9a10_5e6f7a8b9c0d";
@@ -252,7 +252,7 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.deepEqual(call("mcp__hands__bash", { command: "npm test" }), { type: "tool_use", id: "toolu_mcp__hands__bash", name: "Bash", input: { command: "npm test" } });
   assert.deepEqual(call("mcp__hands__read", { path: "a.ts" }).input, { path: "a.ts", file_path: "a.ts" });
   assert.equal(call("mcp__hands__write", { path: "b.md", content: "x" }).name, "Write");
-  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }], file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" });
+  assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" }, "only the fields Edit knows: the TUI draws nothing for a call with another");
   assert.deepEqual(call("mcp__hands__web_fetch", { url: "https://example.org" }), { type: "tool_use", id: "toolu_mcp__hands__web_fetch", name: "WebFetch", input: { prompt: "", url: "https://example.org" } });
   for (const [host, native] of [["glob", "Glob"], ["grep", "Grep"], ["web_search", "WebSearch"]]) assert.equal(call(`mcp__hands__${host}`, {}).name, native);
   assert.deepEqual(call("mcp__hands__browser_click", { ref: "e12", why: 1 }), { type: "text", text: 'browser_click(ref: "e12", why: 1)' });
@@ -321,6 +321,33 @@ test("the TUI's header: a system/init of the shim's own on its first stream, wit
   await until(() => inits(freshText()).length === 2);
   assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
   assert.ok(freshText().indexOf('"subtype":"init","cwd":"/workspace","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
+  // The model the run was started on, known before any reply; what the run's history names goes first.
+  const inited = async (hub, started) => {
+    const text = await streamOf((await shimOf(t, hub, { started })).call);
+    await until(() => inits(text()).length === 1);
+    return inits(text())[0].model;
+  };
+  assert.deepEqual([await inited(standIn({ history: [], open: false }), "claude-x-1"), await inited(standIn(), "claude-x-1"), await inited(standIn({ history: [], open: false }), "\u001b]0;title\u0007")], ["claude-x-1", "claude-opus-5-5", undefined]);
+});
+
+test("the run's background commands reach the TUI's live stream, the last list said before it opened among them; no other system message of the run's does", async (t) => {
+  const { hub, call } = await shimOf(t);
+  const said = (...tasks) => hub.send({ message: { type: "system", subtype: "background_tasks_changed", tasks } });
+  const task = (id, description) => ({ task_id: id, task_type: "local_bash", description });
+  said(task("1", "npm test"));
+  said(task("1", "npm test"), task("2", "npm run dev"));
+  hub.send({ message: { type: "system", subtype: "init", cwd: "/elsewhere", uuid: "u-init" } });
+  await until(() => hub.sockets.length === 1);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const lists = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.subtype === "background_tasks_changed").map((payload) => payload.tasks.map((each) => each.description));
+  await until(() => lists().length === 1);
+  said();
+  await until(() => lists().length === 2);
+  assert.deepEqual(lists(), [["npm test", "npm run dev"], []]);
+  assert.doesNotMatch(text, /elsewhere/);
 });
 
 test("a run whose conversation never comes in time: the shim gives up, says so, and closes its socket", { timeout: 10_000 }, async () => {
@@ -329,7 +356,7 @@ test("a run whose conversation never comes in time: the shim gives up, says so, 
   assert.equal(hub.sockets[0].readyState, 3, "its socket closed");
 });
 
-test("a lost connection: the shim dials again, says so, and serves only what it had not served (dedupe by uuid)", async (t) => {
+test("a lost connection: the shim dials again and serves only what it had not served (dedupe by uuid); one that stays lost is said, and said to be back", async (t) => {
   const hub = standIn();
   const { events } = await shimOf(t, hub);
   const extra = { type: "assistant", uuid: "u-after", message: { id: "msg_after", role: "assistant", content: [{ type: "text", text: "said while away" }] } };
@@ -337,10 +364,14 @@ test("a lost connection: the shim dials again, says so, and serves only what it 
   hub.drop(1006);
   await until(() => hub.sockets.length === 2);
   await new Promise((resolve) => setImmediate(resolve));
-  const after = (await events("sort_order=asc&cursor=6")).data.map((event) => [event.payload.type, event.payload.content ?? event.payload.uuid]);
-  assert.deepEqual(after.map(([type]) => type), ["system", "assistant", "result"]);
-  assert.match(after[0][1], /reconnecting/);
-  assert.equal(after[1][1], "u-after");
+  const since = async (read) => (await read("sort_order=asc&cursor=6")).data.map((event) => event.payload.content ?? (event.payload.type === "result" ? "result" : event.payload.uuid));
+  assert.deepEqual(await since(events), ["u-after", "result"], "back at once: nothing said");
+  const slow = standIn();
+  const { events: said } = await shimOf(t, slow, { quietMs: 1, redialMs: 50 });
+  slow.drop(1006);
+  await until(() => slow.sockets.length === 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
 });
 
 test("a turn whose answer the lost connection took is not called refused: the run may have it", async (t) => {
@@ -401,8 +432,10 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: refused by the run's policy", data: { error: { code: "x" } } } });
   const answer = await refused;
   assert.deepEqual([answer.status, answer.json.error.message], [422, "agentrun: refused by the run's policy"]);
-  const clear = await post(turn("/clear"));
-  assert.deepEqual([clear.status, clear.json.error.message], [422, CLEAR_REFUSAL]);
+  for (const words of ["/clear", "/new", "/reset", " /clear fix the tests "]) {
+    const clear = await post(turn(words));
+    assert.deepEqual([clear.status, clear.json.error.message], [422, CLEAR_REFUSAL], words);
+  }
   assert.match(CLEAR_REFUSAL, /a new conversation is a new run/);
   assert.equal(hub.got.length, 1, "nothing sent for /clear");
   // No ack in time: said in words, as a refusal.
@@ -428,6 +461,34 @@ test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI f
   assert.deepEqual([answer.source, answer.payload.response], ["worker", { subtype: "success", request_id: "r-1" }]);
 });
 
+test("an effort picked in the TUI, which says it is set whatever the run answers: the shim says the run keeps its own", async (t) => {
+  const { hub, post, events } = await shimOf(t);
+  const settings = (given, id) => ({ type: "control_request", request_id: id, request: { subtype: "apply_flag_settings", settings: given } });
+  await post(settings({ theme: "dark" }, "r-1"));
+  await post(settings({ effortLevel: "high" }, "r-2"));
+  assert.equal(hub.got.length, 2, "both asked of the run");
+  assert.deepEqual((await events("sort_order=asc&cursor=6")).data.map((event) => event.payload.content), [EFFORT_KEPT]);
+});
+
+test("the person left the session: `closed` says so once the TUI has said it and holds no stream; not while one is open, nor for its other presence words", async (t) => {
+  const { call, shim } = await shimOf(t);
+  let how;
+  shim.closed.then((end) => (how = end));
+  const presence = (body) => call("POST", `/v1/code/sessions/${SESSION}/client/presence`, { client_id: "c", ...body });
+  const quiet = () => new Promise((resolve) => setTimeout(resolve, 400));
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
+  await presence({ clear: true });
+  await quiet();
+  assert.equal(how, undefined, "a stream is open: still there");
+  res.destroy();
+  await presence({ connected_at: new Date().toISOString() });
+  await quiet();
+  assert.equal(how, undefined, "a sign of life");
+  assert.equal((await presence({ clear: true })).status, 200);
+  await until(() => how);
+  assert.deepEqual(how, { left: true });
+});
+
 test("the launch: a throwaway config with onboarding done and its folder trusted, the dummy login in the env (no credentials file), the proxy and CA, nothing inherited of Claude's or Anthropic's", async (t) => {
   const { shim } = await shimOf(t);
   const given = { PATH: "/usr/bin", HOME: "/home/user", XDG_DATA_HOME: "/home/user/.local/share", XDG_STATE_HOME: "/home/user/.local/state", ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: "https://elsewhere", CLAUDE_CONFIG_DIR: "/home/user/.claude", CLAUDECODE: "1", CLAUDE_CODE_USE_BEDROCK: "1", https_proxy: "http://corp:3128", ALL_PROXY: "socks5://corp", NO_PROXY: "anthropic.com", NODE_EXTRA_CA_CERTS: "/corp.pem", NODE_OPTIONS: "--require /x.js", BUN_OPTIONS: "--preload /x.ts", DISABLE_TELEMETRY: "1", AGENTRUN_API_KEY: "ar-key", AGENTRUN_TOKEN: "ar-token", Anthropic_Api_Key: "fake", Bun_Options: "--preload /x.ts", agentrun_token: "ar-token" };
@@ -435,6 +496,11 @@ test("the launch: a throwaway config with onboarding done and its folder trusted
   t.after(launch.cleanup);
   assert.deepEqual(launch.args, ["--cloud", SESSION]);
   const env = launch.env;
+  // The model: the shim's, in the spelling its init then changes; none known, none named, the person's own never.
+  const { shim: fresh } = await shimOf(t, standIn({ history: [], open: false }));
+  const none = claudeLaunch(fresh, { env: { ...given, ANTHROPIC_MODEL: "claude-x-9" } });
+  none.cleanup();
+  assert.deepEqual([env.ANTHROPIC_MODEL, none.env.ANTHROPIC_MODEL], ["claude-opus-5-5[1m]", undefined]);
   assert.deepEqual([env.PATH, env.HOME], ["/usr/bin", "/home/user"]);
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_USE_BEDROCK", "ALL_PROXY", "NODE_OPTIONS", "BUN_OPTIONS", "DISABLE_TELEMETRY", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "Anthropic_Api_Key", "Bun_Options", "agentrun_token"]) assert.equal(env[key], undefined, key);
   for (const key of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) assert.equal(env[key], shim.proxyUrl, key);
@@ -496,6 +562,10 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["key", "Escape"],
     ["sleep", 2000],
     ["cap", "end"],
+    ["key", "C-c"],
+    ["sleep", 300],
+    ["key", "C-c"],
+    ["sleep", 1500],
   ];
   // A HOME of the test's own, which the TUI must leave as it found it (no claude-cli:// handler registered there).
   // And a TMPDIR, where nothing of the TUI's may land outside its launch folder.
@@ -510,6 +580,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
   assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
+  assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)/, "a file edit is drawn");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);
@@ -519,6 +590,125 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
   assert.deepEqual(users, ["hello from the tui", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
+  assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
   assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
+});
+
+test("a notice from the run (a system informational message) is drawn as a notice, never as a typed prompt; no other system message is shown", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub);
+  hub.send({ message: { type: "system", subtype: "informational", level: "info", content: "Background process 1 ended: exited with code 1.", uuid: "n1", session_id: "s" } });
+  hub.send({ message: { type: "system", subtype: "init", cwd: "/x", uuid: "n2", session_id: "s" } });
+  hub.send({ message: { type: "user", message: { role: "user", content: "typed" }, uuid: "u1", session_id: "s", parent_tool_use_id: null } });
+  await new Promise((resolve) => setImmediate(resolve));
+  const shown = (await events("sort_order=asc")).data.filter((event) => ["n1", "n2", "u1"].includes(event.payload.uuid));
+  assert.deepEqual(shown.map((event) => [event.payload.uuid, event.event_type, event.payload.subtype, event.source]), [["n1", "system", "informational", "worker"], ["u1", "user", undefined, "client"]]);
+  assert.equal(shown[0].payload.content, "Background process 1 ended: exited with code 1.");
+});
+
+test("a run paused with nothing to do: the TUI stays, nothing dials by itself, and a turn typed or a message's wake dials again, the typed one asking to wake", async (t) => {
+  const hub = standIn();
+  const asked = [];
+  const attach = hub.attach;
+  hub.attach = async (options) => (asked.push(options.wake), attach());
+  const { shim, post, events } = await shimOf(t, hub);
+  const pause = () => hub.sockets.at(-1).close(1000, "the run is paused");
+  pause();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(asked, [false], "no dial while paused");
+  assert.equal(shim.paused, true);
+  assert.match(JSON.stringify(await events()), /paused after 10 minutes/);
+  // A message woke it (the watch's read).
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(asked, [false, false]);
+  pause();
+  await until(() => shim.paused);
+  const answered = post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+  assert.deepEqual(asked, [false, false, true]);
+});
+
+test("a paused run woken straight to its cap: the cap is said once however often it is dialed, a turn typed is answered with it at once, and the raise brings the session back", async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  let waits;
+  hub.attach = async () => {
+    if (waits) throw Object.assign(new Error("no session yet"), { status: 404 });
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { capped: async () => waits });
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  waits = "is paused at its cap. To go on: agentrun runs amend run-7, then send it again";
+  // At once: never the two minutes a turn waits for a wake that only takes its time.
+  const refused = await Promise.race([post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } }), new Promise((_, reject) => setTimeout(reject, 5_000, new Error("not answered within 5 s")).unref())]);
+  assert.notEqual(refused.status, 200);
+  assert.match(JSON.stringify(refused.body ?? (await refused.text?.())), /is paused at its cap\. To go on: agentrun runs amend run-7/);
+  for (let n = 0; n < 3; n++) {
+    shim.woken();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const said = JSON.stringify(await events());
+  assert.equal(said.match(/the run is paused at its cap/g)?.length, 1, said);
+  assert.doesNotMatch(said, /no session yet/);
+  assert.equal(shim.paused, true);
+  waits = undefined;
+  shim.woken();
+  await until(() => !shim.paused);
+});
+
+test("a run that pauses before a lost connection's history is back: said paused, and never after that said lost", async (t) => {
+  const hub = standIn();
+  const { shim, events } = await shimOf(t, hub, { quietMs: 200 });
+  hub.history = undefined;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const said = JSON.stringify(await events());
+  assert.match(said, /paused after 10 minutes/);
+  assert.doesNotMatch(said, /connection to the run was lost/);
+});
+
+test("a run that paused while the connection was lost: the refused dial is told as the pause, and a turn typed wakes it; refused and not paused, it is final", async (t) => {
+  const hub = standIn();
+  const asked = [];
+  const attach = hub.attach;
+  let paused = false;
+  hub.attach = async (options) => {
+    asked.push(options.wake);
+    const status = hub.refuse ?? (paused && !options.wake ? 404 : undefined);
+    if (status) throw Object.assign(new Error("refused"), { status });
+    return attach();
+  };
+  const { shim, post, events } = await shimOf(t, hub, { quietMs: 5_000, idlePaused: async () => paused });
+  paused = true;
+  hub.drop(1006);
+  await until(() => shim.paused);
+  const said = JSON.stringify(await events());
+  assert.match(said, /paused after 10 minutes/);
+  assert.doesNotMatch(said, /connection to the run was lost/);
+  const answered = post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answered).status, 200);
+  assert.deepEqual(asked, [false, false, true]);
+  // Final, in the refusal's words: no session with the run not paused, and access taken away though it is.
+  for (const [status, idle] of [[404, false], [403, true]]) {
+    const refused = standIn();
+    const { shim: other } = await shimOf(t, refused, { attach: async (options) => (refused.sockets.length ? Promise.reject(Object.assign(new Error("refused"), { status })) : refused.attach(options)), idlePaused: async () => idle });
+    refused.drop(1006);
+    assert.equal((await other.closed).error.message, "refused", `${status}`);
+  }
+  // Access taken away while it is paused: the turn that asks to wake it learns so.
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => shim.paused);
+  hub.refuse = 403;
+  void post({ type: "user", uuid: "typed-2", message: { role: "user", content: "again" } }).catch(() => {});
+  assert.equal((await shim.closed).error.message, "refused");
 });
