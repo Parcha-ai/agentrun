@@ -4178,11 +4178,14 @@ class SqliteStore implements Store, LeaseStore {
           receipt = { ...turnRaise.key, answer: turnRaise.acknowledge(cut) };
         }
       }
+      // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
+      // which any message wakes.
+      const unparked = receipt && kind !== "raise" && questionMark === undefined;
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt && kind !== "raise" && questionMark === undefined ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
-        params: [kind, json(body), this.#now(), runId],
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${unparked ? " AND (state <> 'parked' OR summary = ?)" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        params: [kind, json(body), this.#now(), runId, ...(unparked ? [IDLE_PAUSED_WORDS] : [])],
         expect: { kind: "final", runId },
       });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).

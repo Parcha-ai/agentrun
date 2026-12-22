@@ -673,6 +673,13 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   await until(() => run.askedWith("trigger words") === 1, "the trigger's message on the model", 120_000);
   await run.paused();
   assert.equal(run.askedWith("trigger words"), 1, "it ran once");
+  // A keyed steer wakes it too, once.
+  const keyed = () => api("POST", `/runs/${id}/messages`, { content: "keyed words", expect_mode: "steer" }, { "idempotency-key": "keyed-once" });
+  assert.equal((await keyed()).status, 202);
+  await until(() => run.askedWith("keyed words") === 1, "the keyed message on the model", 120_000);
+  await run.paused();
+  assert.equal((await keyed()).headers.get("idempotent-replayed"), "true");
+  assert.equal(run.askedWith("keyed words"), 1, "it ran once");
 });
 
 /** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */

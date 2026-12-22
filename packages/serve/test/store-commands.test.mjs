@@ -83,3 +83,26 @@ test("a trigger's message makes a run paused idle claimable, and no other park",
   assert.ok((await store.command("run-1", fromTrigger)).id > first.id);
   assert.deepEqual(await store.runs.claimable(), ["run-1"], "paused idle: a trigger's message wakes it");
 });
+
+test("a keyed steer lands on a run paused idle, and on no other park, which keeps no command and uses up no key", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const park = async (summary) => {
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+    await store.runs.update(claim, { state: "parked", summary });
+    await store.release(claim);
+  };
+  const keyed = (key) => ({ scope: "message:run-1", key, fingerprint: `v1:${key}`, lifetimeMs: 60_000 });
+  const steer = (key) => store.command("run-1", { kind: "steer", body: { text: "go on" } }, { receipt: { ...keyed(key), answer: { status: 202, body: {} } } });
+  for (const [key, summary] of [["approval", "Waiting for your approval."], ["cap", "Paused at its $2.00 cap."]]) {
+    await park(summary);
+    await assert.rejects(steer(key), RunFinal, summary);
+    assert.equal(await store.mutationReceipt(keyed(key)), undefined, `${summary} The key is not used up.`);
+    await store.runs.wake("run-1");
+  }
+  assert.deepEqual(await store.commands("run-1", 0), [], "no command written");
+  await park(IDLE_PAUSED_WORDS);
+  const sent = await steer("idle");
+  assert.equal((await store.mutationReceipt(keyed("idle"))).commandId, sent.id);
+  assert.deepEqual(await store.runs.claimable(), ["run-1"]);
+});

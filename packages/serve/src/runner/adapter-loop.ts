@@ -1383,6 +1383,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const busy = heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined || (await attached.busy?.()) === true;
         // Asked again after the await: a message or a stop that came meanwhile is this claim's.
         if (!waiting()) break;
+        // And the front: a person's `!command` or a client that came during it is held for, so the hold goes on.
+        if (!attached.idle()) continue;
         if (!busy) {
           holdIdle = true;
           // From here to the seal no message is placed: its row stays untaken, and wakes the parked run.

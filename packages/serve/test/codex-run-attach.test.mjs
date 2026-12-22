@@ -1499,7 +1499,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 /** A trigger's message, as trigger-targets.ts has it written: it answers no person. */
 const triggerSays = (store, id, words) => store.command(id, { kind: "steer", body: { text: words, message_id: randomUUID(), answers: false, origin: { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false } } });
 
-for (const who of ["a person", "a trigger"]) test(`a message from ${who} sent as the run parks is run once, and an attach that asks as it parks gets a live session`, { timeout: 300_000 }, async (t) => {
+for (const who of ["a person", "a person with a key", "a trigger"]) test(`a message from ${who} sent as the run parks is run once, and an attach that asks as it parks gets a live session`, { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, gw, store } = server;
   let { id, tui } = await talked(t, server);
@@ -1510,7 +1510,7 @@ for (const who of ["a person", "a trigger"]) test(`a message from ${who} sent as
     const words = `raced message ${n}`;
     if (who === "a trigger") await triggerSays(store, id, words);
     else {
-      const sent = await api("POST", `/runs/${id}/messages`, { content: words, expect_mode: "steer" });
+      const sent = await api("POST", `/runs/${id}/messages`, { content: words, expect_mode: "steer" }, who === "a person with a key" ? { "idempotency-key": `raced-${n}` } : {});
       assert.equal(sent.status, 202, JSON.stringify(sent.body));
     }
     await until(() => askedWith(gw, words) === 1, `${words} on the model`, 60_000);
@@ -1523,6 +1523,34 @@ for (const who of ["a person", "a trigger"]) test(`a message from ${who} sent as
   const asked = await dial(t, server, id, { "agentrun-wake": "1" });
   assert.ok(asked, "the asking attach got a session");
   await asked.turn("typed after the wake");
+});
+
+test("a keyed steer wakes a run paused idle once: its key answers the same again and a resolve reads it, and a follow-up after a turn is refused as for any run still going", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const { api, gw, store } = server;
+  const { id, tui } = await talked(t, server);
+  assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+  await pausedSoon(server, id);
+  const post = (body, key) => api("POST", `/runs/${id}/messages`, body, { "idempotency-key": key });
+  const steers = async () => (await store.commands(id, 0)).filter((command) => command.kind === "steer").length;
+  const before = await steers();
+  const after = await post({ content: "after a turn", expect_mode: "follow_up", follow_up_after: "1.1" }, "after-turn");
+  assert.deepEqual([after.status, after.body.error?.details?.reason], [412, "mode_not_expected"], JSON.stringify(after.body));
+  assert.deepEqual([await steers(), (await store.runs.get(id)).state], [before, "parked"], "nothing written");
+  const send = (more = {}) => post({ content: "keyed words", expect_mode: "steer", ...more }, "keyed-once");
+  const first = await send();
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  await until(() => askedWith(gw, "keyed words") === 1, "the message's turn on the model", 60_000);
+  await pausedSoon(server, id);
+  const { epoch } = await store.runs.get(id);
+  for (const again of [await send(), await send({ resolve_only: true })]) {
+    assert.deepEqual([again.status, again.body, again.headers.get("idempotent-replayed")], [202, first.body, "true"]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.deepEqual([await steers(), askedWith(gw, "keyed words"), (await store.runs.get(id)).epoch], [before + 1, 1, epoch], "nothing run twice");
+  // Keyed with no mode named: written, and wakes it, as before.
+  assert.equal((await post({ content: "no mode named" }, "no-mode")).status, 202);
+  await until(() => askedWith(gw, "no mode named") === 1, "its turn on the model", 60_000);
 });
 
 /** A new run of `coder` with a TUI attached and no turn yet. */
