@@ -23,10 +23,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:net";
 import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
+import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, attachPath, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, REFUSED, RUN_PAUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, RUN_PAUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
@@ -396,9 +397,35 @@ export function textMessages(onText, { handshake = false, wanted = () => true, l
   };
 }
 
+/** Whether a close the server sent is one the TUI is to have (the run ended or paused, the attach refused). Any other is
+ *  its session going away: a gap (codex-gap.mjs). */
+export const serversClose = (code, reason) => [RUN_ENDED, RUN_PAUSED].some((close) => code === close.code && reason === close.reason) || REFUSED_CLOSES.has(code);
+
+/** A refusal of a redial that no later dial changes: a 4xx but 404 (a session not up yet, or a run that is gone: the
+ *  run's read says which), 408 and 429. */
+const finalRefusal = (status) => status >= 400 && status < 500 && status !== 404 && status !== 408 && status !== 429;
+
+/** One dial of run `runId`'s session while it is away (codex-gap.mjs): "up", "away", or "over", the TUI then closed
+ *  through `onRefused(words)`. A run that ended is the run watch's to close. */
+function sessionDial({ cli, target, io, runId, path, flags, onRefused }) {
+  const base = new URL(target.base);
+  return async (signal) => {
+    const { status, message } = await probe(base, path, target.token, signal, { refusal: finalRefusal });
+    if (signal.aborted || status === 101) return "up";
+    if (finalRefusal(status)) return onRefused(attachRefusal(status, message), false), "over";
+    const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.any([signal, AbortSignal.timeout(WATCH_MS)]) }).catch(() => undefined);
+    if (read?.refused && [401, 403, 404, 410].includes(read.refused.status)) return onRefused(read.refused.status === 404 ? `Run ${runId} was not found.` : read.refused.message, false), "over";
+    // Paused at its cap, it has no session until the cap is raised: said, never waited out.
+    const waits = atCap(read?.answer, runId, flags);
+    if (waits) return onRefused(`Run ${runId} ${waits}.`, false), "over";
+    return "away";
+  };
+}
+
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What the server sends is
- *  read for the run's end (runEndTap: `onEnd`), never changed. */
-function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused) {
+ *  read for the run's end (runEndTap: `onEnd`), never changed. While the run's session is away the TUI's connection is
+ *  held (codex-gap.mjs `gaps`). */
+function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gaps) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -415,15 +442,15 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused) {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
         remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused));
-        remote.pipe(local);
-        local.pipe(remote);
+        remote.on("data", link.fromServer);
+        local.on("data", link.fromClient);
         local.resume();
       });
-      const end2 = () => (local.destroy(), remote.destroy());
-      remote.on("error", end2);
-      local.on("error", end2);
-      remote.on("close", () => local.destroy());
-      local.on("close", () => remote.destroy());
+      const link = gaps.link(local, remote);
+      remote.on("error", () => remote.destroy());
+      local.on("error", () => local.destroy());
+      remote.on("close", () => link.dropped());
+      local.on("close", () => link.gone());
     };
     local.on("data", onData);
   });
@@ -517,11 +544,16 @@ export const CODEX = {
     let refuse = () => {};
     // The run paused with nothing to do: the TUI is closed, and started again in this terminal once it is woken.
     let pause = () => {};
-    const server = await relay(sock, base, path, target.token, () => end(), (reason, unattached) => {
+    const onRefused = (reason, unattached) => {
       if (refusedWith === undefined) refusedUnattached = unattached && !heardOnce;
       refusedWith ??= reason;
       refuse();
-    }, () => void (heardOnce = true), () => pause());
+    };
+    const gaps = codexGaps({
+      dialSession: sessionDial({ cli, target, io, runId, path, flags: targetFlags(values), onRefused }),
+      over: serversClose,
+    });
+    const server = await relay(sock, base, path, target.token, () => end(), onRefused, () => void (heardOnce = true), () => pause(), gaps);
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -540,6 +572,8 @@ export const CODEX = {
     let left;
     for (let again = false; ; again = true) {
       const asked = again ? wakeArgs(args) : args;
+      // A gap the TUI before this one was closed in is not this one's to be told of.
+      gaps.fresh();
       room = leaveRoom(io.stdout, asked, sock, env.AGENTRUN_CODEX_HOME !== undefined);
       // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
       terminal = keptTerminal(io.stdout);

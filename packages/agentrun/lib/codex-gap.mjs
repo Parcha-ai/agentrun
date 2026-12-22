@@ -1,0 +1,257 @@
+// What keeps a Codex TUI alive while the run's session is away (its runner handing the run back, a server restarting).
+//
+// Codex 0.172 reconnects on its own once its socket closes, but gives that 120 s in all (codex-rs tui app/reconnect.rs),
+// then never tries again. So a socket the TUI has its conversation on is not closed when the server's side drops: the
+// TUI is told in one line, the CLI dials the run's session until it is up, and only then is the TUI's socket closed, for
+// Codex to reconnect to a session that answers, its draft kept. Nothing the TUI sends meanwhile is kept or replayed: each
+// request is refused, so a message goes back into its box.
+import { setTimeout as sleep } from "node:timers/promises";
+
+export const SAY_AWAY = "Reconnecting to the run. Your draft stays; this terminal comes back by itself.";
+export const SAY_BACK = "Reconnected to the run.";
+/** A message the TUI sends while the session is away: refused as invalid (-32600), which Codex answers by putting the
+ *  text back in its box. */
+export const NOT_SENT = "Not sent: reconnecting to the run. Press Enter again once it is back.";
+export const NOT_DONE = "Not done: reconnecting to the run. Try again once it is back.";
+/** A request the server had when the connection dropped: it may have been taken, so it is never said refused. */
+export const UNCONFIRMED = "The connection to the run dropped before this was answered. It has not been sent again.";
+
+/** The most of a WebSocket frame held to be read whole; a longer one passes through as it comes. */
+const FRAME_MAX = 32 * 1024 * 1024;
+/** How long after the TUI has its conversation again the "back" line is sent: Codex draws the conversation anew as it
+ *  reconnects, over a line that comes with the answer. */
+const BACK_MS = 1_500;
+const SENDS = new Set(["turn/start", "turn/steer"]);
+/** The requests whose answer puts the TUI on a conversation. */
+const OPENS = new Set(["thread/start", "thread/resume", "thread/fork"]);
+
+/** The wait before dial `n` (from 0) of a session that is away: doubling up to 8 s, spread over its upper half so many
+ *  terminals do not reach a new runner together. */
+export const redialMs = (n, random = Math.random) => Math.round(Math.min(8_000, 500 * 2 ** n) * (0.5 + random() / 2));
+
+/** One direction of a WebSocket, however its bytes are cut. Bytes go to `pass` as they come, but for a close frame's,
+ *  which is kept and handed to `close(raw, payload)` once whole. `frame({ fin, op, payload })` for each other frame read
+ *  whole (payload unmasked). Bytes that are no plain WebSocket (a reserved bit: compressed, or not a frame at all) are
+ *  only passed on from there, and `opaque()` is true. A frame past FRAME_MAX is passed and not read. `partial()`: part way
+ *  through a frame. */
+export function wholeFrames({ pass, frame, close }) {
+  let head = [];
+  let now;
+  let closing;
+  let opaque = false;
+  const finish = () => {
+    const { fin, op, key, parts, kept } = now;
+    now = undefined;
+    head = [];
+    if (!kept) return;
+    let payload = Buffer.concat(parts);
+    if (key) payload = Buffer.from(payload.map((byte, i) => byte ^ key[i & 3]));
+    if (!closing) return frame({ fin, op, payload });
+    const raw = Buffer.from(closing);
+    closing = undefined;
+    close(raw, payload);
+  };
+  const read = (chunk) => {
+    if (opaque) return pass(chunk);
+    let from = 0;
+    let at = 0;
+    while (at < chunk.length) {
+      if (now) {
+        const n = Math.min(now.left, chunk.length - at);
+        if (now.kept) now.parts.push(chunk.subarray(at, at + n));
+        if (closing) closing.push(...chunk.subarray(at, at + n)), (from = at + n);
+        at += n;
+        now.left -= n;
+        if (!now.left) finish();
+        continue;
+      }
+      if (!head.length) {
+        if (chunk[at] & 0x70) return (opaque = true), pass(chunk.subarray(from));
+        if ((chunk[at] & 0x0f) === 8) {
+          if (at > from) pass(chunk.subarray(from, at));
+          closing = [];
+        }
+      }
+      if (closing) closing.push(chunk[at]), (from = at + 1);
+      head.push(chunk[at++]);
+      if (head.length < 2) continue;
+      const masked = (head[1] & 0x80) !== 0;
+      const short = head[1] & 0x7f;
+      const lengthEnd = short === 126 ? 4 : short === 127 ? 10 : 2;
+      if (head.length < lengthEnd + (masked ? 4 : 0)) continue;
+      const bytes = Buffer.from(head);
+      const left = short === 126 ? bytes.readUInt16BE(2) : short === 127 ? Number(bytes.readBigUInt64BE(2)) : short;
+      now = { fin: (head[0] & 0x80) !== 0, op: head[0] & 0x0f, key: masked ? bytes.subarray(lengthEnd) : undefined, left, parts: [], kept: left <= FRAME_MAX };
+      if (!left) finish();
+    }
+    if (at > from) pass(chunk.subarray(from, at));
+  };
+  read.partial = () => now !== undefined || head.length > 0;
+  read.opaque = () => opaque;
+  return read;
+}
+
+/** A server's frame: final, unmasked. */
+function frameOf(op, payload) {
+  const n = payload.length;
+  const head = n < 126 ? Buffer.from([0x80 | op, n]) : n < 65536 ? Buffer.from([0x80 | op, 126, n >> 8, n & 0xff]) : Buffer.concat([Buffer.from([0x80 | op, 127]), Buffer.from(BigUint64Array.of(BigInt(n)).buffer).reverse()]);
+  return Buffer.concat([head, payload]);
+}
+
+/** Text messages of frames, whole however they were fragmented: `onText(text)`. */
+function messages(onText) {
+  let parts;
+  return ({ fin, op, payload }) => {
+    if (op === 1) parts = [payload];
+    else if (op === 0 && parts) parts.push(payload);
+    else return;
+    if (!fin) return;
+    const whole = Buffer.concat(parts);
+    parts = undefined;
+    onText(whole.toString("utf8"));
+  };
+}
+
+const parsed = (text) => {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Bytes to `to`, `from` paused while `to` is full. */
+function pass(to, from, bytes) {
+  if (to.destroyed || !to.writable) return;
+  if (!to.write(bytes) && !from.isPaused()) {
+    from.pause();
+    to.once("drain", () => from.resume());
+  }
+}
+
+/** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), or `"over"`
+ *  (the run ended or the attach is refused; the caller closes the TUI). `over(code, reason)`: whether a close the server
+ *  sent is one the TUI is to be given (the run's end, a refusal). `link(local, remote)` joins the TUI's socket to the
+ *  server's, past the handshake the caller sent: `dropped()` once the server's side has closed, `gone()` once the TUI's
+ *  has. */
+export function codexGaps({ dialSession, over, random }) {
+  // A gap is said once, and its end once, however many connections it takes.
+  let away = false;
+  const link = (local, remote) => {
+    const asked = new Map();
+    const stop = new AbortController();
+    let opened = false;
+    let held = false;
+    let head = true;
+    let headBytes = Buffer.alloc(0);
+    let fragment = false;
+    let final = false;
+    let back;
+    const tell = (message) => pass(local, remote, frameOf(1, Buffer.from(JSON.stringify(message))));
+    // Codex 0.172 draws these two as plain lines of the conversation on screen; a `warning` or a `deprecationNotice` it
+    // only counts in its footer.
+    let threadId;
+    const note = (step, message) => tell({ method: `modelProvider/authRecovery${step}`, params: { threadId, turnId: "agentrun", provider: "agentrun", message } });
+    const refuse = (id, code, message) => tell({ id, error: { code, message } });
+    const redial = async () => {
+      for (let n = 0; ; n++) {
+        await sleep(redialMs(n, random), undefined, { signal: stop.signal });
+        const found = await dialSession(stop.signal);
+        if (stop.signal.aborted || found === "over") return;
+        // Codex's own reconnect takes it from here, at once.
+        if (found === "up") return void local.destroy();
+      }
+    };
+    const hold = () => {
+      if (held || final || local.destroyed) return;
+      // A connection with no conversation yet is Codex still connecting, which its own tries are for; bytes that cannot be
+      // read, or stop part way through a message, leave nowhere to write a line.
+      if (!opened || fragment || fromServer.opaque() || fromServer.partial()) return void local.destroy();
+      held = true;
+      if (local.isPaused()) local.resume();
+      for (const id of asked.values()) refuse(id.id, -32603, UNCONFIRMED);
+      asked.clear();
+      if (!away) note("Started", SAY_AWAY);
+      away = true;
+      redial().catch(() => {});
+    };
+    const serverText = messages((text) => {
+      const message = parsed(text);
+      if (!message || message.method !== undefined || message.id === undefined) return;
+      const request = asked.get(JSON.stringify(message.id));
+      asked.delete(JSON.stringify(message.id));
+      if (!request || !OPENS.has(request.method) || !("result" in message)) return;
+      opened = true;
+      // Codex also starts ephemeral threads of its own (to title a conversation); a line sent to one is never drawn.
+      const thread = message.result?.thread;
+      if (thread && !thread.ephemeral) threadId = thread.id;
+      if (away) (away = false), (back = setTimeout(note, BACK_MS, "Completed", SAY_BACK));
+    });
+    const fromServer = wholeFrames({
+      pass: (bytes) => void (held || pass(local, remote, bytes)),
+      frame: (frame) => {
+        if (held) return;
+        if (frame.op < 8) fragment = !frame.fin;
+        // Compressed or binary messages are not read.
+        if (frame.op < 8) serverText(frame);
+      },
+      close: (raw, payload) => {
+        if (held) return;
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+        if (!opened || over(code, payload.subarray(2).toString("utf8"))) return void ((final = true), pass(local, remote, raw));
+        // The session stopped while the run goes on: answered as a close is, and never handed to the TUI.
+        remote.end(Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]));
+        hold();
+      },
+    });
+    const clientText = messages((text) => {
+      const message = parsed(text);
+      if (!message || message.method === undefined) return;
+      // An answer (no method) to a question of the server's, or a notification: nothing to say while away.
+      if (message.id === undefined) return;
+      if (held) return refuse(message.id, -32600, SENDS.has(message.method) ? NOT_SENT : NOT_DONE);
+      asked.set(JSON.stringify(message.id), { id: message.id, method: message.method });
+    });
+    const clientFrames = wholeFrames({
+      pass: () => {},
+      frame: (frame) => {
+        if (held && frame.op === 9) return void pass(local, local, frameOf(10, frame.payload));
+        if (frame.op < 8) clientText(frame);
+      },
+      close: (_, payload) => void (held && local.end(frameOf(8, payload))),
+    });
+    return {
+      fromServer(chunk) {
+        // The handshake's answer goes through as it is, then frames.
+        if (head) {
+          headBytes = Buffer.concat([headBytes, chunk]);
+          const end = headBytes.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          head = false;
+          pass(local, remote, headBytes.subarray(0, end + 4));
+          chunk = headBytes.subarray(end + 4);
+          headBytes = Buffer.alloc(0);
+        }
+        fromServer(chunk);
+      },
+      fromClient(chunk) {
+        // Passed on before it is read: the request is known to have left before anything can answer it.
+        if (!held) pass(remote, local, chunk);
+        clientFrames(chunk);
+      },
+      dropped() {
+        if (head) return void local.destroy();
+        hold();
+      },
+      gone() {
+        stop.abort();
+        clearTimeout(back);
+        remote.destroy();
+      },
+    };
+  };
+  /** For a TUI started anew: nothing is said of a gap another one was in. */
+  const fresh = () => void (away = false);
+  return { link, fresh };
+}
