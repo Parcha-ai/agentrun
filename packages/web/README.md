@@ -218,7 +218,8 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   withhold the page even if the wall question is unanswered. A wall alone remains a warning. Use
   `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
   A search asks it of each result's web URL, title and snippet, and of the provider's prose: `"gate"` leaves a marked or
-  unjudged result its URL's origin and the withheld line, and cuts a URL that is not a web URL to its scheme. `"warn"`
+  unjudged result its URL's origin and the withheld line, cuts a URL that is not a web URL to its scheme and one over
+  4,096 characters to its origin, and shows no origin or scheme over 300 characters. `"warn"`
   puts the warning before a marked snippet, and `"shadow"` delivers without waiting. In every mode a result's
   `published` is a `YYYY-MM-DD` day, or absent.
   In shadow and warn, cached fetches share a check of the URL, status and first 16,000 characters of body text.

@@ -10,7 +10,7 @@ import type { Trim } from "./decide/trim.js";
 import { type Admit, missesOf, Pages, PAGES_HELD, type Readers, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
 import { type Fee, FeeLedger, type Pay, unmetered } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
-import { askedUrl, type Page, type Part, partProblem } from "./page.js";
+import { askedUrl, type Page, type Part, partProblem, URL_MAX } from "./page.js";
 import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebClient } from "./provider.js";
 import type { Words } from "./providers/mcp.js";
 import { kindOf } from "./providers/keyed.js";
@@ -168,18 +168,24 @@ const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as con
 const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "unjudged", error: { code: "aborted", message: String((signal.reason as Error)?.message ?? signal.reason).slice(0, 500) } }, injection: "unjudged" });
 
 type Found = Exclude<Search, { error: string }>;
+/** The most of a URL a result may show unchecked: a 253-character host with its scheme and port fits. */
+const ORIGIN_MAX = 300;
 /** A fetched page's check asked of each search result (its web URL, title and snippet), and of the prose a provider
  *  wrote with them, all at once. In gate a result it refuses, or cannot judge, is replaced by the line saying so, under
- *  its URL's origin, and the others stand; a URL that is not a web URL is cut to its scheme, as guardRead cuts one. With none judged,
+ *  its URL's origin, and the others stand. There a URL that is not a web URL is cut to its scheme, as guardRead cuts one,
+ *  and one over URL_MAX to its origin, so that with its title and snippet it fits one window. With none judged,
  *  the search answers that line alone. In warn a marked result carries the warning. `found` itself where nothing changed. */
 async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, text: string) => Promise<GuardCheck>): Promise<Search> {
   const [results, prose] = await Promise.all([
     Promise.all(found.results.map(async (hit) => {
       const parsed = URL.parse(hit.url);
       const web = parsed?.protocol === "https:" || parsed?.protocol === "http:";
-      // `shown` is all of the URL a result may keep unchecked.
-      const shown = web ? parsed.origin : parsed?.protocol ?? "";
-      return { hit, web, shown, verdict: await ask(hit.url, `${web ? `${hit.url}\n` : ""}${hit.title}\n${hit.snippet}`) };
+      const origin = web ? parsed.origin : parsed?.protocol ?? "";
+      const shown = origin.length <= ORIGIN_MAX ? origin : "";
+      const cut = mode === "gate" && (!web || hit.url.length > URL_MAX);
+      // A web origin is the one thing shown that may go unchecked; a scheme is checked like the rest.
+      const address = !cut ? (web ? hit.url : "") : web ? "" : shown;
+      return { hit, cut, shown, verdict: await ask(cut ? shown : hit.url, `${address ? `${address}\n` : ""}${hit.title}\n${hit.snippet}`) };
     })),
     found.text ? ask("", found.text) : undefined,
   ]);
@@ -194,9 +200,8 @@ async function guardSearch(found: Found, mode: GuardMode, ask: (url: string, tex
     : verdict.refusal && !verdict.refusal.retryable ? verdict.refusal.withheld : verdict.injection === "unjudged" ? withheldLine(at, true) : verdict.withheld ? withheldLine(at) : undefined;
   const warningOf = (verdict: GuardCheck) => (mode === "warn" && verdict.injection !== "unjudged" && verdict.injection.verdict === "injection" ? verdict.warning : undefined);
   let changed = false;
-  const hits = results.map(({ hit, web, shown, verdict }) => {
+  const hits = results.map(({ hit, cut, shown, verdict }) => {
     const line = lineOf(verdict, shown), warning = warningOf(verdict);
-    const cut = mode === "gate" && !web;
     if (line === undefined && warning === undefined && !cut) return hit;
     changed = true;
     if (line !== undefined) return { url: shown, title: "", snippet: line };
