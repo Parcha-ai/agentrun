@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request as forward } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -477,6 +477,61 @@ test("a runner that runs its runs as one user, there only after the start was ta
   assert.match(JSON.stringify(view.error), /a user of its own/);
   assert.deepEqual(host.asks, [], "the host was asked for nothing");
 });
+
+/** A run on `connection` through the pinned CLI, its model behind a gate that answers 401 to the tokens `refuses` names
+ *  ("a", "b"). `reached`: the tokens the model requests came with, in order. */
+async function refusedRun(t, connection, refuses) {
+  const run = await loginRun(t, connection);
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  const reached = [];
+  const gate = createServer((req, res) => {
+    const token = /-login-([ab])-/.exec(req.headers.authorization ?? "")?.[1];
+    if (req.method === "POST" && req.url.startsWith("/v1/messages")) {
+      if (reached.at(-1) !== token) reached.push(token);
+      if (refuses.includes(token)) {
+        req.resume();
+        return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "made up" } }));
+      }
+    }
+    req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
+  });
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
+    isolation: { kind: "uid", helper: standInHelper(run.dir), first: 0, slots: 1 },
+    testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
+  } });
+  t.after(() => close());
+  await follow(run.api, run.runId, ["completed", "failed"], { deadlineMs: 100_000 });
+  return { ...run, reached, view: (await run.api("GET", `/runs/${run.runId}`)).body };
+}
+const noPinnedCli = !claudeAgentExecutable() && "no pinned Claude CLI here";
+
+test("a token the provider refuses mid-run: one new ask under the claim's key with the refused token's fingerprint, and the run goes on to its end on the new token", { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+  const { view, host, reached, markers, data } = await refusedRun(t, "conn-ok", ["a"]);
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(reached, ["a", "b"]);
+  assert.deepEqual(host.asks.map(({ ask, answered }) => [answered, ask.refused_fingerprint]), [["sealed A", undefined], ["sealed B", envelope.tokenFingerprint(markers.a)]]);
+  assert.equal(host.asks[1].ask.worker_public_key, host.asks[0].ask.worker_public_key, "one key for the claim");
+  absent(storeText(data), "the store", [markers.a, markers.b]);
+});
+
+for (const [connection, refuses, code, answered] of [
+  ["conn-ok", ["a", "b"], "model_login_token_refused", ["sealed A", "sealed B"]],
+  ["conn-same", ["a"], "model_login_token_refused", ["sealed A", "sealed A"]],
+  ["conn-cut", ["a"], "model_login_unanswered", ["sealed A", "cut"]],
+]) {
+  test(`a refused token with no good one after it (${answered.at(-1)}) fails the run typed, after one new ask`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const { view, host, reached } = await refusedRun(t, connection, refuses);
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, new RegExp(`^${code}: `));
+    assert.equal(view.error.details.reason, "harness_signin");
+    assert.deepEqual(host.asks.map((one) => one.answered), answered);
+    assert.deepEqual(reached, refuses);
+  });
+}
 
 for (const connection of ["conn-ok", "conn-revoked"]) {
   test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {
