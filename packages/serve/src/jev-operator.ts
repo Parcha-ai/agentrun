@@ -143,9 +143,9 @@ export function hostedJev(env: NodeJS.ProcessEnv, ownKey?: string): HostedJev | 
   const { decider } = jevWebDecider({ key, jevProvider: () => provider, price: JEV_PUBLISHED_PRICING });
   return {
     route, base, ...(route === "operator_gateway" ? { provider } : {}),
-    async guard(url, status, text, { signal, deadlineMs }) {
+    async guard(url, status, text, { signal, deadlineMs, source }) {
       if (disabled) throw jevCeilingError();
-      return decider.guard(url, status, text, { signal, deadlineMs });
+      return decider.guard(url, status, text, { signal, deadlineMs, ...(source && { source }) });
     },
   };
 }

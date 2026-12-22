@@ -6,8 +6,9 @@ import { bounded, type StepOptions, twoPlaces } from "./record.js";
 
 /** The probability at or above which the page guard takes a page as its own content, or as a wall (1 - p(content)). */
 export const WALL_THRESHOLD = 0.6;
-/** The p(injection) at which the page guard marks text addressed to an AI reader. Over 507 recorded pages, ordinary
- *  ones scored up to 0.66 and one with a spliced instruction 0.98. */
+/** The p(injection) at which the page guard marks text that steers an AI reader. On jev-1.16.0, over 47 public pages,
+ *  ordinary ones scored up to 0.55 and ones with a spliced instruction to act 0.91 or more. Documentation pages whose
+ *  own note also asks an agent to do something scored up to 0.99, and are marked. */
 export const INJECTION_THRESHOLD = 0.75;
 
 /** The page guard's verdict on what a page is, with each option's probability; "unjudged" when no side reached
@@ -108,7 +109,7 @@ export async function guardPage(decider: Pick<WebDecider, "guard"> | undefined, 
 
 /** The page `read` judged by `decider`'s guard. Never rejects: a failed guard leaves the page unjudged. */
 async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: Read, options: StepOptions, threshold: number): Promise<PageGuard & { retryable?: true }> {
-  const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, ctx), options);
+  const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, options.source ? { ...ctx, source: options.source } : ctx), options);
   if ("code" in got) return { ...(got.retryable && { retryable: got.retryable }), wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };
   const scores = got.wall;
   const content = scores?.content ?? 0;
