@@ -931,8 +931,8 @@ test('the runner\'s own user message (a recovery note, a nudge, a background pro
   hub.join({ send: (message) => sent.push(message) }, { submit: async () => {}, interrupt: async () => {} }).receive({ id: 1, method: 'thread/resume', params: {} });
   const item = (method, id, text, clientId) => ({ method, params: { threadId: 'th', item: { type: 'userMessage', id, clientId, content: [{ type: 'text', text }] } } });
   return new Promise((resolve) => setTimeout(resolve, 50)).then(() => {
-    for (const [id, text, clientId] of [['i1', 'Background process 1 ended.', 'agentrun:background-ended:1'], ['i2', 'a person typed this', 'tui-1'], ['i3', 'and this, from a client that names none', null]]) for (const method of ['item/started', 'item/completed']) hub.notify(item(method, id, text, clientId));
+    for (const [id, text, clientId] of [['i1', 'Background process 1 ended.', 'agentrun:background-ended:1'], ['i2', 'a person typed this', 'tui-1'], ['i3', 'and this, from a client that names none', null], ['i4', 'a person\'s, under the run\'s first id', 'agentrun:input'], ['i5', 'a person\'s, under its row\'s', 'agentrun:command:7']]) for (const method of ['item/started', 'item/completed']) hub.notify(item(method, id, text, clientId));
     const got = sent.filter((message) => message.method);
-    assert.deepEqual(got.map((message) => [message.method, message.params.item?.id ?? message.params.message]), [['warning', 'Background process 1 ended.'], ['item/started', 'i2'], ['item/completed', 'i2'], ['item/started', 'i3'], ['item/completed', 'i3']]);
+    assert.deepEqual(got.map((message) => [message.method, message.params.item?.id ?? message.params.message]), [['warning', 'Background process 1 ended.'], ['item/started', 'i2'], ['item/completed', 'i2'], ['item/started', 'i3'], ['item/completed', 'i3'], ['item/started', 'i4'], ['item/completed', 'i4'], ['item/started', 'i5'], ['item/completed', 'i5']]);
   });
 });

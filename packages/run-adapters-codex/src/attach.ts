@@ -67,8 +67,9 @@ export interface AttachPoint {
 }
 
 /** The message ids the runner and the harness give their own words (a recovery note, "agentrun:continue", a background
- *  process's end, a retry's note), which app-server says back as the user message's `clientId`. */
-export const RUNNER_ID = /^(recover|agentrun|harness):/;
+ *  process's end, a retry's note), which app-server says back as the user message's `clientId`. Not "agentrun:input" and
+ *  "agentrun:command:N": a person's words go in under those. */
+export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
 
 /** How long a session holds app-server after its last client left. */
 export const ATTACH_GRACE_MS = 30_000;

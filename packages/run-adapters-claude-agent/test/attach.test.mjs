@@ -653,10 +653,13 @@ test('the runner\'s own messages (a background process\'s end, its nudge, a reco
   hub.message({ type: 'user', message: { role: 'user', content: words }, parent_tool_use_id: null, uuid: 'u1', session_id: 's' }, wake);
   hub.message({ type: 'user', message: { role: 'user', content: 'Continue.' }, parent_tool_use_id: null, uuid: 'u2', session_id: 's' }, 'note:');
   hub.message({ type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' }, 'host-id');
+  // A person's words go in under these two ids of the runner's as well.
+  for (const [uuid, id] of [['u4', 'agentrun:input'], ['u5', 'agentrun:command:7']]) hub.message({ type: 'user', message: { role: 'user', content: 'typed too' }, parent_tool_use_id: null, uuid, session_id: 's' }, id);
   assert.deepEqual(live.frames.slice(1).map((f) => f.message), [
     notice(words, 'u1'),
     notice('Continue.', 'u2'),
     { type: 'user', message: { role: 'user', content: 'a person typed this' }, parent_tool_use_id: null, uuid: 'u3', session_id: 's' },
+    ...['u4', 'u5'].map((uuid) => ({ type: 'user', message: { role: 'user', content: 'typed too' }, parent_tool_use_id: null, uuid, session_id: 's' })),
   ]);
 });
 

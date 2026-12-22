@@ -90,9 +90,10 @@ export const submissionsByUuid = (ids: readonly string[]): Map<string, string> =
 /** What the drive's live frame names for a recovery message that carries no person's prompt: the runner's own words. (One
  *  that carries a prompt is shown under that prompt's id, as the person typed it.) */
 export const NOTE = 'note:';
-/** The prefix of the ids the runner gives its own messages ("agentrun:continue", "agentrun:background-ended:1"). */
-const RUNNER_ID = 'agentrun:';
-const fromRunner = (submission: string | undefined): boolean => submission === NOTE || submission?.startsWith(RUNNER_ID) === true;
+/** The ids the runner gives its own messages ("agentrun:continue", "agentrun:background-ended:1"). Not "agentrun:input" and
+ *  "agentrun:command:N": a person's words go in under those. */
+const RUNNER_ID = /^agentrun:(?!input$|command:)/;
+const fromRunner = (submission: string | undefined): boolean => submission !== undefined && (submission === NOTE || RUNNER_ID.test(submission));
 
 /** A message of the runner's (a recovery's "Continue.", its nudge, a background process's end) as a client is shown it: a
  *  notice from agentrun, never a prompt the person typed. */
