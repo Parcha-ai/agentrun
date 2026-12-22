@@ -74992,11 +74992,11 @@
                   "stopped",
                   "unknown"
                 ],
-                "description": "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went."
+                "description": "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input (reason `model_input`, or `content_policy` where the model provider's content policy refused it), or fal finished the job but an output in its result could not be saved to the run's files (reason `output_unsaved`). `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went."
               },
               "reason": {
                 "type": "string",
-                "description": "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `output_unsaved`), only where the run's record names one. Absent otherwise."
+                "description": "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `prompt_empty`, `model_not_listed`, `input_fields`, `model_unserved`, `model_input`, `content_policy`, `output_unsaved`), only where the run's record names one. Absent otherwise."
               },
               "outputs": {
                 "type": "integer",
