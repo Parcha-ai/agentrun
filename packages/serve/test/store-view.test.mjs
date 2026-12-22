@@ -119,7 +119,6 @@ test("a queued run (created, not yet claimed) reads queued and working, its cost
     result: null, error: null, review: null, pending: null,
     cost: { usd: 0, basis: "unpriced", charge_state: null, cap_usd: null }, audit_of: null, learning_work: NO_WORK, stopped_for: null, budget_refused_calls: 0, paid_calls_refused: [],
     approvals: "ask", archived_at: null, imported_from: null, trigger: null, learning: null, path: null, workflow: null, workflow_calls: null, first_choice: null, poll_after_ms: 1000, last_progress_at: null,
-    waiting: { for: "runner", ahead: 0, message: "Waiting for a runner: none is running." },
   });
   const moment = await momentOverStore(store, "run-1");
   assert.equal(moment.terminal, false);

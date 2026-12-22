@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 // The Codex TUI on a regular Codex-harness run (docs/codex-attach.md, runner/codex-run-front.ts): one run, one session.
 // The attach route (GET /v2/runs/{id}/attach/codex) takes such a run with no experiment flag and the checks of a pane's
 // attach; the run's front takes the session's token alone; a client's turns are the run's own messages; and the run holds
@@ -1495,17 +1496,23 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
-test("a message sent as the run parks is run once, and an attach that asks as it parks gets a live session", { timeout: 300_000 }, async (t) => {
+/** A trigger's message, as trigger-targets.ts has it written: it answers no person. */
+const triggerSays = (store, id, words) => store.command(id, { kind: "steer", body: { text: words, message_id: randomUUID(), answers: false, origin: { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false } } });
+
+for (const who of ["a person", "a trigger"]) test(`a message from ${who} sent as the run parks is run once, and an attach that asks as it parks gets a live session`, { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
-  const { api, gw } = server;
+  const { api, gw, store } = server;
   let { id, tui } = await talked(t, server);
   // Just before the bound, at it, and as the client hears of the pause: before, during and after the park.
   for (const [n, delay] of [IDLE - 150, IDLE, undefined].entries()) {
     if (delay === undefined) await tui.closed;
     else await new Promise((resolve) => setTimeout(resolve, delay));
     const words = `raced message ${n}`;
-    const sent = await api("POST", `/runs/${id}/messages`, { content: words, expect_mode: "steer" });
-    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    if (who === "a trigger") await triggerSays(store, id, words);
+    else {
+      const sent = await api("POST", `/runs/${id}/messages`, { content: words, expect_mode: "steer" });
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    }
     await until(() => askedWith(gw, words) === 1, `${words} on the model`, 60_000);
     await until(async () => (await read(api, id)).state === "idle", "its turn over", 60_000);
     await new Promise((resolve) => setTimeout(resolve, 1_000));
@@ -1516,6 +1523,28 @@ test("a message sent as the run parks is run once, and an attach that asks as it
   const asked = await dial(t, server, id, { "agentrun-wake": "1" });
   assert.ok(asked, "the asking attach got a session");
   await asked.turn("typed after the wake");
+});
+
+test("a trigger's message wakes a paused run and runs once", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const { api, gw, store } = server;
+  const { id } = await talked(t, server);
+  await pausedSoon(server, id);
+  await triggerSays(store, id, "trigger words");
+  await until(() => askedWith(gw, "trigger words") === 1, "the trigger's message on the model", 90_000);
+  assert.equal((await read(api, id)).idle_paused, undefined, "gone once woken");
+  await pausedSoon(server, id);
+  assert.equal(askedWith(gw, "trigger words"), 1, "it ran once");
+});
+
+test("a client attaching is a use of the run: the idle bound counts from it", { timeout: 300_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const { id, tui } = await talked(t, server);
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 0.7));
+  const from = Date.now();
+  assert.ok(await dial(t, server, id), "a second client");
+  await tui.closed;
+  assert.ok(Date.now() - from >= IDLE, `paused ${Date.now() - from} ms after the client attached`);
 });
 
 test("a stop of a paused run ends it at once, with every slot taken", { timeout: 300_000 }, async (t) => {

@@ -257,6 +257,7 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
  *  under its claim and is released a few seconds later), with its wake_at passed, an untaken stop or cancel, or an untaken command
  *  that can answer it once its backoff (a failed resume's) has passed. A row marked `answers: false` (a trigger's
  *  follow-up message) answers no park: it waits, untaken, and its loop gets it after the person's answer wakes the run.
+ *  A run paused idle (idle-pause.ts) waits on no answer: any steer not taken or refused wakes it, a trigger's included.
  *  With `claimer` (a claim's runner), a parked run whose computer is pinned to another runner (keptElsewhere) is left
  *  out while only its wake or an answering command makes it claimable; without it (a count of what waits) it is in.
  *  An untaken stop or cancel row is its own branch, outside the pin: a person's stop never waits on a pin, and any
@@ -276,9 +277,9 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
     EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
     OR (((wake_at IS NOT NULL AND wake_at <= ${n.sql})
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
-        AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
+        AND (${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} OR (runs.summary = ? AND commands.kind = 'steer' AND commands.refused IS NULL)))))${pin ? `
       AND NOT ${pin.sql}` : ""}))))`,
-    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
+    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, IDLE_PAUSED_WORDS, ...(pin?.params ?? [])],
   };
 };
 /** The run's latest claim handed it back for its runner's drain (its attempt's cut 'drain', at the epoch the release left
@@ -2214,7 +2215,7 @@ class SqliteStore implements Store, LeaseStore {
         // Paused with nothing to do, from the row alone (idle-pause.ts), so it is listed from the moment it parks, before
         // any list builds its listing again. A message waiting for a runner has woken it.
         const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind = 'steer'
-                AND commands.taken_at IS NULL AND commands.refused IS NULL AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])}))`;
+                AND commands.taken_at IS NULL AND commands.refused IS NULL))`;
         const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number; paused: number }>(
           `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
                   ${d.jsonNumber(listing, item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,

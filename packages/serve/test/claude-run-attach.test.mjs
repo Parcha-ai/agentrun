@@ -610,6 +610,11 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   assert.equal(await readFile(join(run.folder, "read-back.txt"), "utf8"), "one\ntwo\nnew\n");
   assert.ok(JSON.stringify(run.fake.messages().at(-1).body.messages).includes("write them"), "the same conversation");
   assert.equal(run.askedWith("read them"), 1, "the message ran once");
+  // A trigger's message, which answers no person, wakes it too.
+  await run.store.command(id, { kind: "steer", body: { text: "trigger words", message_id: randomUUID(), answers: false, origin: { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false } } });
+  await until(() => run.askedWith("trigger words") === 1, "the trigger's message on the model", 120_000);
+  await run.paused();
+  assert.equal(run.askedWith("trigger words"), 1, "it ran once");
 });
 
 test("a message sent as a claude-agent run parks is run once", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

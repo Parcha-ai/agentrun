@@ -407,6 +407,8 @@
         "Run.egress",
         "Run.cap_pricing",
         "Run.raises",
+        "Run.idle_paused",
+        "Run.waiting",
         "Run.paid_calls_refused",
         "Run.refused_messages",
         "Run.approvals",
@@ -432,6 +434,7 @@
         "Run.first_choice",
         "InputIssue.code",
         "InputIssue.example",
+        "RunSummary.idle_paused",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -3828,7 +3831,7 @@
             "name": "view",
             "in": "query",
             "required": false,
-            "description": "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
+            "description": "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it; a run paused with nothing to do is, from the moment it pauses, with `idle_paused`. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
             "schema": {
               "type": "string",
               "enum": [
@@ -71016,6 +71019,42 @@
             "description": "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.",
             "x-agentrun-serve": "raises/1"
           },
+          "idle_paused": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
+            "x-agentrun-serve": "idlepause/1"
+          },
+          "waiting": {
+            "type": "object",
+            "required": [
+              "for",
+              "ahead",
+              "message"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "for": {
+                "enum": [
+                  "runner"
+                ],
+                "description": "What it waits for."
+              },
+              "ahead": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "The waiting runs that started before it."
+              },
+              "message": {
+                "type": "string",
+                "description": "The same in words, to print."
+              }
+            },
+            "description": "On the run read alone, never a list's: why a run that no runner holds is not working yet. Absent for a run a runner holds, a run nothing would start now, and one a free slot is about to take.",
+            "x-agentrun-serve": "runwaiting/1"
+          },
           "paid_calls_refused": {
             "type": "array",
             "description": "The paid tool calls the run went on without, on a run started with `raises: \"never\"`: each a call of the agent's own that its cap had no room for, answered to the agent in words that say so (nothing sent, nothing charged), after which the run went on. One item per provider and what its allowance lacked, in the order each was first refused, each call once (a replay is the same call); its end-of-run learning turn's calls are not counted. These calls are no wind-down for the cap: `stopped_for` and `budget_refused_calls` never count them. Empty for every other run: one that may be raised pauses at its cap (`pending.kind` `budget`) instead, and a workflow run or a pane keeps none. Sent on the run read by a server that keeps it (`paidrefused/1`); absent from an earlier one's answer and from list items.",
@@ -72861,6 +72900,14 @@
                 "held": {
                   "type": "boolean",
                   "description": "A runner holds the run now. False between runners, and for a run no runner is left to take."
+                },
+                "idle_paused": {
+                  "type": "boolean",
+                  "enum": [
+                    true
+                  ],
+                  "description": "`true` for a run paused with nothing to do (the run's `idle_paused`), read from its row: current whatever `behind` says, and listed from the moment it pauses. Absent otherwise.",
+                  "x-agentrun-serve": "idlepause/1"
                 }
               }
             },
@@ -72935,6 +72982,14 @@
           },
           "cost": {
             "$ref": "#/components/schemas/Cost"
+          },
+          "idle_paused": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
+            "x-agentrun-serve": "idlepause/1"
           },
           "computer": {
             "type": "object",

@@ -3,6 +3,7 @@
 // the insert itself, so a run's last commit and a command never race.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { CommandRaced, Fenced, RunFinal } from "../dist/store/store.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
@@ -56,4 +57,29 @@ test("a command written on the newest of its kind the writer read: one read befo
   await assert.rejects(store.command("run-1", { kind: "raise", body: { capUsd: 4 } }, { after: { kind: "raise", id: first.id } }), (error) => error instanceof CommandRaced && error.runId === "run-1");
   await assert.rejects(store.command("run-1", { kind: "raise", body: { capUsd: 4 } }, { after: { kind: "raise", id: 0 } }), CommandRaced);
   assert.deepEqual((await store.commands("run-1", 0)).filter((c) => c.kind === "raise").map((c) => c.id), [first.id, second.id]);
+});
+
+test("a trigger's message makes a run paused idle claimable, and no other park", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const park = async (summary) => {
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+    await store.runs.update(claim, { state: "parked", summary });
+    await store.release(claim);
+  };
+  const fromTrigger = { kind: "steer", body: { text: "from a trigger", answers: false } };
+  await park("Waiting for an answer.");
+  const first = await store.command("run-1", fromTrigger);
+  assert.deepEqual(await store.runs.claimable(), [], "parked on a person: a trigger's message wakes nothing");
+  await store.command("run-1", { kind: "steer", body: { text: "from a person" } });
+  assert.deepEqual(await store.runs.claimable(), ["run-1"]);
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  for (const command of await store.commands("run-1", 0)) await store.take(claim, command.id, "refused", "not placed");
+  await store.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
+  await store.release(claim);
+  assert.deepEqual(await store.runs.claimable(), [], "refused messages wake nothing");
+  await store.command("run-1", { kind: "computer_call", body: { method: "screen.shot", params: "{}", answers: false } });
+  assert.deepEqual(await store.runs.claimable(), [], "a computer call wakes nothing");
+  assert.ok((await store.command("run-1", fromTrigger)).id > first.id);
+  assert.deepEqual(await store.runs.claimable(), ["run-1"], "paused idle: a trigger's message wakes it");
 });

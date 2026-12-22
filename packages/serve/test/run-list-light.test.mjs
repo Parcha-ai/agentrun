@@ -168,6 +168,13 @@ test("a workspace's light list holds its own runs alone", { timeout: 120_000 }, 
 test("a run paused idle is in the light list from the moment it parks, idle_paused, until a message waits for it", { timeout: 120_000 }, async (t) => {
   const { api, store, seen, listingSettled } = await lightServer(t);
   const { claim } = await working(store, "idle", 1);
+  // Its turn over, as a run paused idle always is.
+  const journal = store.journal(claim);
+  const after = async (kind, model) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...model, timestamp: 0 }] } });
+  await commitWrites(journal, [
+    await after("pi.tool-result", { role: "tool", toolCallId: "c1", content: [{ type: "text", text: "Widgets." }] }),
+    await after("pi.assistant", { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] }),
+  ], BACKGROUND_CONTEXT);
   await listingSettled();
   await store.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
   await store.release(claim);
@@ -178,6 +185,27 @@ test("a run paused idle is in the light list from the moment it parks, idle_paus
   assert.deepEqual([seen.gets, seen.puts], [[], []], "the light list built a run's view");
   const { body: doc } = await api("GET", "/openapi.json");
   assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/RunList" }, paused.body), []);
-  await store.command("idle", { kind: "steer", body: { content: "go on" } });
+  assert.equal((await api("GET", "/runs/idle")).body.idle_paused, true);
+  await store.command("idle", { kind: "computer_call", body: { method: "screen.shot", params: "{}", answers: false } });
+  assert.equal((await api("GET", LIGHT)).body.working[0].idle_paused, true, "a computer call wakes nothing");
+  await store.command("idle", { kind: "steer", body: { content: "go on", answers: false } });
   assert.deepEqual((await api("GET", LIGHT)).body.working.filter((run) => run.idle_paused), [], "a message waiting has woken it");
+  assert.equal((await api("GET", "/runs/idle")).body.idle_paused, undefined, "and the run's own read says so");
+});
+
+test("a run's read says it waits for a runner only while one is up and it reads queued or working", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await lightServer(t);
+  await store.runs.create({ id: "waits", agentId: "mine", revisionId: "rev-mine", startedAt: 1 }, { body: { input: { content: "Research widgets." }, title: "Waits", place: { mode: "runner" } } });
+  assert.equal((await api("GET", "/runs/waits")).body.waiting, undefined, "no runner is running");
+  await store.runners.put({ runner: "full", incarnation: "one", refused: null, host: null, port: null, version: "0.1.0", slots: 0 });
+  const queued = (await api("GET", "/runs/waits")).body;
+  assert.deepEqual([queued.status, queued.waiting], ["queued", { for: "runner", ahead: 0, message: "Waiting for a free runner." }]);
+  // Claimable all the same, and waiting on a person: `pending` says so.
+  const { claim } = await working(store, "asks", 2);
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.ask", data: { callId: "c1", tool: "web_search", args: {}, requestedAt: new Date(0).toISOString() } } }], BACKGROUND_CONTEXT);
+  await store.release(claim);
+  assert.ok((await store.runs.claimable()).includes("asks"));
+  const asks = (await api("GET", "/runs/asks")).body;
+  assert.deepEqual([asks.status, asks.waiting], ["input_required", undefined]);
 });
