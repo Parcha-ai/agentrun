@@ -1201,6 +1201,7 @@ export interface components {
     egress?: "open";
     cap_pricing?: "expected";
     raises?: "never";
+    idle_paused?: true;
     waiting?: {
       for: "runner";
       ahead: number;
@@ -1757,6 +1758,7 @@ export interface components {
     created_at: components["Timestamp"];
     ended_at: components["Timestamp"] | null;
     cost: components["Cost"];
+    idle_paused?: true;
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;

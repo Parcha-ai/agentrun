@@ -1392,7 +1392,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const redactor = redactorOf(values);
   const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
   // Why a run no runner holds is not working yet (capacity.ts). Advice only: a read that fails says nothing.
-  const waiting = part === "view" && !run.live && !terminal ? await waitingForRunner(store, runId, Date.now() - run.updatedAtMs).catch(() => undefined) : undefined;
+  // A run that reads as waiting on a person says so through `pending`, not also that it waits for a runner.
+  const waiting = part === "view" && !run.live && !terminal && status !== "input_required" ? await waitingForRunner(store, runId, Date.now() - run.updatedAtMs).catch(() => undefined) : undefined;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
@@ -1431,6 +1432,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
     ...(waiting ? { waiting } : {}),
+    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true } : {}),
     ...(launch?.effort ? { effort: launch.effort } : {}),
     // The CLI a pane run is a session of (its launch's `pane`), so a client offers what a pane takes: its messages go in
     // that CLI, never POST /runs/{id}/messages (409 not_continuable, paneMessageRefusal). Absent on any other run.
@@ -1537,6 +1539,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(view.sdk ? {sdk:view.sdk} : {}),
     ...(view.native ? {native:view.native} : {}),
     ...(effort ? { effort } : {}),
+    ...(view.idle_paused ? { idle_paused: true } : {}),
     created_at, ended_at, error, review, pending, cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
     learning: learning ? shortOf(learning as Parameters<typeof shortOf>[0]) : null,
     // Read off the run's record, so a list carries it with no read of the run's journal.

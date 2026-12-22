@@ -37,7 +37,7 @@ export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : an
 export const RUN_PAUSED = { code: 1000, reason: "the run is paused" };
 export const PAUSED_WORDS = "paused after 10 minutes with nothing to do. A message wakes it.";
 /** Whether run `answer` (GET /runs/{id}), paused before, is paused no more: a message woke it, or it ended. */
-export const wokenOf = (answer) => answer?.status !== undefined && !(answer.status === "input_required" && answer.state === "idle" && !answer.claim);
+export const wokenOf = (answer) => answer?.status !== undefined && answer.idle_paused !== true;
 /** How often a paused run is read while its terminal waits for a person. */
 export const PAUSED_POLL_MS = 10_000;
 

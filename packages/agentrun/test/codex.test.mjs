@@ -62,6 +62,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
   const held = [];
   let status = runStatus;
   let pending;
+  let idlePaused = false;
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -111,12 +112,12 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}) }));
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}), ...(idlePaused ? { state: "idle", idle_paused: true } : {}) }));
     seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, wake: req.headers["agentrun-wake"] });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     // `refusedFrames`: a refusal written as an edge re-frames one (each string written apart, 30 ms between), the
@@ -195,7 +196,7 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     // (1000 "the run is paused"), its read saying so.
     if (pausedAfterMs !== undefined && seen.sessions.length === 2) {
       const reason = Buffer.from("the run is paused");
-      status = "input_required";
+      [status, idlePaused] = ["working", true];
       setTimeout(() => socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason])), pausedAfterMs);
       return;
     }

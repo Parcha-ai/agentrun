@@ -3955,6 +3955,7 @@ class _RunSummaryRequired(TypedDict):
 
 
 class RunSummary(_RunSummaryRequired, total=False):
+    idle_paused: Literal[True]
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -7870,6 +7871,7 @@ class Run(_RunRequired, total=False):
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    idle_paused: Literal[True]
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     refused_messages: list[RunRefusedMessagesItem]

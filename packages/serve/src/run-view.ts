@@ -602,8 +602,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
   if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
-  // Paused with nothing to do (idle-pause.ts): its turns are over and it waits for a message.
-  if (run.idlePaused && run.submitted === 0) return { status: "input_required", state: "idle" };
+  // Paused with nothing to do (idle-pause.ts): between turns, as it read held for its clients. Never input_required, which
+  // a host reads as a run waiting for input it cannot give; `idle_paused` on the run says no runner holds it.
+  if (run.idlePaused && run.submitted === 0) return { status: "working", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
   // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no
@@ -668,7 +669,7 @@ export interface RunMoment {
    *  the same run, under its cap: by this claim, or by the run's next claim when this one is released without the run
    *  ending. It never opens the run
    *  again (reopens: false), so one the run ends before taking is refused. A run no runner holds now (released, live
-   *  false) is not held: it takes no steer. */
+   *  false) is not held and takes no steer, unless it paused with nothing to do (idle-pause.ts): a steer wakes that one. */
   readonly heldIdle?: boolean;
   /** The run waits on a person's answer to a question it asked (input_required and waiting on ask_person): a message
    *  answers it. */
@@ -748,7 +749,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
-    heldIdle: run.kind === "agentic" && !run.pane && live && status === "working" && state === "idle" && !facts.holdFinishing?.(),
+    heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at).length > 1

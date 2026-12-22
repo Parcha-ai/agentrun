@@ -12,6 +12,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
+import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
@@ -533,6 +534,14 @@ test("a claude-agent run with a computer and bash granted gives its clients no !
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
+/** These tests' runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
+const releasedRunners = async ({ data }) => {
+  const db = await raw(join(data, "store.sqlite"));
+  const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
+  await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
+  await db.close();
+};
+
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
 async function idleClaude(t) {
@@ -547,6 +556,7 @@ async function idleClaude(t) {
   const data = join(await scratch(t), "agents");
   const boxes = [];
   const server = await serve(t, { faux: undefined, data, computerForClaim: async (launch) => (boxes.push(launch.epoch), streamingSandbox(runFolder(data, launch.agentId, launch.runId))) });
+  await releasedRunners(server);
   await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
   await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
@@ -571,10 +581,13 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   const [code, reason] = await closed;
   assert.deepEqual([code, String(reason)], [1000, "the run is paused"]);
   await run.paused();
-  assert.equal((await api("GET", `/runs/${id}`)).body.state, "idle");
+  const paused = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([paused.status, paused.state, paused.idle_paused, paused.claim], ["working", "idle", true, null], JSON.stringify(paused));
+  assert.equal((await api("GET", "/runs")).body.runs.find((one) => one.run_id === id).idle_paused, true, "and in the list");
   const boxes = run.boxes.length;
-  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them" })).status, 202);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them", expect_mode: "steer" })).status, 202);
   await until(() => existsSync(join(run.folder, "read-back.txt")), "the woken turn's command", 120_000);
+  assert.equal((await api("GET", `/runs/${id}`)).body.idle_paused, undefined, "gone once woken");
   assert.ok(run.boxes.length > boxes, "a new box");
   await run.paused();
   assert.equal(await readFile(join(run.folder, "read-back.txt"), "utf8"), "one\ntwo\nnew\n");
@@ -590,10 +603,26 @@ test("a message sent as a claude-agent run parks is run once", { timeout: 300_00
   run.send(tui, "hello");
   await until(() => results(tui) >= 1, "its turn", 120_000);
   await closed;
-  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "as it parks" })).status, 202);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "as it parks", expect_mode: "steer" })).status, 202);
   await until(() => run.askedWith("as it parks") === 1, "the message on the model", 120_000);
   await run.paused();
   assert.equal(run.askedWith("as it parks"), 1);
+});
+
+test("a stop ends a paused claude-agent run at once, and a steer after it is refused", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const run = await idleClaude(t);
+  const { api, url, token, id } = run;
+  const tui = await attachClaude(t, url, token, id);
+  run.send(tui, "hello");
+  await until(() => results(tui) >= 1, "its turn", 120_000);
+  await run.paused();
+  assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`)).status));
+  await until(async () => ["stopped", "ended"].includes((await run.row()).state), "the paused run ended", 5_000);
+  const stopped = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual([stopped.status, stopped.pending, stopped.idle_paused], ["input_required", { kind: "stopped" }, undefined]);
+  const late = await api("POST", `/runs/${id}/messages`, { content: "too late", expect_mode: "steer" });
+  assert.equal(late.status >= 400, true, JSON.stringify(late.body));
+  assert.equal(run.askedWith("too late"), 0);
 });
 
 test("a claude-agent run with a background command running does not pause until it ends", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -645,16 +674,20 @@ for (const late of [false, true]) {
       assert.deepEqual([(await read()).status, (await read()).cost.usd, posts().length], ["input_required", spent, 1], "nothing sent past the cap");
     }
     assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 })).status, 200);
-    await until(async () => attachClaude(t, url, token, id).then(() => true, () => false), "attached again", 60_000);
+    await attachClaude(t, url, token, id);
     await until(() => posts().length > 1, "a model request once raised", 90_000);
     await new Promise((resolve) => setTimeout(resolve, IDLE));
     const after = posts().slice(1);
     assert.deepEqual([...new Set(after.map((request) => request.headers.authorization))], [`Bearer ${second}`], "every later request on the new key");
     const said = JSON.stringify(after.at(-1).body.messages.filter((message) => message.role === "user"));
     const [kept, followUp] = ["no room words", "Continue with the last message."].map((words) => [said.indexOf(words), said.lastIndexOf(words)]);
-    console.log("turns", late, after.length, said.slice(0, 1500));
     assert.ok(kept[0] >= 0 && kept[0] === kept[1] && followUp[0] === followUp[1] && kept[0] < followUp[0], said);
     assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
+    // The thread itself, as a client that attaches afterwards is given it.
+    const again = await attachClaude(t, url, token, id);
+    await until(() => again.got.some((frame) => Array.isArray(frame.history)), "the history", 40_000);
+    const inThread = again.got.find((frame) => Array.isArray(frame.history)).history.filter((entry) => entry.type === "user").map((entry) => JSON.stringify(entry.message));
+    assert.equal(inThread.join("").split("no room words").length - 1, 1, JSON.stringify(inThread));
     assert.ok((await read()).cost.usd < 5);
   });
 }
