@@ -197,3 +197,30 @@ test("a message whose server went down is taken up by one still running, unless 
   await until(async () => (await store.channels.get(left.id)).state === "sent");
   assert.deepEqual(hook.got, [left.id]);
 });
+
+test("a webhook one server changes is the one the others send to: a new receiver under its new secret, and nothing once it is removed", async (t) => {
+  const { store, server } = await shared(t);
+  const [before, now] = [await receiver(t), await receiver(t)];
+  const one = await server();
+  await one.save({ url: before.url });
+  const two = await server({ rescanMs: 10 });
+  const { secret } = await one.save({ url: now.url });
+  assert.equal(await two.emit("run.ended", notice, ended()), "queued");
+  await now.when(1);
+  assert.ok(signs(secret, now.got[0]), "signed with the new receiver's secret");
+  assert.equal(before.got.length, 0, "nothing goes to the old receiver");
+
+  await one.remove();
+  await until(() => !two.view().configured);
+  assert.equal(await two.emit("run.ended", notice, new Date(Date.now() + 1000).toISOString()), "off");
+  await one.save({ url: now.url });
+  await until(() => two.view().configured && two.view().signing === "sealed");
+});
+
+test("a message queued before a server starts with no webhook is left in the queue", async (t) => {
+  const { store, server } = await shared(t);
+  await store.channels.post({ id: "msg_kept", channel: WEBHOOK_CHANNEL, runId: "run-1", moment: "run.ended", body: "{}", nextAt: Date.now() });
+  await server({ rescanMs: 10 });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await store.channels.get("msg_kept")).state, "queued");
+});

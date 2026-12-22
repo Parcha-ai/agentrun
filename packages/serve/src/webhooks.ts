@@ -20,6 +20,7 @@
 // the console alike: the webhook is changed where the server starts. A webhook a PUT saved before stays in the store as
 // it was, unread, and is the webhook again once the server starts without the variables. A 410 turns the environment's
 // webhook off until the server starts again.
+import { isDeepStrictEqual } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
@@ -325,8 +326,7 @@ export class Webhooks {
       const since = await this.envSince(this.fromEnv.url);
       this.config = { url: this.fromEnv.url, secret_at: since, secret_scope: ENV_SCOPE, updated_at: since };
     } else {
-      const kept = await this.store.settings.get(this.outbound.setting);
-      this.config = isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
+      this.config = await this.stored();
       // A secret no setting names (one made by a PUT whose setting never landed, or the one a later PUT replaced and could
       // not remove) signs nothing: it goes, retired, still cut from what runs say.
       for (const scope of this.secrets.scopes()) {
@@ -340,8 +340,30 @@ export class Webhooks {
       else if (row.marker.startsWith("computer.")) (noticed.computer ??= new Set()).add(row.marker);
       this.notices.set(row.runId, noticed);
     }
-    await this.adopt();
+    if (this.config && !this.config.disabled) await this.adopt();
     this.rescanLater();
+  }
+
+  /** The webhook's setting as the store holds it, or undefined when none is set. */
+  private async stored(): Promise<Config | undefined> {
+    const kept = await this.store.settings.get(this.outbound.setting);
+    return isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
+  }
+
+  /** The webhook held here brought in step with the store's: another server on the store may have set, changed or removed
+   *  it since, and a message sent on the old one would go to a receiver it is no longer for. Among this server's own
+   *  changes, so it never reads one half made. */
+  private refresh(): Promise<void> {
+    if (this.fromEnv) return Promise.resolve();
+    return this.change(async () => {
+      const kept = await this.stored();
+      const held = this.config;
+      if (isDeepStrictEqual(kept, held)) return;
+      // One a 410 turned off here, which the store would not write, stays off until it is set again.
+      if (held?.disabled && kept && !kept.disabled && kept.url === held.url && kept.updated_at === held.updated_at) return;
+      if (kept && kept.secret_scope !== held?.secret_scope) await this.secrets.load();
+      this.config = kept;
+    });
   }
 
   /** Arms every message still to send that no timer or try here holds. One claimed is armed for when its claim runs out,
@@ -359,8 +381,8 @@ export class Webhooks {
   private rescanLater(): void {
     if (this.closed) return;
     this.rescan = setTimeout(() => {
-      // Off or unset here, nothing is taken up: a try would drop a message the server that queued it can still send.
-      const reading = this.config && !this.config.disabled ? this.adopt() : Promise.resolve();
+      // Off or unset, nothing is taken up: a try would drop it.
+      const reading = this.refresh().then(() => (this.config && !this.config.disabled ? this.adopt() : undefined));
       reading.catch((error: Error) => this.say({ condition: "outbox_unread", error: error.message, level: "error" })).finally(() => this.rescanLater());
     }, this.rescanMs);
     this.rescan.unref();
@@ -831,6 +853,9 @@ export class Webhooks {
     const post = await this.store.channels.get(id);
     const attempt: Attempt = { webhook_id: id, type: (post?.moment ?? this.outbound.testType) as MessageType, at: iso(now), status_code: null, latency_ms: 0, error: null, retry_at: null, redelivery: how.redelivery };
     if (this.closed || !post) return attempt;
+    // Before the claim: a store that fails this read leaves the message as it was, tried again by its timer.
+    await this.refresh();
+    if (this.closed) return attempt;
     // The try's own id: its claim's token, which fences its outcome's write (settleTry), and its row in the log, once.
     const tryId = randomBytes(12).toString("hex");
     // A message's own try claims it first (compare-and-set): a try already out, or one that settled it, holds it. The
