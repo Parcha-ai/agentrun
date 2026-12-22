@@ -79,6 +79,7 @@ import { scratchHold } from "../store/scratch-hold.js";
 import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
+import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
@@ -1870,8 +1871,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
-      // A computer held with no agent has none: nothing is written in its Workspace.
-      const copied = agentless ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
+      // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
+      const copied = agentless || await keptBefore(deps.store.settings, claim) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {

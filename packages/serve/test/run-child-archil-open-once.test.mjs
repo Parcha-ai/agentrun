@@ -22,6 +22,7 @@ const { heldRedactor } = await import("../dist/runner/redact.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW, archilWorkspace } = await import("../dist/workspace/index.js");
 const { runKey } = await import("../dist/workspace/paths.js");
+const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 
 const KEY = randomBytes(32);
@@ -72,7 +73,7 @@ async function runnerOn(t, { archil = true } = {}) {
     const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-once", signInHanded: null }, launch, revision: { kind: "agentic", body: {} }, claimed: {} };
     return host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
   };
-  return { disk, control, data, claimOf, given, asked, disks: () => disks };
+  return { store, disk, control, data, claimOf, given, asked, disks: () => disks };
 }
 
 /** What a claim does before its run's first message: the inputs, then its process's archil and computer asks. */
@@ -185,4 +186,14 @@ test("a fresh run's inputs, on a disk that makes no parent for a put: the folder
   await next.inputs();
   assert.ok(ops(runner.disk.calls).includes(`listPage ${WORK}/inputs/`), "the later claim looks for the message");
   assert.equal(Buffer.from(runner.disk.files.get(message)).toString(), "the first claim's", "and leaves it as it is");
+});
+
+test("a claim of a run whose computer was kept places no inputs: its mount would refuse the write, and they are placed", async (t) => {
+  const runner = await runnerOn(t);
+  const message = `${runKey(AGENT, RUN)}/inputs/message.md`;
+  await runner.store.settings.put(keptKeyOf(RUN), { provider: "e2b", kind: "sandbox", id: "c1", name: "c1", epoch: 1, until: Date.now() + 60_000, folder: "archil" });
+  const next = runner.claimOf(2);
+  t.after(() => next.release());
+  await next.inputs();
+  assert.equal(runner.disk.files.has(message), false, "the message file the run removed is not written again");
 });

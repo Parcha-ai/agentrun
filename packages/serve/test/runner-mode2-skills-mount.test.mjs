@@ -21,8 +21,16 @@ import { test } from "node:test";
 
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
+const { keptBefore, mayRefuseWrites } = await import("../dist/runner/kept-folder.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { firstToolCall, KEY, mode2Run, putsOf, SKILL, SKILL_KEY } = await import("./fixtures/mode2-mounted-run.mjs");
+
+test("a kept computer may refuse the disk's writes unless its row says its folder is bound or synced", async () => {
+  assert.deepEqual([undefined, {}, { folder: "archil" }, { folder: "sync" }, { folder: "bind" }].map(mayRefuseWrites), [true, true, true, false, false]);
+  const unreadable = { get: async () => { throw new Error("the store is away"); } };
+  assert.equal(await keptBefore(unreadable, { runId: "run-1", epoch: 2 }), undefined);
+  assert.equal(await keptBefore(unreadable, { runId: "run-1", epoch: 1 }), undefined, "the first claim reads nothing");
+});
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
   test(`${name} in Mode 2: a revision's skills are laid on the disk before the computer's mount takes the write delegation`, async (t) => {
@@ -92,6 +100,45 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
         assert.deepEqual([...run.control.users?.values?.() ?? []], [], "no mount credential stands after the run's release");
       });
     }
+  }
+
+  // A synced folder refuses no write of the disk's, so the claim lays over the disk and keeps the computer.
+  for (const parked of ["shutdown", "approval"]) {
+    test(`${name} in Mode 2: a synced folder's computer kept at a park (${parked}) is taken back when a skill was changed, with what runs on it`, async (t) => {
+      const disk = new FakeArchilDisk();
+      const run = await mode2Run(t, { harness, disk, synced: true });
+      const first = await run.claimNext(build, { leaseMs: 5_000, run: { incarnation: "inc-a" } });
+      await firstToolCall(first.spec);
+      await first.spec.release({ parked });
+      disk.files.set(SKILL_KEY, Buffer.from("changed"));
+      run.time.skewMs += 6_000;
+      const second = await run.claimNext(build, { run: { incarnation: "inc-b" } });
+      await firstToolCall(second.spec);
+      assert.equal(run.mounts.length, 1, "the same computer");
+      assert.equal(run.mounts[0].releasedAt, undefined, "never ended, so what runs on it still does");
+    });
+  }
+
+  // The claim's inputs were placed before any computer of the run held its folder; a kept one still holds it.
+  for (const [what, extra, gone] of [
+    ["its message file", {}, [`${KEY}/inputs/message.md`]],
+    ["its uploaded files' folder", { uploads: { "notes.txt": "uploaded\n" } }, [`${KEY}/inputs/message.md`, `${KEY}/inputs/notes.txt`, `${KEY}/inputs`]],
+  ]) {
+    test(`${name} in Mode 2: a run that removed ${what} is claimed again after a shutdown, on the computer kept`, async (t) => {
+      const disk = new FakeArchilDisk();
+      const run = await mode2Run(t, { harness, disk, ...extra });
+      const first = await run.claimNext(build, { leaseMs: 5_000, run: { incarnation: "inc-a" } });
+      await firstToolCall(first.spec);
+      for (const key of gone) assert.ok(disk.files.has(key) || disk.dirs.has(key), `the first claim placed ${key}`);
+      for (const key of gone) { disk.files.delete(key); disk.dirs.delete(key); }
+      await first.spec.release({ parked: "shutdown" });
+      run.time.skewMs += 6_000;
+      const second = await run.claimNext(build, { run: { incarnation: "inc-b" } });
+      await firstToolCall(second.spec);
+      assert.deepEqual(disk.refusedByDelegation, [], "nothing was written under the kept computer's mount");
+      assert.equal(run.mounts.length, 1, "the same computer");
+      assert.equal(run.mounts[0].releasedAt, undefined, "never ended");
+    });
   }
 
   test(`${name} in Mode 2: a learning run reads its seed from the store and writes none of it to the disk`, async (t) => {
