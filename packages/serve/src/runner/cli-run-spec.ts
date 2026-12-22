@@ -98,7 +98,7 @@ import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { agentEntriesOf, entriesOf } from "./loop.js";
-import { toolCalls } from "./journal-kinds.js";
+import { KINDS, toolCalls } from "./journal-kinds.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
@@ -994,7 +994,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const woken = runRow.summary === IDLE_PAUSED_WORDS;
   // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
   // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
-  const pausedOnce = woken || (attachCli !== undefined && pauses && claim.epoch > 1 && (await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)).some((entry) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS));
+  // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
+  const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
+  const pausedSinceEnd = async () => (await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
+  const pausedOnce = woken || (attachCli !== undefined && pauses && claim.epoch > 1 && (await pausedSinceEnd()));
   let pausedIdle = false;
   const attached = attachCli
     ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), idle: () => front?.idle() ?? false, busy: () => tools.background(), pausing: () => void (pausedIdle = true), woken }

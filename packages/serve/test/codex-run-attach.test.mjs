@@ -1614,6 +1614,29 @@ test("a woken run whose claim is lost mid-turn pauses again on the next claim, n
   assert.equal((await read(server.api, id)).status, "working");
 });
 
+// The pause a hand-back reads from the journal is one since the run's last end: a reopened run is no paused one.
+for (const how of ["a stop", "a client that left"]) test(`a run that paused and then ended by ${how} completes each message sent to it after, with no client`, { timeout: 170_000 }, async (t) => {
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE, attachGraceMs: 1_000, attachFirstMs: 4_000 });
+  const { id } = await talked(t, server);
+  await pausedSoon(server, id);
+  if (how === "a stop") {
+    assert.equal((await server.api("POST", `/runs/${id}/stop`, {})).status, 200);
+    await until(async () => (await server.store.runs.get(id)).state === "stopped", "stopped", 20_000);
+  } else {
+    const tui = await dial(t, server, id, { "agentrun-wake": "1" });
+    await tui.turn("woken words");
+    await tui.close();
+    await follow(server.api, id, ["completed"], { deadlineMs: 40_000 });
+  }
+  for (const words of ["after the end", "after the next end"]) {
+    const sent = await server.api("POST", `/runs/${id}/messages`, { content: words });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await until(() => askedWith(server.gw, words) === 1, `${words} on the model`, 20_000);
+    await follow(server.api, id, ["completed"], { deadlineMs: 20_000 });
+    assert.equal((await read(server.api, id)).idle_paused, undefined, words);
+  }
+});
+
 test("a message after an Esc and a pause runs once, and the stopped turn never comes back", { timeout: 300_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const id = await pausedAfterEsc(t, server, undefined, undefined, answered);
