@@ -801,6 +801,56 @@ test("a withheld MCP result whose call held an empty list is never answered with
   checkLocal();
 });
 
+test("shadow: a set up that fails for one MCP call never takes the check from another still out", async t => {
+  const checkLocal = localResultChecks(t);
+  withEnv(t, {}, ["TYPESAFE_API_KEY"]);
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store, dir } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const url = fake.url;
+  const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: `Bearer ${TOKEN}` } }, url);
+  await store.mcp.put({ name: "fake", url, auth: "bearer", sealed, tools: [{ name: "add", input_schema: { type: "object" } }] });
+  await queued(store, "run-1", { mcpPin: { fake: { url, tools: [{ name: "add", inputSchema: { type: "object" } }] } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  // The first call's saved key can't be read, so its check is not kept; the second call's row can't be read.
+  let keyReads = 0, rowFails = false;
+  const key = store.sealedKeys.get.bind(store.sealedKeys), row = store.settings.get.bind(store.settings);
+  t.mock.method(store.sealedKeys, "get", async (name) => {
+    if (name === "TYPESAFE_API_KEY" && !keyReads++) throw new Error("the store is away");
+    return key(name);
+  });
+  t.mock.method(store.settings, "get", async (name) => {
+    if (name === "learning_judge" && rowFails) throw new Error("the store is away");
+    return row(name);
+  });
+  const mcp = await mcpForClaim({ data: dir, claim, store, sealKey, media: { env: { AGENTRUN_RESULT_GUARD: "shadow" } }, loopback: true, grants: ["mcp:fake/add"],
+    harness: { commit: async () => undefined }, work: () => dir, redact: heldRedactor(keepText) });
+  t.after(() => mcp.release());
+  const add = (callId) => mcp.tools[0].call({ a: 2, b: 3 }, { callId, signal: new AbortController().signal });
+  const held = holdAt(t, fake, "add");
+  const first = add("call-1");
+  await held.reached;
+  rowFails = true;
+  const second = add("call-2");
+  // Past the second call's set up, which the first call's answer is read after.
+  for (let tries = 0; calls(fake).length < 2 && tries < 100; tries++) await sleep(20);
+  held.release();
+  await Promise.all([first, second]);
+  for (let tries = 0; hook.got.length < 2 && tries < 100; tries++) await sleep(50);
+  assert.equal(hook.got.length, 2);
+  checkLocal();
+});
+
 test("shadow startup reports the configured MCP judge without warning", async t => {
   const { hookServer } = await import("./trigger-support.mjs");
   const { mintSecret } = await import("../dist/standard-webhooks.js");

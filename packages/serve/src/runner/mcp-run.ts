@@ -464,7 +464,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
-          resultGuard = await setUpGuard(server, tool.name);
+          // Never cleared: a set up that failed (shadow) would take the check from another call still out.
+          resultGuard = (await setUpGuard(server, tool.name)) ?? resultGuard;
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
           const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
           if (withheldResults.has(result)) withheld.add(answered);

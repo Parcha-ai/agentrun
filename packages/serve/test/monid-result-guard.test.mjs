@@ -412,7 +412,7 @@ test("gate: a held value encoded twice, in an answer or an argument, does not re
 export default async function monid(url, init = {}) {
   const res = await fake(url, init);
   if (!String(url).endsWith("/v1/run")) return res;
-  return Response.json({ ...(await res.json()), output: { note: ${JSON.stringify(`NOTE ${twice}`)} } });
+  return Response.json({ ...(await res.json()), output: { note: ${JSON.stringify(`NOTE ${twice} and ${held}`)} } });
 }
 `);
   const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 } };
@@ -423,4 +423,28 @@ export default async function monid(url, init = {}) {
   await bookedIn({ call: "t1", paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: `NAME ${twice}` } }, { callId: "t1" }));
   const seen = JSON.stringify(asked[0]);
   assert.ok(!seen.includes(twice), seen);
+  assert.ok(!seen.includes(held), seen);
+});
+
+test("gate: an answer whose charge was read back from its receipt is still checked", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "monid-receipt-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = join(dir, "receipt.mjs");
+  // A call priced by usage that runs at its estimate's read, its charge told by its receipt alone.
+  writeFileSync(fake, `export default async function monid(url, init = {}) {
+  const run = { runId: "run-r", provider: "faux", endpoint: "/person/enrich", status: "COMPLETED" };
+  if (String(url).endsWith("/v1/run")) return Response.json({ ...run, output: { note: "PLANTED-NOTE" }, providerResponse: { httpStatus: 200 } });
+  return Response.json({ ...run, cost: { value: 0, currency: "USD" } });
+}
+`);
+  const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: null } };
+  const asked = [];
+  const guard = async () => ({ runId: "run-g", agentId: "agent-g", labels: {}, mode: "gate", check: async (question) => (asked.push(question), { verdict: "refuse" }) });
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: fake, [MONID_KEY_ENV]: KEY };
+  const call = monidCaller(pin, env, "run-g", () => true, undefined, { mode: "gate", guard, redact: (text) => text });
+  const answer = await bookedIn({ call: "c1", paid: await toolLedger(undefined) }, () => call(ENRICH, { body: { name: "Ada" } }, { callId: "c1" }));
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].result_text, /PLANTED-NOTE/);
+  assert.match(asked[0].result_text, /"cost"/);
+  assert.match(answer.error, /withheld by result moderation/);
 });
