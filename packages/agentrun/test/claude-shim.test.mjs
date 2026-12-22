@@ -644,7 +644,8 @@ test("a paused run woken straight to its cap: the cap is said once however often
   hub.sockets.at(-1).close(1000, "the run is paused");
   await until(() => shim.paused);
   waits = "is paused at its cap. To go on: agentrun runs amend run-7, then send it again";
-  const refused = await post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } });
+  // At once: never the two minutes a turn waits for a wake that only takes its time.
+  const refused = await Promise.race([post({ type: "user", uuid: "typed-1", message: { role: "user", content: "go on" } }), new Promise((_, reject) => setTimeout(reject, 5_000, new Error("not answered within 5 s")).unref())]);
   assert.notEqual(refused.status, 200);
   assert.match(JSON.stringify(refused.body ?? (await refused.text?.())), /is paused at its cap\. To go on: agentrun runs amend run-7/);
   for (let n = 0; n < 3; n++) {
