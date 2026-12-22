@@ -527,7 +527,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const sent: Array<{ method: string; url: string; held: string | null }> = [];
         const lost: Lost[] = [];
         const stop = s.effects?.record((row) => { sent.push({ method: row.method, url: call.redact(`${row.origin}${row.path}`), held: row.held }); return port.journal(row); },
-          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); });
+          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); }, call.signal);
         let value: unknown;
         try {
           // The schema offers scroll, wait and back for an actions-only driver alone.
@@ -712,7 +712,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const sent: Array<{ method: string; url: string; held: string | null }> = [];
         const lost: Lost[] = [];
         const stop = s.effects?.record((row) => { sent.push({ method: row.method, url: call.redact(`${row.origin}${row.path}`), held: row.held }); return port.journal(row); },
-          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); });
+          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); }, call.signal);
         try {
           await s.driver.setInputFiles(selector, { name: file.name, mimeType: file.mime, buffer: file.bytes });
         } catch (error) {

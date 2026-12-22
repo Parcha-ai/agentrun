@@ -198,21 +198,32 @@ export class EffectObserver {
     } finally { options.signal?.removeEventListener("abort", abort); }
   }
 
+  /** A driver can itself be waiting on a held request. Cut decisions on abort, keeping the journal open through flush. */
+  private cutOnAbort(signal?: AbortSignal): () => void {
+    const cutoff = this.cutoff;
+    const cut = () => { if (this.cutoff === cutoff) { this.isCut = true; this.cut(); } };
+    if (signal?.aborted) cut(); else signal?.addEventListener("abort", cut, { once: true });
+    return () => signal?.removeEventListener("abort", cut);
+  }
+
   /** Journal every effect from now on (a held one before it is sent); returns the stop. Lifts the previous call's cut.
    *  `lost` hears of each request the browser lost before it was sent (see `servicePid`), while this call records. */
-  record(listener: (row: EffectRow) => unknown, lost?: (request: LostEffect) => unknown): () => void {
+  record(listener: (row: EffectRow) => unknown, lost?: (request: LostEffect) => unknown, signal?: AbortSignal): () => void {
     this.cut();
     this.arm();
     const cutoff = this.cutoff;
+    const unbind = this.cutOnAbort(signal);
     this.listener = listener;
     this.lostListener = lost ?? null;
-    return () => { if (this.cutoff === cutoff) { this.cut(); this.listener = null; this.lostListener = null; } };
+    return () => {
+      unbind();
+      if (this.cutoff === cutoff) { this.cut(); this.listener = null; this.lostListener = null; }
+    };
   }
 
   /** Resolves once everything the page started before this call is journaled. */
   async flush(signal?: AbortSignal, timeoutMs = 1000): Promise<void> {
-    const cut = () => { this.isCut = true; this.cut(); };
-    if (signal?.aborted) cut(); else signal?.addEventListener("abort", cut, { once: true });
+    const unbind = this.cutOnAbort(signal);
     try {
       await Promise.all([...this.sessions].filter(([, s]) => SESSIONS.has(s.type)).map(([id]) =>
       Promise.race([this.send("Runtime.evaluate", { expression: "0" }, id).catch(() => undefined), new Promise((r) => setTimeout(r, timeoutMs))])));
@@ -220,7 +231,7 @@ export class EffectObserver {
       // A request that ended unpaused during the call may be one a dead network service took: asked now, while the call can be told.
       if (this.endedUnpaused.size) await this.conclusiveCheck(timeoutMs, signal);
       while (this.inflight.size) await Promise.allSettled([...this.inflight]);
-    } finally { signal?.removeEventListener("abort", cut); }
+    } finally { unbind(); }
   }
 
   close(): void { this.disconnected(); try { this.ws.close(); } catch {} }

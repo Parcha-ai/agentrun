@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { EffectObserver, effectDecider } from "@parcha/pi-browser";
+import { EffectObserver, effectDecider, pageTools } from "@parcha/pi-browser";
 import { startFakeCdp } from "./fixtures/fake-cdp-wire.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -90,6 +90,64 @@ test("a standalone observer can approve or refuse a held request without a recor
   await observer.flush(undefined, 100);
   assert.deepEqual(asked, ["/save", "/save"]);
   assert.deepEqual(answers(), [["Fetch.continueRequest", "first"], ["Fetch.failRequest", "second"]]);
+});
+
+for (const tool of ["run", "browser_upload"]) {
+  test(`cancelling ${tool} during judgment refuses the request while the driver is still pending`, { timeout: 5000 }, async (t) => {
+    const controller = new AbortController();
+    const judging = Promise.withResolvers();
+    const verdict = Promise.withResolvers();
+    const answered = Promise.withResolvers();
+    let asked = 0;
+    const { observer, pause, answers } = await requestObserver(t, {
+      judgeEffect: () => { judging.resolve(); return verdict.promise; },
+      approveEffect: async () => { asked++; return true; },
+    }, m => {
+      if (m.params.requestId === "save") answered.resolve();
+      return false;
+    });
+    // The driver cannot return (and the tool cannot flush) until the browser gets its answer.
+    const action = async () => { pause("save"); await answered.promise; };
+    const driver = { run: action, setInputFiles: action, url: async () => null };
+    const rows = [];
+    const port = {
+      session: async () => ({ driver, effects: observer, record: {} }),
+      dispatching: async () => {}, mark: async () => {}, journal: async row => { rows.push(row.held); },
+    };
+    const call = {
+      conversationId: 1, callId: "save", redact: text => text, signal: controller.signal,
+      files: { resolve: async () => ({ name: "note.txt", mime: "text/plain", bytes: new Uint8Array() }) },
+    };
+    const args = tool === "run" ? { code: "return 1" } : { path: "note.txt", selector: "input" };
+    const pending = pageTools()[tool](args, port, call);
+    await judging.promise;
+    controller.abort();
+    verdict.resolve(null);
+    await pending;
+    assert.equal(asked, 0);
+    assert.deepEqual(answers(), [["Fetch.failRequest", "save"]]);
+    assert.deepEqual(rows, ["pending", "denied"]);
+  });
+}
+
+test("an abort applies only to its recording, including a signal already aborted at record time", { timeout: 5000 }, async (t) => {
+  let asked = 0;
+  const { observer, pause, answers } = await requestObserver(t, { approveEffect: async () => { asked++; return true; } });
+  const journal = () => {};
+  const stop = observer.record(journal, undefined, AbortSignal.abort());
+  pause("cancelled");
+  await observer.flush(undefined, 100);
+  stop();
+  const previous = new AbortController();
+  const stopPrevious = observer.record(journal, undefined, previous.signal);
+  const stopCurrent = observer.record(journal);
+  previous.abort();
+  stopPrevious();
+  pause("current");
+  await observer.flush(undefined, 100);
+  stopCurrent();
+  assert.equal(asked, 1);
+  assert.deepEqual(answers(), [["Fetch.failRequest", "cancelled"], ["Fetch.continueRequest", "current"]]);
 });
 
 test("only a target with interception enabled can ask for approval", { timeout: 5000 }, async (t) => {
