@@ -50,16 +50,19 @@ export async function claudeToRun({ given, env, io, platform = `${process.platfo
 }
 
 /** The model a plain `claude` of this person's starts on, as Claude Code reads it: ANTHROPIC_MODEL, else `model` in their
- *  user settings, its long-context mark (`[1m]`) off. Undefined for none, or `default`. */
+ *  user settings; for none, or `default`, ANTHROPIC_DEFAULT_MODEL. Its long-context mark (`[1m]`) is off. */
 export function ownModel(env) {
+  const named = (value) => {
+    const id = typeof value === "string" ? value.replace(/\[1m\]$/i, "").trim() : "";
+    return id && id !== "default" ? id : undefined;
+  };
   let model = env.ANTHROPIC_MODEL;
   try {
     model ||= JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json"), "utf8")).model;
   } catch {
     // No settings, or none that read: none named.
   }
-  const id = typeof model === "string" ? model.replace(/\[1m\]$/i, "").trim() : "";
-  return id && id !== "default" ? id : undefined;
+  return named(model) ?? named(env.ANTHROPIC_DEFAULT_MODEL);
 }
 
 /** How many times attachOf tries a passing failure, and the first wait between tries (doubled at each). */

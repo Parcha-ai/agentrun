@@ -121,7 +121,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
 /** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
 function setUp(name) {
   const { dir, env } = scratch(name);
-  for (const key of ["CLAUDE_BIN", "AGENTRUN_CLAUDE_AGENT", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL"]) delete env[key];
+  for (const key of ["CLAUDE_BIN", "AGENTRUN_CLAUDE_AGENT", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"]) delete env[key];
   mkdirSync(join(dir, "tmp"));
   return { dir, claude: fakeClaude(dir), env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, saw: () => JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")) };
 }
@@ -170,6 +170,8 @@ test("a plain start on AgentRun cloud is on the model a plain claude would start
   assert.equal(seen.creates.length, 3);
   const at = (settings) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir }));
   assert.deepEqual([at('{"model":"opus[1m]"}'), at('{"model":"default"}'), at('{"model":7}'), at("{}"), at("null"), at("not json"), ownModel({ CLAUDE_CONFIG_DIR: join(dir, "none") })], ["opus", undefined, undefined, undefined, undefined, undefined, undefined]);
+  const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
+  assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
 });
 
 test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
