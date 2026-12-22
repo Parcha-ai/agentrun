@@ -228,7 +228,7 @@ export function createTurnMessages(live: {
       piSteers.delete(requestId);
       return { status: "completed" };
     }
-    // Cut with clients attached: a client's stop, as the session's own turns end on one (adapters/pi.ts). A person's stop
+    // Cut with clients attached: a client's stop, as the session's own turns end on one (PiSessionIO.attached). A person's stop
     // ends the run before this is read.
     return { status: live.specNow?.attached && record.status === "unanswered" && record.reason === "aborted" ? "interrupted" : "failed" };
   }
