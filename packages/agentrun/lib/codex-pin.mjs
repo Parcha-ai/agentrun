@@ -9,13 +9,13 @@ import { join } from "node:path";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The session's Codex, as serve's ATTACH_CODEX_VERSION. */
-export const CODEX_VERSION = "0.172.0";
+export const CODEX_VERSION = "0.179.0";
 /** Each platform package's npm integrity at CODEX_VERSION, as serve's ATTACH_CODEX_INTEGRITY (keyed there by package). */
 export const CODEX_INTEGRITY = Object.freeze({
-  "linux-x64": "sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg==",
-  "linux-arm64": "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA==",
-  "darwin-x64": "sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA==",
-  "darwin-arm64": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==",
+  "linux-x64": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
+  "linux-arm64": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
+  "darwin-x64": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
+  "darwin-arm64": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
 });
 /** Where each platform package keeps its binary: package/vendor/<triple>/bin/codex, as the server reads it. */
 export const CODEX_TRIPLES = Object.freeze({

@@ -6459,6 +6459,10 @@ export interface operations {
           };
           network?: string;
           images?: string[];
+          own_images?: {
+            names: string;
+            builds: boolean;
+          };
           persistent?: {
             images?: string[];
           };
@@ -8935,6 +8939,10 @@ export interface operations {
       };
       network?: string;
       images?: string[];
+      own_images?: {
+        names: string;
+        builds: boolean;
+      };
       persistent?: {
         images?: string[];
       };

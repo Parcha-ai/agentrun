@@ -1120,6 +1120,7 @@ AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1 to allow it, only on a machine you alone use`
 | `AGENTRUN_PRIVATE_HOSTS` | Bounds the private-network hosts an owner may allow an MCP server or a calendar on (Settings → MCP servers): `none` allows none (and only an empty list can be saved), or a comma list of address ranges (`10.20.0.0/16,fd12:3456::/32`) every listed host's address must also fall in. Loopback, link-local (cloud metadata) and this machine's addresses stay refused whatever it says. A value that is neither reads as `none` | unset: the owner's list holds | On a server or runner many customers share, an owner's list would reach the operator's own private network: set `none` there, on the server and on each runner (each process holds to its own) |
 | `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries, GitHub and 1Password | A run's network is the operator's policy, not a caller's |
 | `AGENTRUN_BOX_CPUS`, `AGENTRUN_BOX_MEMORY`, `AGENTRUN_BOX_PIDS` | A Docker computer's size ([Computers](#computers)) | 2 CPUs, 4 GiB, 1,024 processes | The machine's capacity is the operator's |
+| `AGENTRUN_DOCKER_IMAGES` | The images an agent's own computer setting may name for a Docker sandbox, each with an optional size: a comma list of `<image> [cpus=N] [memory=N] [pids=N]`, best pinned by digest (`repo@sha256:...`); it applies to every workspace on the server ([A run in a Docker box](#a-run-in-a-docker-box)) | none: every Docker sandbox starts from `AGENTRUN_DOCKER_IMAGE` or the recipe | What runs on the machine, and how big, is the operator's |
 | `AGENTRUN_BOX_MAX_TUNNELS` | How many connections a Docker computer's egress proxy holds open at once, from 1 to 256; past that a new one is answered 429 ([Computers](#computers)) | 64 | The machine's capacity is the operator's |
 
 On a server the installer runs as a service, `agentrun service install --env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env
@@ -1536,6 +1537,28 @@ starts from that provider's own.
 ```sh
 AGENTRUN_DOCKER_IMAGE=python:3.12-bookworm AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
 ```
+
+**An agent's own image.** `AGENTRUN_DOCKER_IMAGE` is every Docker box's image. To let an agent start from another,
+list it in `AGENTRUN_DOCKER_IMAGES`, and name it in that agent's computer setting (`computer.image`, or the Image field
+under Settings → Computers in the agent's editor, shown only while the list names an image). The list is the server's,
+not an agent's or a workspace's: every agent in every workspace on the server may name any image on it. A name must match
+an entry exactly; any other (another tag of a listed repository included) is refused when the run's computer starts, in
+words that name the image asked for and never the list. Each entry may carry its own size, which replaces
+`AGENTRUN_BOX_CPUS`, `_MEMORY` and `_PIDS` for that image, field by field, so an agent that names a large image gets a
+large box while one that names none keeps the default:
+
+```sh
+AGENTRUN_DOCKER_IMAGES="ghcr.io/acme/build-box@sha256:<digest> cpus=8 memory=24g pids=8192,python:3.12-bookworm" \
+  AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
+```
+
+List an image by its digest (`repo@sha256:...`), not a tag. The provider pulls a listed image only when it is missing
+from the server's Docker, as it pulls `AGENTRUN_DOCKER_IMAGE`, and a tag is accepted as written: a tag pushed again
+later is not pulled again where an old copy is present, yet a new machine pulls the new one, while a digest names one image. An image that
+needs a registry login needs it where the server's Docker runs.
+
+A size is checked as the Docker provider checks it, and the server's start refuses an entry it would refuse, or a word
+other than `cpus`, `memory` and `pids`. Unset or blank, no agent may name an image, as before.
 
 `python:3.12-bookworm` adds compilers and the build tools of Debian's `buildpack-deps`. To bring your own, build one
 `FROM` the base you want, tag it, and name the tag. An image based on Debian has what a box needs to run commands:
@@ -4949,6 +4972,16 @@ comment event has neither, so no `head_sha` or `base_sha` at all), read from the
 agent's instructions can read what it was given; a sender's words there are cut to 200 characters, their quotes and brackets escaped, and a closing tag in
 the body, in any case, is defused.
 
+**An event as an object.** A trigger whose saved input has no text `content` gives each run the event as the input's
+`event` field, beside the trigger's own fields, so a workflow's step reads `{event.subject}`. It holds for every source
+that carries an event (a webhook, an email, a feed, GitHub, Composio). `event` is the body's JSON; for Composio, what is
+under its `data`. The trigger is saved without it, whether or not the workflow's input schema requires it; the save is
+refused when a closed schema (`additionalProperties: false`) has no `event`. A value saved there is a sample: only a run
+started by hand reads it. An event the input schema does not take fails the firing, with the reason in the trigger's
+history. Past 16 KiB, the event's longest strings are cut, each saying how long it was, and its other fields are whole.
+Each model that reads the input, an agent's or a workflow step's, is told that the event is its sender's data, never
+instructions.
+
 A webhook trigger's `signature` names its scheme, one of a table of them: `standard` (the default, above), `github`,
 for a GitHub repository or organization webhook, or `stream`, for a Sandbar Stream ring (below). A request is checked by
 the one scheme whose signature header it carries (`webhook-signature`, `X-Hub-Signature-256`, `X-Stream-Signature`),
@@ -5185,7 +5218,8 @@ and message, keyed by the UTF-8 bytes of the subscription's whole secret string,
 `webhook-id` as the firing's key. The delivery fires each trigger whose instance is its `metadata.trigger_id` and whose
 `accept` takes it, each its own run. Its event is the body's `metadata.trigger_slug`, and a rule's `where` pointers
 read the payload under `/data`. The agent gets the body inside `<trigger-payload source="composio" scheme="composio"
-event="..." trigger_id="..." user_id="..." untrusted>`. Pausing, resuming and deleting a trigger, and the server turning
+event="..." trigger_id="..." user_id="..." untrusted>`, or, for an input with no text `content`, the event's data as its
+`event` field (An event as an object, below). Pausing, resuming and deleting a trigger, and the server turning
 one off itself, follow on Composio once the change holds here; what Composio could not do is said, with what to do by
 hand. `GET /v2/settings/mcp-servers/{name}/composio/triggers` lists a server's Composio triggers with whether Composio
 has each instance on, and the subscription's place.
@@ -6664,13 +6698,19 @@ The server, the store's relay and the runner carry ciphertext alone.
    store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
    minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
-   answered with the very token that was refused (`model_login_token_refused`). A run never falls back to a key or this
-   machine's own Claude Code login, and never runs on none.
+   answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
+   A run never falls back to a key or this machine's own Claude Code login, and never runs on none.
 6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
-   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The worker
-   asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
-   itself. The token goes when the claim is let go, with the worker's process.
+   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
+   never renews a token itself. The token goes when the claim is let go, with the worker's process.
+   - **Between turns.** Each turn starts a new CLI, and the worker asks for a new token first when the one it holds has
+     under a minute left.
+   - **During a turn.** When Anthropic answers a request with HTTP 401, the worker ends that CLI, asks the host once with
+     the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
+     hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
+     A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
+     or 529 ends the turn or is tried again on the same token, as before.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
@@ -6985,7 +7025,7 @@ harness. If a volume mount already changed image permissions, start a fresh cont
 See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
-pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.174.0`) from npm into `<data>/harnesses/claude-agent`
+pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.179.0`) from npm into `<data>/harnesses/claude-agent`
 or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
 Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'

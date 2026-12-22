@@ -84,7 +84,7 @@ export const MODEL_LOGIN_FAILURES = {
   unopened: "model_login_unopened",
   /** The answer's expiry has passed, or comes too soon to start on. */
   expired: "model_login_expired",
-  /** The host answered with the very token the provider refused. */
+  /** The host answered with the very token the provider refused, or the provider refused the new one, too. */
   tokenRefused: "model_login_token_refused",
   /** What opened is not a token in its shape. */
   malformed: "model_login_malformed",
@@ -94,6 +94,10 @@ export const MODEL_LOGIN_FAILURES = {
   askInvalid: "model_login_ask_invalid",
   noTurn: "model_login_no_turn",
 } as const;
+
+/** Whether a turn's error is one of a host's login (MODEL_LOGIN_FAILURES, its first word): this server's own words, which
+ *  the run's error keeps at its start and whose cause is `harness_signin`, mid-turn as before its CLI starts. */
+export const endedOnModelLogin = (error: string | undefined): boolean => error !== undefined && Object.values(MODEL_LOGIN_FAILURES).some((code) => error.startsWith(`${code}: `));
 
 /** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
 export function modelAccessOf(value: unknown): ModelAccess | undefined {

@@ -1,15 +1,16 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, type AgentsStore, type agentRevision, agentView, etagOf, pastVersion, refuseExternal, setCurrentRevision } from "../agents-store.js";
 import { apiOnlyTurnsOn } from "../api-only.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { harnessOfBody } from "../harness.js";
+import type { createIdempotency } from "../idempotency.js";
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED } from "../native/binding.js";
 import { sdkOf } from "../sdk/runs.js";
 import type { signInsOverStore } from "../sign-ins-store.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import { cliLearningOf } from "../store/agent-body.js";
+import type { MutationKey } from "../store/mutation-receipt.js";
 import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json, stable, unknownFields } from "../validate.js";
 
@@ -28,14 +29,14 @@ interface AgentWriteDeps {
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   deleteAgentInTurn(id: string): Promise<void>;
   dropRemovedUploads(): Promise<void>;
-  createAgentOf(body: Json): Promise<Saved>;
+  createAgentOf(body: Json, receipt?: MutationKey): Promise<Saved>;
   reviseAgentOf(entry: AgentEntry, body: Json, options: { contract: boolean; ifCurrent?: string | null }): Promise<Saved>;
   reconcileComputer(id: string): void;
   refuseHarness(harness: string): Promise<void>;
   bodyOf(req: IncomingMessage): Promise<Json>;
   linkOrigin(req: IncomingMessage): string;
   agentExtra(entry: AgentEntry): Promise<Parameters<typeof agentView>[2]>;
-  idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
+  keyedMake: ReturnType<typeof createIdempotency>["keyedMake"];
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
@@ -43,16 +44,18 @@ export function agentWriteRoutes({
   store, triggers, revisionOf, restoreTriggers, embeddedBackend,
   editing, needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
   signIns,
-  reconcileComputer, refuseHarness, bodyOf, linkOrigin, agentExtra, idempotent, send,
+  reconcileComputer, refuseHarness, bodyOf, linkOrigin, agentExtra, keyedMake, send,
 }: AgentWriteDeps) {
   async function createAgent(req: IncomingMessage, res: ServerResponse) {
     const body = await bodyOf(req);
     if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
     if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine.");
-    const answer = await idempotent(req, "/agents", body, async () => {
-      const { entry, warnings } = await createAgentOf(body);
-      return { status: 201, body: { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), warnings }, headers: { location: `/v2/agents/${entry.agent.id}`, etag: etagOf(entry) } };
-    });
+    const made = async ({ entry, warnings }: Saved): Promise<Answer> =>
+      ({ status: 201, body: { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), warnings }, headers: { location: `/v2/agents/${entry.agent.id}`, etag: etagOf(entry) } });
+    const answer = await keyedMake(req, "/agents", body,
+      async (receipt) => made(await createAgentOf(body, receipt)),
+      // The warnings were about the save, whose answer was lost: none is told twice.
+      async (id) => made({ entry: await needAgent(id), warnings: [] }));
     return send(res, answer.status, answer.body, answer.headers);
   }
 

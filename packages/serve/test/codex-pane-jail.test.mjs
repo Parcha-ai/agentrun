@@ -93,14 +93,14 @@ test("a port below 1024 (the metadata service, the web) is refused before the ja
 
 test("a CLI's install: a vendored binary's npm package (Codex's), a package under node_modules, else its own folder", (t) => {
   const root = scratch(t, "pane-install");
-  const codex = join(root, "cache", "0.172.0", "package", "vendor", "x86_64-unknown-linux-musl", "bin");
+  const codex = join(root, "cache", "0.179.0", "package", "vendor", "x86_64-unknown-linux-musl", "bin");
   const scoped = join(root, "lib", "node_modules", "@scope", "cli", "dist");
   const plain = join(root, "srv", "vendor", "bin");
   for (const dir of [codex, scoped, plain]) mkdirSync(dir, { recursive: true });
   for (const file of [join(codex, "codex"), join(scoped, "cli.js"), join(plain, "tool")]) writeFileSync(file, "");
   symlinkSync(join(codex, "codex"), join(root, "codex-link"));
-  assert.equal(installOf(join(codex, "codex")), join(root, "cache", "0.172.0", "package"));
-  assert.equal(installOf(join(root, "codex-link")), join(root, "cache", "0.172.0", "package"), "a link is read at its target");
+  assert.equal(installOf(join(codex, "codex")), join(root, "cache", "0.179.0", "package"));
+  assert.equal(installOf(join(root, "codex-link")), join(root, "cache", "0.179.0", "package"), "a link is read at its target");
   assert.equal(installOf(join(scoped, "cli.js")), join(root, "lib", "node_modules", "@scope", "cli"));
   assert.equal(installOf(join(plain, "tool")), plain, "a folder named vendor above no target triple grants nothing above the binary");
 });

@@ -15,7 +15,8 @@
 //
 // Held: each token joins this process's own redactors (`hold`: the claim's cut and the run's carry in this process, its
 // native journals cut of it) before the CLI is handed it, never the runner's, which would keep it past the run. The
-// release (the spec's) drops it; the process ends with its claim. The runner never renews: a refusal is one new ask.
+// release (the spec's) drops it; the process ends with its claim. The runner never renews: a refusal is one new ask, and
+// the new token refused before the model answered on it ends the turn.
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
 import { MIN_SECRET } from "../redact/secrets.js";
 import { holdSecret } from "../secrets.js";
@@ -132,6 +133,7 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
       refusedLast = fingerprint;
       if (held?.token === sent) held = undefined;
     },
+    refusedAgain: () => new HostModelLoginRefused(MODEL_LOGIN_FAILURES.tokenRefused, "the model's provider refused the new token its host gave after a refusal, too"),
     release: () => {
       released = true;
       held = undefined;

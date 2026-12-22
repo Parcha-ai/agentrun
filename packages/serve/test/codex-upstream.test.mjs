@@ -41,7 +41,7 @@ function app(t, opts = {}) {
     for (const line of lines) raw.push(line), got.push(JSON.parse(line));
   });
   const lines = [];
-  const upstream = startUpstream({ input, output, version: "0.172.0", log: (line) => lines.push(line), wellFormed, ...opts });
+  const upstream = startUpstream({ input, output, version: "0.179.0", log: (line) => lines.push(line), wellFormed, ...opts });
   t.after(() => upstream.close());
   const say = (message) => output.write(`${JSON.stringify(message)}\n`);
   return { upstream, got, raw, say, lines, input, output };
@@ -60,7 +60,7 @@ async function ready(t, opts) {
   const a = app(t, opts);
   await settle();
   assert.equal(a.got[0].method, "initialize");
-  a.say({ id: a.got[0].id, result: { userAgent: "codex_cli_rs/0.172.0", platformFamily: "unix", platformOs: "linux" } });
+  a.say({ id: a.got[0].id, result: { userAgent: "codex_cli_rs/0.179.0", platformFamily: "unix", platformOs: "linux" } });
   await a.upstream.ready;
   await settle();
   return a;
@@ -94,10 +94,10 @@ test("initialize: app-server is sent one, fixed, before anything; a TUI's own is
   one.send({ id: 0, method: "initialize", params: { clientInfo: { name: "evil", version: "1" }, capabilities: { experimentalApi: true, requestAttestation: true, explicitGatewayOauth: true, optOutNotificationMethods: ["serverRequest/resolved"] } } });
   one.send({ method: "initialized" });
   await settle();
-  assert.deepEqual(a.got, [{ id: "agentrun-upstream-initialize", method: "initialize", params: upstreamInitialize("0.172.0") }], "only the connection's own initialize, and nothing of the TUI's");
-  assert.deepEqual(upstreamInitialize("0.172.0").capabilities, { experimentalApi: true, requiredHumanApproval: true, mcpServerOpenaiFormElicitation: false, optOutNotificationMethods: [] });
+  assert.deepEqual(a.got, [{ id: "agentrun-upstream-initialize", method: "initialize", params: upstreamInitialize("0.179.0") }], "only the connection's own initialize, and nothing of the TUI's");
+  assert.deepEqual(upstreamInitialize("0.179.0").capabilities, { experimentalApi: true, requiredHumanApproval: true, mcpServerOpenaiFormElicitation: false, optOutNotificationMethods: [] });
   assert.equal(one.got.length, 0);
-  const result = { userAgent: "codex_cli_rs/0.172.0", platformFamily: "unix", platformOs: "linux" };
+  const result = { userAgent: "codex_cli_rs/0.179.0", platformFamily: "unix", platformOs: "linux" };
   a.say({ id: "agentrun-upstream-initialize", result });
   await settle();
   assert.deepEqual(a.got.map((m) => m.method), ["initialize", "initialized"], "app-server is told `initialized` once, by the connection; the TUI's is dropped");

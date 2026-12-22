@@ -81,8 +81,8 @@ export function channelsOver(db: StoreConnection, now: () => number): Channels {
         const row = await tx.get<ChannelPostRecord>(`SELECT ${CHANNEL_POST_COLUMNS} FROM channel_posts WHERE id = ? AND claim = ?`, id, token);
         return row === undefined ? undefined : channelPostOf(row);
       }),
-    release: async (channel) =>
-      db.transaction((tx) => tx.runCounted("UPDATE channel_posts SET state = 'queued', claimed_until = NULL, claim = NULL WHERE channel = ? AND state = 'sending'", channel)),
+    release: async (channel, tokens) =>
+      tokens.length === 0 ? 0 : db.transaction((tx) => tx.runCounted(`UPDATE channel_posts SET state = 'queued', claimed_until = NULL, claim = NULL WHERE channel = ? AND state = 'sending' AND claim IN (${tokens.map(() => "?").join(", ")})`, channel, ...tokens)),
     settle: async (id, to, attempt, { kept = 50, sending = [], claim } = {}) =>
       db.transaction(async (tx) => {
         if (to && !isSettlementState(to.state)) return false;
