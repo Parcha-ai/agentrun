@@ -916,14 +916,21 @@ const CLOUD_CAPABILITIES = { backend: "hosted", hosted: true, places: { modes: [
  *  takes `hosted.createMs`; `seen.refusedKeys`: those of creates `createRefused` refused), and a start of an agent not listed is 403, as an id of another workspace's is. `seen.created`:
  *  the agents a create made.
  *  A listed agent's read says its revision (`home_etag`), and a save of its definition (`seen.puts`) holds it to If-Match
- *  (412 precondition_failed). `putRefused`: the save's refusal, "reset", its connection dropped
+ *  (412 precondition_failed), as a start does its `revision`. `putRefused`: the save's refusal, "reset", its connection dropped
  *  unanswered, or "hang", never answered; `readAs: "hang"` leaves the agent's first read so.
  *  `putBarrier`: saves held until that many have come. `readAs`: the definition an agent's read answers, as one changed
  *  since the list was. `appears`: an agent listed from the first create on, as one another terminal made. */
-async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, putRefused, putBarrier = 1, readAs, appears, noEtag, servedAs = {}, editedBeforePut } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], missing = [], cap, capabilities = LOCAL_CAPABILITIES, hosted, callers = CALLERS, callerRefused, archived = [], createRefused, putRefused, putBarrier = 1, readAs, appears, noEtag, servedAs = {}, editedBeforePut, editedBeforeStart } = {}) {
   const seen = { requests: [], agents: [], runs: [], capabilities: 0, keys: [], refusedKeys: [], created: [], callers: 0, starts: [], attaches: [], puts: [] };
   const revisions = new Map();
-  const etagOf = (id) => `"rev-${revisions.get(id) ?? 1}"`;
+  const revisionOf = (id) => `rev-${revisions.get(id) ?? 1}`;
+  const etagOf = (id) => `"${revisionOf(id)}"`;
+  // The agent saved by someone else, with `change`.
+  const editedBy = (id, change) => {
+    const theirs = listed.find((agent) => agent.agent_id === id);
+    theirs.definition = { ...theirs.definition, ...change };
+    revisions.set(id, (revisions.get(id) ?? 1) + 1);
+  };
   const waiting = [];
   let runs = 0;
   const listed = [...agents];
@@ -982,7 +989,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       const agent = listed.find((agent) => agent.agent_id === id);
       if (!agent) return json(200, { agent_id: id, definition: { id, ...CODEX_SANDBOX } });
       if (readAs === "hang" && !hung.length) return void hung.push(res);
-      return json(200, { ...agent, ...(readAs ? { definition: { ...agent.definition, ...readAs } } : {}), ...(noEtag ? {} : { home_etag: etagOf(id) }) });
+      return json(200, { ...agent, ...(readAs ? { definition: { ...agent.definition, ...readAs } } : {}), ...(noEtag ? {} : { revision: revisionOf(id), home_etag: etagOf(id) }) });
     }
     const save = /^\/v2\/agents\/([^/]+)\/definition$/.exec(url.pathname);
     if (req.method === "PUT" && save) {
@@ -992,11 +999,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       if (seen.puts.length < putBarrier) await new Promise((resolve) => waiting.push(resolve));
       else waiting.splice(0).forEach((resolve) => resolve());
       // `editedBeforePut`: the agent saved by someone else just before the first save here.
-      if (editedBeforePut && seen.puts.length === 1) {
-        const mine = listed.find((agent) => agent.agent_id === id);
-        mine.definition = { ...mine.definition, ...editedBeforePut };
-        revisions.set(id, (revisions.get(id) ?? 1) + 1);
-      }
+      if (editedBeforePut && seen.puts.length === 1) editedBy(id, editedBeforePut);
       if (putRefused === "reset") return void req.socket.destroy();
       if (putRefused === "hang") return void hung.push(res);
       if (putRefused) return json(putRefused.status, { error: { code: putRefused.code, message: putRefused.message } });
@@ -1005,11 +1008,16 @@ async function projectServer(t, { agents = [], page = 2, taken = [], missing = [
       const at = listed.findIndex((agent) => agent.agent_id === id);
       // `servedAs`: a short model name saved as the id it names, as AgentRun cloud saves one.
       listed[at] = { agent_id: id, definition: { ...sent.definition, ...(servedAs[sent.definition.model] ? { model: servedAs[sent.definition.model] } : {}) } };
-      return json(200, listed[at]);
+      return json(200, { ...listed[at], revision: revisionOf(id) });
     }
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
+      // `editedBeforeStart`: the agent saved by someone else just before each start here, one change a start.
+      const theirs = editedBeforeStart?.[seen.runs.length - 1];
+      if (theirs) editedBy(decodeURIComponent(start[1]), theirs);
+      const { revision } = seen.runs.at(-1).body;
+      if (revision !== undefined && revision !== revisionOf(decodeURIComponent(start[1]))) return json(412, { error: { code: "precondition_failed", message: "The requested revision is no longer available to start." } });
       if (hosted && !listed.some((agent) => agent.agent_id === decodeURIComponent(start[1]))) return json(403, { error: { code: "forbidden", message: "Access forbidden" } });
       if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
       // Every start a run of its own: a regular run, never a live one joined.
@@ -1568,6 +1576,7 @@ test("a plain start puts the caller's own agent on the model their Codex config 
     const again = await start();
     assert.equal(again.code, 0, again.err);
     assert.equal(seen.puts.length, 1);
+    assert.deepEqual(seen.runs.map((run) => run.body.revision), ["rev-2", undefined], "the run is held to the revision its start saved");
     assert.doesNotMatch(again.err, /your Codex model/);
   }
   const made = await modelStart(t, "codex-model-new", { agents: [] });
@@ -1619,6 +1628,21 @@ test("two plain starts at the same moment: one saves the model, the other finds 
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(edited.seen.puts.map((put) => [put.ifMatch, put.body.definition.instructions]), [['"rev-1"', TODAY], ['"rev-2"', `${TODAY} Mine.`]]);
   assert.match(out.err, /is now on gateway\/gpt-x/);
+});
+
+test("another terminal's save between the model's save and the start never changes the run's model: the model is saved once more and the start sent again, once", { timeout: 60_000 }, async (t) => {
+  const { seen, start } = await modelStart(t, "codex-model-between", { editedBeforeStart: [{ model: "gateway/theirs" }] });
+  const out = await start();
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.puts.map((put) => [put.ifMatch, put.body.definition.model]), [['"rev-1"', "gateway/gpt-x"], ['"rev-3"', "gateway/gpt-x"]]);
+  assert.deepEqual(seen.runs.map((run) => run.body.revision), ["rev-2", "rev-4"]);
+  assert.equal(seen.starts.length, 1, "one run");
+  // Saved by others each time: refused in the server's words, no run on a model not theirs.
+  const twice = await modelStart(t, "codex-model-between-twice", { editedBeforeStart: [{ model: "gateway/theirs" }, { model: "gateway/theirs" }] });
+  const refused = await twice.start();
+  assert.equal(refused.code, 1, refused.err);
+  assert.match(refused.err, /agentrun codex: the run was not started: precondition_failed: The requested revision is no longer available to start\.\n/);
+  assert.deepEqual([twice.seen.runs.length, twice.seen.starts.length], [2, 0]);
 });
 
 test("an agent put on another harness, or off its sandbox, between the read and the model's save is refused as at a first read: nothing more is saved and no run starts", { timeout: 60_000 }, async (t) => {

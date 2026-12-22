@@ -316,7 +316,8 @@ async function broughtToToday({ cli, target, io, say, agents, listed, before, in
  *  short name the server reads), under the server's gateway: so the run about to start, and each after it, is on it. One
  *  line says the model changed, or that it did not and why, with the model the run is on; the start goes on in each case.
  *  An agent saved since it was read (another terminal's start at the same moment) is read again, once, and refused as at
- *  the first read when it no longer suits the TUI (paneAgentRefusal): no run starts on it. */
+ *  the first read when it no longer suits the TUI (paneAgentRefusal): no run starts on it. Returns the revision it saved,
+ *  for the run to start on; undefined when it saved none. */
 async function onOwnModel({ cli, target, io, say, label, harness, capabilities, agent, read, model }) {
   const gateway = capabilities.models?.route_prefix;
   const asked = model.includes("/") || typeof gateway !== "string" ? model : `${gateway}/${model}`;
@@ -333,7 +334,10 @@ async function onOwnModel({ cli, target, io, say, label, harness, capabilities, 
   const was = read.definition.model;
   const { saved, refused, not } = done;
   // A short name the server reads as the model the agent is on already: nothing changed, nothing said.
-  if (saved) return void (saved.definition?.model !== was && io.stderr.write(`${say}: agent ${agent} is now on ${printable(String(saved.definition?.model ?? asked))}, your ${label} model\n`));
+  if (saved) {
+    if (saved.definition?.model !== was) io.stderr.write(`${say}: agent ${agent} is now on ${printable(String(saved.definition?.model ?? asked))}, your ${label} model\n`);
+    return saved === read ? undefined : saved.revision;
+  }
   const standard = Array.isArray(capabilities.harnesses) ? capabilities.harnesses.find((one) => one?.id === harness)?.default_model : undefined;
   const on = `so this run is on ${printable(String(was ?? standard ?? "the server's default"))}`;
   const unknown = refused?.status === 422 && JSON.stringify(refused).includes("definition.model");
@@ -555,11 +559,14 @@ export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkou
  *  than main is checked first against a server with named panes off (namedPaneCheck); a read of its panes refused
  *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
  *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
- *  with `missing`. */
-export async function startPane({ cli, target, io, say, agent, body, missing }) {
+ *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
+ *  the body `again` makes. */
+export async function startPane({ cli, target, io, say, agent, body, missing, again }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
-  const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
+  const start = (sent) => call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, sent);
+  let made = await start(body);
+  if (made.refused?.status === 412 && body.revision !== undefined && again) made = await start(await again());
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;
     // A workspace out of credits (402 insufficient_credits): where to add funds, from the refusal.
@@ -579,7 +586,8 @@ export async function startPane({ cli, target, io, say, agent, body, missing }) 
  *  binds no repo and scopes ids to the workspace: `variable`, else the caller's own (ownAgent). Every agent but the repo's
  *  (which repoAgent checked from the list it read) is read before any run, the caller's own on AgentRun cloud too, and
  *  refused in words unless it suits the TUI (checkPaneAgent). A read that fails refuses: no run starts unchecked. The
- *  caller's own is put on `model`, the one their own settings name, if any (onOwnModel); no other agent is changed. A regular
+ *  caller's own is put on `model`, the one their own settings name, if any (onOwnModel), and the run starts on the revision
+ *  that saved, so another terminal's save in between never changes its model; no other agent is changed. A regular
  *  run, a new one at each start: its input --task, else none (its first turn the TUI's first message, which the run waits
  *  for), and `extra` in its body. The repo's agent's run names the checkout's repository (launch.repo): a GitHub URL in the
  *  task never picks another. */
@@ -593,11 +601,13 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo && !hosted ? noAgentHint(name, variable) : undefined;
   const repoChecked = values.agent === undefined && !hosted && Boolean(repo);
-  const read = repoChecked ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
-  if (model && hosted && !env[variable]) await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model });
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
-  const body = { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
-  const started = await startPane({ cli, target, io, say, agent, body, missing });
+  const bodyOf = async () => {
+    const read = repoChecked ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
+    const revision = model && hosted && !env[variable] ? await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model }) : undefined;
+    return { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(revision !== undefined ? { revision } : {}) };
+  };
+  const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf });
   io.stderr.write(`${say}: run ${started.runId}\n`);
   return { runId: started.runId, made: !started.existing, agent };
 }

@@ -172,6 +172,7 @@ test("a plain start on AgentRun cloud is on the model a plain claude would start
   assert.deepEqual([at('{"model":"opus[1m]"}'), at('{"model":"default"}'), at('{"model":7}'), at("{}"), at("null"), at("not json"), ownModel({ CLAUDE_CONFIG_DIR: join(dir, "none") })], ["opus", undefined, undefined, undefined, undefined, undefined, undefined]);
   const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
   assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
+  assert.deepEqual([byDefault('{"model":"opus","env":{"ANTHROPIC_MODEL":"claude-x-4"}}', { ANTHROPIC_MODEL: "claude-x-2" }), byDefault('{"env":{"ANTHROPIC_DEFAULT_MODEL":"claude-x-5"}}'), byDefault('{"model":"opus","env":7}')], ["claude-x-4", "claude-x-5", "opus"], "the settings' env goes over the shell's");
 });
 
 test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
