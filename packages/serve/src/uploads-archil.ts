@@ -28,7 +28,8 @@
 // - Retention (sweepUploads): a file older than the retention (AGENTRUN_UPLOAD_RETENTION, default 7d; "off" keeps every
 //   file) that no run in the store names is deleted. A mark of a run the store no longer has, or keeps only as a deleted
 //   run's tombstone (runKeepsUploads), does not count, but a mark younger than MARK_GRACE_MS does: its run may be
-//   starting now, its row not yet written.
+//   starting now, its row not yet written. A stopping server ends its sweep first: it leaves a disk read unanswered,
+//   starts no other deletion, and waits only for the one under way. The next server's sweep finds the rest.
 //
 // Mode 1 is uploads.ts alone, unchanged.
 import { archilPlacementEnabled, type ArchilSettings, loadArchilSettings, runDiskRegion, serverIdOf } from "./archil-settings.js";
@@ -400,14 +401,17 @@ export class WorkspaceUploads implements UploadStore {
   }
 
   /** Whether a run keeps file `id`: a mark of a run the store has (`hasRun`), or one younger than MARK_GRACE_MS. */
-  private async named(id: string, hasRun: (runId: string) => Promise<boolean>, now: number): Promise<boolean> {
-    const marks = await this.workspace.list(`${id}/${MARKS}`).catch((error: unknown) => {
+  private async named(id: string, hasRun: (runId: string) => Promise<boolean>, now: number, signal?: AbortSignal): Promise<boolean> {
+    const marks = await unlessStopped(() => this.workspace.list(`${id}/${MARKS}`).catch((error: unknown) => {
       if (isWorkspaceError(error, "NOT_FOUND")) return [];
       throw error;
-    });
+    }), signal);
+    // Stopped before the marks were read: whether a run names it is not known, so it is kept.
+    if (marks === undefined) return true;
     for (const mark of marks) {
       if (mark.kind !== "file" || !ID.test(mark.name)) continue;
-      const at = await this.workspace.read(`${id}/${MARKS}/${mark.name}`).then((raw) => Date.parse((JSON.parse(Buffer.from(raw).toString("utf8")) as { at?: string }).at ?? ""), () => Number.NaN);
+      const at = await unlessStopped(() => this.workspace.read(`${id}/${MARKS}/${mark.name}`).then((raw) => Date.parse((JSON.parse(Buffer.from(raw).toString("utf8")) as { at?: string }).at ?? ""), () => Number.NaN), signal);
+      if (at === undefined) return true;
       // A mark whose time can't be read is taken as new: a file is kept while a run might be starting with it.
       if (!(now - at >= MARK_GRACE_MS)) return true;
       if (await hasRun(mark.name)) return true;
@@ -417,21 +421,40 @@ export class WorkspaceUploads implements UploadStore {
 
   /** Deletes each file made more than `retentionMs` before `now` that no run keeps (named): the ids deleted. A file a
    *  record can't be read for (a make that failed between its bytes and its record) is deleted once its folder is that
-   *  old by the id's own time (a UUIDv7's milliseconds). */
-  async sweep(retentionMs: number, hasRun: (runId: string) => Promise<boolean>, now = Date.now()): Promise<string[]> {
+   *  old by the id's own time (a UUIDv7's milliseconds). Once `signal` aborts it answers at once with those deleted so
+   *  far, after the deletion under way, if any. */
+  async sweep(retentionMs: number, hasRun: (runId: string) => Promise<boolean>, now = Date.now(), signal?: AbortSignal): Promise<string[]> {
     const deleted: string[] = [];
-    for (const id of await this.ids()) {
-      const made = await this.get(id).then((file) => (file ? Date.parse(file.created_at) : timeOfId(id)), () => Number.NaN);
+    for (const id of (await unlessStopped(() => this.ids(), signal)) ?? []) {
+      const made = await unlessStopped(() => this.get(id).then((file) => (file ? Date.parse(file.created_at) : timeOfId(id)), () => Number.NaN), signal);
+      if (made === undefined) break;
       if (!(now - made > retentionMs)) continue;
-      if (await this.named(id, hasRun, now)) continue;
+      if (await this.named(id, hasRun, now, signal)) continue;
+      if (signal?.aborted) break;
       await this.exclusive(id, async () => {
-        const workspace = (await this.kept(id).catch(() => null))?.workspace;
+        const workspace = (await unlessStopped(() => this.kept(id).catch(() => null), signal))?.workspace;
+        if (signal?.aborted) return;
         await this.workspace.remove(id, { recursive: true, force: true });
         await this.unindex(id, workspace).catch(() => undefined);
         deleted.push(id);
       });
     }
     return deleted;
+  }
+}
+
+/** `read`'s answer, or undefined once `signal` aborts, its answer then no longer waited for. For a disk read alone: it
+ *  changes nothing, so a stop may leave it unanswered. */
+async function unlessStopped<T>(read: () => Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (!signal) return read();
+  if (signal.aborted) return undefined;
+  let stop!: () => void;
+  const stopped = new Promise<undefined>((done) => (stop = () => done(undefined)));
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await Promise.race([read(), stopped]);
+  } finally {
+    signal.removeEventListener("abort", stop);
   }
 }
 
@@ -693,10 +716,11 @@ export function archilUploads(options: ArchilUploadsOptions) {
     return { launch: { ...launch, archilDisk: launch.archilDisk ?? disk!, filesPlaced: true }, undo };
   }
 
-  /** One sweep of the uploads disk (WorkspaceUploads.sweep), in Mode 2 with the disk there: the ids deleted. */
-  async function sweep(retentionMs: number, hasRun: (runId: string) => Promise<boolean>, now = Date.now()): Promise<string[]> {
+  /** One sweep of the uploads disk (WorkspaceUploads.sweep), in Mode 2 with the disk there, until `signal` aborts: the
+   *  ids deleted. */
+  async function sweep(retentionMs: number, hasRun: (runId: string) => Promise<boolean>, signal?: AbortSignal): Promise<string[]> {
     const uploads = await here(false);
-    return uploads === undefined ? [] : await uploads.sweep(retentionMs, hasRun, now);
+    return uploads === undefined ? [] : await uploads.sweep(retentionMs, hasRun, Date.now(), signal);
   }
 
   return { here, place, sweep };
