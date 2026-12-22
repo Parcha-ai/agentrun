@@ -28,9 +28,9 @@ export const mediaCallId = (step: string): string => `media-${step}`;
 // left empty; model_not_listed, a model the agent does not list; input_fields, fields its schema does not take), and the
 // gateway's answer that fal does not serve the model (model_unserved). Each says no job was made.
 const REFUSED_AFTER_INTENT: ReadonlySet<string> = new Set(["budget", "submission", "prompt_empty", "model_not_listed", "input_fields", "model_unserved"]);
-// The failures a job with a receipt can meet while it is collected: fal's refusal of its input (422), and an output fal
-// made that could not be saved to the run's files (output_unsaved, media-effects.ts).
-const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input", "output_unsaved"]);
+// The failures a job with a receipt can meet while it is collected: fal's refusal of its input (422), its provider's
+// content policy's refusal of it (422, content_policy), and an output fal made that could not be saved to the run's files (output_unsaved, media-effects.ts).
+const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input", "content_policy", "output_unsaved"]);
 
 const STEP = /^[a-f0-9]{64}$/;
 const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
