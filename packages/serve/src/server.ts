@@ -242,6 +242,7 @@ import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
 import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
+import { hostModelPrices, priceMapNote } from "./model-prices.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
 import { runLearningEnd } from "./store-reads/learning.js";
@@ -1345,6 +1346,10 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // The Archil settings an operator sets (archil-settings.ts ARCHIL_SETTINGS_ENV): one set without the region, or a value
   // the PUT would refuse (no S3 URL for a region serve doesn't know), stops the start, in words naming each variable.
   archilSettingsFromEnv(process.env);
+  // The host's price of each model on its model gateway (model-prices.ts, AGENT_MODEL_PRICES): a map that does not read
+  // stops the start, in words, never read as a gateway whose models have no price.
+  const heldPrices = hostModelPrices(process.env);
+  if (heldPrices && "issue" in heldPrices) throw new Error(heldPrices.issue);
   const boxAllow = boxAllowOf(process.env);
   const maxRuns = maxRunsOf(process.env, options.maxRuns);
   const learning = learningOf(process.env, options.learning);
@@ -1565,7 +1570,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     [HARNESS_MODULES_SETTING]: options.harnessModules?.length ? options.harnessModules.join(",") : undefined,
     [HARNESS_RECIPES_SETTING]: options.harnessRecipes?.length ? options.harnessRecipes.join(",") : undefined,
   };
-  await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)));
+  // And what it holds of the host's model price map (how many models and a fingerprint, never a price): a runner compares
+  // its own with it (runner-check.ts priceMapRow), as a run is priced, and its cap kept, by the runner's map; this one only decides whether it may start.
+  await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)), priceMapNote(base) ?? null);
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
   // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key
   // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other

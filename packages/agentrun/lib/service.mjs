@@ -121,7 +121,7 @@ export const unitEnv = (text) =>
  *  values it takes alone, or null for any value. `KEY=` removes one. Never a model key: a unit file is plain text, and keys
  *  are sealed in the console.
  *  - A model gateway's (AGENT_MODEL_BASE_URL and the models it names, codex's own default AGENT_MODEL_CODEX, pi's
- *    AGENT_MODEL_PI, and their prices among them; its key is saved in the console), and where Ollama
+ *    AGENT_MODEL_PI, and their prices among them, and AGENT_MODEL_PRICES (a JSON object of gateway model id to price); its key is saved in the console), and where Ollama
  *    listens (OLLAMA_HOST, read as the ollama CLI reads it), for an Ollama off its default address.
  *    OLLAMA_CONTEXT_LENGTH, Ollama's own too: a person's lower context, which caps each request's num_ctx below 65,536
  *    as it caps Ollama's.
@@ -136,6 +136,7 @@ export const SERVICE_ENV = {
   AGENT_MODEL_GATEWAY_IDS: null,
   AGENT_MODEL: null,
   AGENT_MODEL_PRICE: null,
+  AGENT_MODEL_PRICES: null,
   AGENT_MODEL_CODEX: null,
   AGENT_MODEL_CODEX_PRICE: null,
   AGENT_MODEL_PI: null,
