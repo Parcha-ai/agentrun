@@ -322,7 +322,7 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
   assert.equal(passing.seen.upgrades.length, 3, "two passing failures, then the socket");
 
   const gone = await standIn(t, { refused: { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Run run-7 has ended: start a new one." } }) } });
-  await assert.rejects(attachOf(target(gone.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })(), /^Error: Run run-7 has ended: start a new one\.$/);
+  await assert.rejects(attachOf(target(gone.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })(), { status: 404, message: "Run run-7 has ended: start a new one." }, "the status goes with the words: a paused run is told by its 404");
   assert.equal(gone.seen.upgrades.length, 1, "one try");
 
   const port = await refusedPort(t);
