@@ -112,7 +112,8 @@ async function started(data, env) {
 }
 
 test("a real server's record against runners on each map: only a map that does not read fails; every difference passes the check and starts the runner, with a warning in both", { timeout: 120_000 }, async (t) => {
-  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "acme-1", [MODEL_PRICES_ENV]: MAP }, [MODEL_PRICES_ENV, "AGENT_MODEL", "AGENT_MODEL_BASE_URL"]);
+  // GITHUB_API_URL is a run-facing name a CI job sets for itself: left in, the server lists it and every runner here lacks it.
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "acme-1", [MODEL_PRICES_ENV]: MAP }, [MODEL_PRICES_ENV, "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "GITHUB_API_URL"]);
   const { data, store } = await serve(t, { faux: undefined, runner: false });
   const record = await store.settings.get(RUN_ENV_KEY);
   assert.ok(!record.names.includes(MODEL_PRICES_ENV), "the map is no name");
