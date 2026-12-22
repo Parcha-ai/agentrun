@@ -265,6 +265,11 @@ export const CAPABILITIES_READ_MS = 5_000;
 /** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
  *  (capabilities.places.default_place null, or the runner, as cloud's): the box a pane's workspace disk mounts in. */
 const PANE_BOX = "archil";
+/** The box sizes a new agent of a pane CLI's asks for on PANE_BOX, largest first: a server that allows less refuses
+ *  the size (422 at definition.computer.cpus or memory_mb), and the next is asked; past the last, the server's own. */
+const PANE_SIZES = [{ cpus: 4, memory_mb: 8192 }, { cpus: 2, memory_mb: 4096 }];
+const paneComputer = (size) => ({ kind: "sandbox", provider: PANE_BOX, ...size });
+const sizeRefused = (refused) => refused?.status === 422 && /definition\.computer\.(?:cpus|memory_mb)/.test(JSON.stringify(refused));
 /** The tools a pane CLI's own agent was made with before OWN_TOOLS, and is made with where the server refuses the
  *  background tools. An agent still holding exactly these and the instructions of then (instructionsBefore) is as that
  *  CLI made it, and is brought to today's on its next start. */
@@ -340,8 +345,8 @@ export const ownAgentId = (name, workspace, secret) => `${name}-${createHmac("sh
  *  live pane joins it. Its id is ownAgentId's, from the CLI's key and GET /caller's workspace; a refused read of the
  *  caller is the command's failure, exit 4 for a credential refused (401, 403). The one listed (ownAgentOf), else one
  *  made now with `harness` (labelled `label`), on the box the server gives a new agent (capabilities.places.default_place)
- *  where it is a sandbox, else on PANE_BOX, the server's model for the harness (no model named), unattended, with
- *  OWN_TOOLS (as made before, instructions and tools, where the server refuses the list, so a later start brings it to
+ *  where it is a sandbox, else on PANE_BOX (at PANE_SIZES' first size the server allows), the server's model for the
+ *  harness (no model named), unattended, with OWN_TOOLS (as made before, instructions and tools, where the server refuses the list, so a later start brings it to
  *  today's; one still as made before is brought to them, broughtToToday). Its create
  *  carries an Idempotency-Key of its definition (the caller's id in it), so two of the
  *  caller's terminals that race make one agent: the second is answered the first's, at once or once the first is made
@@ -358,7 +363,7 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
   const own = ownAgentId(name, typeof workspace === "string" ? workspace : "", target.token);
   const given = capabilities?.places?.default_place;
   const place = given?.mode === "sandbox" && typeof given.box === "string" ? { mode: "sandbox", box: given.box } : { mode: "sandbox", box: PANE_BOX };
-  let definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: OWN_TOOLS };
+  let definition = { id: own, name, instructions: ownInstructions(name, label), harness, place, approvals: "never", tools: OWN_TOOLS, ...(place.box === PANE_BOX ? { computer: paneComputer(PANE_SIZES[0]) } : {}) };
   const before = instructionsBefore(name, label);
   const update = { cli, target, io, say, before, instructions: definition.instructions };
   const texts = [definition.instructions, before];
@@ -385,6 +390,15 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (typeof id === "string" && AGENT_ID.test(id)) {
       io.stderr.write(`${say}: made agent ${id} for you\n`);
       return id;
+    }
+    // A box larger than the server allows the caller: the next size, else the server's own.
+    if (definition.computer && sizeRefused(made.refused)) {
+      const next = PANE_SIZES[PANE_SIZES.findIndex((size) => size.cpus === definition.computer.cpus) + 1];
+      const { computer: _computer, ...rest } = definition;
+      definition = next ? { ...rest, computer: paneComputer(next) } : rest;
+      io.stderr.write(`${say}: this server refused that box size, so the ${label} agent made for you has ${next ? `${next.cpus} vCPU and ${next.memory_mb / 1024} GiB` : "the server's own box size"}\n`);
+      key = keyOf(definition);
+      continue;
     }
     // A server that names no background tool refuses the list: the agent is made with the tools it was before them.
     if (definition.tools === OWN_TOOLS && made.refused?.status === 422 && JSON.stringify(made.refused).includes("definition.tools")) {
