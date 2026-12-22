@@ -1006,7 +1006,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -1374,7 +1374,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!gate || !session || !cliRecord || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason || deps.signal.aborted) return false;
     if (session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined) return false;
     const requestId = backgroundRequest(keys);
-    if (session.state === "open_turn" && session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
+    if (session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
     afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
     return true;
   };
@@ -3698,6 +3698,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const markHeld = () => markOn.commit((tx) => tx.appendEntry(markRootId, { kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at: now() } }), context);
           const heldMarked = outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached?.held() === true;
           if (heldMarked) await markHeld();
+          // One still being placed as the turn stopped is in steeredIn by then (settlePlacing).
+          if (heldMarked && placing.size > 0) await settlePlacing();
+          let stoppedSteer: string | undefined;
           // The turn's end on the record, after its last text: a CLI run reads working until here.
           await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error));
           await harness.waitForIdle(context);
@@ -3757,6 +3760,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const rootId = root.id;
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             turn = sendAfterTurn(gate, afterTurn.shift()!);
+            continue;
+          } else if (heldMarked && (stoppedSteer = steerAfterStop()) !== undefined) {
+            turn = cliSteerAnswered(session!, stoppedSteer);
             continue;
           } else if (outcome.status === "interrupted" && spec.record === "loop" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed)) {
             // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel

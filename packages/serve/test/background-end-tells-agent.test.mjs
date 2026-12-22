@@ -91,12 +91,17 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           // The first turn stays open until the test finishes it; a later one answers at once.
           turn = new Promise((resolve) => {
             const done = async () => (cap && (await pricedTurn(io.models)), answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
-            if (open && state.sends.length === 1) state.finish = done;
+            if (open && state.sends.length === 1) {
+              state.finish = done;
+              // A person's Esc: the turn ends interrupted, its session left as it is.
+              state.esc = () => (io.onEvent({ type: "turn_end", status: "interrupted" }), (phase = "open_turn"), resolve({ status: "interrupted" }));
+            }
             else queueMicrotask(done);
           });
-          phase = "open_turn";
+          // As the real sessions read while a turn runs: open_turn is a turn a stop or a crash left (session-controller.ts).
+          phase = "idle";
         },
-        ...(steers ? { async steer(text, id, mode, how) { state.steers.push({ text, id, mode, how }); io.onEvent({ type: "message_taken", ids: [id] }); } } : {}),
+        ...(steers ? { async steer(text, id, mode, how) { state.steers.push({ text, id, mode, how }); if (steers === "being placed" && state.steers.length === 1) await turn.then(() => quiet(200)); if (steers === "taken" || steers === true) io.onEvent({ type: "message_taken", ids: [id] }); } } : {}),
         turnEnd: () => turn,
         async recover() {}, async interrupt() {}, async close() {},
       };
@@ -222,6 +227,28 @@ test("a turn in flight takes the text as a steer where its session steers, and n
   await quiet();
   assert.equal(run.sends.length, 1, "no turn of its own");
   assert.equal(run.steers.length, 1);
+  await run.release();
+});
+
+for (const steers of ["taken", "untaken", "being placed"]) test(`an Esc in a turn an end was steered into (${steers}) stops the turn alone: the run stays held, its other command alive, and the next message is its next turn`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  box.start("2", "npm run dev", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open: true, steers });
+  await until(() => run.sends.length === 1, "the job's turn");
+  box.end("1", 1, "failed\n");
+  await until(() => run.steers.length === 1, "the steer");
+  run.esc();
+  let ended = false;
+  void run.ended.then(() => (ended = true));
+  await quiet(1_200);
+  assert.deepEqual([ended, box.procs[1].running, run.sends.length], [false, true, 1], "held, and nothing sent by itself");
+  const body = { text: "go on", message_id: "m-1" };
+  const { id } = await run.store.command("run-1", { kind: "steer", body });
+  await run.loop.command({ id, kind: "steer", body });
+  await until(() => run.sends.length === 2, "the next message's turn");
+  assert.match(run.sends[1].text, /go on/);
   await run.release();
 });
 
