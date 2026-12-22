@@ -1620,6 +1620,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await pausedSoon(server, id);
     const paused = await read(api, id);
     assert.deepEqual([paused.status, paused.state, paused.ended_at, paused.idle_paused, paused.claim], ["working", "idle", null, true, null], JSON.stringify(paused));
+    assert.ok(paused.result?.final_answer, `its last turn's answer is still served: ${JSON.stringify(paused.result)}`);
     await readPaused(server, id);
     // Nothing wakes it by itself: not a status read, not an attach that does not ask.
     const { epoch } = await store.runs.get(id);

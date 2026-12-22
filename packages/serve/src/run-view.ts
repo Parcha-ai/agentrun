@@ -603,8 +603,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
   if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
   // Paused with nothing to do (idle-pause.ts): between turns, as it read held for its clients. Never input_required, which
-  // a host reads as a run waiting for input it cannot give; `idle_paused` on the run says no runner holds it.
-  if (run.idlePaused && run.submitted === 0) return { status: "working", state: "idle" };
+  // a host reads as a run waiting for input it cannot give; `idle_paused` on the run says no runner holds it. A person's stop
+  // of it reads as one from its request on, with no runner there yet to end it.
+  if (run.idlePaused && run.submitted === 0) return stopped(run) ? { status: "input_required", state: "idle" } : { status: "working", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
   // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no
