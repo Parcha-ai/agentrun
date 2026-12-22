@@ -8,6 +8,7 @@ import type { AgentLearning, Corrections, LearningChange, LearningDiff, Learning
 import type { ComposioConnection, ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { applyPage } from "./timeline";
+import { uuid } from "./idempotency";
 import { isServerRestart, RESTART_BUDGET_MS, restartDelayMs } from "./restart-policy";
 import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, FalModelsPage, FalModelsQuery, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskFiles, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
 
@@ -575,7 +576,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     toolSettings: () => call<ToolSettings>("GET", "/settings/tools"),
     /** Replaces the server's providers: a capability the body leaves out takes its default. The answer is each one's now. */
     saveToolSettings: (settings: ToolSettings) => call<ToolSettings>("PUT", "/settings/tools", { body: settings }),
-    stop: (id: string) => call<unknown>("POST", `${run(id)}/stop`, { body: {} }),
+    /** Sent under a key of its own, so a press during a server restart is sent again and still stops one turn. */
+    stop: (id: string) => call<unknown>("POST", `${run(id)}/stop`, { body: {}, headers: { "idempotency-key": uuid() } }),
     /** Answers the tool call the run waits on the owner's approval of (`pending.id`, approvals/1): 204. The owner's
      *  password session alone may (a token is 403); the first answer wins, so the same one again is 204 and another 409
      *  `not_continuable` with `details: { reason: "already_answered", decision }`. `note`: with deny, the reason the model
@@ -583,7 +585,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** `confirmed`: the second confirm an allow of a destructive call needs (`confirm_destructive`). */
     answerApproval: (id: string, approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) =>
       call<unknown>("POST", `${run(id)}/approvals/${encodeURIComponent(approvalId)}`, { body: { decision, ...(note ? { note } : {}), ...(confirmed ? { confirm_destructive: true } : {}) } }),
-    cancel: (id: string) => call<unknown>("POST", `${run(id)}/cancel`, { body: {} }),
+    cancel: (id: string) => call<unknown>("POST", `${run(id)}/cancel`, { body: {}, headers: { "idempotency-key": uuid() } }),
   };
 }
 

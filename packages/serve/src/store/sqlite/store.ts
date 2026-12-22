@@ -4282,10 +4282,10 @@ class SqliteStore implements Store, LeaseStore {
         if (!row || Number(row.list_mark) !== questionMark) throw new CommandRaced(runId, kind);
       }
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
-      if (after) {
+      for (const read of after === undefined ? [] : [after].flat()) {
         // Number: Postgres answers a bigint as text.
-        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, after.kind);
-        if (Number(newest?.id ?? 0) !== after.id) throw new CommandRaced(runId, after.kind);
+        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, read.kind);
+        if (Number(newest?.id ?? 0) !== read.id) throw new CommandRaced(runId, read.kind);
       }
       if (kind === "raise") {
         await tx.dialect.lockRow(tx, "runs", "id", runId, "update");

@@ -7187,12 +7187,23 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // An agentic run's cancel is its end at once: the 202 reads `cancelled`, and no later end of its turn moves it.
   const cancel = (doc.paths["/runs/{run_id}/cancel"] as Json).post as Json;
   cancel.description = `${String(cancel.description).trimEnd()}\nHere an agentic run reads \`cancelled\` from the 202 on, \`final\` once it has stopped: a run's first terminal status is its last, so nothing its cut turn writes later (an answer, a cost over its cap) moves it. A workflow run reads \`cancelled\` once its workflow has stopped.\n`;
-  cancel["x-agentrun-serve-changed"] = { description: "turnend/1" };
+  const lastMessage = query("last_message_id", "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.", { type: "string", minLength: 1 });
+  const once = (verb: string) => `Under an \`Idempotency-Key\` a retry answers as the first request did and sends no second ${verb}, so it never ends a turn started since.\n`;
+  const optionsSecond = "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.";
+  cancel.description += once("cancel");
+  cancel.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
+  cancel.responses = { ...(cancel.responses as Json), ...errors(409, 412, 422) };
+  cancel["x-agentrun-options-second"] = optionsSecond;
+  cancel["x-agentrun-serve-changed"] = { description: "turnend/1", parameters: "endonce/1", responses: "endonce/1" };
   changed.push("POST /runs/{run_id}/cancel");
   // A stopped turn says so in the run's read: pending kind stopped, as its run.needs_input does.
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;
   stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\n`;
-  stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1" };
+  stop.description += once("stop");
+  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
+  stop.responses = { ...(stop.responses as Json), ...errors(409, 412, 422) };
+  stop["x-agentrun-options-second"] = optionsSecond;
+  stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1", parameters: "endonce/1", responses: "endonce/1" };
   changed.push("POST /runs/{run_id}/stop");
   // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
   // question is not the one the run waits on.

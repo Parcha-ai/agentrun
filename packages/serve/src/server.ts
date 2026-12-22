@@ -4705,9 +4705,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteRun":
         return await runCommands.deleteRun(res, id);
       case "stopRun":
-        return await runCommands.stop(res, id);
+        return await runCommands.stop(req, res, url, id);
       case "cancelRun":
-        return await runCommands.cancelRun(res, id);
+        return await runCommands.cancelRun(req, res, url, id);
       case "answerApproval":
         return await runCommands.answerApproval(req, res, id, second);
       case "gradeRun":
