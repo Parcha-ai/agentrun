@@ -1269,8 +1269,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          helm push "$RUNNER_TEMP/chart/agentrun-${RELEASE_TAG#v}.tgz" "$CHART"
+          # GHCR can answer "not found" for a manifest it has just taken, when helm tags it. Pushing the same file again is safe.
+          pushed=
+          for try in 1 2 3 4 5; do
+            if helm push "$RUNNER_TEMP/chart/agentrun-${RELEASE_TAG#v}.tgz" "$CHART"; then pushed=yes; break; fi
+            echo "::warning::the chart push failed (try $try of 5)"
+            [ "$try" = 5 ] || sleep 15
+          done
           helm registry logout ghcr.io
+          [ "$pushed" = yes ]
 
   # Anyone installs the chart without credentials: this reads it back with none. GHCR makes a new package private, so until
   # an org admin makes ghcr.io/parcha-ai/charts/agentrun public once (the package's settings) this job fails, saying so,

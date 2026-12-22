@@ -2,9 +2,9 @@
 // approval holds, and how AgentRun Server's image is built and released. The publish step itself is run in
 // release-publish-step.test.mjs; the pypi and box jobs' own steps in python-release.test.mjs and box-recipe.test.mjs.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -364,7 +364,7 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
   assert.equal(checkout.with['persist-credentials'], false);
   assert.ok(chart.steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');
   const packaged = stepAt('chart', /^helm lint deploy\/helm\/agentrun\nhelm package deploy\/helm\/agentrun --destination "\$RUNNER_TEMP\/chart"\n$/);
-  const pushed = stepAt('chart', /helm push "\$RUNNER_TEMP\/chart\/agentrun-\$\{RELEASE_TAG#v\}\.tgz" "\$CHART"\n\s*helm registry logout ghcr\.io/);
+  const pushed = stepAt('chart', /helm push "\$RUNNER_TEMP\/chart\/agentrun-\$\{RELEASE_TAG#v\}\.tgz" "\$CHART"[^]*\n\s*helm registry logout ghcr\.io/);
   assert.ok(packaged >= 0 && pushed > packaged, 'packaged at Chart.yaml\'s version (no --version or --app-version: the release pull request\'s CI holds it to the tag), then pushed and logged out');
   const push = chart.steps[pushed];
   assert.equal(push.env.GH_TOKEN, '${{ secrets.GITHUB_TOKEN }}', 'only the push step holds the token');
@@ -379,6 +379,28 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
   assert.ok(stepAt('chart-public', /^helm show chart "\$CHART\/agentrun" --version "\$\{RELEASE_TAG#v\}"/) >= 0);
   assert.equal(read.env.CHART, chart.env.CHART);
   for (const name of Object.keys(jobs)) assert.ok(!upstream(name).has('chart-public'), `${name} never waits for the package's visibility`);
+});
+
+test('the chart push is tried again while the registry does not find what it took, and fails after five', () => {
+  const { run } = jobs.chart.steps[stepAt('chart', /helm push /)];
+  const dir = mkdtempSync(join(tmpdir(), 'chart-push-'));
+  try {
+    const fake = (name, body) => writeFileSync(join(dir, name), `#!/bin/sh\n${body}`, { mode: 0o755 });
+    fake('sleep', 'exit 0\n');
+    fake('helm', 'echo "$1 $2" >> "$CALLS"\n[ "$2" != login ] || cat > /dev/null\n[ "$1" = push ] || exit 0\n[ "$(grep -c ^push "$CALLS")" -gt "$FAILS" ]\n');
+    const push = fails => {
+      const calls = join(dir, `calls-${fails}`);
+      const done = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', run], {
+        encoding: 'utf8',
+        env: { PATH: `${dir}:${process.env.PATH}`, CALLS: calls, FAILS: String(fails), RUNNER_TEMP: dir, RELEASE_TAG: 'v0.1.0-beta.1', CHART: 'oci://registry.example/charts', GH_TOKEN: 'none', GITHUB_ACTOR: 'none' },
+      });
+      const lines = readFileSync(calls, 'utf8').trim().split('\n');
+      return { status: done.status, pushes: lines.filter(line => line.startsWith('push ')).length, last: lines.at(-1) };
+    };
+    assert.deepEqual(push(0), { status: 0, pushes: 1, last: 'registry logout' });
+    assert.deepEqual(push(4), { status: 0, pushes: 5, last: 'registry logout' });
+    assert.deepEqual(push(5), { status: 1, pushes: 5, last: 'registry logout' }, 'logged out, and the job still fails');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 const raw = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
