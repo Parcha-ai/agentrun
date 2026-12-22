@@ -405,6 +405,55 @@ test("only a root map with a known input list can name its item calls on the app
   assert.deepEqual(await learnedMcpCalls(rootMap, { items: Array(1000).fill(1) }), [{ tool: body.tool, args: body.args }]);
 });
 
+const mapSums = (composed) => ({
+  v: 2, name: "map-sums",
+  schemas: { In: { type: "object", properties: { items: { type: "array", items: { type: "number" } } }, required: ["items"] }, Any: {} },
+  input: { schemaId: "In" }, output: { schemaId: "Any", path: "sums" },
+  root: {
+    node: "map", label: "each", itemsPath: "items", as: "sums", maxConcurrency: 1,
+    body: composed
+      ? { node: "workflow", label: "pair", workflow: ADD_FLOW, input: { a: "{item}", b: 1 }, out: "Any", as: "sum" }
+      : step("add", "mcp:fake/add", { a: "{item}", b: 1 }, "sum"),
+  },
+});
+
+test("a 30-item root map that cannot show its indexed calls asks for each call directly", { timeout: 150_000 }, async (t) => {
+  const server = await serve(t);
+  const { api } = server;
+  const answer = await owner(server);
+  const fake = await addFake(t, api);
+  assert.equal((await api("PUT", "/settings/tools", { [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+  const flow = mapSums(false);
+  const input = { items: Array.from({ length: 30 }, (_, i) => i + 2) };
+  const runId = await learnedRun(server, "large-map", ["mcp:fake/add"], [flow], runOf(flow.name, input));
+  const first = await pendingOf(api, runId, "mcp:fake/add");
+  assert.deepEqual(JSON.parse(first.args_preview), { a: 2, b: 1 });
+  assert.equal(calls(fake).length, 0);
+  assert.equal(await answer(runId, first.id, { decision: "allow" }), 204);
+  const second = await pendingOf(api, runId, "mcp:fake/add", first);
+  assert.deepEqual(JSON.parse(second.args_preview), { a: 3, b: 1 });
+  assert.equal(calls(fake, "add").length, 1, "only the approved item ran");
+});
+
+for (const composed of [false, true]) {
+  test(`a short root map lists both ${composed ? "composed" : "direct"} calls and runs them on one approval`, { timeout: 150_000 }, async (t) => {
+    const server = await serve(t);
+    const { api } = server;
+    const answer = await owner(server);
+    const fake = await addFake(t, api);
+    const flow = mapSums(composed);
+    const runId = await learnedRun(server, "small-map", ["mcp:fake/add"], [flow], runOf(flow.name, { items: [2, 3] }));
+    const card = await pendingOf(api, runId, LEARNED_WORKFLOW_TOOL);
+    const args = composed ? ADD_FLOW.root.args : flow.root.body.args;
+    assert.deepEqual(JSON.parse(card.args_preview).mcp_calls, [0, 1].map((item_index) => ({ tool: "mcp:fake/add", args, item_index })));
+    assert.equal(calls(fake).length, 0);
+    assert.equal(await answer(runId, card.id, { decision: "allow" }), 204);
+    await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+    assert.equal(calls(fake, "add").length, 2);
+    assert.equal(await answerOf(api, runId), "The tool said: [3,4]");
+  });
+}
+
 test("a composed MCP step inside a loop stays visible to the deny check without an approval key", async () => {
   const body = { node: "workflow", label: "pair", workflow: ADD_FLOW, input: { a: "{a}", b: "{b}" }, out: "Any", as: "sum" };
   const flow = chain("repeat", [

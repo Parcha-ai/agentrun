@@ -75,7 +75,7 @@ const LEARNED_ASK_CARD_BYTES = ARGS_PREVIEW_BYTES - 128;
  *  long input. An action past the bound is not named, so its call asks on its own as it runs, never approved unseen; and
  *  since an action shown can match one of the same tool that is not (learnedCardCovers: a `{name}` takes any value), a tool
  *  with any action past the bound is not named at all. */
-export function learnedAskShown(asks: readonly LearnedAction[]): Record<string, unknown> {
+export function learnedAskShown(asks: readonly LearnedAction[]): { mcp_arguments: string; mcp_calls: LearnedAction[] } {
   const shown: LearnedAction[] = [];
   for (const action of asks) {
     if (Buffer.byteLength(JSON.stringify({ mcp_arguments: LEARNED_MCP_ARGUMENTS, mcp_calls: [...shown, action] }), "utf8") > LEARNED_ASK_CARD_BYTES) break;
@@ -171,7 +171,7 @@ export async function learnedMcpCalls(workflow: string, input?: unknown): Promis
       const action = { tool: node.tool, args: node.args ?? {} };
       if (prefix === undefined) actions.push(action);
       else if (!rootMap) actions.push({ ...action, key: nestedKey(prefix + label, path, undefined) });
-      // Never expand a list whose actions cannot fit on the card. learnedAskShown checks the full preview.
+      // Bound expansion by the minimum size. learnedAskShown measures the full card with its header and indices.
       else if (Array.isArray(items) && items.length && items.length * Buffer.byteLength(JSON.stringify(action)) <= LEARNED_ASK_CARD_BYTES) {
         for (let index = 0; index < items.length; index++) {
           const itemPath = `/root/items/${index}${path.slice("/root".length)}`;

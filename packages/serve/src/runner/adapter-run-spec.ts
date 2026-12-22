@@ -751,8 +751,9 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     const asks = actions.filter(({ tool }) => gate.policy(tool) === "ask");
     // An ask no one can answer (the server's accounts off) is refused at once in the gate's words, never parked.
     if (asks.length && !approvers) return refused(noApproverText(asks[0]!.tool, "no"));
-    const listed = asks.filter((action) => action.key !== undefined).map(({ key, ...action }) => action);
-    return listed.length ? { ask: { workflow_digest: workflowDigest(flow), ...learnedAskShown(listed) } } : decision;
+    const shown = learnedAskShown(asks.filter((action) => action.key !== undefined).map(({ key, ...action }) => action));
+    // If no action fits, keep the workflow's own setting. Each unlisted call still asks at execution.
+    return shown.mcp_calls.length ? { ask: { workflow_digest: workflowDigest(flow), ...shown } } : decision;
   };
   /** The learned workflow of the run's a learned_workflow call's arguments name, if any. */
   const flowOf = (args: unknown) => learned.find((one) => one.name === (args as { name?: unknown } | undefined)?.name);
