@@ -2149,3 +2149,53 @@ describe("conditions and required fields in the step panel", () => {
     expect(onDoc).not.toHaveBeenCalled();
   });
 });
+
+describe("an app's tools on a node", () => {
+  const GMAIL = "mcp:gmail/SEND_EMAIL";
+  const DRIVE = "mcp:drive/FIND_FILE";
+  const doc: WorkflowDocument = {
+    v: 2, name: "apps", schemas: { In: { type: "object", properties: { to: { type: "string" } } }, Out: { type: "object", properties: {} } }, input: { schemaId: "In" }, output: { schemaId: "Out", path: "sent" },
+    root: { node: "chain", steps: [
+      { node: "agent", label: "look", instructions: "Look.", tools: [DRIVE], out: "Out", as: "found" },
+      { node: "call", label: "send", via: "tool", tool: GMAIL, args: { to: "{to}" }, out: "Out", as: "sent", deadline_s: 30 },
+    ] },
+  } as unknown as WorkflowDocument;
+  // What a host hands on: the server's own tools, the app's tools it knows by their titles, and its own way to find one.
+  const options: NodeFormOptions = {
+    capabilities: {
+      tools: [{ name: "web_fetch", available: true, calls: true }, { name: GMAIL, title: "Send email", blurb: "Gmail", available: true, calls: true, input_schema: { type: "object", required: ["to"], properties: { to: { type: "string" } } } }],
+      workflows: { node_tools: ["web_fetch", GMAIL] },
+    },
+    findTool: ({ named, onPick }) => createElement("button", { type: "button", "data-find": named.join(","), onClick: () => onPick("mcp:slack/POST") }, "Find an app's tool"),
+  };
+
+  it("reads by its title and its app, never its address; one the host does not know says its server", () => {
+    const call = mount(doc, "/root/steps/1", { options });
+    expect(fieldOf(call, "tool").textContent).toContain("Send email");
+    expect(fieldOf(call, "tool").textContent).not.toContain("SEND_EMAIL");
+    expect(fieldOf(call, "args").getAttribute("data-choice"), "its arguments are fields").toBe("args");
+    drop(call);
+    const look = mount(doc, "/root/steps/0", { options });
+    const words = fieldOf(look, "tools").textContent;
+    expect(words).toContain("Send email");
+    expect(words).toContain("FIND_FILE");
+    expect(words).toContain("A tool of the MCP server drive.");
+    expect(words).not.toContain("Not a tool this server lets a node name.");
+  });
+
+  it("is found with the host's own control: added to an agent node's tools once, and made a call node's one tool", async () => {
+    let last = doc;
+    const onDoc: Edit = (next) => { last = next; };
+    const look = mount(doc, "/root/steps/0", { options, onDoc });
+    expect(fieldOf(look, "tools").querySelector("[data-find]")!.getAttribute("data-find")).toBe(DRIVE);
+    await press(buttonNamed(fieldOf(look, "tools"), "Find an app's tool"));
+    await press(buttonNamed(fieldOf(look, "tools"), "Find an app's tool"));
+    expect(at(last, "/root/steps/0").tools).toEqual([DRIVE, "mcp:slack/POST"]);
+    drop(look);
+    const call = mount(doc, "/root/steps/1", { options, onDoc });
+    await press(buttonNamed(fieldOf(call, "tool"), "Find an app's tool"));
+    expect(at(last, "/root/steps/1").tool).toBe("mcp:slack/POST");
+    drop(call);
+    expect(mount(doc, "/root/steps/1", { options, readOnly: true }).querySelector("[data-find]"), "none in a form that only shows").toBeNull();
+  });
+});
