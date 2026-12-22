@@ -25,7 +25,7 @@ const { staysInRunner } = await import("../dist/runner/run-child-host.js");
 const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { prepareLaunch } = await import("../dist/runs-over-store.js");
 const { webModelSpends } = await import("../dist/decisions.js");
-const { MODEL_LOGIN_FLOOR, modelLoginKnown } = await import("../dist/runner/presence.js");
+const { keepPresence, MODEL_LOGIN_FLOOR, modelLoginKnown, runnersIsolation } = await import("../dist/runner/presence.js");
 
 const ACCESS = { kind: "host_login", provider: "claude", connection_id: "conn-0001", generation: 3 };
 const HOST = { launchHook: true, isolation: "uid" };
@@ -279,6 +279,73 @@ test("a runner of an earlier build would run model_access on a key: a start with
   const checked = await api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
   assert.equal(checked.status, 422, JSON.stringify(checked.body));
   assert.ok(codes(checked.body.error.fields).includes(CODES.isolation));
+});
+
+test("a server with no runner of its own goes by its runners: model_access is taken while each says its runs are users of their own, 422 while one says they share one, 503 while one says nothing; with none there it queues", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }))).status, 201);
+  const start = () => api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: ACCESS });
+  const said = async () => { const { run_isolation, features } = (await api("GET", "/capabilities")).body; return [run_isolation, features.model_login]; };
+  const runs = async () => (await api("GET", "/agents/coder/runs")).body.runs.length;
+  // A runner of a release that knows model_access, and what it says of its isolation (keepPresence's own word, below).
+  const runner = async (name, isolation, refused = null) => {
+    await store.runners.put({ runner: name, incarnation: `i-${name}`, refused, slots: 1, version: MODEL_LOGIN_FLOOR });
+    if (isolation) await store.settings.put(`runner.run_isolation.v1.i-${name}`, isolation);
+  };
+
+  assert.deepEqual(await said(), ["process", true], "no runner there");
+  assert.equal((await start()).status, 202, "the run queues for the runner to come");
+
+  await runner("one", "uid");
+  await runner("two", "uid");
+  assert.deepEqual(await said(), ["uid", true]);
+  assert.equal((await start()).status, 202);
+  assert.equal(await runs(), 2);
+
+  await runner("shared", "process");
+  assert.deepEqual(await said(), ["process", false]);
+  const shared = await start();
+  assert.equal(shared.status, 422, JSON.stringify(shared.body));
+  assert.deepEqual(codes(shared.body.error.fields), [CODES.isolation]);
+  assert.match(shared.body.error.message, /a runner here \(shared\) runs every run as one user/);
+  await runner("shared", "process", "it claims nothing");
+  assert.deepEqual(await said(), ["uid", true], "a runner that claims nothing can't take the run");
+  await store.runners.remove("shared", "i-shared");
+
+  await runner("silent");
+  assert.deepEqual(await said(), ["process", false]);
+  const silent = await start();
+  assert.equal(silent.status, 503, JSON.stringify(silent.body));
+  assert.deepEqual(silent.body.error.details, { reason: CODES.isolation, field: "model_access" });
+  assert.match(silent.body.error.message, /has not said that its runs do \(silent\)/);
+  assert.equal(await runs(), 2, "a refused start writes nothing");
+});
+
+test("a runner says how it keeps its runs apart beside its row, again when that failed, and takes it back at its close", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "model-access-isolation-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { runners, settings } = store;
+  let fails = 1;
+  const flaky = new Proxy(settings, { get: (target, prop) => (prop === "put" && fails-- > 0 ? async () => { throw new Error("the store is away"); } : target[prop].bind(target)) });
+  const until = async (kind) => {
+    for (const end = Date.now() + 10_000; (await runnersIsolation(runners, settings)).kind !== kind; await new Promise((resolve) => setTimeout(resolve, 10))) assert.ok(Date.now() < end, `never ${kind}`);
+  };
+  const own = keepPresence(runners, "own", null, { settings: flaky, isolation: "uid", renewMs: 50 });
+  await until("uid");
+  const shared = keepPresence(runners, "shared", null, { settings, isolation: "process", renewMs: 50 });
+  await until("process");
+  await shared.close();
+  await until("uid");
+  const silent = keepPresence(runners, "silent", null, { settings, renewMs: 50 });
+  await until("unsaid");
+  await silent.close();
+  await own.close();
+  await until("none");
+  assert.deepEqual(await settings.all({ prefix: "runner.run_isolation." }), []);
 });
 
 test("a console key may start ordinary runs but cannot send model_access (403, by name)", { timeout: 120_000 }, async (t) => {
