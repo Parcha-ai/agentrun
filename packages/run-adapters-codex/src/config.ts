@@ -55,6 +55,8 @@ export const BUILTINS_OFF: Record<string, boolean> = {
   shell_zsh_fork: false,
   unified_exec_zsh_fork: false,
   undo: false,
+  // On by default since 0.176: the skills list Codex shows its model would lose every description.
+  omit_skill_descriptions: false,
 };
 
 /**
