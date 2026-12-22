@@ -35,6 +35,8 @@ const SIGNAL_NAMES: Readonly<Record<number, string>> = { 1: "HUP", 2: "INT", 3: 
 const SIGNAL_NUMBERS: Readonly<Record<string, number>> = Object.fromEntries(Object.entries(SIGNAL_NAMES).map(([n, name]) => [name, Number(n)]));
 
 const MIB = BACKGROUND_LOG_BYTES / (1024 * 1024);
+/** Said of a log that holds no more than its cap: what it ends with is not the command's last output. */
+export const LOG_CAPPED = `Its log reached the ${MIB} MiB cap, so later output was dropped.`;
 const n = (value: number) => value.toLocaleString("en-US");
 const codeOf = (error: unknown): string | undefined => (error as { code?: unknown } | null)?.code as string | undefined;
 const wordsOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -199,6 +201,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   const watch = watchOf(processes);
   watch.armed = true;
   watch.starts += 1;
+  watch.quiet = undefined; // one runs now, whatever an older end still waits for
   changed(processes);
   const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
   return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
@@ -234,7 +237,7 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
   const where = at >= size && bytes.length === 0
     ? `No output past byte ${n(at)} (the log has ${n(size)} bytes)${state.state === "running" ? "; call again later with the same offset for what comes next" : ""}.`
     : `Output bytes ${n(at)} to ${n(next)} of ${n(size)}${more ? `; call again with offset ${next} for the next part` : state.state === "running" ? `, all of it so far; call again with offset ${next} for what comes next` : ", the end"}.`;
-  const cap = capped ? ` Its log reached the ${MIB} MiB cap, so later output was dropped.` : "";
+  const cap = capped ? ` ${LOG_CAPPED}` : "";
   const text = new TextDecoder().decode(bytes);
   if (state.state !== "running") watchOf(processes).read.add(keyOf(info));
   return { text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
@@ -380,14 +383,14 @@ export function armBackground(hands: Hands): void {
  *  it among all the run's: a box that lost the run's files gives its ids again. `tail` is the log's end, `before` what
  *  was read of the log ahead of it (`ahead`), so a secret that begins there is found whole. No `tail`: the box did not give
  *  the log, which is no empty one. */
-export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly log: string };
+export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
 /** How much of a log's end an end carries. */
 const TAIL_BYTES = 2048;
 
 /** The end of a log, from a whole character and, when it is cut, a whole line; and up to `ahead` bytes before it. */
-async function tailOf(processes: Processes, info: ProcessInfo, ahead: number): Promise<Pick<BackgroundEnd, "before" | "tail">> {
-  const size = (await logSize(processes, info))?.size;
+async function tailOf(processes: Processes, info: ProcessInfo, ahead: number): Promise<Pick<BackgroundEnd, "before" | "tail" | "capped">> {
+  const { size, capped } = (await logSize(processes, info)) ?? {};
   if (size === 0) return { before: "", tail: "" };
   if (size === undefined) return { before: "", tail: undefined };
   const at = Math.max(0, size - TAIL_BYTES - ahead);
@@ -398,7 +401,7 @@ async function tailOf(processes: Processes, info: ProcessInfo, ahead: number): P
   while (long && from < bytes.length && (bytes[from]! & 0xc0) === 0x80) from++;
   const line = long ? bytes.indexOf(10, from) + 1 : 0;
   const cut = line > 0 && line < bytes.length ? line : from;
-  return { before: new TextDecoder().decode(bytes.subarray(0, cut)), tail: new TextDecoder().decode(bytes.subarray(cut)) };
+  return { before: new TextDecoder().decode(bytes.subarray(0, cut)), tail: new TextDecoder().decode(bytes.subarray(cut)), ...(capped ? { capped } : {}) };
 }
 
 /** One look for the runner, which the model's request never pays for: the background processes that ended and whose end

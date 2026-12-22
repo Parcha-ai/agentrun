@@ -1512,6 +1512,10 @@ test("a background command still running keeps the run from pausing: a terminal 
   assert.deepEqual([reads(front, 300, true), reads(front, 300, false), reads(front, 1_500, true)], [on, over, over], "closed: held to its own bound, then over");
   const { front: woken } = await echoFront(t, { ...bounds, woken: true, firstMs: 200 });
   assert.deepEqual([reads(woken, 300, true), reads(woken, 300, false), reads(woken, 1_500, true)], [on, pause, over], "woken by a message");
+  const { front: later } = await echoFront(t, bounds);
+  assert.deepEqual(reads(later, 150, true), over, "a later claim with nothing promised");
+  later.promised();
+  assert.deepEqual([reads(later, 300, true), reads(later, 300, false), reads(later, 1_500, true)], [on, over, over], "a later claim that keeps a promise");
 });
 
 test("a request the run's cap refused is shown to a Codex terminal as a pause with no figure, in an error and in a resumed thread's turns", async () => {
@@ -1522,6 +1526,10 @@ test("a request the run's cap refused is shown to a Codex terminal as a pause wi
   const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }, { id: "u", error: { message: "something else" } }] } } };
   assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), ["Paused at the run's cap.", "something else"]);
   assert.match(live.params.error.message, /\$0\.39/, "the input is not changed");
+  // A tool that read another run gives that run's error as its result: its words stay.
+  const read = { type: "mcpToolCall", result: { structuredContent: { error: { message: words } } } };
+  assert.deepEqual(codexCapWords({ method: "item/completed", params: { item: read } }).params.item, read);
+  assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: "Paused at the run's cap." } }]);
 });
 
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
@@ -1555,6 +1563,7 @@ async function dial(t, { url, token }, id, headers = {}) {
   const ask = (method, params = {}) => new Promise((resolve) => {
     const n = ++next;
     waiting.set(n, resolve);
+    void closed.then(resolve); // a session that ends first answers nothing
     ws.send(JSON.stringify({ id: n, method, params }));
   });
   await ask("initialize", { clientInfo: { name: "codex-tui" } });

@@ -100,6 +100,9 @@ export interface RunFront {
   held(now?: number): boolean;
   /** A turn: a named idle bound counts from now. */
   used(now?: number): void;
+  /** An earlier claim of the run told its agent that a background command's end is told: until a client joins, such a
+   *  command holds the run from this front's opening, or its last turn. */
+  promised(): void;
   /** Whether the hold is over for the idle bound alone: the run's clients would hold it still, and nothing of theirs has
    *  run for that long (idle-pause.ts). */
   idle(now?: number): boolean;
@@ -292,6 +295,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   const openedAt = Date.now();
   let joined = false;
   let leftAt = -Infinity;
+  let promised = false;
   let usedAt = openedAt;
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     // The session's token alone (the attach route's, put in place of the person's bearer), compared in constant time.
@@ -605,8 +609,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   }
   http.on("upgrade", onUpgrade);
   const working = () => opts.alive?.() === true;
-  /** When the run was last a client's; in a claim that woke it, its last turn until one joins. */
-  const awayFrom = () => (opts.woken && !joined ? Math.max(openedAt, usedAt) : leftAt);
+  /** When the run was last a client's; in a claim that woke it, or took it over with a promise to keep, its last turn
+   *  until one joins. */
+  const awayFrom = () => ((opts.woken || promised) && !joined ? Math.max(openedAt, usedAt) : leftAt);
   const present = (now: number) => clients.size > 0 || now - leftAt < graceMs || (working() && now - awayFrom() < (opts.backgroundMs ?? ATTACH_BACKGROUND_HOLD_MS));
   /** No client has joined yet, and the wait for the first goes on. */
   const waited = (now: number) => !joined && now - (opts.woken ? Math.max(openedAt, usedAt) : openedAt) < (opts.firstMs ?? 0);
@@ -616,6 +621,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     // A person's command still running holds the run whatever the time; a background command, past the idle bound too.
     held: (now = Date.now()) => shells.size > 0 || ((working() || now - usedAt < idleMs) && (present(now) || waited(now))),
     used: (now = Date.now()) => void (usedAt = now),
+    promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,
     close: async (end = SESSION_GONE) => {
