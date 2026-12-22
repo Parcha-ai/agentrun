@@ -14,15 +14,20 @@ import { DraftText } from "./DraftText";
 
 /** What the form reads of a tool's input schema: its arguments, and the ones it needs. */
 export type ArgsSchema = { properties: Record<string, ArgSchema>; required?: readonly string[] };
-type ArgSchema = { type?: string | string[]; anyOf?: unknown; oneOf?: unknown; enum?: unknown[]; title?: unknown; description?: string; minimum?: number; maximum?: number; default?: unknown };
+type ArgSchema = { type?: unknown; anyOf?: unknown; oneOf?: unknown; enum?: unknown[]; title?: unknown; description?: string; minimum?: number; maximum?: number; default?: unknown };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The input schema of a tool's args, where it lists arguments; undefined for anything else. */
+/** A bound a schema gives, or none where it gives something else for one. */
+const bound = (value: unknown): number | undefined => (typeof value === "number" ? value : undefined);
+/** The input schema of a tool's args, where it lists arguments; undefined for anything else. What an argument's own schema
+ *  holds is the tool's server's word, so each part is read for what it is. */
 export function argsSchemaOf(schema: unknown): ArgsSchema | undefined {
   if (!isObject(schema) || !isObject(schema.properties) || !Object.values(schema.properties).every(isObject)) return undefined;
   const required = Array.isArray(schema.required) ? schema.required.filter((name): name is string => typeof name === "string") : [];
-  return { properties: schema.properties as Record<string, ArgSchema>, required };
+  const properties = Object.fromEntries(Object.entries(schema.properties as Record<string, ArgSchema>)
+    .map(([name, arg]) => [name, { ...arg, minimum: bound(arg.minimum), maximum: bound(arg.maximum) }]));
+  return { properties, required };
 }
 /** Whether `value` can be drawn as this form: no args yet, or an object of the arguments the schema lists, each a text,
  *  a number, yes or no, or a list, an object or null where its argument takes one. Anything else stays the JSON it is, so
@@ -31,11 +36,17 @@ export const argsFit = (schema: ArgsSchema, value: unknown): boolean => value ==
   && Object.entries(value).every(([name, one]) => Object.hasOwn(schema.properties, name)
     && (["string", "number", "boolean"].includes(typeof one) || (typeof one === "object" && takes(schema.properties[name]!, one)))));
 
+/** The names a schema's `type` gives, or undefined where it gives none. */
+const typeNames = (type: unknown): string[] | undefined => {
+  const all = (Array.isArray(type) ? type : [type]).filter((one): one is string => typeof one === "string");
+  return all.length ? all : undefined;
+};
 /** The types an argument takes, null among them, those of its alternatives where it names none itself; none said is any. */
 const allTypes = (arg: ArgSchema): string[] => {
-  if (arg.type !== undefined) return typeof arg.type === "string" ? [arg.type] : arg.type;
+  const named = typeNames(arg.type);
+  if (named) return named;
   const either = [arg.anyOf, arg.oneOf].flatMap((all) => (Array.isArray(all) ? all.filter(isObject) : []));
-  return either.every((one) => one.type !== undefined) ? [...new Set(either.flatMap((one) => allTypes(one as ArgSchema)))] : [];
+  return either.every((one) => typeNames(one.type)) ? [...new Set(either.flatMap((one) => typeNames(one.type)!))] : [];
 };
 /** The types an argument takes a value of, null aside. */
 const types = (arg: ArgSchema): string[] => allTypes(arg).filter((kind) => kind !== "null");
@@ -147,7 +158,7 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
               // Text may run to several lines (an llm call's prompt): Shift with Enter breaks the line, and Enter writes it,
               // as leaving it does, without a line break it ends on (a path's stray one would name another file).
               <DraftText key={choice} one={!takesText(arg)} enterSaves code label={asJson ? `${format(words.argument, { name: called })}, JSON` : format(words.typed, { name: format(words.argument, { name: called }) })}
-                value={current === undefined || (asJson && typeof current === "string") ? "" : asJson || typeof current === "object" ? JSON.stringify(current) : String(current)}
+                value={current === undefined ? "" : typeof current === "string" ? current : JSON.stringify(current)}
                 placeholder={!asJson && kinds.includes("string") ? words.argText : kinds.includes("array") ? '["…"]' : kinds.join(` ${words.or} `)}
                 onCommit={(text) => {
                   const read = readArg(called, arg, text, asJson, words);

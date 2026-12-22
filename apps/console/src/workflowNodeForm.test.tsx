@@ -751,11 +751,32 @@ describe("NodeForm, choices from the server", () => {
     expect(argsNow()).toEqual({ to: ["a", "b"] });
     expect(await write("#", "to argument, JSON", "a and b")).toBe("to takes a JSON array.");
     expect(argsNow()).toEqual({ to: ["a", "b"] });
+    // Text that is no JSON stays drawn under JSON, for it is what the step still sends.
+    await write("*", "to argument, typed", "alice");
+    await step(async (host) => {
+      await pick(picker(fieldOf(host, "args"), "to argument")!, "#");
+      expect((labelled(host, "to argument, JSON") as HTMLInputElement).value).toBe("alice");
+    });
+    expect(argsNow()).toEqual({ to: "alice" });
     // An argument of text alone has no such choice.
     await step(async (host) => {
       const values = async (name: string) => (await optionsOf(picker(fieldOf(host, "args"), `${name} argument`)!)).map((option) => option.value);
       expect([(await values("to")).includes("#"), (await values("note")).includes("#")]).toEqual([true, false]);
     });
+  });
+  it("draws an argument whose schema gives no type or bound a form can read, as one that takes anything", async () => {
+    const ODD_IN = { type: "object", properties: { free: { type: null, minimum: null }, mixed: { type: [null, "integer"] }, either: { anyOf: [{ type: null }, { type: "array" }] } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: ODD_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", { free: "x", mixed: 2, either: "y" }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    expect(["free", "mixed", "either"].map((name) => (labelled(host, `${name} argument, typed`) as HTMLInputElement).value)).toEqual(["x", "2", "y"]);
+    expect(fieldOf(host, "args").textContent).not.toContain("null");
+    await pick(picker(fieldOf(host, "args"), "free argument")!, "#");
+    await type(labelled(host, "free argument, JSON") as HTMLInputElement, "-1");
+    await enter(labelled(host, "free argument, JSON")!);
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ free: -1, mixed: 2, either: "y" });
   });
   it("saves a typed path argument on Enter, a stray trailing line break dropped: never `inputs/x.pdf\\n`", async () => {
     const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." } } };
