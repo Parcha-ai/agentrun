@@ -126,6 +126,14 @@ export const OWN_WATCH_MS = 100;
 /** How long after an end that did not find everything ended it is taken again, doubled each time up to the most. */
 const OWN_END_FIRST_MS = 10;
 const OWN_END_MOST_MS = 1_000;
+/** How long an end that could not read all below the agent (no file left to open) keeps it stopped and looks again before it
+ *  kills what it read: within EXIT_WAIT_MS, so the drive's end still waits for the kill. */
+const OWN_HOLD_MS = 2_000;
+/** The ends held now (OWN_HOLD_MS), each made at once when this process exits: nothing is left stopped behind it. */
+const heldEnds = new Set<() => void>();
+const endHeld = () => {
+  for (const end of [...heldEnds]) end();
+};
 /** How many looks (OWN_WATCH_MS apart) the agent's own process is looked for once it answered initialize. */
 const OWN_FIND_TRIES = 10;
 
@@ -233,7 +241,7 @@ interface Runtime {
   ownFind?: () => void;
   /** The last look below the launch and the end of all it finds (endBelow): every process below it, and every group
    *  one was seen in, the launch's own among them. On a trip, a stop, an abort and the agent's exit. */
-  ownEnd?: () => void;
+  ownEnd?: () => boolean;
   /** Settled once ownEnd has read that nothing it saw below the launch still runs. */
   ownEnded?: Promise<void>;
   ownIds: Set<string>;
@@ -977,6 +985,16 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           let again: ReturnType<typeof setTimeout> | undefined;
           let wait = OWN_END_FIRST_MS;
           let failed = false;
+          // An end that missed a read for want of a file kills nothing yet (endBelow's hold): killing a helper would leave
+          // the child it could not read to no later look. All it reached stays stopped until a look reads it whole, or
+          // OWN_HOLD_MS has passed or this process exits; then what was read is killed.
+          const stopped = new Map<number, number>();
+          let holdBy: number | undefined;
+          const endAgain = () => void (heldEnds.has(endNow) && agent!.alive() ? agent!.kill() : rt.ownEnd?.());
+          const endNow = () => {
+            holdBy = 0;
+            endAgain();
+          };
           // Taken again until a read shows that nothing seen below the launch still runs: a read that failed (EMFILE,
           // ENFILE) says nothing ended, and a killed process ends a moment after its signal. A read or a signal that fails
           // part way still leaves nothing stopped (endBelow); it is said once, never thrown into a trip or an abort.
@@ -989,18 +1007,29 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
               }
               spare = undefined;
             }
-            let ended = false;
+            let ended: boolean | "held" = false;
             try {
-              ended = endBelow(pid, rootStart, seen);
+              ended = endBelow(pid, rootStart, seen, { stopped, hold: holdBy === undefined || performance.now() < holdBy });
             } catch (error) {
               if (!failed) log("acp: the last look below the agent failed part way; each process it stopped was killed, and it is taken again", { error: said(error) });
               failed = true;
             }
             clearTimeout(again);
-            if (ended) return settle();
-            again = setTimeout(() => rt.ownEnd?.(), wait);
-            again.unref();
+            const held = ended === "held";
+            if (held) {
+              holdBy ??= performance.now() + OWN_HOLD_MS;
+              if (heldEnds.size === 0) process.once("exit", endHeld);
+              heldEnds.add(endNow);
+            } else if (heldEnds.delete(endNow) && heldEnds.size === 0) process.off("exit", endHeld);
+            if (ended === true) {
+              settle();
+              return false;
+            }
+            again = setTimeout(endAgain, wait);
+            // Held, it keeps this process up: what is stopped is still to be ended.
+            if (!held) again.unref();
             wait = Math.min(wait * 2, OWN_END_MOST_MS);
+            return held;
           };
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();

@@ -443,6 +443,27 @@ test('a kept process that ended and was never reaped is neither walked nor signa
   assert.deepEqual([endedSince(pid, startOf(pid)), endedSince(pid, startOf(pid), '/proc', threaded)], [true, false]);
 });
 
+test('ownProcesses: a kept process that has ended takes no place of the most a look reads', () => {
+  const proc = scratch();
+  const also = [[50, 5], [51, 6]].map(([pid, start]) => ({ pid, start }));
+  assert.deepEqual(ownProcesses(undefined, { ...procAt(proc, { 50: [50, 5] }), strict: true, cap: 1, also }).map((p) => p.pid), [50], '51 gone: one runs, the most');
+  assert.throws(() => ownProcesses(undefined, { ...procAt(proc, { 50: [50, 5], 51: [50, 6] }), strict: true, cap: 1, also }), /more than 1 processes/, 'both run: the control');
+});
+
+test('helpersAmong: a helper that ended and that its parent has not reaped is the helper it was; one never matched while it ran is not', () => {
+  const origins = new Map();
+  const STARTED = TREE.processes.map((p) => ({ ...p, start: p.pid }));
+  const daemons = (below, known) => helpersAmong(walked(below), WAY, AGENT, RESOLVED, TREE.home, readsOf(below, { ended: (pid) => pid === DAEMON.pid }), known).get(DAEMON.pid);
+  const was = daemons(STARTED, origins);
+  assert.ok(was?.length > 0);
+  // A zombie shows no file and no arguments.
+  const ended = (change = {}) => STARTED.map((p) => (p.pid === DAEMON.pid ? { ...p, exe: undefined, file: undefined, argv: [], pending: true, ...change } : p));
+  assert.deepEqual(daemons(ended(), new Map(origins)), was);
+  assert.deepEqual(daemons(ended(), origins) && daemons(ended(), origins), was, 'at each look after');
+  assert.equal(daemons(ended(), new Map()), undefined, 'never matched');
+  assert.equal(daemons(ended({ start: 9 }), new Map(origins)), undefined, 'its pid another process\'s');
+});
+
 test('groupsSeen: a group read again in another session keeps the members read in it; one that left for a group of its own, its parent gone, is still ended by its pid', () => {
   const proc = scratch();
   // Group 50, in session 40 made below the launch: its leader 50 (started at 700) and 51 (started at 710) read in it.
@@ -515,6 +536,37 @@ test('endBelow: what cannot be read is kept and nothing is taken for ended: fals
   writeFileSync(join(proc, '100', 'task', '100', 'children'), '130');
   assert.equal(endBelow(100, 10, seenOf({ 100: [100, [[100, 10]]] }, [100]), { ...procAt(proc, { 100: [100, 99], 130: [100, 100] }), kill }), true, 'its group another\'s: nothing left to end');
   assert.equal(sent.length, 4);
+});
+
+test('endBelow with hold: a child it cannot read for want of a file keeps all it reached stopped and nothing is killed, until a later call reads it or holds no more', () => {
+  const proc = scratch();
+  // The launch, 100, and its child 101, in a session of its own from its start and in nothing seen before.
+  mkdirSync(join(proc, '100', 'task', '100'), { recursive: true });
+  writeFileSync(join(proc, '100', 'task', '100', 'children'), '101');
+  const now = { 100: [100, 10], 101: [101, 11] };
+  const start = () => {
+    const seen = seenOf({ 100: [100, [[100, 10]]] }, [100]);
+    const stopped = new Map();
+    const sent = [];
+    return { sent, end: (hold, ...unread) => endBelow(100, 10, seen, { ...procAt(proc, now), stopped, hold, kill: (pid, signal) => sent.push(`${signal} ${pid}`), read: (path) => {
+      if (unread.some((each) => path === join(proc, each))) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+      return procAt(proc, now).read(path);
+    } }) };
+  };
+  const child = start();
+  assert.equal(child.end(true, '101/cmdline'), 'held');
+  assert.deepEqual(child.sent, ['SIGSTOP 100'], 'its parent stopped, not killed');
+  assert.equal(child.end(true), false, 'read: ended now');
+  assert.ok(child.sent.includes('SIGKILL 101') && child.sent.includes('SIGKILL 100'), String(child.sent));
+  // Not to be read in time: what was stopped is killed, though its own stat cannot be read by then.
+  const never = start();
+  assert.equal(never.end(true, '101/cmdline'), 'held');
+  assert.equal(never.end(false, '101/cmdline', '100/stat'), false);
+  assert.ok(never.sent.includes('SIGKILL 100'), String(never.sent));
+  // The launch's own stat unread: nothing below it can be walked, so that holds too.
+  const launch = start();
+  assert.equal(launch.end(true, '100/stat'), 'held');
+  assert.deepEqual(launch.sent, []);
 });
 
 test('endBelow: each process below is stopped and killed, its start read as it is signalled; a signal or a read that fails leaves none stopped', () => {
@@ -872,6 +924,84 @@ test('(ownTools refused, helpers) a helper started after the last look, in a ses
   assert.equal(sessionOf(pid), pid, 'in a session of its own');
   stop(new Error('done'));
   await until(() => gone(pid), 'the helper to end with the drive');
+});
+
+for (const reads of [true, false]) {
+  test(`(ownTools refused, helpers) a stop with no file left to open keeps the agent stopped, ${reads ? 'and ends a helper no look had read once it can read again' : 'and ends the agent all the same when it never can'}`, { skip }, async (t) => {
+    const dir = scratch();
+    const pidFile = join(dir, 'late.pid');
+    const go = join(dir, 'late.go');
+    // The shell waits in the agent's group until `go` shows, then starts one that leads a session of its own.
+    const script = 'while [ ! -e "$2" ]; do sleep 0.01; done; setsid sleep 30 & echo $! > "$1"; wait';
+    const helpers = [
+      { name: 'late-sh', parent: 'agent', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(script) }, 'agentrun-test-late', pidFile, go] },
+      { name: 'tick', parent: 'late-sh', program: SLEEP, argv: ['sleep', '0.01'] },
+    ];
+    const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a helper', input: {}, spawn: ['/bin/sh', '-c', script, 'agentrun-test-late', pidFile, go], spawnWaitMs: 500 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers });
+    const { session, stop } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+    await session.send('go');
+    assert.equal((await ended(session)).status, 'completed');
+    const agent = fakeEvents(recipe).find((e) => e.type === 'spawned').pid;
+    const real = { readdirSync: fs.readdirSync, readFileSync: fs.readFileSync };
+    const written = () => existsSync(pidFile) && Number(real.readFileSync(pidFile, 'utf8'));
+    // No look runs from `go` to the stop: this thread holds the event loop.
+    writeFileSync(go, '');
+    for (const by = Date.now() + 10_000; Date.now() < by && !(written() && sessionOf(written()) === written()); );
+    const pid = written();
+    const restore = () => {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    };
+    t.after(() => {
+      restore();
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    });
+    for (const call of ['readdirSync', 'readFileSync']) fs[call] = (at, ...rest) => {
+      if (String(at).startsWith('/proc')) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      return real[call](at, ...rest);
+    };
+    syncBuiltinESMExports();
+    stop(new Error('done'));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(real.readFileSync(`/proc/${agent}/stat`, 'utf8').replace(/^.*\) /s, '')[0], 'T', 'stopped, not killed');
+    if (reads) restore();
+    await until(() => gone(reads ? pid : agent, real.readFileSync), reads ? 'the helper to end' : 'the agent to end');
+    await until(() => gone(agent, real.readFileSync), 'the agent to end');
+  });
+}
+
+test('(ownTools refused, helpers) a runner that exits while it keeps a helper stopped ends it first, with nothing left to read', { skip }, async (t) => {
+  const dir = scratch();
+  const runner = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const { fakeEvents, fakeRecipe, openSession } = await import(${JSON.stringify(new URL('./helpers.mjs', import.meta.url).href)});
+    const recipe = fakeRecipe(${JSON.stringify(dir)}, { script: [{ native: 'other', title: 'a helper', input: {}, spawn: ['/bin/sleep', '30'], spawnOwnGroup: true, spawnArgv0: 'sleep', spawnWaitMs: 400 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ownTools: 'refused', helpers: [{ name: 'sleeper', parent: 'agent', program: '/bin/sleep', argv: ['sleep', '30'] }] });
+    const { session, stop } = await openSession({ after() {} }, recipe, { tools: [] });
+    await session.send('go');
+    await session.turnEnd();
+    const agent = fakeEvents(recipe).find((e) => e.type === 'spawned').pid;
+    const read = fs.readFileSync;
+    const pid = read('/proc/' + agent + '/task/' + agent + '/children', 'utf8').trim();
+    // Which children a process has cannot be read; then, as it exits, nothing can.
+    let unread = '/children';
+    for (const call of ['readdirSync', 'readFileSync']) { const real = fs[call]; fs[call] = (at, ...rest) => { if (String(at).startsWith('/proc') && String(at).endsWith(unread)) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' }); return real(at, ...rest); }; }
+    syncBuiltinESMExports();
+    stop(new Error('done'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    console.log('helper ' + pid + ' ' + read('/proc/' + pid + '/stat', 'utf8').replace(/^.*\\) /s, '')[0]);
+    unread = '';
+    process.exit(0);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', runner], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (chunk) => (out += chunk));
+  await new Promise((resolve) => child.on('close', resolve));
+  const [, pid, state] = /^helper (\d+) (\w)$/m.exec(out) ?? [];
+  t.after(() => gone(pid) || process.kill(Number(pid), 'SIGKILL'));
+  assert.equal(state, 'T', `stopped as the runner exits: ${out}`);
+  await until(() => gone(pid), 'the helper to end');
 });
 
 test('(ownTools refused, helpers) an agent that exits first leaves no helper in its own group: the group is ended, its member read in it', { skip }, async (t) => {

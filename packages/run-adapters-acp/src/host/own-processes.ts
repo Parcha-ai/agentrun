@@ -74,12 +74,16 @@ const hidden = (error: unknown): boolean => {
   return code === "EPERM" || code === "EACCES";
 };
 
-/** Whether a read below the launch failed though the process may run: for want of a file to open or of memory, here or on
- *  the host (EMFILE, ENFILE, ENOMEM), or because it is hidden. What was read then is not all that runs. */
-const unseen = (error: unknown): boolean => {
+/** Whether a read failed for want of a file to open or of memory, here or on the host (EMFILE, ENFILE, ENOMEM): the same
+ *  read may succeed later. */
+const short = (error: unknown): boolean => {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "EMFILE" || code === "ENFILE" || code === "ENOMEM" || hidden(error);
+  return code === "EMFILE" || code === "ENFILE" || code === "ENOMEM";
 };
+
+/** Whether a read below the launch failed though the process may run (short, or hidden). What was read then is not all
+ *  that runs. */
+const unseen = (error: unknown): boolean => short(error) || hidden(error);
 
 /** statRead, undefined when it cannot be read. */
 const statOf = (read: (path: string) => string, proc: string, pid: number): Stat | undefined => {
@@ -159,12 +163,13 @@ export function readAgain(pid: number, start: number | undefined, proc = "/proc"
   return argv.length && start !== undefined && statOf(read, proc, pid)?.start === start ? { exe, file, argv } : undefined;
 }
 
-const childrenOf = (proc: string, pid: number, strict: boolean): number[] => {
+/** The children of each of `pid`'s tasks; `failed` is handed each read that fails, and what it throws is thrown. */
+const childrenOf = (proc: string, pid: number, failed: (error: unknown) => void): number[] => {
   let tasks: string[];
   try {
     tasks = readdirSync(join(proc, String(pid), "task"));
   } catch (error) {
-    if (strict && unseen(error)) throw error;
+    failed(error);
     return [];
   }
   const out: number[] = [];
@@ -173,7 +178,7 @@ const childrenOf = (proc: string, pid: number, strict: boolean): number[] => {
     try {
       listed = readFileSync(join(proc, String(pid), "task", task, "children"), "utf8");
     } catch (error) {
-      if (strict && unseen(error)) throw error;
+      failed(error);
       continue;
     }
     for (const each of listed.split(/\s+/)) if (/^\d+$/.test(each)) out.push(Number(each));
@@ -191,10 +196,15 @@ export interface Kept {
  *  `also` that walk did not reach and that is still the process that started then and runs (one whose parent ended), with
  *  the parent it has now, and every process below it. No `pid`: those alone. One that cannot be read is left out;
  *  `strict`, a read that fails though the process may run (unseen), or a process left to read past `cap`, throws
- *  instead, so a watch never takes what it did not read for nothing there. */
-export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 256, read = readText, strict = false, also = [] }: { proc?: string; cap?: number; read?: (path: string) => string; strict?: boolean; also?: readonly Kept[] } = {}): OwnProcess[] {
+ *  instead, so a watch never takes what it did not read for nothing there. `missed` is called at each read that failed
+ *  for want of a file or of memory (short): what is returned is then not all that runs, and a later walk may read it. */
+export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 256, read = readText, strict = false, also = [], missed }: { proc?: string; cap?: number; read?: (path: string) => string; strict?: boolean; also?: readonly Kept[]; missed?: () => void } = {}): OwnProcess[] {
+  const failed = (error: unknown): void => {
+    if (strict && unseen(error)) throw error;
+    if (short(error)) missed?.();
+  };
   const seen = new Set<number>(pid === undefined ? [] : [pid]);
-  const queue: { child: number; from?: number; start?: number }[] = pid === undefined ? [] : childrenOf(proc, pid, strict).map((child) => ({ child, from: pid }));
+  const queue: { child: number; from?: number; start?: number }[] = pid === undefined ? [] : childrenOf(proc, pid, failed).map((child) => ({ child, from: pid }));
   const rest = also.map(({ pid: child, start }) => ({ child, start }));
   const out: OwnProcess[] = [];
   const now = uptimeMs(read, proc);
@@ -202,7 +212,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     try {
       return statRead(read, proc, child);
     } catch (error) {
-      if (strict && unseen(error)) throw error;
+      failed(error);
       return undefined;
     }
   };
@@ -210,21 +220,22 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
   for (let next = queue.shift() ?? rest.shift(); next; next = queue.shift() ?? rest.shift()) {
     const { child, from, start: was } = next as { child: number; from?: number; start?: number };
     if (seen.has(child)) continue;
-    if (out.length >= cap) {
-      if (strict) throw new Error(`more than ${cap} processes run below it`);
-      break;
-    }
     seen.add(child);
     // Its flags are read before and after its file and arguments: a process that exec'd between those reads, read
     // with only one of them, would pair its parent's arguments with a cleared fork flag.
     const before = statIn(child);
     if (was !== undefined && (before?.start !== was || unreaped(before))) continue;
+    // Counted only now: one kept that has ended takes no place.
+    if (out.length >= cap) {
+      if (strict) throw new Error(`more than ${cap} processes run below it`);
+      break;
+    }
     const { exe, file } = filesOf(proc, child);
     let argv: string[] = [];
     try {
       argv = argvIn(read(join(proc, String(child), "cmdline")));
     } catch (error) {
-      if (strict && unseen(error)) throw error;
+      failed(error);
       continue;
     }
     const after = statIn(child);
@@ -236,7 +247,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     const session = after?.session ?? before?.session;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
     out.push({ pid: child, parent, exe, file, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
-    queue.push(...childrenOf(proc, child, strict).map((grandchild) => ({ child: grandchild, from: child })));
+    queue.push(...childrenOf(proc, child, failed).map((grandchild) => ({ child: grandchild, from: child })));
   }
   return out;
 }
@@ -325,6 +336,8 @@ export interface Origin {
   readonly start: number;
   readonly parent: number;
   readonly parents: readonly string[];
+  /** The helpers it was itself, once matched. */
+  readonly names?: readonly string[];
 }
 
 /** Each process in `seen` not known to have ended, once each. */
@@ -501,30 +514,43 @@ const LAST_LOOK_MOST = 4096;
  *  Each signal goes only to a pid that is still the process read (its start read again as it is signalled). Whatever
  *  fails on the way, every process stopped is killed: none is left stopped. Whether nothing in `seen` was left to end as
  *  it looked: false when it signalled anything, or could not read it. What is left stays in `seen`, for the caller to
- *  call this again until it is true. */
-export function endBelow(root: number, rootStart: number | undefined, seen: Seen, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc) }: EndOptions = {}): boolean {
+ *  call this again until it is true.
+ *  `hold`: when the last walk missed a read for want of a file or of memory, nothing is killed and "held" is returned.
+ *  Killing a parent then would leave a child it could not read to no later walk. What was stopped stays so in `stopped`,
+ *  which the caller hands back at its next call; it holds for a bounded time, then calls this without `hold`. */
+export function endBelow(root: number, rootStart: number | undefined, seen: Seen, { proc = "/proc", read = readText, kill = killProcess, list = pidsIn(proc), hold = false, stopped = new Map() }: EndOptions & { hold?: boolean; stopped?: Map<number, number> } = {}): boolean | "held" {
   let clear = false;
-  const stopped = new Map<number, number>();
+  let held = false;
   const stop = (pid: number, start: number | undefined) => {
     if (start !== undefined && !stopped.has(pid) && signalIfStill(pid, start, "SIGSTOP", { proc, read, kill })) stopped.set(pid, start);
   };
   try {
-    stop(root, rootStart);
     for (let walk = 0; walk < LAST_WALKS; walk += 1) {
-      const below = ownProcesses(stopped.has(root) ? root : undefined, { proc, read, cap: LAST_LOOK_MOST, also: keptIn(seen) });
+      let missed = false;
+      const miss = () => void (missed = true);
+      // The launch too, unread, is one kept in `seen`: the walk misses it there.
+      stop(root, rootStart);
+      const below = ownProcesses(stopped.has(root) ? root : undefined, { proc, read, cap: LAST_LOOK_MOST, also: keptIn(seen), missed: miss });
       groupsSeen(below, seen, { proc, read, list, everyMs: 0 });
       const fresh = below.filter((p) => p.start !== undefined && !stopped.has(p.pid));
-      if (fresh.length === 0) break;
       for (const p of fresh) stop(p.pid, p.start);
+      held = hold && missed;
+      if (fresh.length === 0 && !missed) break;
     }
     // A group with no member left in a session not made below the launch is none of ours to end.
     clear = stopped.size === 0 && ![...seen.groups.values()].some((group) => group.members.size > 0 || seen.sessions.has(group.session));
+  } catch (error) {
+    held = false;
+    throw error;
   } finally {
-    try {
-      endGroups(seen, { proc, read, kill, list });
-    } finally {
-      for (const [pid, start] of stopped) signalIfStill(pid, start, "SIGKILL", { proc, read, kill }, true);
+    if (!held) {
+      try {
+        endGroups(seen, { proc, read, kill, list });
+      } finally {
+        for (const [pid, start] of stopped) signalIfStill(pid, start, "SIGKILL", { proc, read, kill }, true);
+        stopped.clear();
+      }
     }
   }
-  return clear;
+  return held ? "held" : clear;
 }

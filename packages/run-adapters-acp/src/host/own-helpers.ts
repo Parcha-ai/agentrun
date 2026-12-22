@@ -198,14 +198,19 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
   };
   const keep = (p: OwnProcess, parents: readonly string[]) => {
     const was = origins.get(p.pid);
-    if (p.start !== undefined && !(was?.start === p.start && was.parent !== p.parent)) origins.set(p.pid, { start: p.start, parent: p.parent, parents });
+    if (p.start !== undefined && !(was?.start === p.start && was.parent !== p.parent)) origins.set(p.pid, { start: p.start, parent: p.parent, parents, ...(was?.start === p.start && was.names ? { names: was.names } : {}) });
   };
   for (const p of below) {
     if (way.has(p.pid)) continue;
     const parents = startedBy(p);
     if (parents === undefined) continue;
     keep(p, parents);
-    if (p.pending) continue;
+    if (p.pending) {
+      // One matched while it ran, that has ended and that its parent has not reaped, shows no program: it is what it was.
+      const was = origins.get(p.pid);
+      if (was?.names && was.start === p.start && reads.ended(p.pid, p.start)) found.set(p.pid, [...was.names]);
+      continue;
+    }
     let names = helpersOf(p, parents);
     const up = read.get(p.parent);
     if (names.length === 0 && p.parent !== agent && up !== undefined) {
@@ -218,7 +223,10 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
         names = helpersOf(p, upNames);
       }
     }
-    if (names.length > 0) found.set(p.pid, names);
+    if (names.length === 0) continue;
+    found.set(p.pid, names);
+    const was = origins.get(p.pid);
+    if (was !== undefined && was.start === p.start) origins.set(p.pid, { ...was, names });
   }
   return found;
 }
