@@ -1,10 +1,11 @@
 [
-  { "id": "1", "agent": "claude", "file": "cart", "title": "Cart total ignores quantity" },
-  { "id": "2", "agent": "codex", "file": "csv", "title": "CSV export drops last order" },
-  { "id": "3", "agent": "claude", "file": "plans", "title": "Raise Pro from $9 to $12", "ask": "First use ask_person to ask exactly: Do current customers keep the $9 price? Then build what they decide; anyone who joins in 2027 or later pays $12." },
-  { "id": "4", "agent": "codex", "file": "limit", "title": "Rate limit crashes the API" },
-  { "id": "5", "agent": "claude", "file": "mail", "title": "Newsletter sent twice" },
-  { "id": "6", "agent": "codex", "file": "search", "title": "Search for cafe misses Café" },
+  { "id": "1", "agent": "claude", "file": "cart", "title": "Cart ignores quantity" },
+  { "id": "2", "agent": "codex", "file": "csv", "title": "CSV drops last order" },
+  { "id": "3", "agent": "pi", "file": "search", "title": "Search misses Café" },
+  { "id": "4", "agent": "claude", "file": "plans", "title": "Raise Pro to $12", "ask": "First use ask_person to ask exactly: Do current customers keep the $9 price? Then build what they decide; anyone who joins in 2027 or later pays $12." },
+  { "id": "5", "agent": "codex", "file": "limit", "title": "Rate limit crashes API" },
+  { "id": "6", "agent": "pi", "file": "mail", "title": "Newsletter sent twice" },
   { "id": "7", "agent": "claude", "file": "dates", "title": "Invoices skip February" },
-  { "id": "8", "agent": "codex", "file": "slug", "title": "Broken product links" }
+  { "id": "8", "agent": "codex", "file": "slug", "title": "Broken product links" },
+  { "id": "9", "agent": "pi", "file": "money", "title": "Prices show $5.5" }
 ]

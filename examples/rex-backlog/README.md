@@ -1,59 +1,68 @@
 # Clear the backlog, in Rex
 
-A full-screen ticket board for [Rex](https://www.superlogical.com/rex), drawn by a Rex block over your own AgentRun server. The backlog is eight real bugs in a small shop. Press `g`, and Claude Code and Codex clear it, four tickets at a time.
+A live ticket board for [Rex](https://www.superlogical.com/rex) over your own AgentRun server, run by a main agent you talk to. The backlog is nine real bugs in a small shop, three each for Claude Code, Codex and Pi.
 
-- **One ticket is one run.** Each agent works in its own Docker sandbox, on a copy of its ticket's file.
-- **Enter opens the agent.** The real Claude Code or Codex terminal opens over the board, on the run that is working the ticket. `alt+b` puts it away and the agent goes on.
-- **A question lights up its card.** Press `a` and answer it there.
-- **Done is checked.** When an agent finishes, the board brings its file into the shop and runs the ticket's check. A fix that passes stays. One that fails is taken out and sent back to its agent with what failed, twice at most; after that the card is Blocked.
+Type to the main agent, under the board:
+
+- "Get everyone working on our backlog": every ticket gets an agent, and its card moves to In progress.
+- "Pause everything": the agents stop and the cards go back to Backlog. "Back to work" carries them on where they were.
+- "This sprint is cancelled": what is left is cancelled for good. Fixes already merged stay.
+
+What happens in between:
+
+- **One ticket is one run**, in its own Docker sandbox, on a copy of its ticket's file. The main agent is a run too, and the only one that can reach the others.
+- **Blocked** means an agent asked you something, or its fix failed the check three times. The main agent asks you, and passes your answer on.
+- **In review** means the fix passed the ticket's check and waits on a git branch of its own. The main agent reads it, then merges it or sends it back with what to change.
+- **Enter opens a card's agent** over the board: the real Claude Code or Codex terminal, on that run. `alt+b` puts it away and the agent goes on. Pi's terminal cannot open on a run yet, so a Pi card, like a finished one, opens the run's transcript. `a` messages the agent from its card.
 
 The board needs Rex 1.1.0-preview.2. Rex's API for blocks is experimental and undocumented, so a later preview can break this example. Blocks written in Lua take keys and no mouse clicks.
 
 ## Run it
 
-You need Node 24.22.3 or newer, Docker, `curl`, the Rex 1.1 preview, and a key for Anthropic's and OpenAI's models (or a gateway that serves both). The agents spend real money: a backlog is eight short runs.
+You need Node 24.22.3 or newer, git, Docker, `curl`, the Rex 1.1 preview, and a key for Anthropic's and OpenAI's models (or a gateway that serves both). The agents spend real money: a backlog is ten short runs.
 
-1. Start AgentRun, and in a second shell export the two `AGENTRUN_` lines it prints:
+1. Start AgentRun. The main agent's tools are served by the board on this machine, which AgentRun reaches only when you allow it:
 
    ```sh
    npm install --global @parcha/agentrun
-   agentrun
+   AGENTRUN_MCP_ALLOW_LOOPBACK=1 agentrun
    ```
 
-2. Prepare the shop, the two agents and the tickets. Everything it writes is in `.work/`, which holds your server's token in a file only you can read:
+2. In a second shell, export the two `AGENTRUN_` lines it printed and start the board. It writes only in `.work/`, which it empties at each start:
 
    ```sh
    cd examples/rex-backlog
-   node backlog.mjs setup
+   node board.mjs
    ```
 
-3. Start a Rex server for the board alone, from the same shell, so your own Rex config stays as it is:
+3. In a third shell, with the same two lines exported, start a Rex server for the board alone, so your own Rex config stays as it is:
 
    ```sh
+   cd examples/rex-backlog
    rex server run --listen unix:///tmp/backlog.sock --state-dir .work/rex --config "$PWD/init.lua"
    ```
 
-4. In another shell, open the board and attach to it:
+4. In another, open the board, then connect the Rex app to that server:
 
    ```sh
    S=$(rex -S unix:///tmp/backlog.sock new shop)
    rex -S unix:///tmp/backlog.sock do -s "$S" backlog
    ```
 
-   Connect the Rex app to that server, and press `g`.
-
-To run it again, stop the Rex server and start from step 2.
+To run it again, stop the Rex server and the board, and start from step 2.
 
 ## Files
 
 | File | What it does |
 | --- | --- |
-| `board.lua` | The block: draws the board, starts the runs, opens the agents |
-| `init.lua` | The Rex config: loads the block, adds the two actions and `alt+b` |
-| `backlog.mjs` | `setup`, `land` (bring a fix in and check it) and `show` (what a finished agent did) |
-| `tickets.json` | The backlog. Point it at files of your own |
-| `shop/` | The shop's code, bugs included, and one check for each ticket |
+| `board.mjs` | The board: where each ticket is, the runs behind them, and the main agent's tools. `GET /board` is all a view needs |
+| `backlog.mjs` | The shop's git side: checks a fix on a branch, merges it |
+| `cards.lua` | One card: draw it, open its agent. Use it to arrange cards another way |
+| `board.lua` | The Rex block: the cards in columns |
+| `init.lua` | The Rex config: loads the block, opens the main agent under it, adds `alt+b` |
+| `lead.mjs`, `follow.mjs` | The main agent's pane, and a run's transcript |
+| `tickets.json`, `shop/` | The backlog, and the shop's code with one check a ticket. Point them at files of your own |
 
 A fix is code an agent wrote, and its check runs on your machine, outside the sandbox. It runs under Node's `--permission`, which lets it read the shop and stops it writing files and starting programs. It does not stop network requests.
 
-`node --test examples/rex-backlog.test.mjs` checks the tickets and what may land, with no server and no Rex.
+`node --test examples/rex-backlog.test.mjs` checks the tickets, the board and what may be merged, with no server and no Rex.
