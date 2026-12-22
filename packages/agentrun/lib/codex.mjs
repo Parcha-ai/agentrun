@@ -576,7 +576,14 @@ export const CODEX = {
       if (next.over) ended = { status: next.over };
       if (next.left) left = true;
       if (!next.wake) break;
-      await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", patient: true, ended: (status) => void (ended = { status }) });
+      try {
+        await paneUp({ cli, target, io, runId, path, name: "codex", label: "Codex session", patient: true, ended: (status) => void (ended = { status }) });
+      } catch (error) {
+        // Not attached again (access lost, the run gone, no answer): the relay closed, or it holds the shell after the error.
+        server.close();
+        rmSync(dir, { recursive: true, force: true });
+        throw error;
+      }
       if (ended) break;
     }
     server.close();

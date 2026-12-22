@@ -997,7 +997,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
   // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
   const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
-  const pausedSinceEnd = async () => (await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
+  // An earlier claim that died before it opened the run's conversation left none to read, and no pause.
+  const pausedSinceEnd = async () => {
+    const journal = deps.journal(claim);
+    if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return false;
+    return (await entriesOf(journal, ROOT_CONVERSATION_ID, context)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
+  };
   const pausedOnce = woken || (attachCli !== undefined && pauses && claim.epoch > 1 && (await pausedSinceEnd()));
   let pausedIdle = false;
   const attached = attachCli

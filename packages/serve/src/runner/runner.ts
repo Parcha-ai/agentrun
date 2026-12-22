@@ -2190,9 +2190,17 @@ export function startRunner(options: RunnerOptions): Runner {
   const claimPausedStops = async (): Promise<Claim[]> => {
     const claims: Claim[] = [];
     for (const runId of await store.runs.claimable({ parkedStops: true })) {
-      if (runs.has(runId) || !(await pausedIdle(runId))) continue;
-      const claim = await store.claim(runId, name, { leaseMs });
-      if (claim) claims.push(claim);
+      // One that throws ends this poll's, keeping those that landed (as claimByMemory): they are ended below, never left
+      // claimed until their lease runs out.
+      try {
+        if (runs.has(runId) || !(await pausedIdle(runId))) continue;
+        const claim = await store.claim(runId, name, { leaseMs });
+        if (claim) claims.push(claim);
+      } catch (error) {
+        emit({ type: "error", runId, step: "claim", message: message(error) });
+        if (error instanceof Unanswered) await giveBackUnknown(claims);
+        break;
+      }
     }
     return claims;
   };
