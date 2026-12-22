@@ -9,7 +9,7 @@ import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fundsLine, printable } from "./follow.mjs";
+import { capPause, fundsLine, printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
 
@@ -32,6 +32,10 @@ export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
  *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
  *  its session is gone with it. */
 export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
+/** How to go on with run `runId`, ended as `over` (endOf): a line, empty for an end no message opens again. */
+export const goOn = (over, runId, flags) => (over === "completed" || over === "stopped" ? `\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, then attach again` : "");
+/** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests; else undefined. */
+export const atCap = (run, runId, flags) => (run?.pending?.kind === "budget" ? `is paused at its cap. To go on: ${capPause(runId, run.pending).command}${flags}, then attach again` : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -872,7 +876,7 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
-export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
+export async function paneUp({ cli, target, io, runId, path, name, label, flags = "", say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
@@ -918,8 +922,10 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
       if (ended) return ended(over);
       // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
       const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
-      throw cli.fail(1, `Run ${runId} ended (${over}) before its ${label} came up${why}`);
+      throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${why}${goOn(over, runId, flags)}`);
     }
+    const waits = atCap(run, runId, flags);
+    if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);
     const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
     if (phase && phase !== said) say((said = phase));
     await new Promise((resolve) => setTimeout(resolve, PROBE_MS));

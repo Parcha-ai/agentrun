@@ -4,7 +4,7 @@
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered. Prints one JSON line: each capture of the pane, the frames
-// the front got, and the shim's request log.
+// the front got, the shim's request log, and why the shim said it was over, if it did.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
@@ -110,6 +110,8 @@ const attach = () =>
 
 const log = [];
 const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line) });
+let closed;
+shim.closed.then((how) => (closed = how));
 const launch = claudeLaunch(shim);
 // The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
 const script = join(dir, "tui.sh");
@@ -155,8 +157,9 @@ const runsIn = () => readdirSync("/proc").some((pid) => {
   }
 });
 for (const end = Date.now() + 10_000; runsIn() && Date.now() < end; ) await sleep(100);
+const closedThen = closed;
 shim.close();
 launch.cleanup();
 front.close();
-process.stdout.write(`${JSON.stringify({ failed, caps, got, log })}\n`);
+process.stdout.write(`${JSON.stringify({ failed, caps, got, log, closed: closedThen })}\n`);
 process.exit(0);
