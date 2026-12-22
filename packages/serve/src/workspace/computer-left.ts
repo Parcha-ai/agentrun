@@ -38,6 +38,8 @@ export type Left = {
   /** The Archil disk of the mount credential it carries, where it was one a park kept that the lost claim took back. */
   readonly disk?: string;
   readonly region?: string;
+  /** The daemon version this process had recorded for it (computer-kept.ts Kept.daemon). */
+  readonly daemon?: string;
   /** Its delete, its interval's end and its mount credential's remove: what the lost claim's release would have done. */
   readonly drop: () => Promise<void>;
 };

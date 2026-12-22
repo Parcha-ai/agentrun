@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { after, test } from "node:test";
 import { sealColumn, sealedAt } from "../dist/store/seal.js";
 import * as archilSettings from "../dist/archil-settings.js";
-import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilClaim, openRunWorkspace } from "../dist/workspace/index.js";
+import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilClaim, openRunWorkspace, RunnerClosing } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const { ARCHIL_API_KEY_ROW: SETTINGS_API_ROW, DEFAULT_ARCHIL_EXEC_IMAGE, loadArchilSettings, saveArchilSettings } = archilSettings;
@@ -52,7 +52,7 @@ const rowsOf = (key = KEY, values = { [ARCHIL_API_KEY_ROW]: API }) =>
 /** A claim over `rows`, with the disk it makes captured instead of made (no call leaves the process). The claim reads its
  *  disk at the control plane once (run-disk.ts); that read is checked here and left out of the fake's record, so a test
  *  counts the mount credential's requests alone. */
-async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk } = {}) {
+async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk, claimGone, leftAtLoss } = {}) {
   const asked = [];
   const made = [];
   const { fake = await shared(), ...run } = mount ?? {};
@@ -62,6 +62,8 @@ async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, si
     keys: { get: async (name) => { asked.push(name); return rows.get(name); } },
     sealKey,
     signal,
+    ...(claimGone ? { claimGone } : {}),
+    ...(leftAtLoss ? { leftAtLoss } : {}),
     makeDisk: (options) => { made.push(options); return disk ?? { id: options.disk, made: true }; },
     run: RUN,
     control: { baseUrl: fake.baseUrl },
@@ -358,4 +360,26 @@ test("archil claim: no Archil or agentrun setting is read from the environment",
     process.env = realEnv;
   }
   assert.deepEqual(readNames.filter((name) => /ARCHIL|AGENTRUN/i.test(name)), []);
+});
+
+test("archil claim: a runner's close keeps the keys for the park of a computer it keeps, until the claim is gone; no mount is asked with them; a lost claim drops them at once", async () => {
+  const closed = async ({ reason = new RunnerClosing(), kept = true, gone = new AbortController() } = {}) => {
+    const stop = new AbortController();
+    const { claim, made } = await claimOf({ signal: stop.signal, claimGone: gone.signal, leftAtLoss: () => kept, mount: (await controlOn({ after }, {})).mount });
+    stop.abort(reason);
+    return { claim, key: made[0].key, gone };
+  };
+  const parking = await closed();
+  assert.equal(parking.key(), API, "the park still writes");
+  await assert.rejects(parking.claim.token(), /keys were released/);
+  await assert.rejects(parking.claim.viewToken(), /keys were released/);
+  await assert.rejects(parking.claim.takeOverFolder("folder", async () => true), /keys were released/);
+  parking.gone.abort();
+  assert.throws(() => parking.key(), /keys were released/, "the claim lost, or the close's window over");
+  const over = new AbortController();
+  over.abort();
+  for (const at of [{ reason: new Error("claim lost") }, { kept: false }, { gone: over }]) {
+    const dropped = await closed(at);
+    assert.throws(() => dropped.key(), /keys were released/, JSON.stringify(Object.keys(at)));
+  }
 });

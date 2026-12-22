@@ -134,7 +134,9 @@ function deferred() {
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
  * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
- * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
+ * ["resume", id], ["delete", id]), holdPauses (set true, a pause stays "pausing" until endPause(id), as Archil's first
+ * pause of a large box does for minutes: pause() answers once paused, as the SDK's does, and until then resume, stop
+ * and delete are refused 409 in Archil's words, a second pause taken), records (each sandbox by id), fake (the fake host), spawned (the real processes it
  * started), machineOf(id), exits(ms, which) (a promise of every shell exit pending now, or those which(state) keeps,
  * rejected after ms naming each shell still open; a shell's state is its command's kind, its sandbox, whether it is
  * attached and whether its process ended).
@@ -147,6 +149,10 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	/** Each shell not yet exited, by its exit promise: what it runs and how far it got. */
 	const pending = new Map();
 	const fake = fakeHost(hostOptions);
+	const held = { pauses: false };
+	/** Archil's 409s for a box whose pause is under way, in the words read live 12-22. */
+	const stillPausing = () => new ArchilApiError(409, "conflict", "Sandbox is still pausing; retry once it is paused");
+	const otherIntent = () => new ArchilApiError(409, "conflict", "Sandbox is already shutting down with a different lifecycle intent");
 	const now = () => new Date();
 	const missing = (id) => new ArchilApiError(404, "sandbox_not_found", `Sandbox ${id} not found`);
 	const record = (id) => {
@@ -336,7 +342,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			async stop() {
 				calls.push(["stop", rec.id]);
 				const now = record(rec.id);
-				if (now.status === "pausing") throw new ArchilApiError(409, "sandbox_pausing", "a pause is in progress");
+				if (now.status === "pausing") throw otherIntent();
 				endProcesses(now);
 				now.status = "stopped";
 				return sandboxOf(now);
@@ -347,15 +353,23 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				if (now.status === "pending") throw new ArchilApiError(409, "sandbox_pending", "a pending sandbox cannot pause");
 				// Attached connections close; the processes stay for a reattach.
 				closeConnections(fake.machines.get(now.machine));
-				now.status = "paused";
+				if (now.status === "pausing") await now.paused.promise;
+				else if (held.pauses) {
+					now.status = "pausing";
+					now.paused = deferred();
+					await now.paused.promise;
+				} else now.status = "paused";
 				return sandboxOf(now);
 			},
 			async resume() {
 				calls.push(["resume", rec.id]);
 				const now = record(rec.id);
 				if (now.status === "running") return sandboxOf(now);
+				if (now.status === "pausing") throw stillPausing();
 				if (now.status !== "paused") throw new ArchilApiError(409, "sandbox_not_paused", `Sandbox ${rec.id} is ${now.status}, not paused`);
+				if (held.resuming) await held.resuming;
 				now.status = "running";
+				held.resumed?.();
 				return sandboxOf(now);
 			},
 			async setTimeout(options) {
@@ -369,6 +383,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			async delete() {
 				calls.push(["delete", rec.id]);
 				const now = record(rec.id);
+				if (now.status === "pausing") throw otherIntent();
 				endProcesses(now);
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
@@ -417,6 +432,23 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		fake,
 		spawned,
 		machineOf,
+		/** Called as a resume takes, before it answers. */
+		set onResume(hook) {
+			held.resumed = hook;
+		},
+		/** A promise each resume waits for before it takes, as one Archil is slow over does. */
+		set slowResume(until) {
+			held.resuming = until;
+		},
+		set holdPauses(hold) {
+			held.pauses = hold;
+		},
+		/** The pause of `id` under way, ended: the box reads paused. */
+		endPause: (id) => {
+			const rec = record(id);
+			rec.status = "paused";
+			rec.paused.resolve();
+		},
 		/** Every call of a name, as recorded. */
 		named: (name) => calls.filter(([what]) => what === name),
 		/** Every shell exit pending now, settled: each process's grace run out. A shell that never exits fails it in words. */

@@ -82,7 +82,7 @@ test("a sent post with a try in flight (sending) stays, though no kept try names
   assert.equal(await store.channels.get("msg_held"), undefined, "then it goes");
 });
 
-test("two senders claiming the same due post at once, on two connections: exactly one takes it; a claim that ran out is taken again; a start's release lets every claim go", async (t) => {
+test("two senders claiming the same due post at once, on two connections: exactly one takes it; a claim that ran out is taken again; a stop's release lets go the claims it names alone", async (t) => {
   const { store, file, clock } = await storeOn(t);
   await agentWithRevision(store);
   const other = (await storeOn(t, { file, clock, role: "runner" })).store;
@@ -101,8 +101,10 @@ test("two senders claiming the same due post at once, on two connections: exactl
   await store.channels.settle("msg_2", { state: "sent", attempts: 1 }, tried("msg_2", 3, { statusCode: 200, error: null }));
   assert.equal(await store.channels.claim("msg_2", 200_000, 60_000, "try-f"), undefined, "a sent post is never claimed");
   assert.equal((await store.channels.get("msg_2")).claimedUntil, null, "a settle ends the claim");
-  assert.equal(await store.channels.release(CHANNEL), 2, "msg_1 and msg_3 let go");
-  assert.deepEqual((await store.channels.queued(CHANNEL)).map((p) => [p.id, p.state, p.claimedUntil, p.claim]), [["msg_1", "queued", null, null], ["msg_3", "queued", null, null], ["msg_later", "queued", null, null]]);
+  const held = await store.channels.get("msg_3");
+  assert.equal(await store.channels.release(CHANNEL, []), 0, "no claim named, none let go");
+  assert.equal(await store.channels.release(CHANNEL, ["try-d", "try-gone"]), 1, "msg_1 let go");
+  assert.deepEqual((await store.channels.queued(CHANNEL)).map((p) => [p.id, p.state, p.claimedUntil, p.claim]), [["msg_1", "queued", null, null], ["msg_3", "sending", 62_000, held.claim], ["msg_later", "queued", null, null]]);
 });
 
 test("a try's settle is fenced on its claim: written again it lands once; written after a newer claim, a redelivery's landing or a drop it is a no-op, its try logged with no retry", async (t) => {
@@ -240,7 +242,7 @@ test("outbox states and their events", async (t) => {
         [true, ["sent", null, null, 1, 1_000, null]], [true, ["sent", null, null, 1, 1_000, null]]]],
     ["failed redelivery", (id) => channels.settle(id, undefined, tried(id, 2_001, { redelivery: true })),
       [[false, row[0]], [false, row[1]], [false, row[2]], [false, row[3]]]],
-    ["reset", (_id, channel) => channels.release(channel),
+    ["reset", (_id, channel) => channels.release(channel, ["old"]),
       [[0, row[0]], [1, row[0]], [0, row[2]], [0, row[3]]]],
     ["drop the channel", (_id, channel) => channels.dropAll(channel, "removed"),
       [[1, failure], [1, failure], [0, row[2]], [0, row[3]]]],

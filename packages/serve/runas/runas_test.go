@@ -25,6 +25,7 @@ type fakeSys struct {
 	status  func(f *fakeSys) string
 	kills   []error
 	live    []int
+	ipc     map[string]string
 
 	// own's
 	realUID  int
@@ -522,6 +523,78 @@ func TestRunRefusesBadArguments(t *testing.T) {
 		if !strings.HasPrefix(stderr, "agentrun-runas: ") || strings.Count(stderr, "\n") != 1 {
 			t.Errorf("%v: stderr %q", c.args, stderr)
 		}
+	}
+}
+
+func (f *fakeSys) OpenIPC(table string) (io.ReadCloser, error) {
+	if err := f.step("ipc", table); err != nil {
+		return nil, err
+	}
+	if contents, ok := f.ipc[table]; ok {
+		return io.NopCloser(strings.NewReader(contents)), nil
+	}
+	return io.NopCloser(strings.NewReader("uid gid cuid cgid\n")), nil
+}
+
+func TestReapChecksIPCBeforeReuse(t *testing.T) {
+	for _, tc := range []struct {
+		table, contents string
+	}{
+		{"shm", "key shmid perms size cpid lpid nattch uid gid cuid cgid\n0 7 600 8 2 2 0 1003 4 4 4\n"},
+		{"sem", "key semid perms nsems uid gid cuid cgid\n0 7 600 1 4 4 1003 4\n"},
+		{"msg", "key msqid perms cbytes qnum lspid lrpid uid gid cuid cgid\n0 7 600 0 0 0 0 4 4 1003 4\n"},
+		{"sem", "uid cuid\n10 11\n1003 4\n"},
+		{"sem", ""},
+		{"msg", "uid gid\n"},
+		{"shm", "uid cuid\n4\n"},
+		{"sem", "uid cuid\n4 unknown\n"},
+	} {
+		f := newFake(0)
+		f.ipc = map[string]string{tc.table: tc.contents}
+		code, stderr := run(t, f, "reap", "2", "--check-ipc", "--sweep", t.TempDir())
+		if code != 3 || !strings.Contains(stderr, tc.table) || !has(f.calls, "kill") {
+			t.Errorf("%s: code %d stderr %q calls %v", tc.table, code, stderr, f.calls)
+		}
+	}
+
+	f := newFake(0)
+	f.ipc = map[string]string{"msg": "  uid  gid  cuid cgid\n10030 1003 4 1003\n"}
+	f.kills, f.live = []error{nil}, []int{0}
+	if code, stderr := run(t, f, "reap", "2", "--check-ipc"); code != 0 ||
+		!strings.HasSuffix(strings.Join(f.calls, ","), "live_procs 1003,ipc shm,ipc sem,ipc msg") {
+		t.Fatalf("unrelated object: code %d stderr %q calls %v", code, stderr, f.calls)
+	}
+}
+
+func TestReapSweepFailureTakesPrecedenceOverIPC(t *testing.T) {
+	// A regular file in place of a sweep directory fails even as root.
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := newFake(0)
+	f.failAt = "ipc sem"
+	if code, stderr := run(t, f, "reap", "0", "--check-ipc", "--sweep", file); code != 1 || !strings.Contains(stderr, "sweep") {
+		t.Errorf("reap: code %d stderr %q", code, stderr)
+	}
+}
+
+func TestIPCUnavailable(t *testing.T) {
+	f := newFake(0)
+	f.failAt = "ipc sem"
+	if code, stderr := run(t, f, "reap", "0", "--check-ipc"); code != 3 || !strings.Contains(stderr, "injected") {
+		t.Errorf("reap: code %d stderr %q", code, stderr)
+	}
+	f = newFake(0)
+	f.status = func(*fakeSys) string { return sampleStatus(1000, 1000, "1000", "00000000000001c1", 0) }
+	f.failAt = "ipc sem"
+	if code, stderr := run(t, f, "check", "--check-ipc"); code != 3 || !strings.Contains(stderr, "injected") {
+		t.Errorf("check: code %d stderr %q", code, stderr)
+	}
+	f.failAt = ""
+	f.ipc = map[string]string{"shm": "uid cuid\n1001 1001\n"}
+	if code, stderr := run(t, f, "check", "--check-ipc"); code != 0 {
+		t.Errorf("one busy slot blocked startup: code %d stderr %q", code, stderr)
 	}
 }
 

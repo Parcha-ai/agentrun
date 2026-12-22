@@ -414,7 +414,7 @@ for (const [where, more] of MODES) {
     assert.deepEqual(await store.agentAttaches.of(id), [], "its hand-over gone with its session");
   });
 
-  test(`${where}: Esc on a sandbox pi run's terminal stops the turn: the stop is answered, the turn ends as stopped, and its answer never comes`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  test(`${where}: Esc on a sandbox pi run's terminal stops the turn: it ends interrupted, the run holds, and the next message is its next turn`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const { api, url, token, store } = await sandboxServe(t, more);
     // Attached before the first turn: a run no terminal holds ends with its turn, under one that joins just then.
     const id = await blankRun(api, store);
@@ -430,14 +430,18 @@ for (const [where, more] of MODES) {
     await until(() => tui.answer("a2"), "the stop answered", 60_000);
     assert.deepEqual(tui.answer("a2"), { ack: "a2" });
     assert.ok(!transcript(tui).includes("assistant: Done slowly."));
+    const { status } = (await api("GET", `/runs/${id}`)).body;
+    assert.ok(!["completed", "failed", "cancelled", "stopped"].includes(status), `the run holds: ${status}`);
+    tui.send({ event: { type: "prompt", message: "after the stop" }, ack: "a3" });
+    await until(() => answered(tui, "On after the stop: done."), "the next turn", 120_000);
     await tui.close();
-    const { rows } = await follow(api, id, ["completed", "failed", "cancelled", "stopped"], { deadlineMs: 120_000 });
-    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Hello there", "Slowly, please."], "each message once");
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Hello there", "Slowly, please.", "after the stop"], "each message once");
     assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text?.includes("Done slowly.")), "the stopped turn's answer on the timeline");
   });
 }
 
-test("a terminal joins a pi run the API started, mid-turn: it is sent the run's input as history, and its Esc stops that turn", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+test("a terminal joins a pi run the API started, mid-turn: it is sent the run's input as history, and its Esc stops that turn: a message sent through the API is the next", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const { api, url, token, store } = await sandboxServe(t);
   const run = await api("POST", "/agents/box/runs", { input: { content: "Take your time" } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
@@ -449,9 +453,11 @@ test("a terminal joins a pi run the API started, mid-turn: it is sent the run's 
   tui.send({ event: { type: "abort" }, ack: "a1" });
   await until(() => events(tui, "agent_settled").some((event) => event.aborted), "the stopped turn's end", 30_000);
   await until(() => tui.answer("a1"), "the stop answered", 30_000);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the stop" })).status, 202);
+  await until(() => answered(tui, "On after the stop: done."), "the next turn", 60_000);
   await tui.close();
-  const { rows } = await follow(api, id, ["completed", "failed", "cancelled", "stopped"], { deadlineMs: 60_000 });
-  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Take your time"]);
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Take your time", "after the stop"]);
   assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text?.includes("Done slowly.")), "the stopped turn's answer on the timeline");
 });
 

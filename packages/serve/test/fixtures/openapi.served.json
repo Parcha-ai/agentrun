@@ -2146,7 +2146,7 @@
           "runs"
         ],
         "summary": "End the current turn",
-        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA pane run (`agentrun codex`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\nHere its status becomes `input_required` with state `idle` and `pending` kind `stopped`, in the run's read, in the run list and in its `run.needs_input` webhook, until a message starts its next turn.\n",
+        "description": "Aborts the turn that is running. The run stays open: its status becomes `input_required` with state `idle`,\nand a message within `limits.input_wait_s` starts a new turn (after that the run ends `input_expired`). Stopping a run with no turn running changes nothing and answers\n`stopped: false`.\n\nA pane run (`agentrun codex`) takes no messages, so a stop ends it for good, as a cancel\ndoes: it ends `cancelled`, whether a turn was running or not.\nHere its status becomes `input_required` with state `idle` and `pending` kind `stopped`, in the run's read, in the run list and in its `run.needs_input` webhook, until a message starts its next turn.\nUnder an `Idempotency-Key` a retry answers as the first request did and sends no second stop, so it never ends a turn started since.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -2169,8 +2169,17 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "410": {
             "$ref": "#/components/responses/Gone"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -2185,9 +2194,26 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "last_message_id",
+            "in": "query",
+            "required": false,
+            "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
           "description": "stoppedpending/1",
-          "responses": "purge/1"
+          "parameters": "endonce/1",
+          "responses": "endonce/1"
         },
         "x-agentrun-audience": "customer"
       }
@@ -2204,7 +2230,7 @@
           "runs"
         ],
         "summary": "End the run",
-        "description": "Records the intent to cancel and signals the run. The run reaches `cancelled` when it has stopped; read the\nstatus for the final truth. Cancelling a run that already ended answers `already_terminal: true`.\nUsage consumed before the cancel is billed.\nHere an agentic run reads `cancelled` from the 202 on, `final` once it has stopped: a run's first terminal status is its last, so nothing its cut turn writes later (an answer, a cost over its cap) moves it. A workflow run reads `cancelled` once its workflow has stopped.\n",
+        "description": "Records the intent to cancel and signals the run. The run reaches `cancelled` when it has stopped; read the\nstatus for the final truth. Cancelling a run that already ended answers `already_terminal: true`.\nUsage consumed before the cancel is billed.\nHere an agentic run reads `cancelled` from the 202 on, `final` once it has stopped: a run's first terminal status is its last, so nothing its cut turn writes later (an answer, a cost over its cap) moves it. A workflow run reads `cancelled` once its workflow has stopped.\nUnder an `Idempotency-Key` a retry answers as the first request did and sends no second cancel, so it never ends a turn started since.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -2227,8 +2253,17 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "410": {
             "$ref": "#/components/responses/Gone"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -2243,9 +2278,26 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "last_message_id",
+            "in": "query",
+            "required": false,
+            "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
           "description": "turnend/1",
-          "responses": "purge/1"
+          "parameters": "endonce/1",
+          "responses": "endonce/1"
         },
         "x-agentrun-audience": "customer"
       }
@@ -11363,6 +11415,25 @@
                                   },
                                   "description": "The images the provider offers for the kind, as an agent's `computer.image` names them (Orgo's desktop: `linux`, `windows`); the kind's default first when it is one of them. Absent when it offers none to choose."
                                 },
+                                "own_images": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "names",
+                                    "builds"
+                                  ],
+                                  "properties": {
+                                    "names": {
+                                      "type": "string",
+                                      "description": "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name; on Docker, one this server's operator lists (AGENTRUN_DOCKER_IMAGES)."
+                                    },
+                                    "builds": {
+                                      "type": "boolean",
+                                      "description": "Whether it builds an image from a spec (`computer.image` as an object)."
+                                    }
+                                  },
+                                  "description": "A sandbox provider that starts an agent's computer from an image of the agent's own (`computer.image` by name, beyond `images`): what a name is there, and whether it builds one from a spec. Absent where it takes none, and on another kind."
+                                },
                                 "persistent": {
                                   "type": "object",
                                   "additionalProperties": false,
@@ -17210,6 +17281,25 @@
                         "type": "string"
                       },
                       "description": "The images the provider offers for the kind, as an agent's `computer.image` names them (Orgo's desktop: `linux`, `windows`); the kind's default first when it is one of them. Absent when it offers none to choose."
+                    },
+                    "own_images": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "names",
+                        "builds"
+                      ],
+                      "properties": {
+                        "names": {
+                          "type": "string",
+                          "description": "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name; on Docker, one this server's operator lists (AGENTRUN_DOCKER_IMAGES)."
+                        },
+                        "builds": {
+                          "type": "boolean",
+                          "description": "Whether it builds an image from a spec (`computer.image` as an object)."
+                        }
+                      },
+                      "description": "A sandbox provider that starts an agent's computer from an image of the agent's own (`computer.image` by name, beyond `images`): what a name is there, and whether it builds one from a spec. Absent where it takes none, and on another kind."
                     },
                     "persistent": {
                       "type": "object",
@@ -41887,7 +41977,7 @@
                                   },
                                   "input": {
                                     "type": "object",
-                                    "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                                    "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                                   },
                                   "limits": {
                                     "type": "object",
@@ -43257,7 +43347,7 @@
                           },
                           "input": {
                             "type": "object",
-                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                           },
                           "limits": {
                             "type": "object",
@@ -44289,7 +44379,7 @@
                             },
                             "input": {
                               "type": "object",
-                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                             },
                             "limits": {
                               "type": "object",
@@ -45666,7 +45756,7 @@
                             },
                             "input": {
                               "type": "object",
-                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                             },
                             "limits": {
                               "type": "object",
@@ -47037,7 +47127,7 @@
                           },
                           "input": {
                             "type": "object",
-                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                            "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                           },
                           "limits": {
                             "type": "object",
@@ -48050,7 +48140,7 @@
                             },
                             "input": {
                               "type": "object",
-                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone."
+                              "description": "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone. With no text `content` (a workflow's own fields, `{me}`), a source that carries an event gives each run the event as `event`, an object beside them: leave it out here, or save a sample, which only a run started by hand reads."
                             },
                             "limits": {
                               "type": "object",
@@ -65091,7 +65181,7 @@
               "uid",
               "process"
             ],
-            "description": "How this host keeps one run from another: each run is a process of its own under the runner, and with `uid` each runs as a user of its own (the image's helper, a uid from 1001 per slot), so a run's tools read no other run's folder or memory, nor the data directory's store. `process`: every run as the runner's own user, where the host has no helper (a local install) or `AGENTRUN_RUN_USER=same` says so.",
+            "description": "How this host keeps one run from another: each run is a process of its own under the runner, and with `uid` each runs as a user of its own (the image's helper, a uid from 1001 per slot), so a run's tools read no other run's folder or memory, nor the data directory's store. `process`: every run as the runner's own user, where the host has no helper (a local install) or `AGENTRUN_RUN_USER=same` says so. A server with no runner of its own (`--no-runner`) answers for its runners: `uid` while every live one that claims says so, `process` while one does not; this host's answer while none is there.",
             "x-agentrun-serve": "serve/1"
           },
           "runner_refused": {
@@ -65531,7 +65621,7 @@
           },
           "model_login": {
             "type": "boolean",
-            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. False or absent elsewhere, where the field is refused (422, or 503 while an earlier runner is there).",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. On a server with no runner of its own (`--no-runner`) its live runners say how they keep runs apart; while none is there it is true, and the run queues for a runner, which checks again at its claim. False or absent elsewhere, where the field is refused (422, or 503 while a runner of an earlier build, or one that has not said how it keeps runs apart, is there).",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_store": {
@@ -68985,7 +69075,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
@@ -76749,7 +76839,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {

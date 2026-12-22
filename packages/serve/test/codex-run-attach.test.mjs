@@ -1242,7 +1242,7 @@ test("the pinned Codex TUI, through agentrun codex: it opens on its composer wit
   };
   const shownOnFail = (error) => assert.fail(`${error.message}\n${tmux("capture-pane", "-p", "-J", "-t", "t")}`);
   // The thread open: Codex's session header and its composer (not the startup draft composer it draws while it asks).
-  await until(() => /OpenAI Codex \(v/.test(screen()) && /To get started/.test(screen()) && /›/.test(screen()), "the TUI's thread open on its composer", 120_000).catch(shownOnFail);
+  await until(() => /OpenAI Codex \(v/.test(screen()) && /Ask Codex to do anything/.test(screen()) && !/Resuming session/.test(screen()) && /›/.test(screen()), "the TUI's thread open on its composer", 120_000).catch(shownOnFail);
   // Its header names the run's folder as the run's tools see it, never the runner's own path for the session.
   assert.match(screen(), /OpenAI Codex \(v[^\n]*\n\s*\/workspace\s*\n/, `the header names /workspace:\n${screen()}`);
   assert.doesNotMatch(screen(), /scratch/, "no runner path on the screen");

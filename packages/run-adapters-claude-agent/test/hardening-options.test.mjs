@@ -49,18 +49,18 @@ const ENV_NAMES = [
   'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
 ].sort();
 
-/** One drive of one turn, with what query() was handed and the config dir as the CLI would find it when handed it. */
-async function drive(t, store, provider, skills = [SKILL]) {
+/** One drive of one turn (on `login`, a login handed as its token, in the provider's place, when given), with what query() was handed and the config dir as the CLI would find it when handed it. */
+async function drive(t, store, provider, skills = [SKILL], login = undefined) {
   const seen = [];
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
-    provider: { origin: provider.url, credential: () => CREDENTIAL },
+    ...(login ? { login } : { provider: { origin: provider.url, credential: () => CREDENTIAL } }),
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir: join(ROOT, 'sessions'),
     standIn: { command: process.execPath },
     ...(skills.length ? { skills } : {}),
     sdk: fakeSdk({
-      remoteModel: true,
+      remoteModel: !login,
       onQuery: (options) => {
         const dir = options.env.CLAUDE_CONFIG_DIR;
         const plugin = options.plugins?.[0]?.path;
@@ -180,4 +180,27 @@ test("every user message on the CLI's input is client-composed: a run's prompt, 
   assert.equal(sent.length, 4, `a prompt, a follow-up, a steer and the recovery's turn: ${JSON.stringify(kinds)}`);
   assert.deepEqual(sent.map((m) => m.priority ?? 'turn'), ['turn', 'turn', 'next', 'turn'], JSON.stringify(kinds));
   assert.deepEqual(sent.filter((m) => m.client_composed !== true).map((m) => m.message?.content), [], 'each message is client-composed');
+});
+
+// On a login handed as its access token the CLI holds that token in its environment and calls the model itself, so the
+// controls that keep a command of the model's away from it matter most there: each is the same as on the session's proxy.
+test('on a login handed as its token, the CLI runs no built-in tool, no command hook, no skill shell, no settings file and no MCP server but the bridge', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const token = 'not-a-secret-canary-pin-3';
+  const { options, skillMd } = await drive(t, memorySessionStore(), provider, [SKILL], { token: async () => token });
+  assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN, token, 'the drive is on the login');
+  assert.equal(provider.requests.length, 0, 'and on no provider key');
+  assert.deepEqual(options.tools, ['Skill']);
+  for (const name of CLAUDE_BUILTINS_OFF.filter((n) => n !== 'Skill')) assert.ok(options.disallowedTools.includes(name), `the built-in ${name} is disallowed`);
+  assert.deepEqual(options.allowedTools, ['mcp__hands__lookup', 'mcp__hands__read_skill_file']);
+  assert.equal(options.permissionMode, 'dontAsk');
+  assert.equal(options.strictMcpConfig, true);
+  assert.deepEqual(Object.keys(options.mcpServers ?? {}), ['hands']);
+  assert.equal(options.mcpServers.hands.type, 'sdk', 'the bridge is served by this process: the CLI starts no server');
+  assert.deepEqual(options.settingSources, []);
+  assert.equal(options.settings?.disableAllHooks, true);
+  assert.equal(options.settings?.disableSkillShellExecution, true);
+  assert.equal(options.plugins.length, 1, "the session's own skills, and no other plugin");
+  assert.equal(skillMd, '---\nname: "probe"\ndescription: "A probe."\n---\nBody.\n');
 });

@@ -2,6 +2,8 @@
 // are journal entries, so their answer can race another HTTP write without racing a model.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { format } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -477,3 +479,45 @@ test("an answer without expect_mode waits until no earlier runner can reopen the
   sent(accepted, accepted.json.message_id, "answer");
   assert.equal((await rows())[0].body.reopens, false);
 });
+
+/** What a message with no expect_mode can be sent as, the run made `ready` for each. */
+const unnamed = [
+  { sentAs: "steer", ready: async () => {}, said: { status: "queued", state: "working" }, kind: "steer" },
+  { sentAs: "answer", ready: (store) => park(store, true), kind: "steer" },
+  { sentAs: "answer", ready: (store) => park(store, false), kind: "deny", of: "a tool call's approval" },
+  {
+    sentAs: "follow_up", kind: "steer", said: { status: "queued", state: "working" },
+    ready: async (store) => {
+      const claim = await store.claim("sample", "runner", { leaseMs: 60_000 });
+      await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done", costUsd: 0, endedAt: Date.now() });
+      await store.release(claim);
+    },
+  },
+];
+
+for (const { sentAs, ready, said, kind, of = "" } of unnamed) {
+  test(`a keyed message with no expect_mode, sent as ${sentAs}${of && ` to ${of}`}, is written once when its answer was lost`, async (t) => {
+    const { server, store, seed, rows } = await fixture(t);
+    await seed();
+    await ready(store);
+    const body = { content: "Use the east region." };
+    const key = { "idempotency-key": "plain" };
+    const send = (api, input = body) => api("POST", messages, input, key);
+    const first = await send(server.api);
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    const written = await rows();
+    assert.deepEqual(written.map((row) => row.kind), [kind]);
+    await server.stop();
+    // What a server that went down between the message's command and its kept answer leaves: the command alone.
+    await rm(join(server.data, ".idempotency.json"));
+    const next = await serve(t, { data: server.data, runner: false, accounts: true, openSetup: true });
+    const again = await send(next.api);
+    assert.equal(again.status, 202, JSON.stringify(again.body));
+    assert.equal(again.headers.get("idempotent-replayed"), "true");
+    assert.deepEqual([again.body.mode, again.body.message_id], [sentAs, written[0].body.message_id]);
+    assert.equal(again.body.message_id, first.body.message_id);
+    if (said) assert.deepEqual({ status: again.body.status, state: again.body.state }, said);
+    assert.equal((await send(next.api, { content: "Use the west region." })).body.error?.code, "idempotency_mismatch");
+    assert.equal((await next.store.commands("sample", 0)).length, 1);
+  });
+}

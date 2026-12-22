@@ -1,28 +1,33 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import vm from "node:vm";
-import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { imageSize, pageTools, workspaceFiles } from "@parcha/pi-browser";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
-import { sessionSpec } from "../dist/core/custody.js";
+import { custodyTools, fenced, FenceRefusal, passedThrough, sessionSpec } from "../dist/core/custody.js";
+import { drivingGuard } from "../dist/core/driving-guard.js";
+import { createDrivingGates } from "../dist/core/driving.js";
 import { pageDriver } from "../dist/driver/page-driver.js";
 import { fakeStagehand, nameOf, png, unanswered } from "./fixtures/fake-stagehand.mjs";
 import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
+import { startFakeCdp } from "./fixtures/fake-cdp-wire.mjs";
+import { callOf, portOf } from "./fixtures/page-call.mjs";
 import { BrowserFailureError, browserFailure, pageTools as pageToolsOf } from "@parcha/pi-browser";
 
 const START = "https://example.test/start";
 const ARTICLE = { url: START, title: "Filing", text: "Menu Home Acme Corp file number 7741234 Footer", html: "<html><body><nav>Menu Home</nav><article><h1>Acme Corp</h1><p>File number <b>7741234</b></p></article><footer>Footer</footer></body></html>" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch } = {}) {
+async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch, onObserver, executeSnapshot } = {}) {
   const filed = [];
   const browser = createBrowserExtension({
     provider: () => (typeof provider === "function" ? provider() : provider ?? backend.provider), driver: driver ?? fakeDriver(backend),
@@ -38,6 +43,7 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
     ...(handoff ? { handoff } : {}),
     ...(sends ? { sends } : {}),
     ...(openSendWatch ? { openSendWatch } : {}),
+    ...(onObserver ? { onObserver } : {}),
   });
   const model = fauxProvider({ models: [{ id: "faux-1" }] });
   model.setResponses(Array.from({ length: calls.length + 1 }, (_, turn) => async () => {
@@ -47,7 +53,12 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
   const models = createModels();
   models.setProvider(model.provider);
   const registry = createRegistry();
-  registry.install(browser.extension);
+  registry.install(!executeSnapshot ? browser.extension : {
+    ...browser.extension,
+    tools: browser.extension.tools.map(tool => tool.name !== "snapshot" ? tool : {
+      ...tool, execute: (args, api, context) => executeSnapshot(signal => tool.execute(args, api, signal ? withAbortSignal(signal, context) : context)),
+    }),
+  });
   const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
   t.after(() => harness.close(ctx));
   const config = { label: "node-a", run: "run-tools", policy: { proxies: false, verified: false, captcha: false, geolocation: null, region: null, contextId: null, sessionTimeoutS: 1800, idleReleaseS: 0, batchTimeoutMs: 60_000, ...policy } };
@@ -628,6 +639,506 @@ test("an action policy that holds requests never browses without its observer: o
   assert.match(open.texts[0], /Acme Corp/, "observing only, a missing observer is no reason to stop");
 });
 
+async function interceptedBrowser(t, answer) {
+  const wire = await startFakeCdp({ answer });
+  t.after(() => wire.close());
+  const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
+  const provider = { ...backend.provider, attach: async (ref, signal) => {
+    await backend.provider.attach(ref, signal);
+    return { sdkCdpUrl: `${wire.url}?sessionId=${ref.id}` };
+  } };
+  return { wire, backend, provider };
+}
+
+/** Accept the connection but leave its WebSocket upgrade pending until the client cancels. */
+async function pendingUpgrade(t, onUpgrade) {
+  const server = http.createServer();
+  const closed = Promise.withResolvers();
+  let connection;
+  server.once("upgrade", (_request, socket) => {
+    connection = socket;
+    socket.once("end", () => socket.end());
+    socket.once("close", closed.resolve);
+    onUpgrade?.();
+  });
+  t.after(() => { connection?.destroy(); server.close(); });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  return { url: `ws://127.0.0.1:${server.address().port}/`, closed: closed.promise };
+}
+
+test("allow cancels a snapshot during the observer handshake and the next read attaches cleanly", { timeout: 5000 }, async (t) => {
+  const controller = new AbortController();
+  const pending = await pendingUpgrade(t, () => controller.abort());
+  const { backend, provider } = await interceptedBrowser(t);
+  const watches = [], notices = [];
+  const openSendWatch = async () => {
+    const watch = { closed: false, told: () => [], close() { this.closed = true; } };
+    watches.push(watch);
+    return watch;
+  };
+  let afterAbort;
+  const { texts, browser } = await session(t, [["snapshot"], ["browser_read"]], {
+    backend, policy: { actions: "allow" }, executeSnapshot: run => run(controller.signal),
+    sends: { holds: true }, openSendWatch, onObserver: row => notices.push(row.code),
+    provider: { ...provider, attach: async (ref, signal) => {
+      const target = await provider.attach(ref, signal);
+      return controller.signal.aborted ? target : { sdkCdpUrl: `${pending.url}?sessionId=${ref.id}` };
+    } },
+    between: { 1: () => { afterAbort = { calls: backend.dispatched.map(row => row.op), closed: watches[0].closed }; } },
+  });
+  t.after(() => browser.close());
+  await pending.closed;
+  assert.deepEqual(afterAbort, { calls: ["close"], closed: true });
+  assert.equal(failure(texts[0]).code, "aborted");
+  assert.deepEqual(notices, [], "cancellation is not an observer outage");
+  assert.match(texts[1], /Acme Corp/);
+  assert.deepEqual(watches.map(w => w.closed), [true, false]);
+  assert.equal(backend.tally().creates, 1);
+  assert.equal(backend.tally().attaches, 2);
+});
+
+test("allow tolerates an observer refusal but never dispatches a read after the reconnect budget expires", { timeout: 5000 }, async (t) => {
+  const pending = await pendingUpgrade(t);
+  const { backend, provider } = await interceptedBrowser(t, (m, { send }) => {
+    if (m.method !== "Target.setAutoAttach") return false;
+    send({ id: m.id, error: { message: "observer unavailable" } });
+    return true;
+  });
+  const net = droppingOnce(backend);
+  const notices = [];
+  const snapshot = pageTools({ reconnect: { budgetMs: 400, tryMs: 50, backoffMs: [] } }).snapshot;
+  const { texts, sessions } = await session(t, [["browser_read"], ["snapshot"]], {
+    backend, policy: { actions: "allow" }, tools: { snapshot }, settle: true,
+    onObserver: row => notices.push(row.code), between: { 1: () => net.drop() },
+    provider: { ...provider, attach: async (ref, signal) => {
+      const target = await provider.attach(ref, signal);
+      return backend.tally().attaches === 1 ? target : { sdkCdpUrl: `${pending.url}?sessionId=${ref.id}` };
+    } },
+  });
+  await pending.closed;
+  assert.match(texts[0], /Acme Corp/);
+  assert.deepEqual(backend.dispatched.map(row => row.op), ["read", "close", "close"]);
+  assert.deepEqual(notices, ["cdp_error"]);
+  assert.equal(failure(texts[1]).code, "browser_unavailable");
+  assert.equal(sessions.sessions[0].releaseReason, "lost");
+});
+
+for (const actions of ["ask", "deny"]) {
+  test(`durable ${actions} refuses dispatch when the browser declines interception`, { timeout: 10000 }, async (t) => {
+    const { backend, provider, wire } = await interceptedBrowser(t, (m, { send }) => {
+      if (m.method !== "Fetch.enable") return false;
+      send({ id: m.id, error: { message: "interception unavailable" } });
+      return true;
+    });
+    const { texts, sessions } = await session(t, [["run", { code: "return 1" }]], { backend, provider, policy: { actions } });
+    assert.equal(failure(texts[0]).code, "browser_unavailable", texts[0]);
+    assert.deepEqual(backend.dispatched.map(row => row.op), ["close"]);
+    assert.equal(sessions.sessions[0].pendingEffect, null);
+    await wire.closed;
+  });
+}
+
+test("durable ask refuses pauses before the first recording and approves during a recorded run", { timeout: 10000 }, async (t) => {
+  const answered = Promise.withResolvers();
+  const { backend, provider, wire } = await interceptedBrowser(t, m => {
+    if (m.params.requestId === "before") answered.resolve(m.method);
+    return false;
+  });
+  const pause = requestId => wire.send({ sessionId: "S1", method: "Fetch.requestPaused", params: {
+    requestId, request: { method: "POST", url: "https://example.test/save" },
+  } });
+  let asked = 0;
+  const driver = async target => {
+    const page = await fakeDriver(backend)(target);
+    return { ...page, run: async input => { pause("during"); return page.run(input); } };
+  };
+  const { seen, sessions } = await session(t, [["snapshot"], ["run", { code: "return 1" }]], {
+    backend, provider, driver, policy: { actions: "ask" },
+    decisions: { approveEffect: async () => { asked++; return true; } },
+    between: { 1: async () => { pause("before"); await answered.promise; } },
+  });
+  assert.equal(await answered.promise, "Fetch.failRequest");
+  assert.equal(asked, 1);
+  assert.equal(seen[1].isError, false);
+  assert.deepEqual(wire.commands.filter(m => m.method === "Fetch.continueRequest").map(m => m.params.requestId), ["during"]);
+  assert.deepEqual(sessions.sessions[0].pendingEffect.sent.map(row => row.held), ["allowed"]);
+});
+
+test("a working connection delivered after the reconnect deadline stays open without a late read", async () => {
+  let reads = 0, releases = 0;
+  const port = portOf({ snapshot: async () => { if (++reads === 1) throw lostConnection(); return "page"; } });
+  const tools = pageTools({ reconnect: { budgetMs: 50, tryMs: 10, backoffMs: [] } });
+  const out = await tools.snapshot({}, {
+    ...port,
+    session: async signal => {
+      const connected = await port.session();
+      if (signal && !signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return connected;
+    },
+    unreachable: async () => { releases++; return { released: true }; },
+  }, callOf());
+  assert.deepEqual([reads, releases], [1, 0]);
+  const result = failure(out.content[0].text);
+  assert.deepEqual([result.code, result.retryable], ["browser_unavailable", true]);
+});
+
+for (const mode of ["expired", "cancelled", "in budget"]) {
+  test(`a reconnect queued behind a child frame respects the read deadline (${mode})`, { timeout: 10000 }, async (t) => {
+    const enabling = Promise.withResolvers();
+    const reattaching = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
+      enabling.resolve(m.id);
+      return true;
+    });
+    const driver = async target => {
+      const page = await fakeDriver(backend)(target);
+      if (backend.tally().attaches === 2) reattaching.resolve();
+      return page;
+    };
+    const controller = new AbortController();
+    const read = pageTools({ reconnect: { budgetMs: mode === "expired" ? 100 : 5000, tryMs: 50, backoffMs: [] } }).snapshot;
+    let parallel, child, page, returnedFirst, acquired = false;
+    const finish = () => wire.send({ id: child, result: {} });
+    const snapshot = async (args, port, call) => {
+      const reading = read(args, {
+        ...port,
+        dropped: async () => {
+          await port.dropped();
+          wire.send({ method: "Target.attachedToTarget", params: {
+            sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+          } });
+          child = await enabling.promise;
+          // The other acquisition queues first and reattaches the driver under the retained observer.
+          parallel = port.session().then(s => s.driver.page());
+          await reattaching.promise;
+        },
+        session: async signal => {
+          if (!signal) return port.session();
+          const pending = port.session(signal);
+          if (mode === "in budget") finish();
+          else signal.addEventListener("abort", () => stopped.resolve(), { once: true });
+          if (mode === "cancelled") controller.abort();
+          const ready = await pending;
+          acquired = true;
+          return ready;
+        },
+      }, { ...call, signal: controller.signal });
+      if (mode !== "in budget") {
+        await stopped.promise;
+        // Keep the other acquisition blocked until the read returns. The timer only frees a stuck test.
+        let timer;
+        try {
+          returnedFirst = await Promise.race([
+            reading.then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+          ]);
+        } finally { clearTimeout(timer); finish(); }
+      }
+      const out = await reading;
+      page = await parallel;
+      return out;
+    };
+    droppingOnce(backend).drop();
+    const { texts, seen, sessions } = await session(t, [["snapshot"], ["browser_read"]], {
+      backend, provider, driver, policy: { actions: "ask" }, tools: { snapshot },
+    });
+    assert.equal(page.title, ARTICLE.title);
+    assert.equal(acquired, mode === "in budget");
+    assert.equal(backend.dispatched.filter(row => row.op === "snapshot").length, mode === "in budget" ? 1 : 0);
+    if (mode === "in budget") assert.match(texts[0], /Acme Corp/);
+    else {
+      assert.equal(returnedFirst, true, "the read must return before the child replies");
+      assert.equal(seen[0].isError, true, texts[0]);
+      const result = failure(texts[0]);
+      assert.equal(result.code, mode === "expired" ? "browser_unavailable" : "aborted");
+      if (mode === "expired") {
+        assert.equal(result.retryable, true);
+        assert.doesNotMatch(result.message, /reconnected|restored|released/i);
+      }
+    }
+    assert.match(texts[1], /Acme Corp/);
+    assert.equal(sessions.sessions.length, 1);
+    assert.equal(sessions.sessions[0].state, "live");
+    assert.equal(backend.tally().attaches, 2);
+    assert.equal(wire.upgrades.length, 1);
+  });
+}
+
+for (const mode of ["reuse", "reconnect", "decline", "reconnect-decline", "cancel", "detach"]) {
+  test(`a child joining during an approval preserves the parent hold on ${mode}`, { timeout: 10000 }, async (t) => {
+    const asked = Promise.withResolvers();
+    const decision = Promise.withResolvers();
+    const enabling = Promise.withResolvers();
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
+      enabling.resolve(m.id);
+      return true;
+    });
+    const rows = [];
+    let result;
+    const snapshot = async (_args, port) => {
+      const { effects } = await port.session();
+      const stop = effects.record(row => rows.push(row.held));
+      wire.send({ sessionId: "S1", method: "Fetch.requestPaused", params: {
+        requestId: "parent", request: { method: "POST", url: "https://example.test/save" },
+      } });
+      await asked.promise;
+      wire.send({ method: "Target.attachedToTarget", params: {
+        sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+      } });
+      const id = await enabling.promise;
+      if (mode.startsWith("reconnect")) await port.dropped();
+      const wait = new AbortController();
+      const read = port.session(wait.signal).then(async next => ({
+        same: next.effects === effects, page: await next.driver.snapshot({}),
+      })).catch(error => ({ failure: error.failure?.code ?? error.name }));
+      // The read starts with the child still waiting for its interception reply.
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === "cancel") wait.abort();
+      if (mode === "detach") wire.send({ method: "Target.detachedFromTarget", params: { sessionId: "S2" } });
+      else wire.send(mode.endsWith("decline") ? { id, error: { message: "interception unavailable" } } : { id, result: {} });
+      result = await read;
+      decision.resolve(false);
+      await effects.flush(undefined, 100);
+      stop();
+      return { content: [{ type: "text", text: "done" }] };
+    };
+    await session(t, [["snapshot"]], {
+      backend, provider, policy: { actions: "ask" }, tools: { snapshot },
+      decisions: { approveEffect: () => { asked.resolve(); return decision.promise; } },
+    });
+    assert.deepEqual(wire.commands.filter(m => m.params.requestId === "parent").map(m => m.method), ["Fetch.failRequest"]);
+    assert.deepEqual(rows, ["pending", "denied"]);
+    assert.equal(wire.upgrades.length, 1);
+    assert.equal(backend.tally().attaches, mode.startsWith("reconnect") ? 2 : 1);
+    if (mode.endsWith("decline")) assert.equal(result.failure, "browser_unavailable");
+    else if (mode === "cancel") assert.equal(result.failure, "AbortError");
+    else {
+      assert.equal(result.same, true);
+      assert.match(result.page, /Acme Corp/);
+    }
+  });
+}
+
+for (const mode of ["ordinary", "pre-aborted", "bounded", "cancelled relaunch", "relaunch", "fixed", "invalid", "policy", "replay"]) {
+  test(`a call queued behind child interception respects its context and session (${mode})`, { timeout: 10000 }, async (t) => {
+    const enabling = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    const queued = Promise.withResolvers();
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
+      enabling.resolve(m.id);
+      return true;
+    });
+    if (mode === "fixed") provider.caps = { ...provider.caps, fixedSession: true };
+    const controller = new AbortController();
+    const cancel = ["ordinary", "pre-aborted", "bounded", "cancelled relaunch"].includes(mode);
+    const driver = async target => {
+      const page = await fakeDriver(backend)(target);
+      if (backend.tally().attaches === 2) waiting.resolve();
+      return page;
+    };
+    let second, returnedFirst, firstResult, answer, replayed, started = false;
+    const snapshot = async (args, port, call) => {
+      if (started) {
+        const country = mode === "policy" ? "GB" : mode === "invalid" ? "invalid" : null;
+        const readPort = mode === "bounded" ? { ...port, session: () => port.session(new AbortController().signal) } : port;
+        const action = cancel && mode !== "cancelled relaunch"
+          ? pageTools().snapshot(args, readPort, call)
+          : custodyTools.browser_relaunch(country ? { geolocation: { country } } : {}, port);
+        queued.resolve();
+        return action;
+      }
+      started = true;
+      if (mode === "replay") await port.relaunch({});
+      const { effects } = await port.session();
+      wire.send({ method: "Target.attachedToTarget", params: {
+        sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+      } });
+      const id = await enabling.promise;
+      await port.dropped();
+      const first = port.session().then(s => s.driver.page()).catch(error => error.failure?.code ?? error.name);
+      await waiting.promise;
+      if (mode === "pre-aborted") controller.abort();
+      const next = second();
+      await Promise.race([queued.promise, next]);
+      // A second invocation of the same relaunch queues after it and finds its memo.
+      const replay = mode === "relaunch" ? custodyTools.browser_relaunch({}, port) : null;
+      if (cancel) controller.abort();
+      if (cancel || mode === "relaunch") {
+        let timer;
+        try {
+          returnedFirst = await Promise.race([
+            next.then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      } else await effects.flush();
+      if (mode !== "relaunch" || !returnedFirst) wire.send({ id, result: {} });
+      firstResult = await first;
+      answer = await next;
+      replayed = await replay;
+      return { content: [{ type: "text", text: "done" }] };
+    };
+    const { texts, sessions } = await session(t, [["snapshot"], ["browser_read"]], {
+      backend, provider, driver, policy: { actions: "ask" }, tools: { snapshot }, settle: true,
+      // Run the second caller under its own context while the first still holds the serializer.
+      executeSnapshot: run => { second = () => run(controller.signal); return run(); },
+    });
+    if (cancel || mode === "relaunch") assert.equal(returnedFirst, true, "the call must finish before the child replies");
+    const result = failure(answer.output[0].text);
+    if (cancel) assert.equal(result.code, "aborted");
+    else if (["invalid", "policy", "fixed"].includes(mode)) assert.equal(result.code, "refused");
+    else assert.equal(result.ok, true);
+    if (mode === "relaunch") {
+      assert.equal(firstResult, "session_replaced");
+      assert.equal(failure(replayed.content[0].text).session, result.session);
+    } else assert.equal(firstResult.title, ARTICLE.title);
+    assert.equal(backend.dispatched.some(row => row.op === "snapshot"), false);
+    assert.equal(backend.tally().releases, mode === "relaunch" ? 1 : 0);
+    assert.equal(backend.tally().creates, mode === "relaunch" ? 2 : 1);
+    assert.equal(sessions.sessions.at(-1).state, "live");
+    assert.match(texts[1], /Acme Corp/);
+  });
+}
+
+for (const how of ["browser_release", "close release", "extension close", "close release during reconnect"]) {
+  test(`${how} interrupts reads waiting for successive child interceptions`, { timeout: 10000 }, async (t) => {
+    const children = new Map(["S2", "S3"].map(id => [id, Promise.withResolvers()]));
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || !children.has(m.sessionId)) return false;
+      children.get(m.sessionId).resolve(m.id);
+      return true;
+    });
+    const join = sessionId => {
+      wire.send({ method: "Target.attachedToTarget", params: {
+        sessionId, targetInfo: { targetId: sessionId, type: "iframe", url: START }, waitingForDebugger: false,
+      } });
+      return children.get(sessionId).promise;
+    };
+    let host, releasedFirst, results, early;
+    const snapshot = async (_args, port) => {
+      const { effects } = await port.session();
+      const first = await join("S2");
+      if (how.endsWith("reconnect")) await port.dropped();
+      const read = () => port.session().then(s => s.driver.snapshot({})).catch(error => error.failure?.code ?? error.name);
+      const pending = read();
+      await new Promise(resolve => setImmediate(resolve));
+      const second = await join("S3");
+      wire.send({ id: first, result: {} });
+      // A round trip puts the first reply behind us while the second setup is still pending.
+      await effects.flush();
+      early = backend.dispatched.some(row => row.op === "snapshot");
+      const queued = read();
+      const release = how === "browser_release" ? custodyTools.browser_release({}, port)
+        : how === "extension close" ? host.browser.close() : host.browser.release(host.root, "close", ctx);
+      let timer;
+      releasedFirst = await Promise.race([release.then(() => true), new Promise(resolve => { timer = setTimeout(() => resolve(false), 1500); })]);
+      clearTimeout(timer);
+      if (!releasedFirst) wire.send({ id: second, result: {} });
+      await release;
+      results = await Promise.all([pending, queued]);
+      return { content: [{ type: "text", text: "done" }] };
+    };
+    await session(t, [["snapshot"]], {
+      backend, provider, policy: { actions: "ask" }, tools: { snapshot }, settle: true,
+      between: { 0: (_backend, opened) => { host = opened; } },
+    });
+    assert.equal(early, false);
+    assert.equal(releasedFirst, true, "release must finish without the child's reply");
+    assert.deepEqual(results, ["session_replaced", "session_replaced"]);
+    assert.equal(backend.dispatched.some(row => row.op === "snapshot"), false);
+    assert.equal(wire.upgrades.length, 1, "no read reconnects after close");
+    assert.equal(backend.tally().releases, how === "extension close" ? 0 : 1);
+  });
+}
+
+test("closing during the first interception setup leaves the next session free to attach", { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers();
+  let first = true, host, interrupted;
+  const { backend, provider, wire } = await interceptedBrowser(t, m => {
+    if (!first || m.method !== "Fetch.enable") return false;
+    first = false;
+    started.resolve();
+    return true;
+  });
+  const snapshot = async (_args, port) => {
+    const pending = port.session().catch(error => error.failure?.code);
+    await started.promise;
+    await host.browser.release(host.root, "close", ctx);
+    interrupted = await pending;
+    await wire.closed;
+    return { content: [{ type: "text", text: "done" }] };
+  };
+  const { texts } = await session(t, [["snapshot"], ["browser_read"]], {
+    backend, provider, policy: { actions: "ask" }, tools: { snapshot }, settle: true,
+    between: { 0: (_backend, opened) => { host = opened; } },
+  });
+  assert.equal(interrupted, "session_replaced");
+  assert.match(texts[1], /Acme Corp/);
+  assert.equal(backend.tally().creates, 2);
+  assert.equal(backend.tally().releases, 1);
+});
+
+async function browserLosingInterception(t) {
+  const declined = Promise.withResolvers();
+  let unavailable = false;
+  const { backend, provider, wire } = await interceptedBrowser(t, (m, { send }) => {
+    if (m.method !== "Fetch.enable" || (!unavailable && m.sessionId !== "S2")) return false;
+    unavailable = true;
+    send({ id: m.id, error: { message: "interception unavailable" } });
+    declined.resolve();
+    return true;
+  });
+  const attachFrame = async () => {
+    wire.send({ method: "Target.attachedToTarget", params: {
+      sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+    } });
+    await declined.promise;
+  };
+  return { backend, provider, attachFrame };
+}
+
+test("durable ask refuses a run if a new target loses coverage before dispatch", { timeout: 10000 }, async (t) => {
+  const { backend, provider, attachFrame } = await browserLosingInterception(t);
+  const run = (args, port, call) => pageTools().run(args, {
+    ...port,
+    dispatching: async effect => {
+      await port.dispatching(effect);
+      await attachFrame();
+    },
+  }, call);
+  const { texts, sessions } = await session(t, [["snapshot"], ["run", { code: "return 1" }]], {
+    backend, provider, policy: { actions: "ask" }, tools: { run },
+  });
+  assert.match(texts[0], /Acme Corp/);
+  assert.equal(failure(texts[1]).code, "browser_unavailable", texts[1]);
+  assert.equal(backend.dispatched.some(row => row.op === "run"), false);
+  assert.equal(sessions.sessions[0].pendingEffect, null);
+});
+
+test("durable ask marks a run uncertain if interception fails after dispatch and checks again on reuse", { timeout: 10000 }, async (t) => {
+  const { backend, provider, attachFrame } = await browserLosingInterception(t);
+  const run = (args, port, call) => pageTools().run(args, {
+    ...port,
+    mark: async (step, ...rest) => {
+      if (step === "finished") await attachFrame();
+      await port.mark(step, ...rest);
+    },
+  }, call);
+  const { seen, texts, sessions } = await session(t, [["run", { code: "return 1" }], ["snapshot"]], {
+    backend, provider, policy: { actions: "ask" }, tools: { run },
+  });
+  assert.equal(seen[0].isError, false);
+  assert.equal(sessions.sessions[0].pendingEffect.finished, true);
+  assert.equal(sessions.sessions[0].pendingEffect.observed, false);
+  assert.equal(failure(texts[1]).code, "browser_unavailable", texts[1]);
+  assert.equal(backend.tally().attaches, 2);
+  assert.equal(backend.dispatched.some(row => row.op === "snapshot"), false);
+});
+
 test("a relaunch asking for a place under a policy without proxies is refused before anything is released or created", async (t) => {
   const geo = { geolocation: { country: "GB", city: "London" } };
   const off = await session(t, [["snapshot"], ["browser_relaunch", geo], ["snapshot"]]);
@@ -1149,18 +1660,116 @@ test("a run that reached the page before a hold fenced its later driver call kee
   assert.deepEqual([record.state, record.pendingEffect?.callId, record.pendingEffect?.finished], ["held", "call-1", true], "its entry stays: a resumed run must look before repeating it");
 });
 
-test("a fenced driver counts the calls it lets through; a call made after the fence moved is a FenceRefusal and is not counted", async () => {
-  const { fenced, FenceRefusal, passedThrough } = await import("../dist/core/custody.js");
+test("a fenced driver counts dispatched runs and uploads but excludes validation and refusals", async () => {
   let mark;
   const seen = [];
-  const driver = fenced({ run: async (input) => { seen.push(input); return input; } }, 1, () => mark);
+  const driver = fenced({
+    checkActions: async () => {},
+    run: async (input) => { seen.push(input); return input; },
+    setInputFiles: async selector => { seen.push(selector); },
+  }, 1, () => mark);
+  await driver.checkActions([]);
   assert.equal(passedThrough(driver), 0);
   assert.equal(await driver.run("a"), "a");
   assert.equal(passedThrough(driver), 1);
+  await driver.setInputFiles("#file");
+  assert.equal(passedThrough(driver), 2);
   mark = { fence: 2, failure: { ok: false, code: "waiting_for_human", retryable: false, effect: "none", message: "held" } };
   await assert.rejects(driver.run("b"), (error) => error instanceof FenceRefusal && error.failure.code === "waiting_for_human");
-  assert.deepEqual([passedThrough(driver), seen], [1, ["a"]]);
+  assert.deepEqual([passedThrough(driver), seen], [2, ["a", "#file"]]);
   assert.equal(passedThrough({ run: async () => {} }), null, "a driver that is not fenced counts nothing");
+});
+
+for (const code of ["browser_unavailable", "waiting_for_human"]) {
+  test(`a batch fenced after the first action reports partial progress (${code})`, async () => {
+    const sent = [];
+    const failure = browserFailure(code, "The browser is busy.");
+    const mark = () => sent.length > 0 && code === "waiting_for_human" ? { fence: 1, failure } : undefined;
+    const refusal = () => sent.length > 0 && code === "browser_unavailable" ? failure : undefined;
+    const driver = fenced({
+      checkActions: async () => {},
+      async run({ actions }) { sent.push(...actions); return "[ok] click"; },
+      movedTab: () => false,
+      url: async () => START,
+    }, 0, mark, refusal);
+    const actions = [{ op: "click", id: "0-1" }, { op: "click", id: "0-2" }];
+    const run = drivingGuard(pageTools().run, createDrivingGates());
+    const out = await run({ actions }, portOf(driver), callOf());
+    assert.deepEqual(sent, actions.slice(0, 1));
+    assert.equal(out.isError, true, out.content[0].text);
+    const result = JSON.parse(out.content[0].text);
+    assert.deepEqual([result.code, result.effect, result.completed], [code, "partial", 1]);
+    assert.equal(passedThrough(driver), 1);
+  });
+}
+
+test("a tab change is still reported when the observer stops holding during the action", async () => {
+  let holding = true;
+  const driver = fenced({
+    async run() { holding = false; return "[tab] new tab\n[stopped] 1 more action not run"; },
+    movedTab: () => true,
+    url: async () => START,
+  }, 0, () => undefined, () => holding ? undefined : browserFailure("browser_unavailable", "Observer unavailable."));
+  const run = drivingGuard(pageTools().run, createDrivingGates());
+  const out = await run({ actions: [{ op: "click", id: "0-1" }, { op: "click", id: "0-2" }] }, portOf(driver), callOf());
+  assert.notEqual(out.isError, true, out.content[0].text);
+  assert.match(out.content[0].text, /\[stopped\] 1 more action not run/);
+  assert.equal(passedThrough(driver), 1);
+});
+
+test("synchronous driver methods retain their contracts after a fence or live-view takeover", async () => {
+  const gates = createDrivingGates();
+  let forgotten = 0;
+  const raw = { movedTab: () => false, forgetSnapshots() { forgotten++; }, snapshot: async () => "page" };
+  const failure = browserFailure("waiting_for_human", "Browser handed over.");
+  const inspect = drivingGuard(async (_, port) => {
+    const { driver, tag } = await port.session();
+    assert.equal(driver.forgetSnapshots(), undefined);
+    const gate = gates(tag);
+    gate.take();
+    gate.give();
+    return driver;
+  }, gates);
+  for (const driver of [
+    fenced(raw, 0, () => ({ fence: 1, failure })),
+    await inspect({}, portOf(raw), callOf()),
+  ]) {
+    assert.equal(driver.movedTab(), false);
+    assert.throws(() => driver.forgetSnapshots(), FenceRefusal);
+    await assert.rejects(driver.snapshot(), FenceRefusal);
+  }
+  assert.equal(forgotten, 1);
+  const current = fenced(raw, 0, () => undefined, () => browserFailure("browser_unavailable", "Observer unavailable."));
+  assert.equal(current.movedTab(), false);
+  assert.equal(current.forgetSnapshots(), undefined);
+  assert.equal(forgotten, 2);
+  await assert.rejects(current.snapshot(), FenceRefusal);
+});
+
+test("a person's input invalidates snapshot ids even while interception is unavailable", async () => {
+  const gates = createDrivingGates();
+  let holding = true;
+  const page = pageDriver(fakeStagehand({ url: START }), { batchMs: 5000 });
+  const driver = fenced(page, 0, () => undefined, () => holding ? undefined : browserFailure("browser_unavailable", "Observer unavailable."));
+  const port = portOf(driver);
+  const gate = gates((await port.session()).tag);
+  const run = drivingGuard(pageTools().run, gates);
+  const click = { actions: [{ op: "click", id: "0-1" }] };
+  await driver.snapshot();
+  gate.take();
+  assert.equal(gate.input(), "driving");
+  gate.give();
+  holding = false;
+  const blocked = await run(click, port, callOf());
+  assert.equal(failure(blocked.content[0].text).code, "browser_unavailable");
+  await assert.rejects(driver.checkActions(click.actions), FenceRefusal);
+  holding = true;
+  const stale = await run(click, port, callOf({ callId: "c2" }));
+  assert.equal(stale.isError, true, stale.content[0].text);
+  assert.equal(failure(stale.content[0].text).code, "stale_snapshot");
+  await driver.snapshot();
+  const fresh = await run(click, port, callOf({ callId: "c3" }));
+  assert.notEqual(fresh.isError, true, fresh.content[0].text);
 });
 
 test("a journal entry in the shape an earlier build wrote (no prior, no toldBy) still resumes: told once, and one that build marked told is told once more", async (t) => {
@@ -1687,8 +2296,6 @@ test("a reused session meets the navigation allow list the policy sets now: a se
 });
 
 test("a run of several actions whose connection drops partway is a dropped browser still: the driver is let go (the next call reconnects), and the model hears partial, with how many ran", async () => {
-  const { drivingGuard } = await import("../dist/core/driving-guard.js");
-  const { createDrivingGates } = await import("../dist/core/driving.js");
   const record = { lastUrl: START, navigation: [{ at: "2026-10-16T00:00:00.000Z", url: START }] };
   const call = { callId: "call-run", conversationId: 1, signal: undefined, label: "node-a", redact: (text) => text, evidence: { file: async () => null } };
   const acts = [];

@@ -6,7 +6,7 @@
 // machine (host/machine.ts) reads Codex's own bundled catalog from the binary the session runs (`codex debug models --bundled`),
 // sets that one field null on every model, keeps it in CODEX_HOME beside the seed and names it in Codex's config
 // (`model_catalog_json`, a key an app may not set: config.ts). With the built-ins on, apply_patch runs through the shell and
-// stays.
+// stays. It also undoes the defaults Codex would choose for a model AgentRun already ran without them (RAN_UNLISTED).
 import { basename } from 'node:path';
 import type { MachineSpawn, SessionProcess } from './host/process.js';
 import { CODE_MODE_CATALOG } from './versions.js';
@@ -14,13 +14,15 @@ import { CODE_MODE_CATALOG } from './versions.js';
 /** The catalog's file in `CODEX_HOME`. */
 export const MODEL_CATALOG_FILE = 'model-catalog.json';
 
-/**
- * Codex's bundled model catalog with `apply_patch_tool_type` null on every
- * model, every other field as Codex ships it; undefined when the text is not
- * a catalog (an object whose `models` is a non-empty list of objects, each
- * with a `slug`).
- */
-export function withoutApplyPatch(bundled: string): string | undefined {
+/** Models people ran here before Codex's catalog listed them. A run with no effort set sent no effort and no verbosity, so
+ *  the provider's own applied, and asked for summaries of the thinking (`auto`). The catalog's defaults (low, low, none)
+ *  would change those runs, so theirs stay as they were. What a run sets itself is sent as before. */
+export const RAN_UNLISTED: ReadonlySet<string> = new Set(['gpt-6.3-astra']);
+
+/** Codex's bundled model catalog with `fields` set on every model and, on those of RAN_UNLISTED, the defaults they ran with
+ *  before, every other field as Codex ships it; undefined when the text is not a catalog (an object whose `models` is a
+ *  non-empty list of objects, each with a `slug`). */
+function edited(bundled: string, fields: Record<string, unknown>): string | undefined {
   let catalog: unknown;
   try {
     catalog = JSON.parse(bundled);
@@ -31,8 +33,18 @@ export function withoutApplyPatch(bundled: string): string | undefined {
   if (!isObject(catalog)) return undefined;
   const models = catalog.models;
   if (!Array.isArray(models) || models.length === 0 || !models.every((m) => isObject(m) && typeof m.slug === 'string')) return undefined;
-  return JSON.stringify({ ...catalog, models: models.map((m) => ({ ...m, apply_patch_tool_type: null })) });
+  return JSON.stringify({ ...catalog, models: models.map((m) => ({
+    ...m,
+    ...fields,
+    ...(RAN_UNLISTED.has(m.slug) ? { default_reasoning_level: null, default_verbosity: null, default_reasoning_summary: 'auto' } : {}),
+  })) });
 }
+
+/** The catalog with `apply_patch_tool_type` null on every model: a hosted run's, with the built-ins off. */
+export const withoutApplyPatch = (bundled: string): string | undefined => edited(bundled, { apply_patch_tool_type: null });
+
+/** The catalog with RAN_UNLISTED's defaults alone put back: the terminal session's, which keeps apply_patch. */
+export const withDefaultsAsBefore = (bundled: string): string | undefined => edited(bundled, {});
 
 /** The binary a session runs: its command and the arguments before Codex's own. */
 export interface CodexCommand {

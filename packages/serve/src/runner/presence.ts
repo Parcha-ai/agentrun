@@ -12,7 +12,8 @@
 // it refuses nothing: runs queue for the runner to come, as before.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { ApiError } from "../errors.js";
+import { ApiError, invalid } from "../errors.js";
+import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 
@@ -63,11 +64,12 @@ export interface Presence {
  *  runs it holds at once (none for a refusing runner), renewed every `renewMs`; put
  *  again when it went (a row pruned, a store restored), never over a later process's of the same name while that one is
  *  live; its relay's place is written on its own row only. A write that
- *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `incarnation` is the
+ *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `isolation` is how its
+ *  runs are kept apart, said beside the row (runnersIsolation reads it). `incarnation` is the
  *  runner process's one (runner/main.ts hands its relay the same), a new one by default. */
 export function keepPresence(runners: Runners, runner: string, refused: string | null, {
-  renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null, settings, env = process.env,
-}: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null; settings?: Settings | undefined; env?: NodeJS.ProcessEnv } = {}): Presence {
+  renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null, settings, isolation, env = process.env,
+}: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null; settings?: Settings | undefined; isolation?: "uid" | "process" | undefined; env?: NodeJS.ProcessEnv } = {}): Presence {
   let warned = false;
   const failed = (error: unknown) => {
     if (warned) return;
@@ -82,7 +84,16 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   // name is live (Runners.put unlessLiveMs): an older process overlapping a restart never takes the later one's row back,
   // nor clears its relay.
   const again = async () => {
-    if (await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS })) announce(true);
+    if (!(await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS }))) return;
+    announce(true);
+    await sayIsolation(true);
+  };
+  // After the row, since a mark with no row is reaped (announceMark). Until it lands, each renewal tries it again.
+  let isolationSaid = false;
+  const sayIsolation = async (replaced: boolean) => {
+    if (!settings || isolation === undefined || (isolationSaid && !replaced)) return;
+    isolationSaid = false;
+    await announceMark(runners, settings, ISOLATION_PREFIX, incarnation, isolation).then(() => { isolationSaid = true; }, failed);
   };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
@@ -94,8 +105,9 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   };
   const renew = async () => {
     if (unsaid) return void (await sayRefusal());
-    if (!(await runners.renew(runner, incarnation, at))) await again();
-    else announce(false);
+    if (!(await runners.renew(runner, incarnation, at))) return void (await again());
+    announce(false);
+    await sayIsolation(false);
   };
   // The probe must never delay claims, the relay, or renewal of an ordinary runner.
   const media = new AbortController();
@@ -112,11 +124,15 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
     });
     published = false;
     announcing = probe.then(async ready => {
-      if (ready && !media.signal.aborted) await announceMedia(runners, settings, runner, incarnation);
+      if (ready && !media.signal.aborted) await announceMark(runners, settings, MEDIA_PREFIX, incarnation, runner);
       published = true;
     }).catch(failed).finally(() => { announcing = undefined; });
   };
-  let writing: Promise<unknown> = runners.put(row()).then(written => { if (written) announce(true); }).catch(failed);
+  let writing: Promise<unknown> = runners.put(row()).then(async (written) => {
+    if (!written) return;
+    announce(true);
+    await sayIsolation(true);
+  }).catch(failed);
   const timer = setInterval(() => {
     writing = writing.then(renew).catch(failed);
   }, renewMs);
@@ -150,6 +166,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       media.abort();
       await writing;
       await runners.remove(runner, incarnation).catch(() => undefined);
+      if (settings && isolation) await settings.removeIf(ISOLATION_PREFIX + incarnation, isolation).catch(() => undefined);
       if (probe && settings) {
         await announcing;
         await settings.removeIf(MEDIA_PREFIX + incarnation, runner).catch(() => undefined);
@@ -305,6 +322,9 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
 
 // One private setting per process. A restart under the same runner name must prove readiness again.
 const MEDIA_PREFIX = "runner.media.v1.";
+/** How a runner keeps its runs apart, in its own words (`uid` or `process`): a server with no runner of its own has no
+ *  other way to know. */
+const ISOLATION_PREFIX = "runner.run_isolation.v1.";
 
 async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
   const { scriptChild, scriptJailOf } = await import("./script-jail.js");
@@ -316,12 +336,12 @@ async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
   return true;
 }
 
-async function announceMedia(runners: Runners, settings: Settings, runner: string, incarnation: string) {
-  await settings.put(MEDIA_PREFIX + incarnation, runner);
+async function announceMark(runners: Runners, settings: Settings, prefix: string, incarnation: string, value: string) {
+  await settings.put(prefix + incarnation, value);
   // Reap markers left by crashes. Read markers first so a concurrent join cannot be
   // mistaken for a dead process. Keep even stale rows until the store prunes them.
-  const marks = await settings.all({ prefix: MEDIA_PREFIX });
-  const known = new Set((await runners.list()).map(row => MEDIA_PREFIX + row.incarnation));
+  const marks = await settings.all({ prefix });
+  const known = new Set((await runners.list()).map(row => prefix + row.incarnation));
   for (const mark of marks) {
     if (!known.has(mark.key)) await settings.removeIf(mark.key, mark.value);
   }
@@ -412,6 +432,33 @@ export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, 
  *  features.model_login. */
 export async function modelLoginKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsModelLogin(row.version, build));
+}
+
+/** How the runners that can claim here keep their runs apart, by their own word: `uid` when every one says so; `process`
+ *  when one says it runs them as one user; `unsaid` when one has said neither (one of a build before it said so, or one
+ *  that is starting); `none` when none is there. `named`: the runners it rests on. */
+export type RunnersIsolation = { readonly kind: "uid" | "none" } | { readonly kind: "process" | "unsaid"; readonly named: string };
+export async function runnersIsolation(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">): Promise<RunnersIsolation> {
+  const live = (await runners.live(RUNNER_STALE_MS)).filter((row) => row.refused === null);
+  if (live.length === 0) return { kind: "none" };
+  const marks = new Map((await settings.all({ prefix: ISOLATION_PREFIX })).map((row) => [row.key, row.value]));
+  const saying = (keep: (said: unknown) => boolean) => live.filter((row) => keep(marks.get(ISOLATION_PREFIX + row.incarnation))).map((row) => row.runner).join(", ");
+  const shared = saying((said) => said === "process");
+  if (shared) return { kind: "process", named: shared };
+  const unsaid = saying((said) => said !== "uid");
+  return unsaid ? { kind: "unsaid", named: unsaid } : { kind: "uid" };
+}
+
+/** Refuses a start with `model_access` on a server with no runner of its own while a runner here does not keep each run
+ *  as a user of its own (runnersIsolation): 422 where one says it doesn't, as a server beside such a runner answers; 503,
+ *  retryable, where one has not said. With none there it refuses nothing, as for every other field: the run queues, and
+ *  the runner that claims it checks its own isolation first (model-access.ts claimRefusal). */
+export async function refuseModelLoginWhileShared(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">): Promise<void> {
+  const kept = await runnersIsolation(runners, settings);
+  if (kept.kind === "process") throw invalid([isolationIssue(`a runner here (${kept.named}) runs every run as one user`)]);
+  if (kept.kind === "unsaid") {
+    throw new ApiError("unavailable", `model_access needs each run to run as a user of its own, and a runner here has not said that its runs do (${kept.named}): one that is starting says so within seconds, one of an earlier build never does. Send it again once every runner runs this server's build.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.isolation, field: "model_access" } });
+  }
 }
 
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
