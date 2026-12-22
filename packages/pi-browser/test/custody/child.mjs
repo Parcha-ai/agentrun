@@ -62,6 +62,7 @@ const gate = new Promise((resolve) => { ran = resolve; });
 const driverFactory = remoteDriver(env.FAKE);
 const driver = async (target, signal, options) => {
   const inner = await driverFactory(target, signal, options);
+  if (env.LOSE_HOLD_ON_CHECK === "1") return { ...inner, async checkActions() { stub.holding = false; } };
   if (env.STUB_OBSERVER !== "1" && !env.GATE_CODE && env.KILL_AT !== "snapshot-called") return inner;
   return {
     ...inner,

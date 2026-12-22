@@ -12,7 +12,7 @@ import { CODE_MODE_HOST_WRAPPER_SHA256 } from "@parcha/agentrun-harness-codex";
 import { HARNESS_INSTALLS } from "../dist/harness-install.js";
 import { codexTarget } from "../../run-adapters-codex/dist/binary.js";
 
-const PIN = "0.174.0";
+const PIN = "0.179.0";
 const TARGET = codexTarget();
 const skip = (process.platform !== "linux" || !TARGET) && "the wrapper is installed on Linux only";
 const CODEX = HARNESS_INSTALLS.codex;

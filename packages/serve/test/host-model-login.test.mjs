@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request as forward } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -28,7 +28,9 @@ import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe,
 const envelope = await import("../dist/model-login-envelope.js");
 const { modelAccessOf, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
 const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
+const { keepPresence, MODEL_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { launchBody } = await import("../dist/run-launch.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { LEARNING_ASK_PREFIX, LEARNING_JUDGE_KEY, modelLoginOf } = await import("../dist/learning-judge.js");
 
@@ -120,6 +122,15 @@ async function fakeHost(t, secret, markers) {
     child.kill("SIGTERM");
   }));
   return { url: `http://127.0.0.1:${port}/agentrun/firings`, asks };
+}
+
+/** A claimed run whose launch names `connection`, in the relay's store: the server asks the host for no other. `before`:
+ *  how many claims held it and let it go first. Its claim, on `turn`. */
+async function heldRun(store, runId, connection, { turn = 0, before = 0 } = {}) {
+  await store.agents.create({ id: `agent-${runId}`, name: "Agent" }, { id: `rev-${runId}`, kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id: runId, agentId: `agent-${runId}`, revisionId: `rev-${runId}` }, { body: launchBody({ input: { content: "Do the task." }, title: "Do the task.", place: { mode: "runner" }, modelAccess: accessOf(connection) }) });
+  for (let i = 0; i < before; i++) await store.release(await store.claim(runId, "runner-0", { leaseMs: 60_000 }), { state: "queued" });
+  return { ...(await store.claim(runId, "runner-1", { leaseMs: 300_000 })), turn };
 }
 
 /** A server apart from its runner (the ask relayed through the store), with a launch hook on the fake host (none with
@@ -222,7 +233,7 @@ test("the worker opens only what is bound to its own claim and connection: an en
 
 test("over the relay with a host in its own process: the worker's token comes sealed to its key with the run, epoch, turn, connection and generation; a refused token is one new ask carrying its fingerprint alone; the relay rows, the runner's log and the store hold only ciphertext", { timeout: 120_000 }, async (t) => {
   const { store, runnerData, sealKey, host, markers, rows, data } = await relayed(t);
-  const claim = { runId: "run_handoff1", epoch: 4, turn: 2 };
+  const claim = await heldRun(store, "run_handoff1", "conn-ok", { turn: 2, before: 1 });
   const access = accessOf("conn-ok");
   const lines = [];
   const held = [];
@@ -237,7 +248,7 @@ test("over the relay with a host in its own process: the worker's token comes se
     assert.equal(one.verified, true, "signed with the launch hook's secret");
     assert.equal(one.headers["user-agent"], "agentrun-serve-model-login/1");
     assert.equal(one.headers["webhook-id"], one.ask.event_id);
-    assert.deepEqual([one.ask.kind, one.ask.run_id, one.ask.epoch, one.ask.turn, one.ask.provider, one.ask.connection_id, one.ask.generation], ["model_login", "run_handoff1", 4, 2, "claude", "conn-ok", 5]);
+    assert.deepEqual([one.ask.kind, one.ask.run_id, one.ask.epoch, one.ask.turn, one.ask.provider, one.ask.connection_id, one.ask.generation], ["model_login", "run_handoff1", claim.epoch, 2, "claude", "conn-ok", 5]);
     assert.equal(one.ask.worker_public_key, first.ask.worker_public_key, "one key pair for the claim");
     assert.ok(envelope.publicKeyShaped(one.ask.worker_public_key));
   }
@@ -259,8 +270,9 @@ test("over the relay with a host in its own process: the worker's token comes se
 
 test("each refusal over the relay is a typed failure of the turn: the host's error code, an earlier host's unknown_kind, an expired answer, one sealed for another run or key, no answer, a 422 that never ends, the very token refused, and a server with no host", { timeout: 120_000 }, async (t) => {
   const { store, runnerData, sealKey, markers } = await relayed(t);
-  const claim = { runId: "run_refusals", epoch: 1, turn: 0 };
-  const loginOf = (connection) => hostModelLogin({ ask: (ask) => runnerModelLogin({ settings: store.settings, data: runnerData, sealKey }, claim, accessOf(connection), ask), claim, access: accessOf(connection), hold: () => {} });
+  const claims = new Map();
+  for (const connection of ["conn-revoked", "conn-old", "conn-expired", "conn-elsewhere", "conn-otherkey", "conn-silent", "conn-flood", "conn-same"]) claims.set(connection, await heldRun(store, `run_${connection}`, connection));
+  const loginOf = (connection, claim = claims.get(connection)) => hostModelLogin({ ask: (ask) => runnerModelLogin({ settings: store.settings, data: runnerData, sealKey }, claim, accessOf(connection), ask), claim, access: accessOf(connection), hold: () => {} });
   const refusedAs = (code, host) => (error) => {
     assert.ok(error instanceof HostModelLoginRefused, error.stack);
     assert.equal(error.code, code, error.message);
@@ -288,10 +300,38 @@ test("each refusal over the relay is a typed failure of the turn: the host's err
   // The runner checks the process's ask before it asks anything.
   const key = envelope.newWorkerKeys().publicKey;
   const deps = { settings: store.settings, data: runnerData, sealKey };
+  const claim = claims.get("conn-same");
   assert.equal((await runnerModelLogin(deps, claim, undefined, { workerPublicKey: key })).code, F.notOnRun);
   assert.equal((await runnerModelLogin(deps, claim, accessOf("conn-ok"), { workerPublicKey: "not-a-key" })).code, F.askInvalid);
   assert.equal((await runnerModelLogin(deps, claim, accessOf("conn-ok"), { workerPublicKey: key, refusedFingerprint: markers.a })).code, F.askInvalid, "a refused token itself is never carried: only its fingerprint");
   assert.equal((await runnerModelLogin(deps, { runId: "r", epoch: 1 }, accessOf("conn-ok"), { workerPublicKey: key })).code, F.noTurn);
+});
+
+test("a session made again in one claim asks with the claim's own key, the only one the server takes from it; another claim asks with another", async () => {
+  const keyOf = async (claim) => {
+    let key;
+    await assert.rejects(hostModelLogin({ claim, access: accessOf("conn-ok"), hold: () => {}, ask: async ({ workerPublicKey }) => ((key = workerPublicKey), { code: F.unanswered, words: "none" }) }).token(), HostModelLoginRefused);
+    assert.ok(envelope.publicKeyShaped(key));
+    return key;
+  };
+  const claim = { runId: "run_again", epoch: 1, turn: 0 };
+  const first = await keyOf(claim);
+  assert.equal(await keyOf(claim), first);
+  assert.notEqual(await keyOf({ ...claim, epoch: 2 }), first);
+});
+
+test("a runner beside its server asks in its process under the same check: the claim's login under its first key, none under a second", { timeout: 120_000 }, async (t) => {
+  const { store, data, sealKey, host, rows } = await relayed(t);
+  const claim = await heldRun(store, "run_beside", "conn-ok");
+  const ask = (workerPublicKey) => runnerModelLogin({ settings: store.settings, data, sealKey }, claim, accessOf("conn-ok"), { workerPublicKey });
+  const key = envelope.newWorkerKeys().publicKey;
+  assert.ok((await ask(key)).login);
+  const second = await ask(envelope.newWorkerKeys().publicKey);
+  assert.equal(second.code, F.unanswered, JSON.stringify(second));
+  assert.match(second.words, /already asked with another worker key/);
+  assert.ok((await ask(key)).login);
+  assert.equal(host.asks.length, 2);
+  assert.deepEqual(rows, [], "no ask crossed the store");
 });
 
 test("a server with no launch hook has no host to ask: the turn is refused, typed, and nothing is asked", { timeout: 120_000 }, async (t) => {
@@ -382,6 +422,116 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
     assert.ok(line.quantity > 0);
   }
 });
+
+/** A server with no runner of its own, its host and an agent; `start` starts a run on the host's login over the API, once
+ *  the server says it takes one. */
+async function apartServer(t) {
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  const made = await relayed(t);
+  const api = client(made.server.baseUrl, made.server.token);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
+  // This checkout's version is the last release's, which a server reads as a build before model_access: say one after it.
+  const released = async () => { for (const row of await made.store.runners.live(60_000)) await made.store.runners.put({ ...row, version: MODEL_LOGIN_FLOOR }); };
+  const start = async () => {
+    for (const end = Date.now() + 15_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      await released();
+      const { run_isolation: isolation, features } = (await api("GET", "/capabilities")).body;
+      if (isolation === "uid" && features.model_login) break;
+      assert.ok(Date.now() < end, `${isolation}, ${features.model_login}`);
+    }
+    const run = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, model_access: { kind: "host_login", provider: "claude", connection_id: "conn-ok", generation: 5 } }));
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  return { ...made, api, start };
+}
+
+test("a server with no runner of its own takes a start with model_access while its runner says its runs are users of their own, and the run gets its host's login", {
+  timeout: 240_000, skip: !claudeAgentExecutable() && "no pinned Claude CLI here",
+}, async (t) => {
+  const { api, start, data, runnerData, host, dir } = await apartServer(t);
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
+  t.after(() => close());
+  const runId = await start();
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.equal(host.asks[0].answered, "sealed A");
+});
+
+test("a runner that runs its runs as one user, there only after the start was taken, refuses the run at its claim and asks for no login", { timeout: 120_000 }, async (t) => {
+  const { api, start, store, data, runnerData, host } = await apartServer(t);
+  const before = keepPresence(store.runners, "before", null, { settings: store.settings, isolation: "uid" });
+  t.after(() => before.close());
+  const runId = await start();
+  await before.close();
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "process", why: "a test's runner" } } });
+  t.after(() => close());
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "failed", JSON.stringify(view));
+  assert.match(JSON.stringify(view.error), /a user of its own/);
+  assert.deepEqual(host.asks, [], "the host was asked for nothing");
+});
+
+/** A run on `connection` through the pinned CLI, its model behind a gate that answers 401 to the tokens `refuses` names
+ *  ("a", "b"). `reached`: the tokens the model requests came with, in order. */
+async function refusedRun(t, connection, refuses) {
+  const run = await loginRun(t, connection);
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  const reached = [];
+  const gate = createServer((req, res) => {
+    const token = /-login-([ab])-/.exec(req.headers.authorization ?? "")?.[1];
+    if (req.method === "POST" && req.url.startsWith("/v1/messages")) {
+      if (reached.at(-1) !== token) reached.push(token);
+      if (refuses.includes(token)) {
+        req.resume();
+        return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "made up" } }));
+      }
+    }
+    req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
+  });
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
+    isolation: { kind: "uid", helper: standInHelper(run.dir), first: 0, slots: 1 },
+    testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
+  } });
+  t.after(() => close());
+  await follow(run.api, run.runId, ["completed", "failed"], { deadlineMs: 100_000 });
+  return { ...run, reached, view: (await run.api("GET", `/runs/${run.runId}`)).body };
+}
+const noPinnedCli = !claudeAgentExecutable() && "no pinned Claude CLI here";
+
+test("a token the provider refuses mid-run: one new ask under the claim's key with the refused token's fingerprint, and the run goes on to its end on the new token", { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+  const { view, host, reached, markers, data } = await refusedRun(t, "conn-ok", ["a"]);
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(reached, ["a", "b"]);
+  assert.deepEqual(host.asks.map(({ ask, answered }) => [answered, ask.refused_fingerprint]), [["sealed A", undefined], ["sealed B", envelope.tokenFingerprint(markers.a)]]);
+  assert.equal(host.asks[1].ask.worker_public_key, host.asks[0].ask.worker_public_key, "one key for the claim");
+  absent(storeText(data), "the store", [markers.a, markers.b]);
+});
+
+for (const [connection, refuses, code, answered] of [
+  ["conn-ok", ["a", "b"], "model_login_token_refused", ["sealed A", "sealed B"]],
+  ["conn-same", ["a"], "model_login_token_refused", ["sealed A", "sealed A"]],
+  ["conn-cut", ["a"], "model_login_unanswered", ["sealed A", "cut"]],
+]) {
+  test(`a refused token with no good one after it (${answered.at(-1)}) fails the run typed, after one new ask`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const { view, host, reached } = await refusedRun(t, connection, refuses);
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, new RegExp(`^${code}: `));
+    assert.equal(view.error.details.reason, "harness_signin");
+    assert.deepEqual(host.asks.map((one) => one.answered), answered);
+    assert.deepEqual(reached, refuses);
+  });
+}
 
 for (const connection of ["conn-ok", "conn-revoked"]) {
   test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {
@@ -626,4 +776,39 @@ test("a run that prints its own login split over two messages keeps none of it",
     token.slice(29),
   ], { pieces: (token) => [token.slice(0, 29), token.slice(29)] });
   assert.deepEqual(noHolders(holders), {});
+});
+
+/** A claude-agent run on a host login whose model runs one codemode script in each language (6 * 7), then ends: what each
+ *  script's call answered it, once the run has completed. */
+async function scriptedRun(t) {
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok");
+  const scripts = [{ script: "return 6 * 7" }, { script: "6 * 7", language: "python" }];
+  let turn = 0;
+  const fake = await fakeAnthropic({ reply: (request) => {
+    const input = scripts[turn++];
+    return input ? { tool: { name: request.tools.find((name) => name.endsWith("__codemode")), input } } : { text: "done" };
+  } });
+  t.after(() => fake.close());
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
+  t.after(() => close());
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.ok(host.asks.some((ask) => ask.answered === "sealed A"), "positive control: the run held its host's token");
+  // The last request's conversation holds each call's result.
+  const answers = fake.messages().at(-1).messages.flatMap((message) => (Array.isArray(message.content) ? message.content : [])).filter((block) => block.type === "tool_result").map((block) => JSON.stringify(block.content));
+  assert.equal(answers.length, 2, JSON.stringify(answers));
+  return answers;
+}
+
+test("on a runner that jails no script, a run on its host's login runs none in either language, says so to the model, and goes on to its end", { timeout: 240_000, skip: skipNoCli }, async (t) => {
+  withEnv(t, {}, ["AGENTRUN_SCRIPT_JAIL", "AGENTRUN_SCRIPT_JAIL_PATH"]);
+  for (const answer of await scriptedRun(t)) assert.match(answer, /can't run here.*AGENTRUN_SCRIPT_JAIL.*Nothing was run\./s);
+});
+
+const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
+test("on a runner that jails its scripts, a run on its host's login runs them in either language, jailed as any run's", { timeout: 240_000, skip: skipNoCli || (!JAIL && "needs AGENTRUN_SCRIPT_JAIL_PATH, a built agentrun-jail (CI's runas job sets it)") }, async (t) => {
+  withEnv(t, { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: JAIL });
+  for (const answer of await scriptedRun(t)) assert.match(answer, /\b42\b/);
 });

@@ -44,6 +44,7 @@ import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.
 import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
+import { RunnerClosing } from "../workspace/archil-claim.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
 import { lostTooOftenWords } from "./lost-too-often.js";
@@ -259,6 +260,8 @@ export interface RunnerOptions {
   /** The incarnation its own presence says (no `presence` given): the runner beside a server runs under the one the
    *  server gave it (Serve.beside), which its paired computers' routes name. Default: a new one. */
   incarnation?: string;
+  /** How its runs are kept apart (run-child-host.ts RunIsolation's kind), which its own presence says. */
+  runsAs?: "uid" | "process";
   /** Most runs held at once. */
   loops?: number;
   /** How long a claim lasts unless renewed. */
@@ -535,6 +538,8 @@ interface Held {
    *  `unstarted`: no free slot). Cut drain, so it never counts as a Session that closed itself (Claim.selfCloses). */
   givenBack?: boolean;
   abort: AbortController;
+  /** LoopDeps.claimGone's: aborted when the claim is lost, or the close's window is over. */
+  gone: AbortController;
   /** Rows above this id have not been read for this claim. */
   cursor: number;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
@@ -1133,6 +1138,7 @@ export function startRunner(options: RunnerOptions): Runner {
     // leaves it unsaid, and the claim that takes the run over reads a crash.
     store.runAttempts?.lapsed(held.claim.runId, held.claim.epoch).catch(() => undefined);
     stopLoop(held, { kind: "claim-lost" });
+    held.gone.abort();
     held.abort.abort(new ClaimLost(`run ${held.claim.runId}: claim lost (${why})`));
   };
 
@@ -1916,6 +1922,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const hold = (claim: Claim, sentAt: number, mib = 0, learningDeadline?: number, after?: Promise<void>, liveUsage = false) => {
     const fence: Fence = { state: initialClaim(claim) };
     const abort = new AbortController();
+    const gone = new AbortController();
     const pastDeadline = learningDeadline === undefined ? undefined : new AbortController();
     let firstDelivered!: () => void;
     const delivered = new Promise<void>((resolve) => (firstDelivered = resolve));
@@ -1936,6 +1943,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
       flush: () => store.flush(claim),
       signal: abort.signal,
+      claimGone: gone.signal,
       // The claim's own fence (loseClaim), read at the run's end: a shutdown's abort leaves it held while its claim is
       // renewed, and a loss after it still says lost.
       stillHolds: () => !fence.state.lost && !shutdown.killed,
@@ -1995,7 +2003,7 @@ export function startRunner(options: RunnerOptions): Runner {
             if (now.fence.state.stopping) return;
           }
           stopLoop(now, { kind: "shutdown" });
-          now.abort.abort(new Error("the runner is closing"));
+          now.abort.abort(new RunnerClosing());
         })();
         return now.handingBack;
       },
@@ -2006,7 +2014,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const held: Held = {
       passed: new Set(),
       get claim() { return fence.state.claim; },
-      loop, fence, faults, abort, cursor: 0, opened: false, delivering: false, deliverAgain: false,
+      loop, fence, faults, abort, gone, cursor: 0, opened: false, delivering: false, deliverAgain: false,
       mib, asked: () => asked,
       ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}),
     };
@@ -2576,7 +2584,7 @@ export function startRunner(options: RunnerOptions): Runner {
 
   // Its word in the store that a runner that claims is here (presence.ts), for as long as it runs: a server reads a
   // refusal left by an earlier runner as over once this is there. One its caller keeps is its caller's to close.
-  const presence = options.presence ? undefined : store.runners ? keepPresence(store.runners, name, null, { warn: (line) => emit({ type: "error", step: "presence", message: line }), slots: loops, settings: store.settings, ...(options.incarnation ? { incarnation: options.incarnation } : {}) }) : undefined;
+  const presence = options.presence ? undefined : store.runners ? keepPresence(store.runners, name, null, { warn: (line) => emit({ type: "error", step: "presence", message: line }), slots: loops, settings: store.settings, isolation: options.runsAs, ...(options.incarnation ? { incarnation: options.incarnation } : {}) }) : undefined;
   // Its incarnation, read once here before the first poll: each claim's computer and the stop's kept-row check use it.
   const incarnation = (options.presence ?? presence)?.incarnation;
   poll();
@@ -2763,7 +2771,7 @@ export function startRunner(options: RunnerOptions): Runner {
           continue;
         }
         stopLoop(held, { kind: "shutdown" });
-        held.abort.abort(new Error("the runner is closing"));
+        held.abort.abort(new RunnerClosing());
       }
       // The drain is over and every loop left is stopping, for a shutdown that resumes: what a drained run might need
       // until now can stop (unless RUNNER_RENEWALS_SERVED_MS stopped it already). What its caller waits for from here gets
@@ -2789,7 +2797,9 @@ export function startRunner(options: RunnerOptions): Runner {
       await recoveriesDone(closedAt, drainMs, Date.now() + (shutdown.stopLeftMs() ?? stopBy - Date.now()), releaseMarginMs);
       // A loop still going at the window's end (one a stop row stops, whose signal was kept whole for its end) has its
       // signal aborted before its claim is given up: no request of it outlives the close.
-      for (const held of live) if (!held.fence.state.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
+      for (const held of live) if (!held.fence.state.ending && !held.abort.signal.aborted) held.abort.abort(new RunnerClosing());
+      // The window is over: no claim's keys outlive it, whatever its release is still doing.
+      for (const held of [...runs.values(), ...replaced]) held.gone.abort();
       for (const held of runs.values()) advance(held.fence, { type: "invalidate" });
       stopTimers();
       // Its end repairs stop at once, each still pending in the store, for this runner's next start to take up (resume):
@@ -2807,6 +2817,7 @@ export function startRunner(options: RunnerOptions): Runner {
     },
     kill() {
       shutdown.kill();
+      for (const held of [...runs.values(), ...replaced]) held.gone.abort();
       stopTimers();
       repairs.stop();
       // A crash says nothing more: its word goes stale, as a dead runner's does.

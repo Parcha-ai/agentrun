@@ -107,7 +107,7 @@ export interface RunnerProcessOptions {
   /** How its runs run (run-child-host.ts RunIsolation's kind): with `uid`, each run a user of its own, it makes the seed
    *  of Codex's state databases on disk beside its claims; with `process`, each run a process of its own user, it holds
    *  the seed in memory, made before its first claim (adapters.ts startCodexStateSeed). None said: its runs in this
-   *  process, no seed. */
+   *  process, no seed. Its presence says it to the server (presence.ts runnersIsolation). */
   runsAs?: "uid" | "process";
   /** How long close() lets each busy run finish its turn (--drain-timeout; RunnerOptions.drainMs). Default 0. */
   drainMs?: number;
@@ -388,7 +388,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // The presence first, then the relay says where it answers on the presence's row.
     // Its row says this build's version and the most runs it holds (its loops), for the server's capacity read.
     const incarnation = randomUUID();
-    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS, settings: store.settings, env });
+    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS, settings: store.settings, isolation: options.runsAs, env });
     // Its relay (dial-relay.ts), where its environment names the server's public address: a machine that dials the
     // server lands in this runner's hub, through the server. Its log lines are the runner's warnings.
     relay = await startRunnerRelay({ store, sealKey: seal.key, runner: name, presence, env, log: warn });

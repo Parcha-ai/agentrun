@@ -237,7 +237,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     const learned={text:served?served.section:launch.learning?.section};
     await append(`${MARK}.configuration`,{...target,learning_revision:launch.learning?.seed??null});
     if(launch.learning)await append(KINDS.learningLaid,{workflows:[],...(served?.withheld.length?{withheld:served.withheld.map(({item,why})=>({item,why}))}:{})});
-    const content=inputMessage(launch.input);
+    const content=inputMessage(launch.input, launch.inputOrigin);
     await append(KINDS.message,{role:'person',text:content,at:Date.now(),...(launch.inputOrigin?{origin:launch.inputOrigin}:{})});
     await append(`${MARK}.sending`,{phase:'task'});await deps.flush();
     const context=[launch.operatorSystem,savedInstructions,learned.text,outputContract(outputSchema)].filter(Boolean).join('\n\n');

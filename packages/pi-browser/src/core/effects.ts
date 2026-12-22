@@ -9,7 +9,7 @@ export type ActionPolicy = "allow" | "deny" | "ask";
 /** `held` is the decision when the observer held it (`pending` while deciding), null when it went out unheld. */
 export type EffectRow = SentEffect;
 export type EffectDecision = { allow: boolean; verdict: EffectVerdict | null };
-export type EffectDecider = (request: EffectRequest) => Promise<EffectDecision>;
+export type EffectDecider = (request: EffectRequest, active?: () => boolean) => Promise<EffectDecision>;
 /** A request the browser lost before it was sent: the same fields a journal row holds, never a body, header or query. */
 export type LostEffect = { requestId: string; method: string; origin: string; path: string };
 
@@ -49,13 +49,13 @@ const isOwnTraffic = (url: string): boolean => url.startsWith(EXTENSION);
  *  are not. No judge, a null answer or a failure leaves the request judged irreversible. */
 export function effectDecider(policy: ActionPolicy, decisions: Pick<Decisions, "judgeEffect" | "approveEffect"> = {}): EffectDecider {
   const judged = new Map<string, Promise<EffectVerdict | null>>();
-  return async (request) => {
+  return async (request, active) => {
     const key = JSON.stringify([request.method, request.origin, request.path, [...request.queryKeys].sort(), [...request.formFields].sort()]);
     if (!judged.has(key)) judged.set(key, decisions.judgeEffect ? decisions.judgeEffect(request).catch(() => null) : Promise.resolve(null));
     const verdict = await judged.get(key)!;
     const harmless = verdict !== null && verdict.irreversible < HARMLESS.irreversibleBelow && (verdict.telemetry >= HARMLESS.atLeast || verdict.queryOnly >= HARMLESS.atLeast);
     if (harmless || policy === "allow") return { allow: true, verdict };
-    if (policy === "deny" || !decisions.approveEffect) return { allow: false, verdict };
+    if (policy === "deny" || !decisions.approveEffect || (active && !active())) return { allow: false, verdict };
     return { allow: await decisions.approveEffect(request, verdict).catch(() => false), verdict };
   };
 }
@@ -79,15 +79,31 @@ export const observerFailure = (error: unknown): ObserverFailure => {
   return CODES.find((c) => c === code) ?? "attach_failed";
 };
 
+/** Cancelling a wait on a shared observer must leave its other calls alone. */
+async function waitForSetup(work: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  if (!signal) { await work; return; }
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { await Promise.race([work, cancelled]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
 export class EffectObserver {
   private next = 1;
-  private readonly pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
+  private readonly pending = new Map<number, { sessionId?: string; resolve(value: any): void; reject(error: Error): void }>();
   private readonly sessions = new Map<string, {
-    targetId: string; type: string; url: string; holds: boolean;
+    targetId: string; type: string; url: string;
+    /** Absent for targets we only observe. Only a successful Fetch.enable confirms interception. */
+    holds?: boolean; enabling?: Promise<void>;
     seenPauses: Set<string>; deciding: Map<string, () => void>;
   }>();
   private readonly rows = new Map<string, EffectRow>();
-  private listener: ((row: EffectRow) => unknown) | null = null;
+  /** Undefined for standalone use. Null between recordings, when no request may be approved. */
+  private listener: ((row: EffectRow) => unknown) | null | undefined;
   private readonly inflight = new Set<Promise<unknown>>();
   /** Announced by `Network.requestWillBeSent` (in order with page commands) but not yet paused by `Fetch.requestPaused`
    *  (which can lag). A holding session journals only at the pause, so `flush` waits for these. */
@@ -147,48 +163,95 @@ export class EffectObserver {
     this.arm();
   }
 
-  /** True when every effect waits for its journal row to be committed before it may leave. */
-  get holding(): boolean { return this.decide !== null && !this.closed; }
+  /** True when every target that requires interception has confirmed it. */
+  get holding(): boolean {
+    if (this.closed || !this.decide) return false;
+    const targets = [...this.sessions.values()].filter(s => s.holds !== undefined);
+    return targets.length > 0 && targets.every(s => s.holds === true);
+  }
 
-  /** `decide` null observes without holding; a decision not made within `decideMs` is a refusal. */
-  static async open(target: AttachTarget, decide: EffectDecider | null, decideMs = 60_000): Promise<EffectObserver> {
+  /** Reattachment must not close the socket under another call's journal or paused decision. */
+  get inUse(): boolean { return this.listener != null || this.inflight.size > 0; }
+
+  /** A joining target is not yet a failed target. Each enable has its own deadline. */
+  async waitForInterception(signal?: AbortSignal): Promise<void> {
+    while (!this.closed) {
+      const pending = [...this.sessions.values()].flatMap(s => s.enabling ? [s.enabling] : []);
+      if (!pending.length) return;
+      await waitForSetup(Promise.all(pending), signal);
+    }
+  }
+
+  /** `decide` null observes without holding. Decisions expire after `decideMs`. Standalone decisions need no recorder. A host that requires a
+   *  recording waits for interception at attach and refuses pauses until its first record(). */
+  static async open(target: AttachTarget, decide: EffectDecider | null, decideMs = 60_000, options: { requireRecording?: boolean; signal?: AbortSignal } = {}): Promise<EffectObserver> {
+    options.signal?.throwIfAborted();
     const ws = openDial(target);
-    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(failed("attach_refused", "the effect observer could not reach the browser")); });
     // Where the browser's own DevTools endpoint is: the extension's connection to it is not a socket anyone chose.
     const endpoints = [target.sdkCdpUrl, target.dial?.url].flatMap((u) => { try { return [new URL(u!).href]; } catch { return []; } });
     const observer = new EffectObserver(ws, decide, decideMs, endpoints);
+    if (options.requireRecording) observer.listener = null;
     // A throw in a socket listener is an uncaught exception that ends the process: a frame the observer cannot read is dropped.
     ws.onmessage = (event) => { try { observer.receive(JSON.parse(String(event.data))); } catch {} };
-    ws.onclose = () => { observer.closed = true; observer.cut(); for (const p of observer.pending.values()) p.reject(failed("cdp_closed", "the effect observer's socket closed")); observer.pending.clear(); };
+    ws.onclose = () => observer.disconnected();
+    const abort = () => observer.close();
     try {
+      await waitForSetup(new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(failed("attach_refused", "the effect observer could not reach the browser"));
+      }), options.signal);
+      options.signal?.throwIfAborted();
+      options.signal?.addEventListener("abort", abort, { once: true });
       // New targets start paused, so nothing they send escapes before their Network and Fetch domains are on.
       await observer.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
       await new Promise((r) => setTimeout(r, 150));
       const attached = new Set([...observer.sessions.values()].map((s) => s.targetId));
       for (const t of (await observer.send("Target.getTargets")).targetInfos) {
-        if (t.type === "page" && !attached.has(t.targetId)) await observer.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
+        if (t.type !== "page" || attached.has(t.targetId)) continue;
+        const attachedPage = await observer.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
+        // The attach response can precede attachedToTarget. Start setup once, whichever arrives first.
+        if (options.requireRecording) {
+          const sessionId = attachedPage?.sessionId;
+          if (!sessionId) throw failed("attach_refused", "the browser returned no session for the page");
+          if (!observer.sessions.has(sessionId)) observer.setup({ sessionId, targetInfo: t, waitingForDebugger: false });
+        }
       }
+      if (options.requireRecording) await observer.waitForInterception(options.signal);
+      options.signal?.throwIfAborted();
       return observer;
     } catch (error) {
       // An observer that failed its setup is never returned, so nothing else would close its socket.
       observer.close();
       throw error;
-    }
+    } finally { options.signal?.removeEventListener("abort", abort); }
+  }
+
+  /** A driver can itself be waiting on a held request. Cut decisions on abort, keeping the journal open through flush. */
+  private cutOnAbort(signal?: AbortSignal): () => void {
+    const cutoff = this.cutoff;
+    const cut = () => { if (this.cutoff === cutoff) { this.isCut = true; this.cut(); } };
+    if (signal?.aborted) cut(); else signal?.addEventListener("abort", cut, { once: true });
+    return () => signal?.removeEventListener("abort", cut);
   }
 
   /** Journal every effect from now on (a held one before it is sent); returns the stop. Lifts the previous call's cut.
    *  `lost` hears of each request the browser lost before it was sent (see `servicePid`), while this call records. */
-  record(listener: (row: EffectRow) => unknown, lost?: (request: LostEffect) => unknown): () => void {
-    if (this.isCut) this.arm();
+  record(listener: (row: EffectRow) => unknown, lost?: (request: LostEffect) => unknown, signal?: AbortSignal): () => void {
+    this.cut();
+    this.arm();
+    const cutoff = this.cutoff;
+    const unbind = this.cutOnAbort(signal);
     this.listener = listener;
     this.lostListener = lost ?? null;
-    return () => { if (this.listener === listener) { this.listener = null; this.lostListener = null; } };
+    return () => {
+      unbind();
+      if (this.cutoff === cutoff) { this.cut(); this.listener = null; this.lostListener = null; }
+    };
   }
 
   /** Resolves once everything the page started before this call is journaled. */
   async flush(signal?: AbortSignal, timeoutMs = 1000): Promise<void> {
-    const cut = () => { this.isCut = true; this.cut(); };
-    if (signal?.aborted) cut(); else signal?.addEventListener("abort", cut, { once: true });
+    const unbind = this.cutOnAbort(signal);
     try {
       await Promise.all([...this.sessions].filter(([, s]) => SESSIONS.has(s.type)).map(([id]) =>
       Promise.race([this.send("Runtime.evaluate", { expression: "0" }, id).catch(() => undefined), new Promise((r) => setTimeout(r, timeoutMs))])));
@@ -196,24 +259,32 @@ export class EffectObserver {
       // A request that ended unpaused during the call may be one a dead network service took: asked now, while the call can be told.
       if (this.endedUnpaused.size) await this.conclusiveCheck(timeoutMs, signal);
       while (this.inflight.size) await Promise.allSettled([...this.inflight]);
-    } finally { signal?.removeEventListener("abort", cut); }
+    } finally { unbind(); }
   }
 
-  close(): void { this.closed = true; this.cut(); try { this.ws.close(); } catch {} }
+  close(): void { this.disconnected(); try { this.ws.close(); } catch {} }
+
+  private disconnected(): void {
+    this.closed = true;
+    this.cut();
+    for (const p of this.pending.values()) p.reject(failed("cdp_closed", "the effect observer's socket closed"));
+    this.pending.clear();
+  }
 
   private arm(): void { this.isCut = false; this.cutoff = new Promise((resolve) => { this.cut = () => resolve(REFUSED); }); }
 
   /** `send`, whose question is forgotten when it goes unanswered for `ms`: "late", and nothing kept pending for it. */
-  private sendWithin(method: string, ms: number): Promise<any> {
+  private sendWithin(method: string, ms: number, params: object = {}, sessionId?: string): Promise<any> {
     const id = this.next++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); resolve("late"); }, ms);
-      this.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } });
-      try { this.ws.send(JSON.stringify({ id, method, params: {} })); } catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error as Error); }
+      this.pending.set(id, { sessionId, resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } });
+      try { this.ws.send(JSON.stringify({ id, method, params, sessionId })); } catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error as Error); }
     });
   }
 
   private send(method: string, params: object = {}, sessionId?: string): Promise<any> {
+    if (this.closed) return Promise.reject(failed("cdp_closed", "the effect observer's socket closed"));
     const id = this.next++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -228,10 +299,18 @@ export class EffectObserver {
       if (m.error) p?.reject(failed("cdp_error", m.error.message)); else p?.resolve(m.result);
       return;
     }
-    if (m.method === "Target.attachedToTarget") this.setup(m.params).catch(() => {});
+    if (m.method === "Target.attachedToTarget") {
+      if (!this.sessions.has(m.params.sessionId)) this.setup(m.params);
+    }
     else if (m.method === "Target.detachedFromTarget") {
       const session = this.sessions.get(m.params.sessionId);
       this.sessions.delete(m.params.sessionId);
+      // A child that left while enabling interception may never answer that command.
+      if (session?.enabling) for (const [id, p] of this.pending) {
+        if (p.sessionId !== m.params.sessionId) continue;
+        this.pending.delete(id);
+        p.resolve(null);
+      }
       if (session) for (const cancel of session.deciding.values()) cancel();
       for (const [id, entry] of [...this.announced]) if (entry.sessionId === m.params.sessionId) this.unannounce(id);
       for (const [id, entry] of [...this.responding]) if (entry.sessionId === m.params.sessionId) this.answered(id);
@@ -280,12 +359,14 @@ export class EffectObserver {
       this.answered(m.params.requestId);
     }
     else if (m.method === "Network.webSocketCreated") this.track(this.socket(m.sessionId!, m.params));
-    else if (m.method === "Page.frameRequestedNavigation" && m.params.reason === "formSubmissionPost" && this.sessions.get(m.sessionId!)?.holds) {
+    else if (m.method === "Page.frameRequestedNavigation" && m.params.reason === "formSubmissionPost") {
+      const session = this.sessions.get(m.sessionId!);
+      if (!session?.holds && !session?.enabling) return;
       // A new intent in the frame is a new form: an earlier one told lost no longer refuses it, and it is asked about.
       this.lost.delete(`navigation:${m.params.frameId}`);
       this.stalled = false;
       this.announced.set(`navigation:${m.params.frameId}`, { sessionId: m.sessionId!, seq: (this.announceSeq += 1), method: "POST", url: m.params.url });
-      this.watch();
+      if (session.holds) this.watch();
     }
   }
 
@@ -299,11 +380,12 @@ export class EffectObserver {
 
   /** A redirect announces its next hop under the same id; it is waited for as the first was, unless already paused. */
   private announce(sessionId: string, p: { requestId: string; type?: string; frameId?: string; request: { method: string; url: string } }, hop: number): void {
-    if (!hop || !this.sessions.get(sessionId)?.holds || (this.pauses.get(p.requestId) ?? 0) >= hop) return;
+    const session = this.sessions.get(sessionId);
+    if (!hop || (!session?.holds && !session?.enabling) || (this.pauses.get(p.requestId) ?? 0) >= hop) return;
     // A new held request is asked about even after a browser left questions unanswered.
     this.stalled = false;
     this.announced.set(p.requestId, { sessionId, seq: (this.announceSeq += 1), method: p.request.method, url: p.request.url, ...(p.type === "Document" && p.frameId ? { frameId: p.frameId } : {}), ...(hop > 1 ? { sent: true } : {}) });
-    this.watch();
+    if (session.holds) this.watch();
   }
 
   /** Asks for the network service's pid while a request waits for its pause or one ended unpaused, and never otherwise:
@@ -406,7 +488,8 @@ export class EffectObserver {
   /** The service last seen died: the requests seen waiting while it was alive, and still unpaused, are lost and told; one
    *  announced since may be the new service's, on its way. Not paused means never sent, and a later pause of one is refused. */
   private async lose(covered: number, pid: number | null): Promise<void> {
-    const gone: Array<[string, Announced]> = [...this.announced, ...this.endedUnpaused].filter(([id, entry]) => entry.seq <= this.confirmedSeq && !entry.sent && !this.pauses.has(id));
+    const gone: Array<[string, Announced]> = [...this.announced, ...this.endedUnpaused].filter(([id, entry]) =>
+      this.sessions.get(entry.sessionId)?.holds === true && entry.seq <= this.confirmedSeq && !entry.sent && !this.pauses.has(id));
     this.servicePid = pid;
     this.confirmedSeq = covered;
     this.endedUnpaused.clear();
@@ -468,21 +551,40 @@ export class EffectObserver {
     });
   }
 
+  private async enableInterception(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId)!;
+    const patterns = [{ urlPattern: "*", requestStage: "Request" }];
+    const result = await this.sendWithin("Fetch.enable", this.decideMs, { patterns }, sessionId).catch(() => null);
+    if (this.sessions.get(sessionId) !== session) return;
+    session.holds = result != null && typeof result === "object";
+    delete session.enabling;
+    // A form intent or network announcement can precede the reply. Only confirmed holds can be lost before a pause.
+    for (const [id, entry] of this.announced) {
+      if (entry.sessionId !== sessionId) continue;
+      if (session.holds) { this.watch(); break; }
+      this.unannounce(id);
+    }
+  }
+
   /** Every command is sent before any answer is awaited, and the resume goes last: a paused target answers
    *  renderer-side commands only after it resumes. */
-  private async setup({ sessionId, targetInfo, waitingForDebugger }: { sessionId: string; targetInfo: { targetId: string; type: string; url: string }; waitingForDebugger: boolean }): Promise<void> {
+  private setup({ sessionId, targetInfo, waitingForDebugger }: { sessionId: string; targetInfo: { targetId: string; type: string; url: string }; waitingForDebugger: boolean }): void {
     const { targetId, type, url } = targetInfo;
     const holds = this.decide !== null && SESSIONS.has(type) && type !== "worker" && !ownsExtensionPage(type, url);
-    this.sessions.set(sessionId, { targetId, type, url, holds, seenPauses: new Set(), deciding: new Map() });
+    this.sessions.set(sessionId, { targetId, type, url, seenPauses: new Set(), deciding: new Map() });
+    const session = this.sessions.get(sessionId)!;
     const steps: Array<Promise<unknown>> = [];
     if (SESSIONS.has(type)) steps.push(this.send("Network.enable", {}, sessionId));
-    if (holds) steps.push(this.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, sessionId));
+    if (holds) {
+      session.holds = false;
+      session.enabling = this.enableInterception(sessionId);
+    }
     // A form's request is announced late (it starts in the browser process); the page announces the intent first. An
     // out-of-process frame announces its own forms, so it needs the Page domain too.
     if (holds && (type === "page" || type === "iframe")) steps.push(this.send("Page.enable", {}, sessionId));
     if (SESSIONS.has(type) || type === "tab") steps.push(this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId));
     if (waitingForDebugger) steps.push(this.send("Runtime.runIfWaitingForDebugger", {}, sessionId));
-    await Promise.allSettled(steps);
+    void Promise.allSettled(steps);
   }
 
   private track(work: Promise<unknown>): void {
@@ -500,7 +602,12 @@ export class EffectObserver {
 
   private async sent(sessionId: string, p: { requestId: string; request: { method: string; url: string } }, hop: number): Promise<void> {
     const session = this.sessions.get(sessionId);
-    if (SAFE.has(p.request.method) || !session || ownsExtensionPage(session.type, session.url) || isOwnTraffic(p.request.url) || session.holds) return;
+    if (SAFE.has(p.request.method) || !session || ownsExtensionPage(session.type, session.url) || isOwnTraffic(p.request.url) || session.holds === true) return;
+    if (session.enabling) {
+      const cutoff = this.cutoff;
+      await Promise.race([session.enabling, cutoff]);
+      if (session.holds || cutoff !== this.cutoff) return;
+    }
     await this.journal(rowId(p.requestId, hop), describeRequest(p.request.method, p.request.url), null, null);
   }
 
@@ -553,16 +660,18 @@ export class EffectObserver {
       refuse();
     };
     session.deciding.set(id, cancel);
-    const active = () => session.deciding.get(id) === cancel && !this.closed && !this.isCut && cutoff === this.cutoff
+    const recording = () => this.listener !== null && cutoff === this.cutoff;
+    const active = () => recording() && session.holds === true && session.deciding.get(id) === cancel && !this.closed && !this.isCut
       && this.sessions.get(sessionId) === session && !intentLost && !this.lost.has(id) && performance.now() < deadline;
     // Storage can outlive the pause. Stop waiting on cancellation, but only a completed save can authorize a send.
     const stopped = Promise.race([cutoff, ended]);
     const save = async (held: EffectRow["held"], verdict: EffectVerdict | null) =>
-      (await Promise.race([this.journal(row, request, held, verdict), stopped])) === true;
+      recording() && (await Promise.race([this.journal(row, request, held, verdict), stopped])) === true;
     const timer = setTimeout(cancel, this.decideMs);
     try {
-      const decision = await save("pending", null) && active()
-        ? await Promise.race([this.decide(request), stopped]).catch(() => REFUSED)
+      if (session.enabling) await Promise.race([session.enabling, stopped]);
+      const decision = session.holds === true && await save("pending", null) && active()
+        ? await Promise.race([this.decide(request, active), stopped]).catch(() => REFUSED)
         : REFUSED;
       if (decision.allow && active() && await save("allowed", decision.verdict) && active()) {
         // Consume and send synchronously, before another event can cancel or reuse the pause.
@@ -573,7 +682,7 @@ export class EffectObserver {
       // Losing a hold can release the request. Only a confirmed refusal makes it safe to report a denial.
       if (!this.closed && this.sessions.get(sessionId) === session) {
         await this.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }, sessionId);
-        await save("denied", decision.verdict);
+        if (session.holds === true) await save("denied", decision.verdict);
       }
       return false;
     } finally {

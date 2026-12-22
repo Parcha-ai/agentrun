@@ -11,6 +11,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { KINDS } from "../../runner/journal-kinds.js";
+import { modelLoginKeyOf } from "../../model-access.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
@@ -21,7 +22,7 @@ import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, TurnConflict } from "../store.js";
-import { commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
+import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -1130,7 +1131,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?)", browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)", browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId));
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_named_panes WHERE run_id = ?", runId);
@@ -1152,12 +1153,14 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
 }
 
 /** An agent's own rows no tombstone keeps (its learning, under its learning locks: dropAgentLearning; its saved sign-ins
- *  and their tombstones), gone: what an agent's purge (Agents.purge) and its delete (Agents.remove) both drop. */
+ *  and their tombstones; the receipt of the keyed create that made it), gone: what an agent's purge (Agents.purge) and its
+ *  delete (Agents.remove) both drop. */
 async function dropAgentPrivate(tx: Tx, agentId: string): Promise<void> {
   await tx.run("DELETE FROM learning WHERE agent_id = ?", agentId);
   await dropAgentLearning(tx, agentId);
   await tx.run("DELETE FROM sign_ins WHERE agent_id = ?", agentId);
   await tx.run("DELETE FROM sign_in_tombstones WHERE agent_id = ?", agentId);
+  await tx.run(`DELETE FROM idempotency WHERE scope = ? AND ${tx.dialect.jsonText("response", ["answer", "body", "id"])} = ?`, AGENT_CREATES, agentId);
 }
 
 /** The suffix, after the database file's name, of the marker secureRewrite writes before a rewrite (and a purge before its
@@ -1376,8 +1379,9 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("INSERT INTO agents (id, name, description, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description", id, name, description, now());
         });
       },
-      create: async (agent, firstRevision) => {
+      create: async (agent, firstRevision, receipt) => {
         await db.transaction(async (tx) => {
+          if (receipt) await claimCreate(tx, receipt, agent.id, now);
           const at = now();
           await insertAgent(tx, agent, at);
           await insertRevision(tx, agent.id, firstRevision, at);
@@ -1557,9 +1561,10 @@ class SqliteStore implements Store, LeaseStore {
       },
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
       all: async () => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers ORDER BY created_at, id`)).map(triggerOf),
-      create: async (t, scopes = []) => {
+      create: async (t, scopes = [], receipt) => {
         const at = now();
         const row = await db.transaction(async (tx) => {
+          if (receipt) await claimCreate(tx, receipt, t.id, now);
           // A trigger belongs to an agent the store holds: refused in words, never a bare foreign-key failure.
           if (!(await tx.get<{ id: string }>("SELECT id FROM agents WHERE id = ?", t.agentId))) throw new StoreConstraint(`no agent ${t.agentId}: a trigger belongs to an agent the store holds`);
           // None for an agent being deleted, off too: an off trigger may hold a registration upstream (Composio's) that
@@ -1580,8 +1585,8 @@ class SqliteStore implements Store, LeaseStore {
         // A compare-and-set (options.ifUpdatedAt): no row is changed once the trigger was updated or deleted since that read.
         // Its source too (options.ifSource, compared as the JSON text the store wrote): one millisecond's writes share an
         // updated_at, never a source. Its agent too (options.ifAgent): none is changed once the trigger was moved to another.
-        const unchanged = `${options?.ifUpdatedAt === undefined ? "" : " AND updated_at = ?"}${options?.ifSource === undefined ? "" : " AND source = ?"}${options?.ifAgent === undefined ? "" : " AND agent_id = ?"}`;
-        const since = [...(options?.ifUpdatedAt === undefined ? [] : [options.ifUpdatedAt]), ...(options?.ifSource === undefined ? [] : [json(options.ifSource)]), ...(options?.ifAgent === undefined ? [] : [options.ifAgent])];
+        const unchanged = `${options?.ifUpdatedAt === undefined ? "" : " AND updated_at = ?"}${options?.ifSource === undefined ? "" : " AND source = ?"}${options?.ifAgent === undefined ? "" : " AND agent_id = ?"}${options?.ifNextAt === undefined ? "" : " AND next_at = ?"}`;
+        const since = [...(options?.ifUpdatedAt === undefined ? [] : [options.ifUpdatedAt]), ...(options?.ifSource === undefined ? [] : [json(options.ifSource)]), ...(options?.ifAgent === undefined ? [] : [options.ifAgent]), ...(options?.ifNextAt === undefined ? [] : [options.ifNextAt])];
         const row = await db.transaction(async (tx) => {
           // Moved to another agent (its target re-aimed): one the store holds, refused in words otherwise.
           if (patch.agentId !== undefined && !(await tx.get<{ id: string }>("SELECT id FROM agents WHERE id = ?", patch.agentId))) throw new StoreConstraint(`no agent ${patch.agentId}: a trigger belongs to an agent the store holds`);
@@ -1619,13 +1624,14 @@ class SqliteStore implements Store, LeaseStore {
         return done!.changes > 0;
       },
       deviceActivation: async (id) => (await deviceCursor(db, id))?.activation,
-      record: async (triggerId, firings, { patch, room, conversation, device } = {}) =>
+      record: async (triggerId, firings, { patch, ifNextAt, room, conversation, device } = {}) =>
         db.transaction(async (tx) => {
           const at = now();
           // The trigger's row held first, in every transaction that reads its firings to write them (record, settle,
           // message, prune, fire): one at a time per trigger, in one lock order.
           await d.lockRow(tx, "triggers", "id", triggerId);
-          if (!(await tx.get<{ id: string }>("SELECT id FROM triggers WHERE id = ?", triggerId))) return undefined;
+          const held = await tx.get<{ next_at: number | null }>("SELECT next_at FROM triggers WHERE id = ?", triggerId);
+          if (!held || (ifNextAt !== undefined && held.next_at !== ifNextAt)) return undefined;
           if (device) {
             if (firings.length !== 1) throw new TypeError("A device reports one event at a time.");
             firings = [await deviceFiring(tx, triggerId, firings[0]!, device, at)];
@@ -2225,8 +2231,8 @@ class SqliteStore implements Store, LeaseStore {
         const listing = readableJson(d, "runs.listing"); // its title is a run's own text
         const item = (...path: string[]) => ["item", ...path];
         // Paused with nothing to do, from the row alone (idle-pause.ts), so it is listed from the moment it parks, before
-        // any list builds its listing again. A message waiting for a runner has woken it.
-        const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind = 'steer'
+        // any list builds its listing again. A message or a stop waiting for a runner has woken it.
+        const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind IN ('steer', 'stop')
                 AND commands.taken_at IS NULL AND commands.refused IS NULL))`;
         const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number; paused: number }>(
           `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
@@ -3675,7 +3681,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.triggerSettings = {
-      get: async (adapter) => (await db.all<TriggerSettingRecord>("SELECT adapter, scope, field, sealed, updated_at FROM trigger_settings WHERE adapter = ? ORDER BY scope, field", adapter)).map(triggerSettingOf),
+      get: async (adapter, scope) => (await db.all<TriggerSettingRecord>(`SELECT adapter, scope, field, sealed, updated_at FROM trigger_settings WHERE adapter = ?${scope === undefined ? "" : " AND scope = ?"} ORDER BY scope, field`, adapter, ...(scope === undefined ? [] : [scope]))).map(triggerSettingOf),
       put: async ({ adapter, scope, field, sealed }) => {
         await db.write([{ sql: "INSERT INTO trigger_settings (adapter, scope, field, sealed, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (adapter, scope, field) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at", params: [adapter, scope, field, sealed, now()] }]);
       },
@@ -4268,7 +4274,7 @@ class SqliteStore implements Store, LeaseStore {
     return readReceipt(this.#db, key, this.#now);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, turnRaise, questionMark }: CommandWrite = {}) {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark }: CommandWrite = {}) {
     if (turnRaise && (kind !== "raise" || receipt)) throw new TurnConflict();
     const slot = turnRaise?.key ?? receipt;
     const result = await this.#db.transaction(async (tx) => {
@@ -4282,10 +4288,10 @@ class SqliteStore implements Store, LeaseStore {
         if (!row || Number(row.list_mark) !== questionMark) throw new CommandRaced(runId, kind);
       }
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
-      if (after) {
+      for (const read of after === undefined ? [] : [after].flat()) {
         // Number: Postgres answers a bigint as text.
-        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, after.kind);
-        if (Number(newest?.id ?? 0) !== after.id) throw new CommandRaced(runId, after.kind);
+        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, read.kind);
+        if (Number(newest?.id ?? 0) !== read.id) throw new CommandRaced(runId, read.kind);
       }
       if (kind === "raise") {
         await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
@@ -4301,8 +4307,8 @@ class SqliteStore implements Store, LeaseStore {
         }
       }
       // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
-      // which any message wakes.
-      const unparked = receipt && kind !== "raise" && questionMark === undefined;
+      // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
+      const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).

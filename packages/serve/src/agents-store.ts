@@ -15,6 +15,7 @@ import { ApiError, invalid } from "./errors.js";
 import { harnessOfBody } from "./harness.js";
 import { type LearningSetting, learningSettingIssue } from "./learning-setting.js";
 import { learningSettingForBody } from "./store/agent-body.js";
+import type { MutationKey } from "./store/mutation-receipt.js";
 import { isCatalogName } from "./tool-names.js";
 import { storedHarness } from "./harness-table.js";
 import {
@@ -279,11 +280,12 @@ export async function listAgents(store: AgentsStore, options: { archived?: boole
 
 /** A new agent and its first revision, current, in one store transaction (store.agents.create). A definition id already
  *  here is 409 agent_exists. `check` sees the revision before anything is written and may refuse it (a workflow's own
- *  check). `fresh`: the place and tools a new agent that names none is saved with (an agentic definition alone). */
+ *  check). `fresh`: the place and tools a new agent that names none is saved with (an agentic definition alone).
+ *  `receipt`: the request's key, kept with the agent (Agents.create). */
 export async function createAgent(
   store: AgentsStore,
   { definition, skills = {}, note }: DefinitionBody,
-  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string } = {},
+  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string; receipt?: MutationKey } = {},
 ): Promise<AgentEntry> {
   const given = typeof definition.id === "string" ? definition.id : undefined;
   if (given !== undefined && !ID_PATTERN.test(given)) throw invalid([{ field: "definition.id", reason: "invalid", message: `definition.id does not match ${ID_PATTERN.source}` }]);
@@ -300,7 +302,7 @@ export async function createAgent(
   const id = given ?? uuidv7();
   const name = definition.name as string;
   try {
-    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision);
+    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision, options.receipt);
   } catch (error) {
     if (error instanceof StoreConstraint && given !== undefined) throw new ApiError("agent_exists", `an agent ${given} exists here`);
     storeError(error);

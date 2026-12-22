@@ -1235,3 +1235,38 @@ test("a held turn's answer that holds a secret is served cut of it, as a complet
   assert.equal(JSON.stringify(view).includes(KEY), false);
   assert.deepEqual(view.result, { output: null, final_answer: "The key is [redacted]." });
 });
+
+/** Each message that opens a turn of pi's: a person's or client's, and a trigger's, which pi writes under the host's kind. */
+for (const [whose, kind] of [["a client's", "pi.user"], ["a trigger's", "agentrun.input"]]) {
+  test(`a pi run's hold ends at its next turn, which opens with ${whose} message: ended with no hold entry, that turn serves no result; a subagent's turn ends no hold`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await agent(store);
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Held", place: { mode: "runner" } } });
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+    await store.live.put([{ claim, state: {} }]);
+    const now = { ...deps, now: () => clock.now };
+    const turn = (ask, answer, at, opens = "pi.user") => [
+      { kind: opens, model: [{ role: "user", content: ask, timestamp: at }] },
+      { kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: answer }], timestamp: at + 1 }] },
+    ];
+    const journal = store.journal(claim);
+    const entriesIn = (conversationId, entries) => Promise.all(entries.map(async (entry) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, ...entry } })));
+    // The first turn calls a subagent, whose conversation is read after all of the root's.
+    const [asked, answer] = turn("Go.", "The first answer.", T0);
+    const [call, task, child] = [await journal.mintId(), await journal.mintId(), await journal.mintId()];
+    await commitWrites(journal, [
+      { type: "conversation", value: { id: ROOT } },
+      ...(await entriesIn(ROOT, [asked])),
+      { type: "entry", value: { id: call, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "subagent", arguments: { prompt: "Look it up." } }], timestamp: T0 }] } },
+      { type: "task", value: { id: task, conversationId: ROOT, kind: "pi.tool", version: 1, input: { assistant: call, callId: "c1" }, state: { status: "terminal", outcome: { status: "completed", value: null } }, background: false, abortRequested: false } },
+      { type: "conversation", value: { id: child, owner: { conversationId: ROOT, taskId: task } } },
+      ...(await entriesIn(child, turn("Look it up.", "Found.", T0))),
+      ...(await entriesIn(ROOT, [{ kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "c1", toolName: "subagent", content: [{ type: "text", text: "Found." }], isError: false, timestamp: T0 }] }, answer, { kind: "agentrun.turn.held", data: { at: T0 + 2 } }])),
+    ], context);
+    const held = await viewOverStore(store, "run-1", now);
+    assert.deepEqual([held.status, held.state, held.result], ["working", "idle", { output: null, final_answer: "The first answer." }]);
+    await commitWrites(journal, await entriesIn(ROOT, turn("Next.", "The second answer.", T0 + 3, kind)), context);
+    const next = await viewOverStore(store, "run-1", now);
+    assert.deepEqual([next.status, next.state, next.result], ["working", "idle", null]);
+  });
+}

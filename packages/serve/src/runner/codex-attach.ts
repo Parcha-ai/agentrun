@@ -23,15 +23,15 @@
 // shares among the TUIs it lets in (codex-upstream.ts).
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile, type ChildProcess } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
 import { IMAGE_ENV_FILE, type CallOptions, type ComputerClient } from "@parcha/agentrun-computer";
 import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
-import { excludedName, SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
+import { excludedName, RAN_UNLISTED, SHELL_ENVIRONMENT_POLICY, withDefaultsAsBefore } from "@parcha/agentrun-harness-codex/facts";
 import { ProxyRefusal, type ModelProxyHooks, type ProviderPolicy, type ProxyRequestContext } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
@@ -155,12 +155,12 @@ const toml = (s: string) => JSON.stringify(s);
  *  and its session speak one protocol (an older session makes the TUI warn, and a newer TUI's features go missing). Its
  *  own pin, apart from the codex harness's (the headless agent, tested at its own version): each platform package's npm
  *  integrity, checked before the tarball is unpacked. */
-export const ATTACH_CODEX_VERSION = "0.172.0";
+export const ATTACH_CODEX_VERSION = "0.179.0";
 export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
-  "@openai/codex-linux-x64": "sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg==",
-  "@openai/codex-linux-arm64": "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA==",
-  "@openai/codex-darwin-x64": "sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA==",
-  "@openai/codex-darwin-arm64": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ==",
+  "@openai/codex-linux-x64": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
+  "@openai/codex-linux-arm64": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
+  "@openai/codex-darwin-x64": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
+  "@openai/codex-darwin-arm64": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
 };
 
 /** Where an image carries the pinned Codex ahead of time (an E2B template made for Codex sessions): the platform
@@ -489,9 +489,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
 /** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
 const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
 
-/** Codex 0.172's features that would run, install or reach something where app-server runs (the runner), each off in the
+/** Codex's features (0.179) that would run, install or reach something where app-server runs (the runner), each off in the
  *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
-export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
+export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies", "external_agent_memory_import"];
 
 /** The variable app-server reads the model proxy's key from (the provider's `env_key`). */
 export const PANE_MODEL_KEY_ENV = "AGENTRUN_SESSION_MODEL_KEY";
@@ -603,18 +603,41 @@ export function paneShellExclude(names: readonly string[]): string[] {
   return [...new Set([...SHELL_ENVIRONMENT_POLICY.exclude, ...names.filter((name) => !excludedName(name))])];
 }
 
+/** The model catalog of a session on a model its panes ran before Codex listed it (RAN_UNLISTED): the binary's own, with
+ *  that model's defaults as they were, so a session that sets no effort sends no effort and no verbosity, and has
+ *  summaries of the thinking. Undefined for any other model, which runs on Codex's own catalog, and when the binary gives
+ *  none, which is logged. */
+export async function paneCatalog(binary: string, model: string, path: string, log?: (line: string) => void): Promise<string | undefined> {
+  if (!RAN_UNLISTED.has(bareModel(model))) return undefined;
+  const dir = await mkdtemp(join(tmpdir(), "agentrun-codex-catalog-"));
+  try {
+    const bundled = await new Promise<string>((resolve, reject) => {
+      execFile(binary, ["debug", "models", "--bundled"], { cwd: dir, env: { PATH: path, HOME: dir, CODEX_HOME: dir, TMPDIR: dir, NO_COLOR: "1" }, timeout: 20_000, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+    });
+    const catalog = withDefaultsAsBefore(bundled);
+    if (catalog === undefined) throw new Error("its answer is not a catalog");
+    return catalog;
+  } catch (error) {
+    log?.(`codex-attach: Codex's model catalog could not be read, so the model runs with that catalog's own effort and verbosity: ${(error as Error).message}`);
+    return undefined;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. `openEgress`: the run's computer has open egress, so nothing
  *  in the box's folder, which callers who may not drive the pane can write (the workspace disk's file routes), is read
  *  as instructions or settings: no project doc (AGENTS.md, AGENTS.override.md, a nested one, a fallback name) and the
  *  folder untrusted, so no project config (.codex/config.toml) loads either, as Claude Code's, pi's and agy's panes read
- *  none. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly openEgress?: boolean; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+ *  none. `catalogFile`: the session's own model catalog (paneCatalog), when it has one. */
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly catalogFile?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly openEgress?: boolean; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
     `model = ${toml(bareModel(opts.model))}`,
     ...(opts.effort ? [`model_reasoning_effort = ${toml(opts.effort)}`] : []),
+    ...(opts.catalogFile ? [`model_catalog_json = ${toml(opts.catalogFile)}`] : []),
     'model_provider = "agentrun"',
     // The box is the sandbox: Codex's own would only fight it, and no command runs here.
     'approval_policy = "never"',
@@ -630,6 +653,8 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "",
     "[features]",
     ...RUNNER_FEATURES_OFF.map((feature) => `${feature} = false`),
+    // On by default since 0.176: the skills list Codex shows its model would lose every description.
+    "omit_skill_descriptions = false",
     "",
     "[analytics]",
     "enabled = false",
@@ -779,7 +804,7 @@ function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentD
 /** What a session's options make of its Codex: the policy maker its proxy admits each request's tools by (the caller's,
  *  else codexPanePolicy), and its config.toml once the proxy is up (sessionConfig). The session's sub-agents setting
  *  reaches both here. */
-export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "openEgress" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string): string } {
+export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "openEgress" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string, catalogFile?: string): string } {
   // With sub-agents on, one tree for the session: every request's thread is checked against the setting's depth.
   const depth = opts.subagents?.enabled ? subagentDepthGuard(opts.subagents.maxDepth) : undefined;
   // Each root thread's effort as it last sent it, by the root's thread id: the TUI may run two roots at two efforts.
@@ -787,7 +812,7 @@ export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort"
   const own = codexPanePolicy(codexPolicy, opts.model, opts.subagents);
   return {
     policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort, rootEfforts) : own),
-    config: (proxyUrl, keyEnv) => sessionConfig({ model: opts.model.model, ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.openEgress ? { openEgress: true } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
+    config: (proxyUrl, keyEnv, catalogFile) => sessionConfig({ model: opts.model.model, ...(catalogFile ? { catalogFile } : {}), ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.openEgress ? { openEgress: true } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
   };
 }
 
@@ -962,7 +987,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = PANE_MODEL_KEY_ENV;
-    await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv), { mode: 0o600 });
+    const catalog = await paneCatalog(binary, opts.model.model, opts.path ?? "/usr/bin:/bin", log);
+    const catalogFile = catalog === undefined ? undefined : join(home, "model-catalog.json");
+    if (catalog !== undefined && catalogFile) await writeFile(catalogFile, catalog, { mode: 0o600 });
+    await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv, catalogFile), { mode: 0o600 });
     const environmentFile = join(home, "environments.toml");
     if (!opts.paneSlot) stops.push(() => rm(environmentFile, { force: true }));
     await writeFile(

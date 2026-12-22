@@ -1,4 +1,5 @@
 import { turnRate } from "../turn-rates.js";
+import { outsideEventNote } from "../run-manifest.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // The claim-time builder for a workflow run on the runner: it turns a claim (plus the run's launch, row and revision) into
 // the WorkflowRunSpec the workflow loop runs (createWorkflowLoop(specOf)). This is where the run's money lives, the same
@@ -524,9 +525,10 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const nodePolicy = callPolicyOf(deps.store, claim.runId, claimed, mcp);
     const tierModel = (tier: string | undefined): CapModel | undefined => (providers.get((tier as Tier | undefined) ?? "default") ?? providers.get("default"))?.capModel;
 
+    // A trigger's event is data in the state, which any step may read: each model step is told where it came from.
+    const operatorSystem = [read.launch?.operatorSystem, outsideEventNote(claimed.input, read.launch?.inputOrigin)].filter(Boolean).join("\n\n") || undefined;
     // The run's completer for a call node's `llm` tool: one completion on the run's models, its tier's model (the proxy
     // books it under the cap like a model node's).
-    const operatorSystem = read.launch?.operatorSystem;
     const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never, operatorSystem);
 
     // In a run's own process only its parent runner can read the trigger.

@@ -36,7 +36,8 @@ type Held = {
    *  janitor (ArchilClaim.leave). */
   readonly archil?: { revoke(): Promise<void>; leave?(): Promise<void> } | undefined;
   readonly ws?: { end(): Promise<void> };
-  /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (the CLI spec's). */
+  /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (pi's spec: only those a
+   *  runner's close left for the park). */
   readonly keys?: { release(): void } | undefined;
   /** The run's model login its host supplied (host-model-login.ts), dropped at every release: a later claim asks anew,
    *  with a key pair of its own. */

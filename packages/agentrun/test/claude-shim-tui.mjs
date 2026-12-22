@@ -1,9 +1,10 @@
 // The pinned Claude Code TUI through the shim against a stand-in front, for claude-shim.test.mjs. Run inside `unshare -rn`
 // (a network namespace with loopback alone, brought up here), so nothing can leave the machine:
-//   unshare -rn node test/claude-shim-tui.mjs <claude binary> <scratch dir> <steps JSON>
+//   unshare -rn node test/claude-shim-tui.mjs <claude binary> <scratch dir> <steps JSON> [startClaudeShim options JSON]
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
-// turn holding "refuse" is refused; an interrupt is answered. Prints one JSON line: each capture of the pane, the frames
+// turn holding "refuse" is refused; an interrupt is answered. A step ["pause", ms] ends the attach as a paused run does,
+// and the next one takes `ms` to come. Prints one JSON line: each capture of the pane, the frames
 // the front got, the shim's request log, and why the shim said it was over, if it did.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { claudeLaunch, startClaudeShim } from "../lib/claude-shim.mjs";
 
-const [, , bin, dir, stepsJson] = process.argv;
+const [, , bin, dir, stepsJson, optionsJson] = process.argv;
 execFileSync("ip", ["link", "set", "lo", "up"]);
 const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const history = fixture("history.jsonl");
@@ -53,12 +54,15 @@ function fresh() {
   });
 }
 
+let pause; // ends the attach as a run's idle pause does
+let wakes = 0; // how long the next attach takes
 const front = createServer((req, res) => res.writeHead(404).end());
 front.on("upgrade", (req, sock) => {
   const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
   sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
   send({ history, open: false });
+  pause = () => sock.end(wsFrame(8, Buffer.concat([Buffer.from([1000 >> 8, 1000 & 0xff]), Buffer.from("the run is paused")])));
   const onText = async (text) => {
     const frame = JSON.parse(text);
     got.push(frame);
@@ -101,15 +105,17 @@ front.on("upgrade", (req, sock) => {
   });
 });
 await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
-const attach = () =>
-  new Promise((resolve, reject) => {
+const attach = async () => {
+  await sleep(wakes);
+  return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${front.address().port}/attach`);
     ws.addEventListener("open", () => resolve(ws), { once: true });
     ws.addEventListener("error", () => reject(new Error("no front")), { once: true });
   });
+};
 
 const log = [];
-const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line) });
+const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...JSON.parse(optionsJson ?? "{}") });
 let closed;
 shim.closed.then((how) => (closed = how));
 const launch = claudeLaunch(shim);
@@ -125,6 +131,7 @@ let failed;
 try {
   for (const [kind, arg, ms = 20_000] of JSON.parse(stepsJson)) {
     if (kind === "sleep") await sleep(arg);
+    if (kind === "pause") (wakes = arg), pause();
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);
     if (kind === "cap") caps[arg] = pane();

@@ -12,7 +12,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES } from "../model-access.js";
-import { refuseModelLoginWhileEarlierRunner, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -56,6 +56,8 @@ interface RunCreateDeps<Handed> {
   needRunnableAgent(id: string): Promise<AgentEntry>;
   startRunOf(entry: AgentEntry, body: Json, options?: StartOptions): Promise<StartedRun>;
   readonly store: Store;
+  /** No runner in this server's process (ServeOptions.runnerApart). */
+  readonly runnerApart: boolean;
   readonly agents: {
     request<T>(read: () => Promise<T>): Promise<T>;
     readonly store: { runOfOrigin(key: string): ReturnType<typeof runOfOrigin> };
@@ -83,7 +85,7 @@ interface RunCreateDeps<Handed> {
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   byServerToken,
-  store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
+  store, runnerApart, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor,
   learning, turnSwitch, needRunnableAgent, triggers, targets, startRunOf,
@@ -146,7 +148,11 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       throw new ApiError("forbidden", "Only a server token can set model_access: the run's host supplies its model login.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: "model_access" } });
     }
     // A runner of an earlier build would read the launch without it and run the run on a key: refused while one is there.
-    if (isObject(body) && body.model_access !== undefined) await refuseModelLoginWhileEarlierRunner(store.runners);
+    if (isObject(body) && body.model_access !== undefined) {
+      await refuseModelLoginWhileEarlierRunner(store.runners);
+      // A server with no runner of its own takes its runners' word for how they keep runs apart.
+      if (runnerApart) await refuseModelLoginWhileShared(store.runners, store.settings);
+    }
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
     if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {

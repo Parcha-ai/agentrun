@@ -21,7 +21,7 @@ import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
-import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
+import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, LoginRestart, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
@@ -662,7 +662,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           // cap limited that answer's output.
           let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
           capCuts.reset();
-          for (let attempt = 0; !outcome; attempt += 1) {
+          for (let attempt = 0; !outcome; ) {
             const current = drive;
             try {
               await harness.drive(current);
@@ -684,8 +684,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
                 // stop, and reads the session as it was: the turn is open now, its prompt pending, so it reads open_turn.
                 next = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
+              // The provider refused the login's token: the turn resumes the same way in a CLI on the new one.
+              else if (error instanceof LoginRestart) drive = await open(attempt);
               // The CLI exited mid-turn: the drive is rebuilt from the log and the turn resumes, a few times.
-              else if (error instanceof Restart && attempt < RESTARTS) drive = await open(attempt + 1);
+              else if (error instanceof Restart && attempt < RESTARTS) drive = await open((attempt += 1));
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }

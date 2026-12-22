@@ -528,14 +528,19 @@ export class JournalPositionChanged extends Error {
   constructor(readonly nextSeq: number) { super("The journal changed during admission."); }
 }
 
-/** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
- *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
+/** The newest command of `kind` a writer read and built on, by its `id` (0: the run has none). */
+export interface CommandAfter { readonly kind: string; readonly id: number }
+
+/** A command's write (Store.command). `after`: written only while the run's newest command of each named kind is still the
+ *  one its writer read; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
   readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
   readonly receipt?: CommandReceipt;
-  readonly after?: { readonly kind: string; readonly id: number };
+  /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
+  readonly wakesParked?: true;
+  readonly after?: CommandAfter | readonly CommandAfter[];
 }
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.
@@ -852,7 +857,7 @@ export interface ChannelPostRow {
   /** Until when a sender's claim holds the post (state sending); null when none does. */
   readonly claimedUntil: number | null;
   /** The try whose claim took the post last, and whose settle may write it (Channels.settle's fence); null once a write
-   *  outside every claim (a redelivery's landing, a drop, a start's release) took it from that try. */
+   *  outside every claim (a redelivery's landing, a drop, a stop's release) took it from that try. */
   readonly claim: string | null;
   readonly createdAt: number;
 }
@@ -902,9 +907,10 @@ export interface Channels {
    *  took it, for the one caller that took it; undefined for any other at the same time, and for a post sent, dropped or
    *  held. */
   claim(id: string, now: number, leaseMs: number, token: string): Promise<ChannelPostRow | undefined>;
-  /** Every claim on `channel`'s posts let go (sending back to queued, no try's claim): a server's start, when it is the
-   *  store's one server and no try of an earlier one is still out. Answers how many. */
-  release(channel: string): Promise<number>;
+  /** The claims the tries `tokens` hold on `channel`'s posts let go (sending back to queued, no try's claim): a server's
+   *  stop, for the tries it cut, so the next server need not wait their claims out. Another try's claim stands: it may
+   *  still be sending. Answers how many. */
+  release(channel: string, tokens: readonly string[]): Promise<number>;
   /** A try's outcome: the post's new state (`to`, none for a try that leaves it as it is), with `attempt` added to its
    *  channel's tries in the same transaction, once by its tryId. Fenced by `claim`, the token of the claim that made the
    *  try: the state is written only while the post still holds that lease, so a write that comes late, after a newer
@@ -1112,8 +1118,9 @@ export interface NewTrigger {
  *  undefined otherwise, as when there is no such trigger. `ifUpdatedAt`: the row's updatedAt is still this one.
  *  `ifSource`: its source is still this one, as the store keeps it; two writes in one millisecond share an updatedAt, so a
  *  write that must never land over another source write (a seal, an edit) gives both. */
-/** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). */
-export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string };
+/** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). `ifNextAt`: this is still its next
+ *  time, so of the servers whose timers fired for one time, one takes it. */
+export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
 /** The receipt read by a host operation before it tried to act. */
 type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;
@@ -1205,8 +1212,9 @@ export interface Agents {
   /** Creates the agent, or renames it (name, description) when it exists. */
   put(agent: { id: string; name: string; description?: string | null }): Promise<void>;
   /** The agent row and its first revision, current, in one transaction: both or neither. `workspace`: the workspace a
-   *  scoped request made it in (workspace-scope.ts), written with it; absent, none. */
-  create(agent: { id: string; name: string; description?: string | null; workspace?: string }, firstRevision: NewRevision): Promise<void>;
+   *  scoped request made it in (workspace-scope.ts), written with it; absent, none. `receipt`: the request's key, kept
+   *  with the agent's id in the same transaction; one that already made an agent is refused (AlreadyCommitted). */
+  create(agent: { id: string; name: string; description?: string | null; workspace?: string }, firstRevision: NewRevision, receipt?: MutationKey): Promise<void>;
   get(id: string): Promise<AgentRow | undefined>;
   /** The agent an external reference ("<source>:<kind>:<id>") maps to (Runs.createInline), or undefined before its first
    *  run. */
@@ -1283,8 +1291,9 @@ export interface Triggers {
   all(): Promise<TriggerRow[]>;
   /** The trigger and, while it is enabled, its scope rows (`scopes`), in one transaction: a scope another enabled trigger
    *  holds is refused (StoreConstraint on trigger_scopes), nothing written; one made on for an archived agent too
-   *  (AgentArchived), and one made at all, off too, for an agent being deleted (AgentDeleting). */
-  create(trigger: NewTrigger, scopes?: readonly TriggerScope[]): Promise<TriggerRow>;
+   *  (AgentArchived), and one made at all, off too, for an agent being deleted (AgentDeleting). `receipt`: as
+   *  Agents.create's, with the trigger's id. */
+  create(trigger: NewTrigger, scopes?: readonly TriggerScope[], receipt?: MutationKey): Promise<TriggerRow>;
   /** The fields given changed, `updatedAt` set: undefined when there is no such trigger. With `scopes`, its scope rows
    *  rewritten in the same transaction (none while it is off); a patch that turns it off drops them. One that leaves it
    *  on for an archived agent, turned on or moved there, is refused (AgentArchived), nothing written; one that turns it
@@ -1311,11 +1320,12 @@ export interface Triggers {
   scoped(kind: string, scope: string): Promise<string[]>;
   /** `firings` recorded and the trigger's `patch` applied, in one transaction; a key already there is not recorded again
    *  (`created` false for it). With `room`, a due firing is refused (TriggerFull, nothing written) while the trigger holds
-   *  `room` due already. Undefined when there is no such trigger. With `conversation` (a conversation's event, its one
+   *  `room` due already. Undefined when there is no such trigger, or, with `ifNextAt`, when that is no longer its next
+   *  time (another server took it, or an edit moved it): nothing is written. With `conversation` (a conversation's event, its one
    *  firing): when that firing is recorded now, the conversation's row must still be as the claim read it, else
    *  ConversationMoved and nothing is written; with the claim's `opener`, the row names that firing as its opener, in the
    *  same transaction (claimConversation). */
-  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim; device?: DeviceAdmission }): Promise<{ created: boolean[] } | undefined>;
+  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; ifNextAt?: number; room?: number; conversation?: ConversationClaim; device?: DeviceAdmission }): Promise<{ created: boolean[] } | undefined>;
   /** A device event must still belong to the same enabled subscription when its run starts. */
   deviceActivation(triggerId: string): Promise<string | undefined>;
   /** The firing's row, shown or kept for its day. */
@@ -2360,8 +2370,8 @@ export interface TriggerSettingRow {
 }
 
 export interface TriggerSettings {
-  /** Every (scope, field) the adapter has, by scope then field. */
-  get(adapter: string): Promise<TriggerSettingRow[]>;
+  /** Every (scope, field) the adapter has, by scope then field; with `scope`, that scope's alone. */
+  get(adapter: string, scope?: string): Promise<TriggerSettingRow[]>;
   /** Saves (inserts or replaces in place) the sealed value for the adapter's scope and field. */
   put(setting: { adapter: string; scope: string; field: string; sealed: string }): Promise<void>;
   /** A scope's fields go (a deleted trigger's). */
