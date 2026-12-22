@@ -112,15 +112,22 @@ export function tuiConfig(own) {
   return [...top, SESSION_CONFIG.trimEnd(), "", "[analytics]", "enabled = false", ...rest, ""].join("\n");
 }
 
-/** The run's effort from the person's own Codex config (model_reasoning_effort): a run takes low, medium or high, so
- *  minimal goes as low and xhigh as high; none, or another word, leaves the agent's. */
-export function ownEffort(own) {
-  const m = /^\s*model_reasoning_effort\s*=\s*"([a-z]+)"/m.exec((own ?? "").split(/^\s*\[/m)[0]);
-  return m ? ({ minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "high" })[m[1]] : undefined;
+/** TOML's comments and strings, whichever starts first: a quote in a comment, or a # in a string, starts nothing. */
+const TOML_TOKENS = /#.*|"""(?:\\[\s\S]|[^\\])*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/g;
+
+/** The person's own top-level setting `key`, a one-line string, in their Codex config (`own`), its key bare or quoted, or
+ *  undefined. A line inside a multi-line string, a comment or a table is no setting. */
+function ownSetting(own, key) {
+  const lines = (own ?? "").replace(TOML_TOKENS, (token) => (/^(#|"""|''')/.test(token) ? "" : token));
+  return new RegExp(`^[ \\t]*(["']?)${key}\\1[ \\t]*=[ \\t]*(["'])([^"'\\n]+)\\2`, "m").exec(lines.split(/^\s*\[/m)[0])?.[3];
 }
 
+/** The run's effort from the person's own Codex config (model_reasoning_effort): a run takes low, medium or high, so
+ *  minimal goes as low and xhigh as high; none, or another word, leaves the agent's. */
+export const ownEffort = (own) => ({ minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "high" })[ownSetting(own, "model_reasoning_effort")];
+
 /** The model the person's own Codex config names (model), or undefined. */
-export const ownModel = (own) => /^\s*model\s*=\s*(["'])([^"'\n]+)\1/m.exec((own ?? "").split(/^\s*\[/m)[0])?.[2];
+export const ownModel = (own) => ownSetting(own, "model");
 
 /** The person's Codex config.toml, or undefined when there is none or it can't be read. */
 function ownConfig(env) {

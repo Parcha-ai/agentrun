@@ -811,6 +811,21 @@ test("a run's effort from the person's Codex config: minimal is low and xhigh hi
   assert.equal(ownEffort(undefined), undefined);
   const { ownModel } = await import("../lib/codex.mjs");
   assert.deepEqual(['model = "gpt-x"\n', "model_provider = \"openai\"\n  model='gpt-x' # mine\n", '[profiles.fast]\nmodel = "gpt-x"\n', '# model = "gpt-x"\n', undefined].map(ownModel), ["gpt-x", "gpt-x", undefined, undefined, undefined]);
+  // As TOML reads it: a quoted key is the key, and a line of a multi-line string or a comment is no setting.
+  const told = 'model = "other"\n[profiles.fast]\n';
+  const read = {
+    '"model" = "gpt-x"\n': "gpt-x",
+    "'model' = 'gpt-x'\n": "gpt-x",
+    [`instructions = """\n${told}say \\""" twice\n"""\nmodel = "gpt-x"\n`]: "gpt-x",
+    [`instructions = '''\n${told}'''\nmodel = "gpt-x"\n`]: "gpt-x",
+    [`instructions = """\n${told}"""\n`]: undefined,
+    '# mine: """\nmodel = "gpt-x"\n# """\n': "gpt-x",
+    'notify = ["say", "#1 \'\'\'"]\nmodel = "gpt-x"\n': "gpt-x",
+    'model = """\n"""\n"other" = "gpt-x"\n': undefined,
+    'model_provider = "gpt-x"\n': undefined,
+  };
+  for (const [own, model] of Object.entries(read)) assert.equal(ownModel(own), model, own);
+  assert.equal(ownEffort('instructions = """\nmodel_reasoning_effort = "low"\n"""\n"model_reasoning_effort" = "xhigh"\n'), "high");
 });
 
 test("the run's end while the TUI is attached closes the TUI, which would only try to reconnect, and says why", { timeout: 60_000 }, async (t) => {
@@ -1604,6 +1619,17 @@ test("two plain starts at the same moment: one saves the model, the other finds 
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(edited.seen.puts.map((put) => [put.ifMatch, put.body.definition.instructions]), [['"rev-1"', TODAY], ['"rev-2"', `${TODAY} Mine.`]]);
   assert.match(out.err, /is now on gateway\/gpt-x/);
+});
+
+test("an agent put on another harness, or off its sandbox, between the read and the model's save is refused as at a first read: nothing more is saved and no run starts", { timeout: 60_000 }, async (t) => {
+  const cases = { harness: [{ harness: "claude-agent" }, /runs the claude-agent harness/], sandbox: [{ computer: undefined, place: { mode: "local" } }, /has no sandbox \(it runs in its local place, with no computer\)/] };
+  for (const [name, [editedBeforePut, why]] of Object.entries(cases)) {
+    const { seen, start } = await modelStart(t, `codex-model-unfit-${name}`, { editedBeforePut });
+    const out = await start();
+    assert.equal(out.code, 2, out.err);
+    assert.match(out.err, why);
+    assert.deepEqual([seen.puts.length, seen.runs.length], [1, 0], name);
+  }
 });
 
 test("a short model name the server reads as the model the agent is on already changes and says nothing", { timeout: 60_000 }, async (t) => {

@@ -315,7 +315,8 @@ async function broughtToToday({ cli, target, io, say, agents, listed, before, in
 /** The caller's own agent `agent`, as just `read`, put on `model`, the one their own `label` settings name (an id, or a
  *  short name the server reads), under the server's gateway: so the run about to start, and each after it, is on it. One
  *  line says the model changed, or that it did not and why, with the model the run is on; the start goes on in each case.
- *  An agent saved since it was read (another terminal's start at the same moment) is read again, once. */
+ *  An agent saved since it was read (another terminal's start at the same moment) is read again, once, and refused as at
+ *  the first read when it no longer suits the TUI (paneAgentRefusal): no run starts on it. */
 async function onOwnModel({ cli, target, io, say, label, harness, capabilities, agent, read, model }) {
   const gateway = capabilities.models?.route_prefix;
   const asked = model.includes("/") || typeof gateway !== "string" ? model : `${gateway}/${model}`;
@@ -325,7 +326,9 @@ async function onOwnModel({ cli, target, io, say, label, harness, capabilities, 
   let done = await save();
   if (done.refused?.status === 412) {
     const now = (await call(cli, target, io, "GET", `/agents/${encodeURIComponent(agent)}`, undefined, { signal }).catch(() => undefined))?.answer;
-    if (now?.definition) (read = now), (done = await save());
+    const unfit = now && paneAgentRefusal(agent, now.definition, harness);
+    if (unfit) throw cli.fail(REFUSED, `${say}: ${unfit}`);
+    if (now) (read = now), (done = await save());
   }
   const was = read.definition.model;
   const { saved, refused, not } = done;
