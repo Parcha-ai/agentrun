@@ -39,10 +39,10 @@ test("a run's recipe: Grok's file with the runtime, a model table on the proxy's
   assert.ok(recipe.helpers.every((h) => !JSON.stringify(h).includes('..')));
   for (const model of ['a~v1', 'z'.repeat(200)]) assert.ok(grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }).files['.grok/config.toml'].includes(`model = "${model}"`));
   for (const model of ['grok"\n[x]', '', 'a b', 'a\\', '${HOME}', 'z'.repeat(201)]) assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model, release: RELEASE }), /not a model name/);
-  // Its git is the one on the PATH Grok is started with.
-  const bin = scratch();
-  writeFileSync(join(bin, 'git'), '');
-  const own = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: RELEASE, path: `${bin}:/usr/bin` });
+  // Its git is the first a process can run on the PATH Grok is started with.
+  const [bin, plain] = [scratch(), scratch()];
+  for (const [dir, mode] of [[plain, 0o644], [bin, 0o755]]) writeFileSync(join(dir, 'git'), '', { mode });
+  const own = grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: RELEASE, path: `${plain}:${bin}:/usr/bin` });
   assert.deepEqual(own.helpers.filter((h) => h.argv[0] === 'git').map((h) => h.program), [join(bin, 'git'), join(bin, 'git')]);
   // A release with no runtime pinned is refused; aarch64's runtime is pinned (taken out of its binary, not run).
   assert.throws(() => grokRecipe({ command: '/x/grok', runtime: '/x/runtime', model: 'grok-4.7', release: { ...GROK_PIN.releases['linux-aarch64'], runtime: undefined } }), /ACP_BINARY_UNPINNED/);

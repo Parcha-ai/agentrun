@@ -28,7 +28,7 @@ import { GROK_PIN, type GrokRelease } from "./grok-facts.js";
 import { checkGrokRuntime } from "./grok-install.js";
 import { recipeFile } from "./goose.js";
 import type { AcpHelper } from "./host/own-helpers.js";
-import { ownProcesses } from "./host/own-processes.js";
+import { childrenListed, ownProcesses } from "./host/own-processes.js";
 import { GROK_PROXY_ENV, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
 import { ACP_CODES } from "./facts.js";
 import { AcpBinaryRefused, acpPlatform, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
@@ -49,12 +49,13 @@ const SAFE_GIT = ["safe.bareRepository=explicit", "core.fsmonitor=", "core.hooks
  *  not started with, so the helper names its exact value. */
 const SAFE_GIT_ENV = { GIT_CONFIG_PARAMETERS: "'safe.bareRepository=explicit' 'core.fsmonitor=' 'core.hooksPath=/dev/null' 'core.attributesFile=/dev/null' 'core.quotePath=false'" };
 
-/** `name` as a shell's `command -p` finds it (the default PATH), or as `path` does: the first file there. */
+/** `name` as a shell's `command -p` finds it (the default PATH), or as `path` does: the first executable file there. */
 function which(name: string, path: string = "/usr/bin:/bin"): string {
   for (const dir of path.split(delimiter)) {
     const at = join(dir || ".", name);
     try {
-      if (dir.startsWith("/") && statSync(at).isFile()) return at;
+      const file = statSync(at);
+      if (dir.startsWith("/") && file.isFile() && file.mode & 0o111) return at;
     } catch {
       /* not here */
     }
@@ -205,6 +206,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
     beforeStart: async (command) => {
+      if (!childrenListed()) throw new Error("acp: this host's /proc does not list a process's children, so Grok Build's agent host cannot be told from another process: Grok is not started");
       await verifyPinnedBinaryAsync(command, release.sha256);
       await checkGrokRuntime(rt, release);
       await refuseWritable(rt);

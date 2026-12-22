@@ -1,7 +1,5 @@
-// Grok Build 2.0.25 itself as an AgentRun harness: the pinned binary and runtime as installGrok lays them, the shipped
-// recipe and Grok's proxy, on the kernel's booking, against a fake Messages origin on loopback (test/fake-anthropic.mjs).
-// No real model, no spend. The install is the folder AGENTRUN_TEST_GROK names (`grok` and `runtime/`, as installGrok
-// lays them), and nothing else; without it every test here skips and says why. Run it with no network, loopback up:
+// Grok Build 2.0.25 itself (AGENTRUN_TEST_GROK names its install; unset, every test skips) with the shipped recipe and
+// proxy, on the kernel's booking, against a fake origin (fake-anthropic.mjs): no real model. No network, loopback up:
 //   unshare -rn sh -c 'ip link set lo up && AGENTRUN_TEST_GROK=<install> node --test test/grok-binary.test.mjs'
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
