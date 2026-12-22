@@ -1229,11 +1229,13 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   const billable_units = answered.billableUnits;
   if (answered.status < 200 || answered.status >= 300) {
     const detail = answered.over ? `an answer ${overWords}` : detailOf(answered.text);
-    return {
+    const failed: FalAnswer = {
       ok: false, model, request_id: id, billable_units,
       ...(retryReads && temporaryRead(answered.status) ? { retryable: true } : {}),
       error: scrub(`${RESULT_ANSWERED}${answered.status} for its result: ${detail}.${failedResultCharge(billable_units)}`, key),
     };
+    if (answered.status === 422 && !answered.over && contentPolicyRefusal(answered.text)) CONTENT_POLICY_RESULTS.add(failed);
+    return failed;
   }
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
@@ -1331,6 +1333,25 @@ export function falResultStatus(answer: FalAnswer): number | undefined {
   if (answer.ok || !("error" in answer) || !answer.error.startsWith(RESULT_ANSWERED)) return undefined;
   const status = /^(\d{3}) for its result: /.exec(answer.error.slice(RESULT_ANSWERED.length))?.[1];
   return status === undefined ? undefined : Number(status);
+}
+
+/** The failed result reads that are the provider's content policy refusing the job's input: a 422 whose detail has an
+ *  entry of type content_policy_violation. Kept beside the answer, never on it, so the answer reads as before. */
+const CONTENT_POLICY_RESULTS = new WeakSet<FalAnswer>();
+
+/** Whether fal's 422 `text` names its content policy: by an entry's type alone, never its words, which can quote the input. */
+function contentPolicyRefusal(text: string): boolean {
+  try {
+    const { detail } = JSON.parse(text) as { detail?: unknown };
+    return Array.isArray(detail) && detail.some((one) => (one as { type?: unknown } | null)?.type === "content_policy_violation");
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `answer` is a job's result refused by the provider's content policy (CONTENT_POLICY_RESULTS). */
+export function refusedByContentPolicy(answer: FalAnswer): boolean {
+  return CONTENT_POLICY_RESULTS.has(answer);
 }
 
 /** One page of the server's fal model listing for a query (falModelOptions on its own config): fal's catalog less every
