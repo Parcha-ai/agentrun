@@ -84,6 +84,27 @@ test("a fix that main has moved under is told which files, and what changed in t
   assert.match(moved(shop, money, conflict, "you/shop"), /git pull -q --no-rebase origin main/);
 });
 
+test("without GitHub, a fix joined by hand is taken with main's other changes, however often main moves", async (t) => {
+  const shop = shopCopy(t), read = (path) => readFileSync(join(shop, path), "utf8");
+  const w = { shop, github: undefined, message: async () => {} }, back = (said) => Board.prototype.back.call(w, card, said), card = { ...money };
+  // The agent works in the clone it had at its start: it never has main's new commits.
+  const old = join(shop, "..", "old"); openShop(fileURLToPath(new URL("shop", at)), old); git(old, "fetch", "-q", shop, "main"); git(old, "reset", "-q", "--hard", "FETCH_HEAD");
+  const mine = (text) => hand(old, { "README.md": text });
+  for (const [id, text] of [["1", "one\n"], ["2", "one\ntwo\n"]]) {
+    const one = { ...slug, id };
+    assert.equal((await propose(shop, one, hand(shop, { "README.md": text, [`src/${id}.mjs`]: "export {};\n" }))).ok, true);
+    merge(shop, one);
+    const said = await propose(shop, card, mine(id === "1" ? "mine\n" : "one\nmine\n"));
+    assert.deepEqual(said.conflict, ["README.md"]);
+    await back(said);
+    const joined = await propose(shop, card, mine(`${text}mine\n`));
+    assert.equal(joined.ok, true, joined.line);
+    assert.deepEqual(joined.files.map((f) => [f.path, f.plus, f.minus]), [["README.md", 1, 0]]);
+  }
+  merge(shop, card);
+  assert.deepEqual([read("README.md"), has(shop, "src/1.mjs"), has(shop, "src/2.mjs")], ["one\ntwo\nmine\n", true, true]);
+});
+
 test("a ticket's prompt says where the code is, whose commits they are, and how to hand them in", () => {
   assert.match(prompt(slug), /git clone -q inputs\/shop\.bundle[^]*-b slug\/issue-8[^]*user\.name "Slug"[^]*ask_person/);
   assert.match(prompt(slug, "you/shop"), /git clone -q https:\/\/github\.com\/you\/shop\.git[^]*git bundle create -q \/workspace\/fix\.bundle HEAD/);
@@ -589,6 +610,21 @@ test("an answer to a question that is gone is not sent as something else, and le
   Object.assign(run, { status: "working", pending: undefined });
   await w.board.vote(id, 1);
   assert.deepEqual([w.calls.filter(([, p]) => p.endsWith("/messages")).length, poll.closed_at], [0, undefined]);
+});
+
+test("the person posts alone, and a reply to an open poll is its answer, sent once", async (t) => {
+  const { t: timeline } = feed(), w = world(t, { timeline }), sent = () => w.calls.filter(([, p]) => p === "/runs/run-8/messages").map((c) => c[2]);
+  w.board.start(["8"]);
+  await w.board.tick();
+  assert.equal((await w.board.post("morning")).text, "morning");
+  const { id, poll } = await timeline.poll("8", { question: "Which?", options: ["Keep it", "Move it"] });
+  Object.assign(w.runs.get("run-8"), { status: "input_required", pending: { kind: "question", question: "Which?", asked_at: "1" } });
+  await w.board.tick();
+  const long = "No. ".repeat(100).trim();
+  await Promise.allSettled([w.board.post(long, id), w.board.post(long, id)]);
+  assert.deepEqual([sent(), poll.answer], [[long], long]);
+  await w.board.tick(); await w.board.tick();
+  assert.equal(sent().filter((text) => text === long).length, 1);
 });
 
 test("a teammate's post is not sent as the answer to a question asked since the run was read", async (t) => {

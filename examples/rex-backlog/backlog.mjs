@@ -68,6 +68,7 @@ export async function propose(shop, t, bundle) {
   catch { return { ok: false, line: "its bundle has no commits git can read" }; }
   finally { rmSync(file, { force: true }); }
   if (tried(shop, "merge-base", "main", branch(t)).status !== 0) return { ok: false, line: "its commits do not start from the shop's main" };
+  for (const told of t.joins ?? []) joined(shop, t, told);
   const { commits, files } = changes(shop, t);
   if (!files.length) return { ok: false, line: "nothing is committed" };
   // The project's checks are what the fix is held to, so a fix does not change them.
@@ -75,6 +76,20 @@ export async function propose(shop, t, bundle) {
   if (off) return { ok: false, line: `${off.path} is not part of a ticket: take it out` };
   const result = await tested(shop, t), { plus, minus } = count(files);
   return result.ok ? { ok: true, line: `+${plus} −${minus}, ${result.line}`, tests: result.passed, commits, files } : result;
+}
+
+/** Without GitHub an agent has no way to fetch main. It joins the files it was told of by hand, and this makes the merge commit it could not: its own version of those files, and main's other changes. */
+function joined(shop, t, { main, files }) {
+  const room = `${shop}-${branch(t)}`;
+  git(shop, "worktree", "add", "-q", "--force", "--detach", room, branch(t));
+  try {
+    tried(room, "merge", "-q", "--no-commit", "--no-ff", main);
+    const clash = git(room, "diff", "--name-only", "--diff-filter=U").trim().split("\n").filter(Boolean);
+    if (clash.some((f) => !files.includes(f)) || (clash.length && tried(room, "checkout", "-q", "--ours", "--", ...clash).status !== 0)) return; // it conflicts again, and its agent hears of it
+    git(room, "add", "-A");
+    git(room, "commit", "-q", "--allow-empty", "-m", "Join main");
+    git(shop, "update-ref", `refs/heads/${branch(t)}`, git(room, "rev-parse", "HEAD").trim());
+  } finally { git(shop, "worktree", "remove", "--force", room); }
 }
 
 /** The tests of a ticket's branch joined with what main has now, in a folder of its own. */

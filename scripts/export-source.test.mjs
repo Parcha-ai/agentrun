@@ -67,6 +67,17 @@ test('the eve cookbook exports its source mount without local sessions or compil
   for (const path of privateFiles) assert.ok(!listing.includes(`agentrun-dsl-source/${path}`), path);
 });
 
+test('a backlog board that has run leaves nothing in the export', async t => {
+  const f = await fixture(t);
+  const left = ['examples/rex-backlog/.work/header', 'examples/rex-backlog/.work/board.json', 'examples/rex-backlog/.work/shop/README.md'];
+  for (const path of left) await f.write(path, 'PRIVATE_BOARD_FIXTURE\n');
+  await f.write('examples/rex-backlog/board.mjs', 'export {};\n');
+  await f.run();
+  const listing = await f.listing();
+  assert.ok(listing.includes('agentrun-dsl-source/examples/rex-backlog/board.mjs'));
+  for (const path of left) assert.ok(!listing.includes(`agentrun-dsl-source/${path}`), path);
+});
+
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'agentrun-source-export-'));
   t.after(() => rm(root, { recursive: true, force: true }));

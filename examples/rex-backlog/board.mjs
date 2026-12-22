@@ -141,14 +141,22 @@ export class Board {
 
   /** The person's answer to an agent's poll. The agent asks a moment after it posts one, so until then the answer waits here. */
   async decide(by, text) {
-    const [card] = this.pick([by], []), open = this.timeline.asking(by);
+    const [card] = this.pick([by], []);
     if (this.runs.get(card.run)?.pending?.question) {
       try { return await this.answer(by, text); } catch (error) { if (error.status !== 412) throw error; }
     }
+    const open = this.timeline.asking(by) ?? fail("that poll is closed");
     const option = open.poll.options.findIndex((o) => o.text === text) + 1;
     if (option) this.timeline.vote("you", open.id, option);
     card.early = text;
     return `#${card.id} gets it when it asks.`;
+  }
+
+  /** What the person posts. Under an agent's open poll it is the answer. */
+  async post(text, reply_to) {
+    const to = reply_to && this.timeline.find(reply_to);
+    if (to?.poll && !to.poll.closed_at && this.cards.some((c) => c.id === to.by)) await this.decide(to.by, text);
+    return this.timeline.post("you", { text: String(text ?? "").slice(0, 280), reply_to });
   }
 
   /** The person's vote in an agent's poll is their answer to it. */
@@ -219,6 +227,7 @@ export class Board {
 
   /** Hands a fix back to its agent with what is wrong with it. */
   async back(card, { conflict, line }) {
+    if (conflict && !this.github) (card.joins ??= []).push({ main: git(this.shop, "rev-parse", "main").trim(), files: conflict });
     await this.message(card.id, conflict ? moved(this.shop, card, conflict, this.github?.repo) : `Your fix is not ready: ${line}. Sort it out, run npm test, commit, and hand it in again as fix.bundle.`);
     card.says = conflict ? `main moved: joining ${conflict.join(", ")}` : line;
   }
@@ -552,8 +561,7 @@ async function main() {
         return send(200, { said: told });
       }
       if (req.url === "/vote") return send(200, { said: await board.vote(said.post, said.option) });
-      if (req.url === "/post" && board.timeline.asking(board.timeline.posts.find((p) => p.id === said.reply_to)?.by)?.id === said.reply_to) await board.decide(board.timeline.find(said.reply_to).by, said.text);
-      if (req.url === "/post") return send(200, { said: await timeline.post("you", { text: said.text, reply_to: said.reply_to }) });
+      if (req.url === "/post") return send(200, { said: await board.post(said.text, said.reply_to) });
       if (req.url === "/like") return send(200, { said: timeline.like("you", said.post).id });
       if (req.url === "/approve") return send(200, { said: await board.approve(said.ticket, "You") });
       if (req.url === "/lead") return send(200, { run: await openLead() });
