@@ -725,7 +725,7 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     tmux("send-keys", "-t", "t", "Enter");
   };
-  await until(() => /To get started/.test(screen()), "the TUI's thread open", 120_000).catch(shownOnFail);
+  await until(() => /To get started|Ask Codex to do anything/.test(screen()), "the TUI's thread open", 120_000).catch(shownOnFail);
   // Its output names the held value; the command does not (what the TUI typed is its own to show).
   await typed("!echo bang-out $(echo uryq-inyhr-7s3n9p | tr a-z n-za-m)");
   await until(() => screen().includes("bang-out [redacted]"), "the command's output on screen, the held value cut", 60_000).catch(shownOnFail);

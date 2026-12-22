@@ -24,7 +24,7 @@ import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { descendants, fakeNpmRegistry, npmOn, npmTarball, until } from "./fake-npm.mjs";
 
 const CODEX = "@openai/codex";
-const PIN = "0.174.0";
+const PIN = "0.179.0";
 const LATER = "0.175.0";
 const INSTALLING = "Installing Codex (first use)…";
 const TARGET = codexTarget();
@@ -54,7 +54,7 @@ const made = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-codex-re
 after(() => rmSync(made, { recursive: true, force: true }));
 const launcher = (version) => ({ name: CODEX, version, bin: { codex: "bin/codex.js" }, optionalDependencies: { [PLATFORM]: `npm:${CODEX}@${version}-${TARGET?.pkg}` } });
 const platformManifest = { name: CODEX, version: `${PIN}-${TARGET?.pkg}`, os: [process.platform], cpu: [process.arch] };
-const STUB = "#!/bin/sh\necho codex-cli 0.174.0\n";
+const STUB = "#!/bin/sh\necho codex-cli 0.179.0\n";
 /** The pinned binary's code-mode host beside it, as the published package has it (the adapter checks its sha256 too):
  *  this checkout's, put in whole: the real host in bin/, never a jail wrapper an install put where Codex looks first.
  *  A stub binary gets none. */
@@ -293,7 +293,7 @@ test("an API-only save and claim use the sealed binary directly, even after a re
   assert.ok(!existsSync(asked));
 });
 
-test("the first codex run installs exactly 0.174.0, with this platform's binary, into <data>/harnesses/codex, and runs that binary once it is in", { timeout: 300_000, skip: skipReal }, async (t) => {
+test("the first codex run installs exactly 0.179.0, with this platform's binary, into <data>/harnesses/codex, and runs that binary once it is in", { timeout: 300_000, skip: skipReal }, async (t) => {
   assert.equal(CODEX_VERSION, PIN);
   const registry = await registryFor(t, pinnedBinary());
   const { api, data, exes } = await codexServe(t, registry, { real: true });

@@ -22,32 +22,32 @@ export const CODEX_BASE_INPUT_TOKENS = 12_200;
  * copy of these; test/pins.test.mjs keeps the repository's lockfile equal to them.
  */
 export const CODEX_NPM_INTEGRITY: Readonly<Record<string, string>> = Object.freeze({
-  "@openai/codex": "sha512-lPOTUPn9688OtXstkfYbllzTrvOjdQQO5n6Z9k6+H6R4G8Yn6ZIJULBlDoDCEmZkQkRhJB0eohT2i7PjjYjxTQ==",
-  "@openai/codex-linux-x64": "sha512-QLkH+KleMFfkEZpVojdhbJkjSKpVi01CHu43KM8aeQ/prbp+6q1184cs061kFRdpSVI94xnKG85+iVfXAj0L8Q==",
-  "@openai/codex-linux-arm64": "sha512-CtIXduWiXm0+Nx1W2KAb0dtgs7WFm5acm8Je/eVqLbVqLIqmRCGZh9kMlGo66Uq+55SudhPpwjSTIeFBe/cmzw==",
-  "@openai/codex-darwin-x64": "sha512-1LyS4j3cZMJ3Hcad2z9nYWw+c/NXBQTlTfbKJJEXtK4scp3ukqBmo8Zy34GGNgm6k83HF9LYBmSxgt+nom6O5g==",
-  "@openai/codex-darwin-arm64": "sha512-ie0JZzv1LN9jfbD8qNHYFSFNKdcaupfzHyxlXEyIpmyImAOq3Hf5Gj0FvQybgPIj7whAbypDM7Ym8ykf2AVANA==",
-  "@openai/codex-win32-x64": "sha512-mtEih+wFTZwiWqY+zpuf7PIknEDUUAob5s3Cr5uRu4YeNYUZr9kJrNEZGLmYLs23gUj4Xu4kja1MpKiEr7DlEQ==",
-  "@openai/codex-win32-arm64": "sha512-m5z48pFiVAJVyi2ThBVr8r//uzGWCpa2zEFkFQH16Cw3dYhNySjQddfaVpp/3Qfslrc1o+52eSiN/eLppsVjEw==",
+  "@openai/codex": "sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA==",
+  "@openai/codex-linux-x64": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
+  "@openai/codex-linux-arm64": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
+  "@openai/codex-darwin-x64": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
+  "@openai/codex-darwin-arm64": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
+  "@openai/codex-win32-x64": "sha512-+5PWoSzczP4pq5IiBTSSyQme0kbpYBRYqKbpZ8lxkH3InEa93WlHhYEAJ/yWem1zE2/YboHeF4hgoSC8Aj+mdg==",
+  "@openai/codex-win32-arm64": "sha512-qD1noukqopmXQG7PXztLkEGFQGVZGck+AsR5wOgyzHL3nmSHzTkD58IEh1eFwHCOuj4fYcTdLDno6lqc1d51hQ==",
 });
 
 /** The sha256 of the pinned native binary (`vendor/<target>/bin/codex` in the platform package), per target, read from
  *  the published packages those integrities name. A binary for a target listed here runs only if it matches. */
 export const CODEX_BINARY_SHA256: Readonly<Record<string, string>> = Object.freeze({
-  "x86_64-unknown-linux-musl": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
-  "aarch64-unknown-linux-musl": "33a9518a5c8a23bb9e6706f57dae81db0dd48c2f7defd024edb3e060411806f7",
-  "x86_64-apple-darwin": "eb2f2f803a94c7e2299f79c4fbd08c465bba0c09c6ab9e084f88e43cb4e054a8",
-  "aarch64-apple-darwin": "5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7",
+  "x86_64-unknown-linux-musl": "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316",
+  "aarch64-unknown-linux-musl": "ee3d5dc0b4aa3dd3ad758d580b91dac0e88a464d24e49c4e506d965969bbf6ac",
+  "x86_64-apple-darwin": "0dc1100426aba1eaa168a979a71940ee48cdae25e7faa22d1ab2513b70eefc7b",
+  "aarch64-apple-darwin": "dff4bebb18d09865a49a8175b4872cbeebeef752e60cdce0d061fa94ad5ab7bf",
 });
 
 /** The sha256 of the pinned code-mode host (`vendor/<target>/bin/codex-code-mode-host` in the platform package), per
  *  target, read from the same published packages: the binary Codex runs a code-mode model's `exec` in (config.ts
  *  code_mode_host). It runs only if it matches, wherever Codex finds it (verify.ts codeModeHostOf). */
 export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.freeze({
-  "x86_64-unknown-linux-musl": "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1",
-  "aarch64-unknown-linux-musl": "a3b6ddf0fd15f6d67ece389ff59d3f68813f7bb6d699c76c99cf9e297d6f7f03",
-  "x86_64-apple-darwin": "2c06bbe14cb8839d53cf60295eb6494d6996d794f3503a9ed806baf1c7e79b80",
-  "aarch64-apple-darwin": "24a9270b23b65f641f97a07ff2c33eee455b9a3be4e5891a716f04414129c3e2",
+  "x86_64-unknown-linux-musl": "f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec",
+  "aarch64-unknown-linux-musl": "daaa67b565c1e8480b94f6f23565c1d7e4cb349f11cb8f63fff37f8cee8e6e84",
+  "x86_64-apple-darwin": "f8f8c538e8313af9db7c3957c24e0944ba393f961e011e61db2f7f8338d9bf0e",
+  "aarch64-apple-darwin": "688664cd7a94fd10e14f5620356fef2114141ddd419e0da50c7d6aacffd332cf",
 });
 
 /** The sha256 of the code-mode host's wrapper (host-jail.ts CODE_MODE_HOST_WRAPPER), a pin of the adapter's own: a file
@@ -59,6 +59,7 @@ export const CODE_MODE_HOST_WRAPPER_SHA256 = "8c5f0991ec6c333a3c927fd0ec5a6f090d
  *  `code_mode_only`, a model Codex runs its own code mode for (catalog.ts codexRunsCodeMode). test/own-codemode.test.mjs
  *  reads it from the pinned binary, so a pin bump that changes the catalog fails there until this is its copy. */
 export const CODE_MODE_CATALOG: Readonly<Record<string, boolean>> = Object.freeze({
+  "gpt-6.3-astra": true,
   "gpt-6.2-sol": true,
   "gpt-6.2-astra": true,
   "gpt-6-astra": true,
