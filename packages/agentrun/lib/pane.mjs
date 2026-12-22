@@ -395,8 +395,8 @@ export async function ownAgent({ cli, target, io, name, harness, label, capabili
     if (definition.computer && sizeRefused(made.refused)) {
       const next = PANE_SIZES[PANE_SIZES.findIndex((size) => size.cpus === definition.computer.cpus) + 1];
       const { computer: _computer, ...rest } = definition;
+      io.stderr.write(`${say}: this server refused that box size for the ${label} agent; asking for ${next ? `${next.cpus} vCPU and ${next.memory_mb / 1024} GiB` : "the server's own size"}\n`);
       definition = next ? { ...rest, computer: paneComputer(next) } : rest;
-      io.stderr.write(`${say}: this server refused that box size, so the ${label} agent made for you has ${next ? `${next.cpus} vCPU and ${next.memory_mb / 1024} GiB` : "the server's own box size"}\n`);
       key = keyOf(definition);
       continue;
     }

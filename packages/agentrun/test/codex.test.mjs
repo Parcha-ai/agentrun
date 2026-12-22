@@ -1574,7 +1574,7 @@ test("a create refused for something else is not sent again with fewer tools", {
 for (const [what, most, computers, said] of [
   ["2 vCPU and 4 GiB", { cpus: 2, memory_mb: 4096 }, [BIG_BOX, SMALL_BOX], ["2 vCPU and 4 GiB"]],
   ["4 vCPU and 4 GiB, the memory alone refused", { cpus: 4, memory_mb: 4096 }, [BIG_BOX, SMALL_BOX], ["2 vCPU and 4 GiB"]],
-  ["1 vCPU and 2 GiB", { cpus: 1, memory_mb: 2048 }, [BIG_BOX, SMALL_BOX, undefined], ["2 vCPU and 4 GiB", "the server's own box size"]],
+  ["1 vCPU and 2 GiB", { cpus: 1, memory_mb: 2048 }, [BIG_BOX, SMALL_BOX, undefined], ["2 vCPU and 4 GiB", "the server's own size"]],
 ]) {
   test(`a server that allows a box of ${what} makes the agent at the next size it takes, each step said in one line`, { timeout: 60_000 }, async (t) => {
     const { seen, run } = await cloudWith(t, "codex-box-size", { createRefused: boxOver(most) });
@@ -1582,7 +1582,7 @@ for (const [what, most, computers, said] of [
     assert.equal(out.code, 0, out.err);
     assert.deepEqual(seen.agents.map((made) => made.definition.computer), computers);
     assert.equal(new Set([...seen.refusedKeys, ...seen.keys]).size, computers.length, "each definition under its own key");
-    for (const size of said) assert.ok(out.err.includes(`agentrun codex: this server refused that box size, so the Codex agent made for you has ${size}\n`), out.err);
+    for (const size of said) assert.ok(out.err.includes(`agentrun codex: this server refused that box size for the Codex agent; asking for ${size}\n`), out.err);
     assert.deepEqual([seen.puts, seen.runs.length], [[], 1]);
   });
 }
