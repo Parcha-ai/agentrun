@@ -179,8 +179,10 @@ export interface ModuleChecks {
   /** Why it cannot run on `env` whatever key is saved (its binary is not where its setting says, say), in words that end
    *  with what to do; undefined when nothing is missing. Its offer then says this and names no key, where without it a
    *  harness that lacks both would be offered as one a key runs. An error it throws whose `code` is one its facts'
-   *  `install.codes` name is refused with that fix (install, pins), so the start's reason says to restart once fixed. */
-  missing?(env: NodeJS.ProcessEnv): string | undefined | Promise<string | undefined>;
+   *  `install.codes` name is refused with that fix (install, pins), so the start's reason says to restart once fixed.
+   *  `held`: the run is held, its model kept from running (AdapterNeeds.heldRefusal), so its agent never starts: what only
+   *  its model needs (a gateway) is not asked, its install still is. */
+  missing?(env: NodeJS.ProcessEnv, launch?: { readonly held: boolean }): string | undefined | Promise<string | undefined>;
 }
 
 /** What serve hands a harness module beside the built-ins (HarnessTableModule.entries' second argument): the builders the
@@ -313,7 +315,7 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     // What no key fixes is said first (a binary): a refusal for it names no key.
     let lacks: string | undefined;
     try {
-      lacks = await missing?.(env);
+      lacks = await missing?.(env, { held: needs.heldRefusal !== undefined });
     } catch (error) {
       throw unavailable(error);
     }
@@ -653,10 +655,10 @@ async function grokLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
  *  the agent names none (harness-grok.ts grokModel); its start's probe asks of that default. */
 function grokEntryOf(facts: AdapterFacts): HarnessEntry {
   const base = moduleEntryOf(facts, grokLaunch, {
-    missing: async (env) => {
+    missing: async (env, launch) => {
       const found = await grokMissing(env);
       if ("missing" in found) throw ownerRefused(found.missing);
-      return env.AGENT_MODEL_BASE_URL ? undefined : GROK_NO_GATEWAY;
+      return launch?.held || env.AGENT_MODEL_BASE_URL ? undefined : GROK_NO_GATEWAY;
     },
     promises: ACP_PROMISES,
     // Read when called, as agy's: harness-grok's import of model.js reaches this table while it is still loading.

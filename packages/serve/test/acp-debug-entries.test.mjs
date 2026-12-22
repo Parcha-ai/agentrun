@@ -248,7 +248,7 @@ test("Grok on the gateway: its proxy is given the model's own output ceiling her
   assert.deepEqual([offer?.available, offer?.default_model, offer?.models, offer?.ready_models], [true, runs[0], runs, runs]);
 });
 
-test("a held run whose model was refused at its create still gets its adapter, so its claim holds the computer: agy's, Muse's and Grok's are given a model of their own; a run that is not held is refused the same model", { timeout: 60_000 }, async (t) => {
+test("a held run whose model was refused at its create still gets its adapter, so its claim holds the computer: agy's, Muse's and Grok's are given a model of their own; a run that is not held keeps the model it names", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
   const data = join(await scratch(t), "agents");
   await standIn(data, "agy", recording.AGY_PIN, "antigravity");
@@ -266,7 +266,16 @@ test("a held run whose model was refused at its create still gets its adapter, s
       assert.deepEqual(calls.map((call) => [call.factory, call.model]), [[factory, own]]);
     }
     const gated = { ...env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key" };
-    await assert.rejects(harnessTable(gated)[id].adapter(gated, { model: { provider: "agent-model", modelId: "not a model" }, models }), /"not a model" is not (one|a model name)/);
+    const refused = { model: { provider: "agent-model", modelId: "not a model" }, models };
+    if (id !== "grok") {
+      await assert.rejects(harnessTable(gated)[id].adapter(gated, refused), /"not a model" is not one/);
+      continue;
+    }
+    // The recording package's Grok makes no adapter, so it refuses no name: it is handed the run's own.
+    calls.length = 0;
+    await harnessTable(gated).grok.adapter(gated, refused);
+    assert.deepEqual(calls.map((call) => call.model), ["not a model"]);
+    await assert.rejects(harnessTable(env).grok.adapter(env, refused), /AGENT_MODEL_BASE_URL/, "not held, no gateway: refused");
   }
 });
 
