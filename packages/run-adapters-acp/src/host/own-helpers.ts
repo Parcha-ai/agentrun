@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
-import { endedSince, readAgain, type FileId, type OwnProcess } from "./own-processes.js";
+import { endedSince, readAgain, type FileId, type Origin, type OwnProcess } from "./own-processes.js";
 
 /** One of a helper's arguments, in order:
  *  - a string: matched as written but for its holes, each in braces, a brace never anything else: `{home}` the private
@@ -160,8 +160,10 @@ type Read = Pick<OwnProcess, "pid" | "start" | "exe" | "file" | "argv">;
  *  one has its grace (strayOf), and what it starts no helper's parent. `below` lists a parent before its children, as
  *  ownProcesses does. A process may exec while the walk reads it or its children (env into the shell it runs, in the
  *  same pid), so each is tried once more as it is read again: one whose file is not the one its shape names, and the
- *  parent of a child that is no helper under what it was read as. */
-export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<number>, agent: number, helpers: readonly ResolvedHelper[], home: string, reads: ProcessReads = PROC_READS): Map<number, string[]> {
+ *  parent of a child that is no helper under what it was read as. What started each is kept in `origins` while it runs:
+ *  a process whose parent ended (the system gives it another) is judged as what started it, and one whose start by a
+ *  helper or the agent was never read is no helper, unless what holds it now starts it. */
+export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<number>, agent: number, helpers: readonly ResolvedHelper[], home: string, reads: ProcessReads = PROC_READS, origins: Map<number, Origin> = new Map()): Map<number, string[]> {
   const found = new Map<number, string[]>();
   if (helpers.length === 0) return found;
   const named = new Map(helpers.map((helper) => [helper.name, helper]));
@@ -187,18 +189,32 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
   };
   const parentsOf = (pid: number) => (pid === agent ? ["agent"] : found.get(pid));
   const read = new Map(below.map((p) => [p.pid, p]));
+  for (const pid of origins.keys()) if (!read.has(pid)) origins.delete(pid);
+  /** What started `p`: the names of the process it is a child of, or of the one it was when that has ended. */
+  const startedBy = (p: OwnProcess): readonly string[] | undefined => {
+    const was = origins.get(p.pid);
+    if (was === undefined || was.start !== p.start) return parentsOf(p.parent);
+    return was.parent === p.parent ? (parentsOf(p.parent) ?? was.parents) : was.parents;
+  };
+  const keep = (p: OwnProcess, parents: readonly string[]) => {
+    const was = origins.get(p.pid);
+    if (p.start !== undefined && !(was?.start === p.start && was.parent !== p.parent)) origins.set(p.pid, { start: p.start, parent: p.parent, parents });
+  };
   for (const p of below) {
-    if (way.has(p.pid) || p.pending) continue;
-    const parents = parentsOf(p.parent);
+    if (way.has(p.pid)) continue;
+    const parents = startedBy(p);
     if (parents === undefined) continue;
+    keep(p, parents);
+    if (p.pending) continue;
     let names = helpersOf(p, parents);
     const up = read.get(p.parent);
     if (names.length === 0 && p.parent !== agent && up !== undefined) {
       const now = reads.again(up.pid, up.start);
-      const above = parentsOf(up.parent);
+      const above = startedBy(up);
       const upNames = now && above ? helpersOf({ ...up, ...now }, above, false) : [];
       if (upNames.length > 0) {
         found.set(up.pid, upNames);
+        keep(p, upNames);
         names = helpersOf(p, upNames);
       }
     }
