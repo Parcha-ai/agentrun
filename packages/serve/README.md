@@ -5356,10 +5356,12 @@ one commit deep and check it out on the run's own branch `agentrun/<run>` in `re
 `repo/.git/agentrun-files`, so an agent with `read` and no shell can still find what to open. The run's system prompt
 names the repository, the branch, the commit and the list, or why there is no checkout. On a server that keeps runs'
 folders on Archil, once the run's checkout is in its folder, the server builds or refreshes a warm copy of the repository's
-objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
-later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
-repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
-copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
+objects on the run's disk, bounded by half the checkout's time left. A checkout with a token for the repository uses
+`repos/<owner>/<name>.warm`. Anonymous checkouts, including those in a workspace or after a refused token request, use
+`repos/<owner>/<name>.warm@public`. A later run with the same access fetches only what is new. Local checkouts have no
+warm copy. A run borrows only the packs and checks out the commit GitHub just sent into a repository of its own.
+An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the copy. A checkout
+waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
 whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
 quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout runs again with no copy in
 an exec of its own, given the checkout's whole time again (its start later by at most that quarter). A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
@@ -6537,9 +6539,9 @@ key for it and hands the operator no compute provider key.
    git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
    same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
    minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
-   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
-   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
-   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   branch, and a pull request only from a branch the pane pushed. The server looks up mirror generations only after
+   the run gets a token. A pane's clone borrows the workspace's mirror only after a successful fetch with that token.
+   Without a token or after a failed fetch, the clone skips all generations and goes directly to GitHub. On
    Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
    once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
    GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the

@@ -454,7 +454,7 @@ export async function prCheckoutForClaim(
   // A repository's checkout borrows from the repository's warm copy on the run's Archil disk where the fetch runs on it
   // (Archil's exec): never in Mode 1 (warmCopyOf), nor in a computer, whose exec mounts nothing else. It is made on the
   // run's own branch either way.
-  if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}), branch: `agentrun/${run}`, ...(launch.push ? { push: true } : {}), ...(warm ? { warm: (repo: string) => warmCopyOf(workspace, repo) } : {}) });
+  if (kind === "repository") return repoCheckout({ ...common, ...(launch.repo !== undefined ? { repo: launch.repo } : {}), branch: `agentrun/${run}`, ...(launch.push ? { push: true } : {}), ...(warm ? { warm: (repo, scope) => warmCopyOf(workspace, repo, scope) } : {}) });
   return prCheckout(common);
 }
 
@@ -736,19 +736,21 @@ printf '%s %s %s %s %s\\n' "$commit" "$files" "\${branch:--}" "$mode" "\${fetche
 
 /** A warm copy of a repository (REPO_SCRIPT): a folder of git objects on the run's own disk that a checkout borrows from
  *  and refreshes, so a second run on the same repository fetches only what is new. On Archil alone (warmCopyOf): `key`,
- *  a folder of the run's disk the exec mounts (repos/<owner>/<name>.warm: the agent's own disk, or its workspace's when
+ *  a folder of the run's disk the exec mounts (the agent's own disk, or its workspace's when
  *  the run is on it), in no run's folder, so no computer mounts it. `path`, a folder of this machine's, is no server's:
  *  a test's, which runs the same scripts on this machine. */
 export type WarmCopy = { readonly path: string } | { readonly key: string };
 
 /** Where repository `repo`'s warm copy is for a checkout on `workspace`: a folder of its Archil disk. None where the run's
  *  folder is this machine's (Mode 1): there the checkout is as it always was, one commit deep with no copy. None for a
- *  name the server never builds a path from. */
-export function warmCopyOf(workspace: Workspace, repo: string): WarmCopy | undefined {
+ *  name the server never builds a path from. Older copies may include objects fetched with the server's App. Only a
+ *  checkout with a token for this repository may mount one. Anonymous fetches have their own copy from the first
+ *  fetch on, including when a mint was refused. No repository name can contain "@". */
+export function warmCopyOf(workspace: Workspace, repo: string, access: "app" | "anonymous"): WarmCopy | undefined {
   if (localFolderOf(workspace) !== undefined) return undefined;
   const [owner = "", name = "", extra] = repo.split("/");
   if (extra !== undefined || !REPO_OWNER.test(owner) || !REPO_NAME_PART.test(name) || name === "." || name === "..") return undefined;
-  return { key: `repos/${owner}/${name}.warm` };
+  return { key: `repos/${owner}/${name}.warm${access === "app" ? "" : "@public"}` };
 }
 
 /** What a repository's checkout reads of the run, beside a pull request's options: `repo`, the launch's (the start body's,
@@ -759,7 +761,7 @@ export type RepoCheckoutOptions = PrCheckoutOptions & {
   /** For tests: the move-aside folder's name (moveAside). */
   readonly asideName?: () => string;
   /** Where the repository's warm copy is (warmCopyOf), for the repository the run names; none: a one-deep fetch alone. */
-  readonly warm?: (repo: string) => WarmCopy | undefined;
+  readonly warm?: (repo: string, access: "app" | "anonymous") => WarmCopy | undefined;
   /** The run's own branch the checkout is made on (agentrun/<run>); none: detached, as before. */
   readonly branch?: string;
   /** The run holds a credential to push its branch with and is not held to read-only commands: only then is it told it
@@ -834,7 +836,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<RepoCh
   // The fetch and the copy into the run's folder share the checkout's time.
   const budget = options.timeoutMs ?? CHECKOUT_MS;
   let deadline = Date.now() + budget;
-  const warm = options.warm?.(repo);
+  const warm = options.warm?.(repo, token ? "app" : "anonymous");
   let sha = "", count = "", branch = "", used = "", fetched = "", copy: string | undefined;
   const landed = async (): Promise<boolean | undefined> => workspace.read(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`).then(
     (bytes) => Buffer.from(bytes).toString("utf8").trim() === claim,

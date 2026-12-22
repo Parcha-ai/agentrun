@@ -562,7 +562,7 @@ test("the token is revoked exactly once on every way out: a stop during the chec
     disk.noExec = true;
     const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/x1/work");
     const { revoked, ...keys } = once();
-    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/x1", warm: () => warmCopyOf(workspace, "acme/widgets"), ...keys });
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/x1", warm: (repo, access) => warmCopyOf(workspace, repo, access), ...keys });
     assert.match(made.note, /could not be checked out/);
     assert.deepEqual(disk.calls.filter((call) => call.op === "exec").map((call) => call.mounts.warm ?? "-").slice(0, 2), ["repos/acme/widgets.warm", "-"], "tried with the copy, then with none");
     assert.deepEqual(revoked, [TOKEN], "an exec that throws");
@@ -576,7 +576,7 @@ test("the token is revoked exactly once on every way out: a stop during the chec
     const watch = setInterval(() => { if (proxy.stalled.length > 0) stop.abort(new Error("stopped")); }, 20);
     t.after(() => clearInterval(watch));
     const { revoked, ...keys } = once();
-    await assert.rejects(repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/s1", warm: () => warmCopyOf(workspace, "acme/widgets"), timeoutMs: 12_000, ...keys, signal: stop.signal }), /stopped/);
+    await assert.rejects(repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: proxy.url, branch: "agentrun/s1", warm: (repo, access) => warmCopyOf(workspace, repo, access), timeoutMs: 12_000, ...keys, signal: stop.signal }), /stopped/);
     assert.deepEqual(revoked, [TOKEN], "a stop during the copy step");
     assert.ok(procsNaming(proxy.url).length > 0, "the copy step's exec is still running (an Archil exec is not stopped)");
     proxy.release();
@@ -588,7 +588,7 @@ test("the token is revoked exactly once on every way out: a stop during the chec
     const disk = new FakeArchilDisk();
     const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/ok/work");
     const { revoked, ...keys } = once();
-    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/ok", warm: () => warmCopyOf(workspace, "acme/widgets"), ...keys });
+    const made = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: upstream.url, branch: "agentrun/ok", warm: (repo, access) => warmCopyOf(workspace, repo, access), ...keys });
     assert.deepEqual([made.warm, made.copy], ["none", "built"], made.note);
     assert.deepEqual(revoked, [TOKEN], "a run that lands");
   }
@@ -892,7 +892,30 @@ test("the token is in the fetches from GitHub alone: never in the warm copy, nev
   assert.deepEqual(readdirSync(warm).sort(), ["agentrun-tip", "objects"], "objects and the tip alone: no config, no HEAD, no hooks");
 });
 
-test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (repos/<owner>/<name>.warm), mounted for the checkout's exec alone and made at its first use; a second run on the disk borrows it", { timeout: 120_000 }, async (t) => {
+test("a workspace checkout uses only the anonymous warm copy, including when the disk has an older copy", { timeout: 120_000 }, async (t) => {
+  const { prCheckoutForClaim } = await import("../dist/runner/pr-checkout.js");
+  const gh = join(await scratch(t), "gh");
+  const repo = "acme/widgets";
+  pullRepo(gh, repo);
+  const disk = new FakeArchilDisk();
+  const web = `file://${gh}`;
+  const folder = (run) => archilWorkspace(disk, `agents/example/runs/${run}/work`);
+  const workspace = folder("earlier");
+  const earlier = await repoCheckout({ workspace, repo, web, mint: MINT, warm: (name, access) => warmCopyOf(workspace, name, access) });
+  assert.equal(earlier.copy, "built", earlier.note);
+
+  const store = { runs: { workspace: async () => "example" } };
+  const claim = (run) => prCheckoutForClaim({ store, sealKey: Buffer.alloc(32), githubWeb: web }, run, folder(run), { repo, input: {} }, { hold: () => {} }, undefined, undefined, "repository");
+  const before = disk.calls.length;
+  const first = await claim("first");
+  const next = await claim("next");
+  assert.deepEqual([first.warm, first.copy], ["none", "built"], first.note);
+  assert.deepEqual([next.warm, next.copy], ["borrowed", "refreshed"], next.note);
+  const mounts = disk.calls.slice(before).filter((call) => call.op === "exec").map((call) => call.mounts.warm);
+  assert.deepEqual([...new Set(mounts)], ["repos/acme/widgets.warm@public"]);
+});
+
+test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (repos/<owner>/<name>.warm@public), mounted for the checkout's exec alone and made at its first use; a second run on the disk borrows it", { timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   pullRepo(gh, "acme/widgets");
@@ -900,8 +923,8 @@ test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (re
   const made = [];
   for (const run of ["r1", "r2"]) {
     const workspace = archilWorkspace(disk, `agents/acme-0123456789abcdef/runs/${run}/work`);
-    const warm = warmCopyOf(workspace, "acme/widgets");
-    assert.deepEqual(warm, { key: "repos/acme/widgets.warm" });
+    const warm = warmCopyOf(workspace, "acme/widgets", "anonymous");
+    assert.deepEqual(warm, { key: "repos/acme/widgets.warm@public" });
     const one = await repoCheckout({ workspace, repo: "acme/widgets", input: { content: "x" }, web: `file://${gh}`, branch: `agentrun/${run}`, warm: () => warm });
     made.push([one.warm, one.copy]);
     assert.equal(Buffer.from(await workspace.read(`${CHECKOUT_DIR}/.git/HEAD`)).toString(), `ref: refs/heads/agentrun/${run}\n`);
@@ -909,8 +932,8 @@ test("Mode 2: the warm copy is a folder of the run's disk beside the agents' (re
   }
   assert.deepEqual(made, [["none", "built"], ["borrowed", "refreshed"]]);
   const execs = disk.calls.filter((call) => call.op === "exec");
-  assert.ok(execs.every((call) => call.mounts.warm === "repos/acme/widgets.warm"), JSON.stringify(execs.map((call) => call.mounts)));
-  assert.ok([...disk.files.keys()].some((key) => key.startsWith("repos/acme/widgets.warm/objects/pack/")), "the copy is on the disk");
+  assert.ok(execs.every((call) => call.mounts.warm === "repos/acme/widgets.warm@public"), JSON.stringify(execs.map((call) => call.mounts)));
+  assert.ok([...disk.files.keys()].some((key) => key.startsWith("repos/acme/widgets.warm@public/objects/pack/")), "the copy is on the disk");
   const workspace = archilWorkspace(disk, "agents/acme-0123456789abcdef/runs/r3/work");
   for (const folder of ["agents/acme-0123456789abcdef/runs/r1/work", "agents/other", "repos"]) {
     await assert.rejects(workspace.exec(["true"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 10_000, mounts: { other: folder } }), /only a folder under repos\/ is|no folder of the disk/, folder);
@@ -1237,9 +1260,9 @@ test("a refresh removes temporary packs from interrupted refreshes", { timeout: 
 test("warmCopyOf: a folder of the run's Archil disk; none for a run folder of this machine (Mode 1), nor for a name the server never builds a path from", () => {
   const disk = new FakeArchilDisk();
   const archil = archilWorkspace(disk, "agents/a-0123456789abcdef/runs/r1/work");
-  assert.deepEqual(warmCopyOf(archil, "acme/widgets"), { key: "repos/acme/widgets.warm" });
-  for (const repo of ["acme/..", "acme", "acme/a/b", "-x/y"]) assert.equal(warmCopyOf(archil, repo), undefined, repo);
-  assert.equal(warmCopyOf(localWorkspace("/srv/data/disk/agents/a-0123456789abcdef/runs/r1/work"), "acme/widgets"), undefined);
+  assert.deepEqual(warmCopyOf(archil, "acme/widgets", "app"), { key: "repos/acme/widgets.warm" });
+  for (const repo of ["acme/..", "acme", "acme/a/b", "-x/y"]) assert.equal(warmCopyOf(archil, repo, "anonymous"), undefined, repo);
+  assert.equal(warmCopyOf(localWorkspace(tmpdir()), "acme/widgets", "anonymous"), undefined);
 });
 
 test("Mode 1: a run's repository checkout through the claim is as it always was: one commit deep on the run's own branch, no copy step, nothing made under repos/", { timeout: 120_000 }, async (t) => {
