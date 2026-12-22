@@ -338,14 +338,21 @@ async function attachLive<D extends PageDriver>(c: Custody<D>, scope: Scope, rec
     if (refusal) throw new BrowserFailureError(refusal);
   }
   const held = c.held.driver(record.tag);
-  // A live socket alone is insufficient if a target failed interception since the previous call.
   const observer = c.held.observer(record.tag);
+  const signal = bound ? AbortSignal.any([scope.signal, bound]) : scope.signal;
+  // A parallel call may be deciding a request while a child target joins. Wait for setup without
+  // tearing down that call's hold, even when this read is cancelled or the child fails to attach.
+  if (held && needsHold(actions) && observer && !observer.closed && !observer.holding) {
+    await observer.waitForInterception(signal);
+    signal.throwIfAborted();
+  }
   if (held && !observer?.closed && !c.held.watch(record.tag)?.closed && (!needsHold(actions) || observer?.holding)) return held;
+  if (held && needsHold(actions) && observer?.inUse && !observer.closed) throw new BrowserFailureError(noHold);
   if (held) await c.held.detach(record.tag);
   const provider = await scopeProvider(c, scope);
   const ref: LeaseRef = { id: record.resourceId!, tag: record.tag };
   try {
-    return await connect(c, bound ? { ...scope, signal: AbortSignal.any([scope.signal, bound]) } : scope, provider, ref);
+    return await connect(c, bound ? { ...scope, signal } : scope, provider, ref);
   } catch (error) {
     if (!(await markEnded(c, scope, record, provider))) throw failure(error, scope, c.redact);
     return null;
@@ -381,9 +388,14 @@ async function connect<D extends PageDriver>(c: Custody<D>, scope: Scope, provid
   const open = c.options.openObserver ?? EffectObserver.open.bind(EffectObserver);
   const observer = kept && !kept.closed ? kept : policy ? await open(target, policy === "allow" ? null : effectDecider(policy, c.options.decisions), batchTimeoutMs,
     { requireRecording: needsHold(policy), signal: scope.signal }).catch((error) => { unattached = error; return null; }) : null;
+  // A reconnect may have replaced just the driver. Only this new attachment owns its cleanup.
+  if (needsHold(policy) && observer && observer === kept && !observer.closed && !observer.holding) {
+    try { await observer.waitForInterception(scope.signal); }
+    catch (error) { dropWatch(); await closeDriver(driver); throw error; }
+  }
   // A policy that holds requests never degrades to browsing without the hold.
   if (needsHold(policy) && (!observer?.holding || observer.closed)) {
-    observer?.close();
+    if (observer !== kept || !observer?.inUse) observer?.close();
     dropWatch();
     await closeDriver(driver);
     scope.signal.throwIfAborted();

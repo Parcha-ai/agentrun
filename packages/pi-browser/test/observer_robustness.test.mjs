@@ -3,6 +3,7 @@
 // parsed is refused and never left paused, and a dial's headers reach the browser's upgrade request.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -53,6 +54,42 @@ test("a setup that fails after the socket opened closes the socket", async (t) =
   await assert.rejects(EffectObserver.open({ sdkCdpUrl: fake.url }, null), /./, "open fails with the browser's refusal");
   const closed = await Promise.race([fake.closed.then(() => true), settle(3_000).then(() => false)]);
   assert.equal(closed, true, "the observer's socket is closed after its setup failed");
+});
+
+test("cancelling a pending WebSocket upgrade ends the attach and closes the connection", { timeout: 5000 }, async (t) => {
+  const controller = new AbortController();
+  const closed = Promise.withResolvers();
+  const server = http.createServer();
+  let connection;
+  server.once("upgrade", (_request, socket) => {
+    connection = socket;
+    socket.once("end", () => socket.end());
+    socket.once("close", closed.resolve);
+    controller.abort();
+  });
+  t.after(() => { connection?.destroy(); server.close(); });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const target = { sdkCdpUrl: `ws://127.0.0.1:${server.address().port}/` };
+  await assert.rejects(EffectObserver.open(target, effectDecider("deny"), 60_000, { signal: controller.signal }),
+    error => error === controller.signal.reason);
+  await closed.promise;
+});
+
+test("a recording host waits for a child joining during the initial page's interception setup", { timeout: 5000 }, async (t) => {
+  const fake = await startFakeCdp({ answer: (m, { send }) => {
+    if (m.method === "Fetch.enable" && m.sessionId === "S1") {
+      // The child arrives after open started waiting for the page, before the page's reply.
+      send({ method: "Target.attachedToTarget", params: {
+        sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: "https://example.test/frame" }, waitingForDebugger: false,
+      } });
+    }
+    return false;
+  } });
+  t.after(() => fake.close());
+  const observer = await EffectObserver.open({ sdkCdpUrl: fake.url }, effectDecider("deny"), 1000, { requireRecording: true });
+  t.after(() => observer.close());
+  assert.equal(observer.holding, true);
+  assert.deepEqual(fake.commands.filter(m => m.method === "Fetch.enable").map(m => m.sessionId), ["S1", "S2"]);
 });
 
 test("cancelling while interception is pending ends a recording host's attach", { timeout: 5000 }, async (t) => {

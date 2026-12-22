@@ -681,6 +681,62 @@ test("durable ask refuses pauses before the first recording and approves during 
   assert.deepEqual(sessions.sessions[0].pendingEffect.sent.map(row => row.held), ["allowed"]);
 });
 
+for (const mode of ["reuse", "reconnect", "decline", "reconnect-decline", "cancel", "detach"]) {
+  test(`a child joining during an approval preserves the parent hold on ${mode}`, { timeout: 10000 }, async (t) => {
+    const asked = Promise.withResolvers();
+    const decision = Promise.withResolvers();
+    const enabling = Promise.withResolvers();
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
+      enabling.resolve(m.id);
+      return true;
+    });
+    const rows = [];
+    let result;
+    const snapshot = async (_args, port) => {
+      const { effects } = await port.session();
+      const stop = effects.record(row => rows.push(row.held));
+      wire.send({ sessionId: "S1", method: "Fetch.requestPaused", params: {
+        requestId: "parent", request: { method: "POST", url: "https://example.test/save" },
+      } });
+      await asked.promise;
+      wire.send({ method: "Target.attachedToTarget", params: {
+        sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+      } });
+      const id = await enabling.promise;
+      if (mode.startsWith("reconnect")) await port.dropped();
+      const wait = new AbortController();
+      const read = port.session(wait.signal).then(async next => ({
+        same: next.effects === effects, page: await next.driver.snapshot({}),
+      })).catch(error => ({ failure: error.failure?.code ?? error.name }));
+      // The read starts with the child still waiting for its interception reply.
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === "cancel") wait.abort();
+      if (mode === "detach") wire.send({ method: "Target.detachedFromTarget", params: { sessionId: "S2" } });
+      else wire.send(mode.endsWith("decline") ? { id, error: { message: "interception unavailable" } } : { id, result: {} });
+      result = await read;
+      decision.resolve(false);
+      await effects.flush(undefined, 100);
+      stop();
+      return { content: [{ type: "text", text: "done" }] };
+    };
+    await session(t, [["snapshot"]], {
+      backend, provider, policy: { actions: "ask" }, tools: { snapshot },
+      decisions: { approveEffect: () => { asked.resolve(); return decision.promise; } },
+    });
+    assert.deepEqual(wire.commands.filter(m => m.params.requestId === "parent").map(m => m.method), ["Fetch.failRequest"]);
+    assert.deepEqual(rows, ["pending", "denied"]);
+    assert.equal(wire.upgrades.length, 1);
+    assert.equal(backend.tally().attaches, mode.startsWith("reconnect") ? 2 : 1);
+    if (mode.endsWith("decline")) assert.equal(result.failure, "browser_unavailable");
+    else if (mode === "cancel") assert.equal(result.failure, "AbortError");
+    else {
+      assert.equal(result.same, true);
+      assert.match(result.page, /Acme Corp/);
+    }
+  });
+}
+
 async function browserLosingInterception(t) {
   const declined = Promise.withResolvers();
   let unavailable = false;

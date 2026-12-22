@@ -79,9 +79,22 @@ export const observerFailure = (error: unknown): ObserverFailure => {
   return CODES.find((c) => c === code) ?? "attach_failed";
 };
 
+/** Cancelling a wait on a shared observer must leave its other calls alone. */
+async function waitForSetup(work: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  if (!signal) { await work; return; }
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { await Promise.race([work, cancelled]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
 export class EffectObserver {
   private next = 1;
-  private readonly pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
+  private readonly pending = new Map<number, { sessionId?: string; resolve(value: any): void; reject(error: Error): void }>();
   private readonly sessions = new Map<string, {
     targetId: string; type: string; url: string;
     /** Absent for targets we only observe. Only a successful Fetch.enable confirms interception. */
@@ -157,12 +170,23 @@ export class EffectObserver {
     return targets.length > 0 && targets.every(s => s.holds === true);
   }
 
+  /** Reattachment must not close the socket under another call's journal or paused decision. */
+  get inUse(): boolean { return this.listener != null || this.inflight.size > 0; }
+
+  /** A joining target is not yet a failed target. Each enable has its own deadline. */
+  async waitForInterception(signal?: AbortSignal): Promise<void> {
+    while (!this.closed) {
+      const pending = [...this.sessions.values()].flatMap(s => s.enabling ? [s.enabling] : []);
+      if (!pending.length) return;
+      await waitForSetup(Promise.all(pending), signal);
+    }
+  }
+
   /** `decide` null observes without holding. Decisions expire after `decideMs`. Standalone decisions need no recorder. A host that requires a
    *  recording waits for interception at attach and refuses pauses until its first record(). */
   static async open(target: AttachTarget, decide: EffectDecider | null, decideMs = 60_000, options: { requireRecording?: boolean; signal?: AbortSignal } = {}): Promise<EffectObserver> {
     options.signal?.throwIfAborted();
     const ws = openDial(target);
-    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(failed("attach_refused", "the effect observer could not reach the browser")); });
     // Where the browser's own DevTools endpoint is: the extension's connection to it is not a socket anyone chose.
     const endpoints = [target.sdkCdpUrl, target.dial?.url].flatMap((u) => { try { return [new URL(u!).href]; } catch { return []; } });
     const observer = new EffectObserver(ws, decide, decideMs, endpoints);
@@ -171,9 +195,13 @@ export class EffectObserver {
     ws.onmessage = (event) => { try { observer.receive(JSON.parse(String(event.data))); } catch {} };
     ws.onclose = () => observer.disconnected();
     const abort = () => observer.close();
-    options.signal?.addEventListener("abort", abort, { once: true });
     try {
+      await waitForSetup(new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(failed("attach_refused", "the effect observer could not reach the browser"));
+      }), options.signal);
       options.signal?.throwIfAborted();
+      options.signal?.addEventListener("abort", abort, { once: true });
       // New targets start paused, so nothing they send escapes before their Network and Fetch domains are on.
       await observer.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
       await new Promise((r) => setTimeout(r, 150));
@@ -188,7 +216,7 @@ export class EffectObserver {
           if (!observer.sessions.has(sessionId)) observer.setup({ sessionId, targetInfo: t, waitingForDebugger: false });
         }
       }
-      if (options.requireRecording) await Promise.all([...observer.sessions.values()].map(s => s.enabling));
+      if (options.requireRecording) await observer.waitForInterception(options.signal);
       options.signal?.throwIfAborted();
       return observer;
     } catch (error) {
@@ -250,7 +278,7 @@ export class EffectObserver {
     const id = this.next++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); resolve("late"); }, ms);
-      this.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } });
+      this.pending.set(id, { sessionId, resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } });
       try { this.ws.send(JSON.stringify({ id, method, params, sessionId })); } catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error as Error); }
     });
   }
@@ -277,6 +305,12 @@ export class EffectObserver {
     else if (m.method === "Target.detachedFromTarget") {
       const session = this.sessions.get(m.params.sessionId);
       this.sessions.delete(m.params.sessionId);
+      // A child that left while enabling interception may never answer that command.
+      if (session?.enabling) for (const [id, p] of this.pending) {
+        if (p.sessionId !== m.params.sessionId) continue;
+        this.pending.delete(id);
+        p.resolve(null);
+      }
       if (session) for (const cancel of session.deciding.values()) cancel();
       for (const [id, entry] of [...this.announced]) if (entry.sessionId === m.params.sessionId) this.unannounce(id);
       for (const [id, entry] of [...this.responding]) if (entry.sessionId === m.params.sessionId) this.answered(id);
