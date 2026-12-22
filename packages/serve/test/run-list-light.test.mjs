@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
+import { callerNow } from "../dist/run-caller.js";
 import { openStore } from "../dist/store/index.js";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -16,8 +17,9 @@ import { serve, withEnv } from "./support.mjs";
 const LIGHT = "/runs?status=working&view=light";
 const LEASE = { leaseMs: 600_000 };
 
-/** An API-only server with no runner whose lister builds only when asked, its view builds' reads (`seen.gets`, each view
- *  reads its run's row first) and listing writes (`seen.puts`) counted while `seen.on`. */
+/** An API-only server with no runner whose lister builds only when asked, a request's view builds' reads (`seen.gets`, each
+ *  view reads its run's row first) and listing writes (`seen.puts`) counted while `seen.on`. The server's own reads are
+ *  not: its change feed reads a run let go a moment earlier, to tell of it. */
 async function lightServer(t, options = {}) {
   if (PG_URL) {
     const schema = await freshSchema();
@@ -32,7 +34,7 @@ async function lightServer(t, options = {}) {
       for (const [name, into] of [["get", seen.gets], ["putListing", seen.puts]]) {
         const real = opened.runs[name];
         t.mock.method(opened.runs, name, async (id, ...rest) => {
-          if (seen.on) into.push(id);
+          if (seen.on && callerNow() !== undefined) into.push(id);
           return real.call(opened.runs, id, ...rest);
         });
       }
@@ -77,6 +79,10 @@ test("the light list reads working runs whose listings are all behind without bu
   assert.deepEqual(behind.body.working.map((run) => [run.run_id, run.status, run.behind]), [["three", "working", true], ["two", "working", true], ["one", "working", true]]);
   assert.deepEqual([seen.gets, seen.puts], [[], []], "the light list built a run's view");
   assert.deepEqual(behind.body.runs, []);
+  seen.on = true;
+  await api("GET", "/runs/one");
+  seen.on = false;
+  assert.ok(seen.gets.includes("one"), "a request that builds a view is counted");
 
   // Each entry says what the run's own read says of those fields, and the document describes the answer.
   for (const run of behind.body.working) {
