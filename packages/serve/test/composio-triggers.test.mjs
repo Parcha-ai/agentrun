@@ -490,6 +490,8 @@ test("a workflow whose step reads the event, and an agent whose only input is th
   const templated = [{ ...made, target: { kind: "start_run", input: {}, max_cost_usd: 0.5 } }];
   assert.deepEqual(await workflowTriggerInputIssues(reads, templated), []);
   assert.deepEqual(madeTriggerIssues(templated, 0, { type: "object", required: ["event"], properties: { event: ISSUE } }), []);
+  const nowhere = madeTriggerIssues(templated, 0, { type: "object", additionalProperties: false, properties: { me: { type: "string" } } });
+  assert.deepEqual(nowhere.map((issue) => issue.field), ["triggers.0.target.input.event"], "an event with no place in a closed input is refused before the template writes its agent");
 });
 
 test("a host its launch hook hands the firing to is given the event as an object too", async (t) => {

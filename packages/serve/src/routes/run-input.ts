@@ -24,7 +24,7 @@ export async function inputIssuesOf(revision: Revision, input: Json, { awaitsEve
   const awaited = awaitsEvent && input[EVENT_INPUT] === undefined;
   if (revision.kind === "agentic") {
     const schema = inputSchemaOf((revision.body as { inputSchema?: unknown }).inputSchema);
-    return awaited ? awaitedEventIssues(schema) ?? inputIssues(withEventToCome(input), eventToCome(schema)) : inputIssues(input, schema);
+    return awaited ? awaitedInputIssues(input, schema) : inputIssues(input, schema);
   }
   const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   if (!awaited || revision.kind !== "workflow") return workflowInputIssues(validateWorkflow, revision, input);
@@ -47,7 +47,7 @@ export function workflowEventToCome(workflow: Json): Json {
 }
 
 /** `schema` with its event still to come: one of any shape is taken, since what arrives is checked when it fires. */
-export const eventToCome = (schema: Json): Json => ({ ...schema, properties: { ...(isObject(schema.properties) ? schema.properties : {}), [EVENT_INPUT]: {} } });
+const eventToCome = (schema: Json): Json => ({ ...schema, properties: { ...(isObject(schema.properties) ? schema.properties : {}), [EVENT_INPUT]: {} } });
 
 /** `input` with an event in place of the one still to come, so what counts its fields (a step that reads `{event.x}`, an
  *  input that must say something) counts it. */
@@ -58,6 +58,11 @@ function awaitedEventIssues(schema: Json | undefined): InputIssue[] | undefined 
   if (schema?.additionalProperties !== false || (isObject(schema.properties) && Object.hasOwn(schema.properties, EVENT_INPUT))) return undefined;
   return [{ field: `input.${EVENT_INPUT}`, reason: "missing", message: `The input has no \`${EVENT_INPUT}\` field, so what this trigger receives has nowhere to go: add an \`${EVENT_INPUT}\` object to the agent's input, or a text \`content\`.` }];
 }
+
+/** An agent's input whose event is still to come, against its schema: at a trigger's save and in a template's check
+ *  (templates.ts, its fields under `at`) alike, so neither takes what the other refuses. */
+export const awaitedInputIssues = (input: Json, schema: Json, at = "input"): InputIssue[] =>
+  awaitedEventIssues(schema)?.map((issue) => ({ ...issue, field: issue.field.replace(/^input/, at) })) ?? inputIssues(withEventToCome(input), eventToCome(schema), at);
 
 /** As a template's check asks it (templates.ts): the workflow alone, with no saved revision. */
 export const workflowAwaitedEventIssues = (workflow: Json) => awaitedEventIssues(workflowInputSchema(workflow));
