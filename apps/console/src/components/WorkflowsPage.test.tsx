@@ -678,13 +678,13 @@ describe("Workflows, a step's app tools", () => {
     expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "deny" } });
   });
 
-  it("turns a tool back on for an agent that never asks with no setting of its own, so it asks if the agent does again", async () => {
+  it("turns a tool back on for an agent that never asks as its own allow, not an ask left to run", async () => {
     const { v2, writes } = appServer({ approvals: "never", tool_settings: { [SEND]: { permission: "deny" } } });
     const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
     await page.click(/^Allow Send email to run without asking$/);
     expect(page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked")).toBe("true");
     await page.click(/^Save revision$/);
-    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings ?? {}).toEqual({});
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "allow" } });
   });
 
   it("can't allow a tool the server refuses to every agent, and says so", async () => {
