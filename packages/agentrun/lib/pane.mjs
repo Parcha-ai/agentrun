@@ -182,7 +182,7 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
   return read.answer;
 }
 
-/** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
+/** The agent `repo` is, for the CLI `name`, `{ id, model }` (`model` its definition's, if any): the first made of those bound to it on `harness`, whichever CLI made it,
  *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
  *  one runs its own harness, which the CLI's client never attaches to. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
@@ -211,7 +211,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
       // Bound with no checkout: its runs start with no copy of the repository in their workspace.
       if (bound.definition?.checkout === undefined) io.stderr.write(`${say}: agent ${printable(bound.agent_id)} has no checkout, so its run starts with no copy of ${repo}; set "checkout": "repository" in its definition to have each run check it out\n`);
       io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
-      return bound.agent_id;
+      return { id: bound.agent_id, model: bound.definition?.model };
     }
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
     const id = agentIdOf(repo, taken);
@@ -234,7 +234,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${made.refused.code}: ${made.refused.message} Name one with --agent AGENT_ID.`);
     io.stderr.write(`agentrun ${name}: made agent ${id} for ${repo}\n`);
-    return id;
+    return { id, model: definition.model };
   }
   throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
 }
@@ -613,18 +613,18 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
   const hosted = values.agent === undefined && (repo || !env[variable]) ? await hostedCapabilities({ cli, target, io }) : undefined;
-  const agent = values.agent ?? (hosted ? env[variable] || (await ownAgent({ cli, target, io, name, harness, label, capabilities: hosted, flags: targetFlags(values) })) : repo ? await repoAgent({ cli, target, io, repo, name, harness, fallback }) : fallback);
+  const bound = repo && !hosted ? await repoAgent({ cli, target, io, repo, name, harness, fallback }) : undefined;
+  const agent = values.agent ?? bound?.id ?? (hosted ? env[variable] || (await ownAgent({ cli, target, io, name, harness, label, capabilities: hosted, flags: targetFlags(values) })) : fallback);
   if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `${variable} ${agent}: not an id.`);
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo && !hosted ? noAgentHint(name, variable) : undefined;
-  const repoChecked = values.agent === undefined && !hosted && Boolean(repo);
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   let on;
   const bodyOf = async () => {
-    const read = repoChecked ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
+    const read = bound ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
     const own = model && hosted && !env[variable] ? await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model }) : undefined;
-    on = own ? own.model : read?.definition?.model;
-    return { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(own?.revision !== undefined ? { revision: own.revision } : {}) };
+    on = (own ?? bound ?? read?.definition)?.model;
+    return { input: { content: values.task ?? "" }, ...(bound ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(own?.revision !== undefined ? { revision: own.revision } : {}) };
   };
   const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf });
   io.stderr.write(`${say}: run ${started.runId}\n`);

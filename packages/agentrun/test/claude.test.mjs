@@ -80,6 +80,12 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, ref
     if (cloud && req.method === "GET" && req.url === "/v2/caller") return json(200, { workspace: { id: "team-1" } });
     if (cloud && req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: req.url.includes("archived") ? [] : [{ agent_id: cloud.own, definition: agents[cloud.own] }], next_cursor: null });
     if (cloud && req.method === "PUT") return (agents[cloud.own] = JSON.parse(body).definition), seen.puts.push(agents[cloud.own].model), json(200, { agent_id: cloud.own, definition: agents[cloud.own] });
+    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: Object.entries(agents).map(([id, definition]) => ({ agent_id: id, definition })), next_cursor: null });
+    if (req.method === "POST" && req.url === "/v2/agents") {
+      const { definition } = JSON.parse(body);
+      agents[definition.id] = definition;
+      return json(201, { agent_id: definition.id, definition });
+    }
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return json(404, { error: { code: "not_found", message: `no agent ${agent[1]}` } });
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]], home_etag: '"rev-1"' });
@@ -177,6 +183,23 @@ test("a plain start on AgentRun cloud is on the model a plain claude would start
   const byDefault = (settings, more) => (writeFileSync(join(dir, "settings.json"), settings), ownModel({ CLAUDE_CONFIG_DIR: dir, ANTHROPIC_DEFAULT_MODEL: "claude-x-3[1m]", ...more }));
   assert.deepEqual([byDefault("{}"), byDefault('{"model":"default"}'), byDefault("not json"), byDefault('{"model":"opus"}'), byDefault("{}", { ANTHROPIC_MODEL: "claude-x-2" })], ["claude-x-3", "claude-x-3", "claude-x-3", "opus", "claude-x-2"], "ANTHROPIC_DEFAULT_MODEL names what no setting, or default, means");
   assert.deepEqual([byDefault('{"model":"opus","env":{"ANTHROPIC_MODEL":"claude-x-4"}}', { ANTHROPIC_MODEL: "claude-x-2" }), byDefault('{"env":{"ANTHROPIC_DEFAULT_MODEL":"claude-x-5"}}'), byDefault('{"model":"opus","env":7}')], ["claude-x-4", "claude-x-5", "opus"], "the settings' env goes over the shell's");
+});
+
+test("in a GitHub checkout on a server of one's own, the TUI is launched on the model of the repo's agent, one bound to it or one made now, with no read of the agent for it", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env, saw } = setUp("claude-repo-model");
+  execFileSync("git", ["init", "-q", dir], { env, stdio: "ignore" });
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/acme/widget.git"], { env, stdio: "ignore" });
+  const start = async (agents) => {
+    const { seen, base } = await standIn(t, { agents });
+    const out = await cli(env, ["claude", "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual(seen.creates.map((create) => [create.agent, create.body.repo]), [["widget", "acme/widget"]]);
+    assert.ok(!seen.requests.includes("GET /v2/agents/widget"), "its model comes from the list or from its making");
+    return saw().env.ANTHROPIC_MODEL;
+  };
+  const bound = { harness: "claude-agent", repo: "acme/widget", checkout: "repository" };
+  assert.deepEqual([await start({ widget: { ...bound, model: "gateway/claude-y-2" } }), await start({ widget: bound })], ["claude-y-2", undefined], "bound");
+  assert.deepEqual([await start({ claude: { harness: "claude-agent", model: "gateway/claude-y-3" } }), await start({})], ["claude-y-3", undefined], "made now, on the default agent's model");
 });
 
 test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
