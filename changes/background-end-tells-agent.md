@@ -13,3 +13,7 @@ An attached Claude or Codex terminal is shown "Paused at the run's cap." when th
 A Claude Code turn is no longer lost when a deploy's stop signal ends the CLI: the harness starts it again from the run's log however long the turn has run, up to 3 times. Before, where the host set no time limit, it assumed 5 minutes and failed any turn older than 4.
 
 A terminal that attaches to a Codex run in the seconds in which its idle app-server is being closed waits for the next one, instead of the error "codex app-server exited (code 0)".
+
+A long Claude Code session on a model with a 200,000-token window is now compacted by the CLI at about 167,000 tokens. Before, it never was: tool results came back empty once the window was nearly full, and the turn failed.
+
+A terminal that attaches to a run with a long conversation no longer stops the run. The conversation was redacted on the run's only event loop, for up to a minute, and a run silent that long is ended. It is now redacted in a worker, for both tools, with the messages after it kept in order. If the worker fails, the words are withheld. The Claude terminal's history is the latest 128 KB (was 4 MB), and a tool result over 4,000 characters is shown there as its size. In the Codex terminal's history the same goes for the output of a command or a tool, and for the oldest outputs once 32 KB of them are shown.

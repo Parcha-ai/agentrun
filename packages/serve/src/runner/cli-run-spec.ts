@@ -967,6 +967,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       claim,
       deps,
       redact,
+      layers: [cut, run.redact],
       held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
       // Held by both redactors, and carried for the run as its 1Password token is: the run's record is kept as the
       // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record

@@ -9,6 +9,8 @@ import { claimLiveAt } from "./adapter-run-spec.js";
 import { type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
+import type { HeldRedact } from "./redact.js";
+import { cutAhead } from "./run-cut-pool.js";
 
 export interface RunFrontOpen {
   /** The CLI whose TUI the run's session takes (RUN_ATTACH_CLIS): the hand-over's. */
@@ -18,6 +20,8 @@ export interface RunFrontOpen {
   /** The run's redactor and the runner's own, as one: a client's words are cut by it before they are written, and every
    *  message a client is sent. */
   readonly redact: (text: string) => string;
+  /** `redact`'s two redactors in its order, for the cuts made off the event loop. */
+  readonly layers: readonly HeldRedact[];
   /** The values both redactors hold, read as each streamed delta comes (codex-run-front.ts streamScreen). */
   readonly held: () => readonly string[];
   /** Holds values in the run's redactors (the front's token). */
@@ -61,6 +65,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     ...open.options,
     listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
     redact,
+    ahead: (make) => cutAhead(open.layers, make),
     held: open.held,
     log,
   });

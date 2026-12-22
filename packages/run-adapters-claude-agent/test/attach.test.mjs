@@ -168,7 +168,7 @@ test('a history that cannot be read is said, never shown as an empty conversatio
   await tick();
   assert.deepEqual(broken.frames, [{ history: [], open: false, error: "agentrun: the run's conversation could not be read: attach again" }]);
 
-  const big = 'x'.repeat(1 << 20);
+  const big = 'x'.repeat(CLAUDE_ATTACH_HISTORY_MAX / 4);
   const lines = Array.from({ length: 6 }, (_, i) => ({ type: 'assistant', uuid: `u${i}`, sessionId: 's', message: { content: [{ type: 'text', text: `${i}${big}` }] } }));
   const long = client();
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }), open: () => true }).join(long, door());
@@ -230,8 +230,29 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
+test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
+  const result = (uuid, content, toolUseResult = content) => ({ type: 'user', uuid, sessionId: 's', toolUseResult, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t-${uuid}`, content }] } });
+  const file = 'line of a file\n'.repeat(4_000);
+  const answer = { type: 'assistant', uuid: 'a', sessionId: 's', message: { role: 'assistant', content: [{ type: 'text', text: file }] } };
+  const lines = [result('long', file), result('blocks', [{ type: 'text', text: file }]), result('copy', 'edited', { originalFile: file }), result('short', 'ok'), answer];
+  const one = client();
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
+  await tick();
+  const { history } = one.frames[0];
+  const [long, blocks, copy, short, said] = history;
+  for (const cut of [long, blocks]) {
+    assert.match(cut.message.content[0].content, /^\[\d+ characters, not shown again here: read them in the console\]$/);
+    assert.equal(cut.message.content[0].tool_use_id, `t-${cut.uuid}`, 'still under its call');
+    assert.ok(!JSON.stringify(cut).includes('line of a file'), 'none of its text, the CLI\'s own copy among it');
+  }
+  assert.equal(copy.message.content[0].content, 'edited');
+  assert.equal(copy.tool_use_result, undefined, 'a long copy goes, its short result stays');
+  assert.deepEqual([short.message.content[0].content, short.tool_use_result], ['ok', 'ok']);
+  assert.equal(said.message.content[0].text, file);
+});
+
 test('the history\'s cap counts bytes: a history of wide characters stays under it on the wire', async () => {
-  const each = (1 << 20) - 200;
+  const each = Math.floor(CLAUDE_ATTACH_HISTORY_MAX / 12) * 3 - 300;
   const lines = Array.from({ length: 8 }, (_, i) => ({ type: 'assistant', uuid: `m${i}`, sessionId: 's', message: { role: 'assistant', content: [{ type: 'text', text: '漢'.repeat(each / 3) }] } }));
   const one = client();
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());

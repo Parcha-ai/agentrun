@@ -492,7 +492,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const calls = new CallsInFlight();
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
-      const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
+      const contextWindow = spec.contextWindow ?? options.contextWindow;
+      const budget = windowBudget(contextWindow, spec.system);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
@@ -570,6 +571,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // route holds its thinking to redact it whole): the host has the CLI wait longer on it (streamIdleMs), never
         // dropping the stream at 5 minutes to ask again without one. Any other route keeps the CLI's own limit.
         ...(options.streamIdleMs ? { streamIdleMs: options.streamIdleMs } : {}),
+        ...(contextWindow ? { contextWindow } : {}),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
         ...(spec.systemEachClaim ? { systemSnapshot: false } : {}),
         ...(provider ? { credential: async () => provider.credential(), gatewayUrl: provider.origin } : { login: { at: login!, models: io.models } }),

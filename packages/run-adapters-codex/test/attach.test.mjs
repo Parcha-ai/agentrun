@@ -11,7 +11,7 @@ import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { NativeJournal, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
-import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING } from '../dist/attach.js';
+import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING, THREAD_OUTPUT_MAX, THREAD_OUTPUTS_MAX } from '../dist/attach.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -948,4 +948,53 @@ test('the runner\'s own user message (a recovery note, a nudge, a background pro
     const got = sent.filter((message) => message.method);
     assert.deepEqual(got.map((message) => [message.method, message.params.item?.id ?? message.params.message]), [['warning', 'Background process 1 ended.'], ['item/started', 'i2'], ['item/completed', 'i2'], ['item/started', 'i3'], ['item/completed', 'i3'], ['item/started', 'i4'], ['item/completed', 'i4'], ['item/started', 'i5'], ['item/completed', 'i5']]);
   });
+});
+
+test("a joining client is shown a thread's long outputs, and its oldest past the total, as their size; the thread itself and what is said live stay whole", async () => {
+  const hub = new CodexAttachHub();
+  const said = (output) => `[${JSON.stringify(output).length} characters, not shown again here: read them in the console]`;
+  const long = 'x'.repeat(THREAD_OUTPUT_MAX);
+  const command = (id, aggregatedOutput) => ({ type: 'commandExecution', id, command: 'make', aggregatedOutput, exitCode: 0 });
+  const items = [
+    { type: 'agentMessage', id: 'm', text: long },
+    command('c1', long),
+    command('c2', 'short'),
+    command('c3', null),
+    { type: 'dynamicToolCall', id: 'd', contentItems: [{ type: 'inputText', text: long }], success: true },
+    { type: 'mcpToolCall', id: 't', result: { content: [{ type: 'text', text: long }], structuredContent: { long }, _meta: null } },
+  ];
+  const [d, t] = [items[4], items[5]];
+  const shown = [
+    items[0],
+    command('c1', said(long)),
+    items[2],
+    items[3],
+    { ...d, contentItems: [{ type: 'inputText', text: said(d.contentItems) }] },
+    { ...t, result: { content: [{ type: 'text', text: said(t.result) }], structuredContent: null, _meta: null } },
+  ];
+  // Many outputs under the limit: the newest up to the total, the ones before them as their size.
+  const some = 'y'.repeat(THREAD_OUTPUT_MAX - 2);
+  const many = Array.from({ length: 100 }, (_, at) => command(`n${at}`, some));
+  const thread = { id: 'run-thread', turns: [{ id: 'a', items: many }, { id: 'b', items }] };
+  const before = structuredClone(thread);
+  hub.link({ init: {}, threadId: 'run-thread', request: async (method) => (method === 'thread/turns/list' ? { data: [thread.turns[1]], nextCursor: null } : { thread }) });
+  const got = [];
+  const attached = hub.join({ send: (m) => got.push(m) }, {});
+  const ask = async (id, method) => {
+    attached.receive({ id, method, params: {} });
+    for (let look = 0; look < 200 && !got.some((m) => m.id === id); look += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    return got.find((m) => m.id === id)?.result;
+  };
+  const resumed = await ask(1, 'thread/resume');
+  assert.deepEqual(resumed.thread.turns[1].items, shown);
+  const whole = resumed.thread.turns[0].items.map((item) => item.aggregatedOutput === some);
+  const kept = Math.floor((THREAD_OUTPUTS_MAX - JSON.stringify('short').length) / THREAD_OUTPUT_MAX);
+  assert.deepEqual(whole, many.map((_, at) => at >= many.length - kept), 'the newest are the ones kept');
+  assert.equal(resumed.thread.turns[0].items[0].aggregatedOutput, said(some));
+  assert.deepEqual((await ask(2, 'thread/read')).thread.turns[1].items, shown);
+  assert.deepEqual((await ask(3, 'thread/turns/list')).data[0].items, shown);
+  assert.deepEqual(thread, before, 'the thread as app-server gave it');
+  const live = { method: 'item/completed', params: { threadId: 'run-thread', turnId: 'b', item: items[1] } };
+  hub.notify(live);
+  assert.deepEqual(got.at(-1), live, 'a live one is whole');
 });

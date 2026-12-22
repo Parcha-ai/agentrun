@@ -233,6 +233,8 @@ export interface ClaudeCodeHarnessOptions {
   /** How long the CLI waits on a silent streamed answer before it gives the stream up (durableEnv's `streamIdleMs`).
    *  Default the CLI's own, 5 minutes. */
   streamIdleMs?: number;
+  /** The model's context window, in tokens: the CLI compacts before it is full (durableEnv's `contextWindow`). */
+  contextWindow?: number;
   /** Appended to Claude Code's own system prompt (the `claude_code` preset). */
   instructions?: string;
   /** Whether a resumed session sends the system prompt the CLI recorded at the session's start (`snapshot`). Default
@@ -826,6 +828,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           toolDescriptionMax: Math.max(0, ...bridge.tools.map((t) => t.description.length)),
           // A host tool's result within the host's bound reaches the model whole (each tool is listed with it, too).
           mcpOutputTokens: MCP_OUTPUT_TOKENS,
+          ...(options.contextWindow ? { contextWindow: options.contextWindow } : {}),
         });
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';

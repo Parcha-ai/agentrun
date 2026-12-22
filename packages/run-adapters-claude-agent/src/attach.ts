@@ -55,9 +55,12 @@ export interface AttachTap {
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The most of the conversation a client is sent on joining, in bytes of its JSON as UTF-8: the latest messages whole,
- *  the rest left out (`truncated`). Half of what a host lets a client leave unread, so the frame fits with room for the
- *  host's redaction. */
-export const HISTORY_MAX = 4 << 20;
+ *  the rest left out (`truncated`). The host redacts all of it before the client sees any, so it is held to what that
+ *  takes seconds for. */
+export const HISTORY_MAX = 128 << 10;
+/** The longest tool result a history holds, in characters of its JSON: a longer one is said as its size (shortResults),
+ *  never cut, so no piece of a value the host's redaction looks for is left. */
+export const HISTORY_RESULT_MAX = 4_000;
 /** How many of the ids sent live or taken by a client's turn the hub keeps, to refuse a client's turn under one of them
  *  (the journal has them a moment later). */
 const WIRE_KEPT = 4096;
@@ -127,6 +130,22 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     parent_tool_use_id: null,
     ...(l.toolUseResult === undefined ? {} : { tool_use_result: l.toolUseResult }),
   };
+}
+
+/** `message` as a history holds it: each tool result past HISTORY_RESULT_MAX as its size, with the CLI's own copy of it. */
+function shortResults(message: Frame): Frame {
+  const inner = message.message as { content?: unknown } | undefined;
+  if (message.type !== 'user' || !Array.isArray(inner?.content)) return message;
+  let cut = JSON.stringify(message.tool_use_result ?? null).length > HISTORY_RESULT_MAX;
+  const content = (inner.content as Frame[]).map((block) => {
+    const size = block?.type === 'tool_result' ? JSON.stringify(block.content ?? '').length : 0;
+    if (size <= HISTORY_RESULT_MAX) return block;
+    cut = true;
+    return { ...block, content: `[${size} characters, not shown again here: read them in the console]` };
+  });
+  if (!cut) return message;
+  const { tool_use_result: _own, ...rest } = message;
+  return { ...rest, message: { ...inner, content } };
 }
 
 /** A drive's message as a client is sent it, or undefined: the main thread's alone, as the history has it (a sub-agent's
@@ -305,7 +324,7 @@ export class ClaudeAttachHub implements AttachTap {
     const open = this.source.open() && this.last !== 'result';
     try {
       const { lines, submissionOf } = await this.source.history();
-      const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined);
+      const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined).map(shortResults);
       let bytes = 0;
       let from = messages.length;
       while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;

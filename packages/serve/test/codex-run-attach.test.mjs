@@ -16,7 +16,7 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
-import { ATTACH_ASKED_MAX, ATTACH_BACKGROUND_HOLD_MS, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, ATTACH_BACKGROUND_HOLD_MS, ATTACH_FIRST_MS, ATTACH_HOLD_GRACE_MS, ATTACH_SEND_MAX, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { afterHold, holdWhile } from "../dist/runner/adapter-loop.js";
@@ -398,6 +398,78 @@ test("a held value split across streamed deltas (two, three) never reaches a cli
     assert.doesNotMatch(JSON.stringify(got), /0123456789abcdef|not-a-secret-0123|456789abcdef/, "no piece of it in any frame");
     assert.ok(got.findIndex((m) => m.method === "item/agentMessage/delta") < got.findIndex((m) => m.method === "item/completed"), "the held-back text goes before the item's end");
   }
+});
+
+/** A front whose session sends what `say` is given, its large frames cut by `ahead`: the client's socket, and what it got. */
+async function frontSaying(t, ahead, more = {}) {
+  let say;
+  let left = 0;
+  const front = await startRunFront({
+    session: { attach: (client) => ((say = (m) => client.send(m)), { receive: (m) => client.send({ id: m.id, result: { data: [], ...(m.method === "thread/read" ? { thread: LONG } : {}) } }), close: () => void (left += 1) }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text.replaceAll("hold-me", "[redacted]"),
+    held: () => ["hold-me"],
+    ahead,
+    ...more,
+  });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const got = [];
+  ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+  return { ws, got, say: (m) => say(m), left: () => left };
+}
+const LONG = `${"a long thread ".repeat(2_000)}hold-me`;
+/** What each frame is, in order: an answer's id, or a notification's method. */
+const kinds = (got) => got.map((m) => m.id ?? m.method);
+const named = (method, params = {}) => ({ method, params: { threadId: "th", turnId: "tu", ...params } });
+
+test("a long answer is redacted off the event loop, and all that comes after it, the front's own answers too, reaches the terminal after it, in order", async (t) => {
+  const cuts = [];
+  const { ws, got, say } = await frontSaying(t, (make) => new Promise((resolve) => cuts.push(() => resolve(make((text) => text.replaceAll("hold-me", "[redacted]"))))));
+  ws.send(JSON.stringify({ id: 1, method: "thread/read", params: {} }));
+  await until(() => cuts.length === 1, "the long answer handed over");
+  // An item that starts, streams and ends behind it; then two requests, one the front answers itself.
+  say(named("item/started", { item: { id: "i1", type: "agentMessage", text: "" } }));
+  for (const delta of ["it says hold", "-me and more"]) say(named("item/agentMessage/delta", { itemId: "i1", delta }));
+  say(named("item/completed", { item: { id: "i1", type: "agentMessage", text: "it says hold-me and more" } }));
+  ws.send(JSON.stringify({ id: 2, method: "account/read", params: {} }));
+  ws.send(JSON.stringify({ id: 3, method: "model/list", params: {} }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(got, [], "nothing passes the answer that waits");
+  // Each frame behind it is cut in its turn, too.
+  const cutting = setInterval(() => cuts.shift()?.(), 1);
+  t.after(() => clearInterval(cutting));
+  await until(() => got.some((m) => m.id === 3), "all of them");
+  assert.deepEqual([kinds(got)[0], kinds(got)[1], ...kinds(got).slice(-3)], [1, "item/started", "item/completed", 2, 3]);
+  assert.equal(got[0].result.thread, LONG.replace("hold-me", "[redacted]"));
+  assert.equal(got.filter((m) => m.method === "item/agentMessage/delta").map((m) => m.params.delta).join(""), "it says [redacted] and more", "its pieces stream, as its start was sent first");
+  assert.doesNotMatch(JSON.stringify(got), /hold-me/);
+});
+
+test("a long answer whose cut fails is an error under its id, a turn's end goes with its words withheld, and neither is sent uncut", async (t) => {
+  const { ws, got, say } = await frontSaying(t, async () => { throw new Error("the worker stopped"); });
+  ws.send(JSON.stringify({ id: 1, method: "thread/read", params: {} }));
+  await until(() => got.length === 1, "the answer");
+  assert.deepEqual(got[0], { id: 1, error: { code: -32603, message: WITHHELD_ANSWER } });
+  say(named("turn/completed", { turn: { id: "tu", status: "completed", said: LONG } }));
+  await until(() => got.length === 2, "the turn's end");
+  assert.deepEqual(got[1], named("turn/completed", { turn: { id: "tu", status: "completed", said: "[redacted]" } }));
+});
+
+test("a terminal that closes while its answer is cut is sent no more, and one with more waiting than it may leave unread is dropped", async (t) => {
+  const cuts = [];
+  const { ws, got, say, left } = await frontSaying(t, (make) => new Promise((resolve) => cuts.push(() => resolve(make((text) => text)))), { liveness: { heartbeatMs: 1_000, silentMs: 60_000, sendMax: 100_000 } });
+  ws.send(JSON.stringify({ id: 1, method: "thread/read", params: {} }));
+  await until(() => cuts.length === 1, "the answer handed over");
+  say(named("item/started", { item: { id: "i1", type: "agentMessage", text: "" } }));
+  for (let at = 0; at < 2; at += 1) say(named("turn/completed", { turn: { id: "tu", status: "completed", said: LONG } }));
+  assert.equal(left(), 0, "under the limit it stays");
+  say(named("turn/completed", { turn: { id: "tu", status: "completed", said: LONG } }));
+  await until(() => left() === 1 && ws.readyState === WebSocket.CLOSED, "the drop");
+  cuts[0]();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual([cuts.length, got.length], [1, 0], "nothing after it was cut, nothing was sent");
 });
 
 test("a request id still unanswered is refused when sent again, so the first answer is still screened as what it asked", async (t) => {
