@@ -2288,13 +2288,18 @@ class SqliteStore implements Store, LeaseStore {
         }
         if (parts.length === 0) return out;
         const kind = d.jsonText(readableJson(d, "record"), ["kind"]);
-        const rows = await db.all<{ run_id: string; record: string }>(
-          Array(parts.length / 3).fill(`SELECT run_id, record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id > ? AND id <= ? AND ${kind} IN ('${KINDS.end}', '${KINDS.endOfRunTurn}')`).join(" UNION ALL "),
-          ...parts,
-        );
-        for (const row of rows) {
-          const { id, kind: name, data } = JSON.parse(row.record);
-          (out.get(row.run_id)!.marks as RootMarks["marks"][number][]).push({ id, kind: name, data: { role: data?.role, requestId: data?.requestId } });
+        // Ten runs to a statement: a first read goes through whole transcripts, and one statement over a full page of long
+        // ones would run into the store's statement limit.
+        for (let at = 0; at < parts.length; at += 30) {
+          const some = parts.slice(at, at + 30);
+          const rows = await db.all<{ run_id: string; record: string }>(
+            Array(some.length / 3).fill(`SELECT run_id, record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id > ? AND id <= ? AND ${kind} IN ('${KINDS.end}', '${KINDS.endOfRunTurn}')`).join(" UNION ALL "),
+            ...some,
+          );
+          for (const row of rows) {
+            const { id, kind: name, data } = JSON.parse(row.record);
+            (out.get(row.run_id)!.marks as RootMarks["marks"][number][]).push({ id, kind: name, data: { role: data?.role, requestId: data?.requestId } });
+          }
         }
         return out;
       },

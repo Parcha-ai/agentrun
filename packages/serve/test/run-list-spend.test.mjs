@@ -378,3 +378,18 @@ test("an entry that lands below the cursor between a poll's count and its read i
   assert.ok(landed, "the count was never read");
   assert.deepEqual((await spendOf(api, "one")).tools.lines, [{ turn: 1, charged_by: "parallel", usd: "0.01" }]);
 });
+
+test("more runs than one statement reads each have their learning turn left out", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const ids = Array.from({ length: 15 }, (_, i) => `many-${i}`);
+  for (const [i, id] of ids.entries()) {
+    const run = await working(store, id, i + 1);
+    await run.book((paid) => call(paid, "a", 0.01));
+    await prompt(run.journal());
+    await run.book((paid) => call(paid, "learned", 0.3));
+  }
+  await listingSettled();
+  const answer = await api("GET", SPEND);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.working.map((run) => run.spend.tools.lines.map((line) => line.usd).join()), ids.map(() => "0.01"));
+});
