@@ -358,10 +358,16 @@ async function attachPi(t, url, token, runId) {
     t.after(() => ws.terminate());
     const got = [];
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
+    // A run that ends closes its clients: one already closed has no close left to wait for.
+    const close = async () => {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      ws.close();
+      await once(ws, "close");
+    };
     const opened = await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))));
     if (opened) {
       await until(() => got.some((f) => Array.isArray(f.history)), "its history first");
-      return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)), answer: (ack) => got.find((f) => f.ack === ack), close: async () => (ws.close(), await once(ws, "close")) };
+      return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)), answer: (ack) => got.find((f) => f.ack === ack), close };
     }
     if (Date.now() > end) assert.fail("the route never took the client");
   }
