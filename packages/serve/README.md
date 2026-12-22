@@ -2449,10 +2449,13 @@ model with no price set that the catalog does not list in any form; null while `
   quote the map. A runner prices its runs from its own environment, so it needs the same map; `AGENT_MODEL_PRICES` is not
   one of the names a server lists for `agentrun-serve runner --check` (a runner of an earlier release refuses to start
   for a name it lacks), so the server says beside them how many models its map holds and a fingerprint of it, and the
-  check says: `ok` for the same map, `bad` for another map or one side without it, `missing` for a runner with none beside a server that holds one, and a `warn`, not a failure,
-  for a server that says nothing (an earlier release). Roll a new release out in any order: an earlier runner
-  beside a new server prices from its own catalog and `AGENT_MODEL_PRICE` until it is replaced, and a new runner beside an
-  earlier server warns and prices from the map. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
+  check says `ok` for the same map and `warn` for every difference (another map, one side without it, or a server of
+  an earlier release that says nothing), with both counts and fingerprints and which side to fix; the runner says the same
+  line in its own log at its start. A difference never stops a runner: the server's note is written at its start and the map changes with
+  each model launch, so a runner that came up before its server, was restarted beside a newer one, or was rolled back
+  would otherwise crash-loop. Only a map that does not read is `bad` on the runner. Roll a release out in any order, any
+  time: a runner on another map than its server prices its runs from its own, and the server admits and caps by its own,
+  until the two are the same, which the warning says. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
   takes the catalog's list price; one it lists only with its version's separators written the other way (a gateway's
   `gpt-6-1-terra` for the catalog's `gpt-6.1-terra`, `claude-haiku-5.5` for `claude-haiku-5-5`) takes that entry's price,
   only when every entry of that form lists one price (else none), and the id sent to the gateway stays as named; any

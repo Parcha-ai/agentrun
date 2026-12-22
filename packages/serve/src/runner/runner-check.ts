@@ -245,13 +245,13 @@ function withoutUrl(text: string, url: string | undefined): string {
   return out;
 }
 
-/** The price map's row (MODEL_PRICES_ENV), where the runner or the server holds one: what a run's price comes from is the
- *  runner's own map, so a runner and a server that hold different maps price one run two ways. Said by how many models and
- *  a fingerprint, never a price. A map that does not read is bad; the server's and the runner's maps differing is bad,
- *  and so is one side holding a map the other lacks, since a run is then priced at admission and at its booking by
- *  different prices (a runner that lacks the server's map is missing it, as it lacks any other setting the server holds).
- *  A server of an earlier release says nothing of its map (`said` undefined): the runner's own is then a warning, not a
- *  failure, so a runner of this release starts beside a server not yet replaced, and the server's rollout is not held. */
+/** The price map's row (MODEL_PRICES_ENV), where the runner or the server holds one: a run is priced by the runner's own
+ *  map, and admitted and capped by the server's, so two maps that differ price one run two ways. Said by how many models
+ *  and a fingerprint, never a price, and by which side to fix. A map that does not read is `bad` (the runner cannot price
+ *  from it). Every difference is a `warn`, never a failure: the server's note is written once, at its start, and the map
+ *  changes with every model launch, so a runner that refused a difference would crash-loop whenever it came up before its
+ *  server (a new image rolled out runners first), when an earlier runner is restarted or moved beside a newer server, and
+ *  on a rollback. The warning is said again in the runner's own log at its start (priceMapStartWarning). */
 export function priceMapRow(env: NodeJS.ProcessEnv, said: PriceNote | undefined, serverKnown: boolean): CheckRow | undefined {
   const held = hostModelPrices(env);
   if (held !== undefined && "issue" in held) return { state: "bad", name: MODEL_PRICES_ENV, why: held.issue };
@@ -260,10 +260,17 @@ export function priceMapRow(env: NodeJS.ProcessEnv, said: PriceNote | undefined,
   if (!serverKnown) return mine === null ? undefined : { state: "skipped", name: MODEL_PRICES_ENV, why: `${words(mine)} here; the server's store was not read, so it is not compared with the server's` };
   if (said === undefined) return mine === null ? undefined : { state: "warn", name: MODEL_PRICES_ENV, why: `${words(mine)} here, and the server has not said whether it holds one (a server older than this runner): a run is priced here by this map, and admitted and capped by the server without it, until the server is of this release and holds the same map` };
   if (mine === null && said === null) return undefined;
-  if (mine === null) return { state: "missing", name: MODEL_PRICES_ENV, why: `the server holds a model price map (${words(said)}) and this runner holds none: its runs would be priced from the catalog while the server admits and caps them by the map. Hand this runner the server's ${MODEL_PRICES_ENV}` };
-  if (said === null) return { state: "bad", name: MODEL_PRICES_ENV, why: `this runner holds a model price map (${words(mine)}) and the server holds none: a run is priced here by prices the server does not hold. Set it on the server too, or take it off this runner` };
-  if (said.fingerprint !== mine.fingerprint) return { state: "bad", name: MODEL_PRICES_ENV, why: `this runner's model price map (${words(mine)}) is not the server's (${words(said)}): one run would be priced two ways. Give both the same ${MODEL_PRICES_ENV}` };
+  if (mine === null) return { state: "warn", name: MODEL_PRICES_ENV, why: `the server holds a model price map (${words(said)}) and this runner holds none: its runs are priced from the catalog while the server admits and caps them by the map. Hand this runner the server's ${MODEL_PRICES_ENV}, or restart the server if its map is the older one` };
+  if (said === null) return { state: "warn", name: MODEL_PRICES_ENV, why: `this runner holds a model price map (${words(mine)}) and the server's last start held none: a run is priced here by prices the server did not hold at its start. Set it on the server and restart it, or take it off this runner` };
+  if (said.fingerprint !== mine.fingerprint) return { state: "warn", name: MODEL_PRICES_ENV, why: `this runner's model price map (${words(mine)}) is not the one the server held at its last start (${words(said)}): one run can be priced two ways until they are the same. Restart the server if this runner's is the newer, or give this runner the server's ${MODEL_PRICES_ENV}` };
   return { state: "ok", name: MODEL_PRICES_ENV, why: `the server's model price map and this runner's are the same (${words(mine)})` };
+}
+
+/** The words a runner says in its own log at its start about its price map, or undefined when there is nothing to say (no
+ *  map on either side, or the same map): priceMapRow's, for a row that is not ok. Counts and fingerprints, never a price. */
+export async function priceMapStartWarning(store: { settings: Pick<Settings, "get"> }, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const row = priceMapRow({ [MODEL_PRICES_ENV]: env[MODEL_PRICES_ENV] }, await serverPriceNote(store), true);
+  return row && row.state !== "ok" && row.state !== "skipped" ? `${row.name}: ${row.why}` : undefined;
 }
 
 /** The runner's environment checked (the header's contract), one row per name. The store is opened as a runner, with a

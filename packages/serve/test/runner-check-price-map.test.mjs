@@ -1,18 +1,18 @@
 // The host's model price map (AGENT_MODEL_PRICES) between a server and its runners. A run is priced by its runner, and
-// admitted and capped by the server, so the two must hold one map. The rollout trap this pins: the server lists the names of
-// its run-facing settings, and a runner of an earlier release that lacks one refuses to start, so the map is no name in
-// that list. A server says that it holds a map, and a fingerprint of it, beside the names; a runner of this release
-// compares its own, and says in words when they differ, never a price. Every order of a rollout and a rollback:
-//   new server + earlier runner      the earlier runner reads the names alone and starts (it prices without the map)
-//   earlier server + new runner      the new runner warns that the server has not said, and starts
-//   new + new, the same map          ok
-//   new + new, the map on one side   missing / bad, said, so one run is never priced two ways in silence
-//   rollback of either one           the first two cases again
+// admitted and capped by the server, so the two should hold one map. The server's note of its map is written once, at
+// its start, and the map changes with every model launch, so a difference is never a refusal: a runner that refused one
+// would crash-loop whenever it came up before its server, was restarted beside a newer one, or was rolled back. The trap
+// this pins is the same one a setting's name was in production: a runner of an earlier release refuses to start when it
+// lacks a name its server lists, so the map is no name in that list. A server says that it holds a map, and a fingerprint,
+// beside the names; a runner compares its own, and says in words, in its check and in its own log at its start, when
+// they differ, never a price. Every pairing passes the check and starts the runner, with a warning; only a map that does
+// not parse fails the check, and it stops the server's start.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { serve, withEnv } from "./support.mjs";
+const { startRunnerProcess } = await import("../dist/runner/main.js");
 
-const { checkRunnerEnv, priceMapRow, recordRunEnv, runFacing, runFacingNames, RUN_ENV_KEY, serverPriceNote, serverRunEnv } = await import("../dist/runner/runner-check.js");
+const { checkLines, checkRunnerEnv, failing, priceMapRow, priceMapStartWarning, recordRunEnv, runFacing, runFacingNames, RUN_ENV_KEY, serverPriceNote, serverRunEnv } = await import("../dist/runner/runner-check.js");
 const { MODEL_PRICES_ENV, priceFingerprint, hostModelPrices } = await import("../dist/model-prices.js");
 const { forRun, RUN_ENV_NAMES, runEnv } = await import("../dist/runner/run-env.js");
 
@@ -29,14 +29,14 @@ test("priceMapRow: every pairing of what the server said and what the runner hol
   const same = priceMapRow(mine(SAME_RESPACED), noteOf(MAP), true);
   assert.equal(same.state, "ok");
   const differs = priceMapRow(mine(OTHER), noteOf(MAP), true);
-  assert.equal(differs.state, "bad");
-  assert.match(differs.why, /is not the server's.*2 models, fingerprint [0-9a-f]{12}/);
-  // The server holds one and the runner none (new server, new runner started without it): missing, as any setting the server holds.
+  assert.equal(differs.state, "warn");
+  assert.match(differs.why, /is not the one the server held at its last start.*2 models, fingerprint [0-9a-f]{12}.*give this runner the server's AGENT_MODEL_PRICES/);
+  // The server holds one and the runner none (new server, new runner started without it): a warning, said by which side to fix.
   const lacking = priceMapRow(mine(), noteOf(MAP), true);
-  assert.equal(lacking.state, "missing");
+  assert.equal(lacking.state, "warn");
   assert.match(lacking.why, /Hand this runner the server's AGENT_MODEL_PRICES/);
   // The runner holds one and the server none.
-  assert.equal(priceMapRow(mine(MAP), null, true).state, "bad");
+  assert.equal(priceMapRow(mine(MAP), null, true).state, "warn");
   // Neither: no row. A server of an earlier release (it said nothing): the runner's own is a warning, and nothing else is a row.
   assert.equal(priceMapRow(mine(), null, true), undefined);
   assert.equal(priceMapRow(mine(), undefined, true), undefined);
@@ -96,13 +96,22 @@ test("a run's process is handed the map: AGENT_MODEL_PRICES is one of the names 
   assert.equal(runEnv({ PATH: "/usr/bin", [MODEL_PRICES_ENV]: MAP })[MODEL_PRICES_ENV], MAP);
 });
 
-/** The runner's check of the environment `env` against a live server's store on `data`: its rows by name. */
-async function rowsOf(data, env) {
+/** The runner's check of the environment `env` against a live server's store on `data`: the map's row, and whether the
+ *  check as a whole passes (the decision `runner --check --env` exits on). */
+async function checked(data, env) {
   const rows = await checkRunnerEnv({ dataDir: data, env, read: (name) => env[name], answers: async () => true });
-  return rows.find((row) => row.name === MODEL_PRICES_ENV);
+  return { row: rows.find((row) => row.name === MODEL_PRICES_ENV), failed: rows.filter(failing).map((row) => row.name), lines: checkLines(rows).lines };
 }
 
-test("a real server records its map beside its names, and a runner's check on its store reads each rollout state", { timeout: 120_000 }, async (t) => {
+/** A runner started on `data` with `env`, as the runner process starts: whether it started, and what it said in its log. */
+async function started(data, env) {
+  const said = [];
+  const runner = await startRunnerProcess({ dataDir: data, env, name: "price-map-runner", warn: (line) => said.push(line), createLoop: () => assert.fail("no run is claimed") });
+  await runner.close();
+  return said.filter((line) => line.includes(MODEL_PRICES_ENV));
+}
+
+test("a real server's record against runners on each map: only a map that does not read fails; every difference passes the check and starts the runner, with a warning in both", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "acme-1", [MODEL_PRICES_ENV]: MAP }, [MODEL_PRICES_ENV, "AGENT_MODEL", "AGENT_MODEL_BASE_URL"]);
   const { data, store } = await serve(t, { faux: undefined, runner: false });
   const record = await store.settings.get(RUN_ENV_KEY);
@@ -110,19 +119,37 @@ test("a real server records its map beside its names, and a runner's check on it
   assert.deepEqual(record.prices, noteOf(MAP));
   assert.ok(!JSON.stringify(record).includes("acme-1"), "no price and no model id is stored");
   const base = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: "acme-1" };
-  // The same map on both, however it is spaced: ok.
-  assert.equal((await rowsOf(data, { ...base, ...mine(SAME_RESPACED) }))?.state, "ok");
-  // Another map, or none, on the runner: said, and failing.
-  assert.equal((await rowsOf(data, { ...base, ...mine(OTHER) }))?.state, "bad");
-  assert.equal((await rowsOf(data, { ...base }))?.state, "missing");
-  assert.equal((await rowsOf(data, { ...base, ...mine("{") }))?.state, "bad");
-  // The server rolled back to a release that says nothing of a map (its record is names alone): a runner of this release
-  // holding the map warns and starts; one holding none has nothing to say.
+  const onServer = (text) => ({ ...base, ...mine(text) });
+  // The same map on both, however it is spaced: ok, and nothing said.
+  assert.equal((await checked(data, onServer(SAME_RESPACED))).row?.state, "ok");
+  assert.deepEqual(await started(data, onServer(SAME_RESPACED)), []);
+  // (a) The server on map A, the runner on map B: the check passes with a warning, and the runner starts and says it.
+  const a = await checked(data, onServer(OTHER));
+  assert.deepEqual([a.row?.state, a.failed], ["warn", []]);
+  assert.match(a.lines.join("\n"), /^warn\s+AGENT_MODEL_PRICES\s.*2 models, fingerprint/m);
+  const said = await started(data, onServer(OTHER));
+  assert.equal(said.length, 1, said.join("|"));
+  assert.ok(said[0].includes(noteOf(MAP).fingerprint) && said[0].includes(noteOf(OTHER).fingerprint) && !/\b2\.5\b/.test(said[0]), "both fingerprints, no price");
+  // A runner with none beside a server that holds one: the same.
+  assert.deepEqual([(await checked(data, onServer(undefined))).failed, (await started(data, onServer(undefined))).length], [[], 1]);
+  // (d) A map that does not parse fails the check, said without its text.
+  const unread = await checked(data, onServer('{"acme-1": {"input": "canary-not-a-price", "output": 1}}'));
+  assert.deepEqual(unread.failed, [MODEL_PRICES_ENV]);
+  assert.ok(!unread.lines.join("\n").includes("canary-not-a-price"));
+  // (b) The server restarted on map B (its record now says B): the same runner is ok.
+  await store.settings.put(RUN_ENV_KEY, { v: 1, names: record.names, prices: noteOf(OTHER) });
+  assert.equal((await checked(data, onServer(OTHER))).row?.state, "ok");
+  assert.deepEqual(await started(data, onServer(OTHER)), []);
+  // (c) The server on B, a runner still on A (restarted or moved beside a newer server): passes, with a warning.
+  const c = await checked(data, onServer(MAP));
+  assert.deepEqual([c.row?.state, c.failed], ["warn", []]);
+  assert.equal((await started(data, onServer(MAP))).length, 1);
+  // The server rolled back to a release that says nothing of a map: a warning, and a runner with none is quiet.
   await store.settings.put(RUN_ENV_KEY, { v: 1, names: record.names });
-  assert.equal((await rowsOf(data, { ...base, ...mine(MAP) }))?.state, "warn");
-  assert.equal(await rowsOf(data, { ...base }), undefined);
-  // The server restarted this release with no map on it: a runner that holds one is bad, one that holds none is quiet.
+  assert.deepEqual([(await checked(data, onServer(MAP))).row?.state, (await checked(data, onServer(MAP))).failed], ["warn", []]);
+  assert.equal((await checked(data, onServer(undefined))).row, undefined);
+  // The server restarted with no map: a runner that holds one is warned, never refused.
   await store.settings.put(RUN_ENV_KEY, { v: 1, names: record.names, prices: null });
-  assert.equal((await rowsOf(data, { ...base, ...mine(MAP) }))?.state, "bad");
-  assert.equal(await rowsOf(data, { ...base }), undefined);
+  assert.deepEqual([(await checked(data, onServer(MAP))).row?.state, (await checked(data, onServer(MAP))).failed], ["warn", []]);
+  assert.equal(await priceMapStartWarning(store, onServer(undefined)), undefined);
 });
