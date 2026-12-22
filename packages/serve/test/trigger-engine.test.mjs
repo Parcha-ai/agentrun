@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
+import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { FiringMoved, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
@@ -1623,6 +1624,7 @@ test("an edit of a polled source that lands while an old poll writes its cursor 
     mint: () => "unused",
     get: (trigger, field) => kept.get(`${trigger}\n${field}`),
     remove: async (trigger) => [...kept.keys()].filter((key) => key.startsWith(`${trigger}\n`)).forEach((key) => kept.delete(key)),
+    refresh: async () => {},
     set: async (trigger, field, value) => {
       if (field === "at" && value === "2") {
         gate = held();
@@ -2410,28 +2412,47 @@ test("a follower whose read of its conversation straddles the opener's start rea
   assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 0], `handed to the host for the run, never sent here: ${JSON.stringify(row)}`);
 });
 
-test("two servers whose timers fire for one time: a polled source is polled once", async (t) => {
+test("two servers whose timers fire for one time: a polled source is polled once, from the cursor the other server kept", async (t) => {
   const MINUTE = 60_000;
   const grid = { step: MINUTE, latest: (at, now) => at + Math.floor((now - at) / MINUTE) * MINUTE, next: (at) => at + MINUTE };
-  const polls = [];
+  const from = [];
+  const spec = { scope: "trigger", fields: { cursor: { public: true }, last_check: { public: true } } };
   const watch = {
-    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [],
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [], settings: spec,
     parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => grid,
-    poll: async () => (polls.push(1), { check: { ok: true, message: "Read." } }),
+    poll: async (_source, { setting }) => {
+      from.push(setting("cursor"));
+      return { check: { ok: true, message: "Read." }, cursor: { cursor: `after-${from.length}` } };
+    },
   };
-  const deps = { adapters: [watch], settings: () => ({ get: () => undefined, set: () => {}, remove: () => {} }) };
-  const one = await engine(t, deps);
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const key = Buffer.alloc(32, 7);
+  // Each server reads its settings at its start, before the trigger is made on the first.
+  const server = async () => {
+    const settings = sealedSettingsOverStore(on.store, "watch", spec, key, () => {});
+    await settings.load();
+    return engine(t, { adapters: [watch], settings: () => settings }, { on });
+  };
+  const one = await server();
+  const two = await server();
   const made = await one.triggers.create({ ...body({}), source: { kind: "watch" } });
-  const two = await engine(t, deps, { on: one });
-  polls.length = 0;
-  await armed(one.clock, "2026-06-01T00:01:00Z");
-  await armed(two.clock, "2026-06-01T00:01:00Z");
-  one.clock.to("2026-06-01T00:01:00Z");
-  two.clock.to("2026-06-01T00:01:00Z");
-  await until(async () => (await one.store.triggers.get(made.id)).nextAt === Date.parse("2026-06-01T00:02:00Z"), "its next time");
-  await armed(one.clock, "2026-06-01T00:02:00Z");
-  await armed(two.clock, "2026-06-01T00:02:00Z");
-  assert.equal(polls.length, 1);
+  // An edit through the second server arms its timer too.
+  await two.triggers.update(made.id, { name: "renamed" });
+  const next = async () => (await on.store.triggers.get(made.id)).nextAt;
+  for (const at of ["2026-06-01T00:01:00Z", "2026-06-01T00:02:00Z"]) {
+    from.length = 0;
+    await armed(one.clock, at);
+    await armed(two.clock, at);
+    two.clock.to(at);
+    one.clock.to(at);
+    await until(async () => (await next()) === Date.parse(at) + MINUTE, "its next time");
+    await until(() => from.length === 1, "one poll");
+    await armed(one.clock, new Date(Date.parse(at) + 90_000).toISOString());
+    await armed(two.clock, new Date(Date.parse(at) + 90_000).toISOString());
+    await sleep(50);
+    assert.equal(from.length, 1);
+    assert.ok(from[0], "polled from a kept cursor");
+  }
 });
 
 test("a time another server took, or an edit moved, is not taken again: nothing is recorded and the later time stands", async (t) => {

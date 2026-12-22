@@ -2367,8 +2367,8 @@ export interface TriggerSettingRow {
 }
 
 export interface TriggerSettings {
-  /** Every (scope, field) the adapter has, by scope then field. */
-  get(adapter: string): Promise<TriggerSettingRow[]>;
+  /** Every (scope, field) the adapter has, by scope then field; with `scope`, that scope's alone. */
+  get(adapter: string, scope?: string): Promise<TriggerSettingRow[]>;
   /** Saves (inserts or replaces in place) the sealed value for the adapter's scope and field. */
   put(setting: { adapter: string; scope: string; field: string; sealed: string }): Promise<void>;
   /** A scope's fields go (a deleted trigger's). */

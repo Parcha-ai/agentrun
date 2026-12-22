@@ -3677,7 +3677,7 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.triggerSettings = {
-      get: async (adapter) => (await db.all<TriggerSettingRecord>("SELECT adapter, scope, field, sealed, updated_at FROM trigger_settings WHERE adapter = ? ORDER BY scope, field", adapter)).map(triggerSettingOf),
+      get: async (adapter, scope) => (await db.all<TriggerSettingRecord>(`SELECT adapter, scope, field, sealed, updated_at FROM trigger_settings WHERE adapter = ?${scope === undefined ? "" : " AND scope = ?"} ORDER BY scope, field`, adapter, ...(scope === undefined ? [] : [scope]))).map(triggerSettingOf),
       put: async ({ adapter, scope, field, sealed }) => {
         await db.write([{ sql: "INSERT INTO trigger_settings (adapter, scope, field, sealed, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (adapter, scope, field) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at", params: [adapter, scope, field, sealed, now()] }]);
       },

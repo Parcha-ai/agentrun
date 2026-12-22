@@ -182,3 +182,25 @@ test("openServerSecretsOverStore lists a PEM key whole and by its lines, with no
   const last = PEM_KEY.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("-----")).at(-1);
   assert.ok(secrets.values().includes(PEM_KEY) && secrets.values().includes(last), "whole, and the short last line");
 });
+
+test("a scope read again is as another server on the store left it: a value set, one replaced (still redacted), one removed; the other scopes stand", async (t) => {
+  const { store } = await storeOn(t);
+  const open = async () => {
+    const settings = sealedSettingsOverStore(store, "slackish", spec, KEY, () => {});
+    await settings.load();
+    return settings;
+  };
+  const one = await open();
+  await one.set("trg_a", "token", "the-first-token");
+  const two = await open();
+  await one.set("trg_a", "token", "the-second-token");
+  await one.set("trg_b", "token", "another-token-b");
+  assert.equal(two.get("trg_a", "token"), "the-first-token");
+  await two.refresh("trg_a");
+  assert.deepEqual([two.get("trg_a", "token"), two.get("trg_b", "token")], ["the-second-token", undefined]);
+  assert.deepEqual(two.values().sort(), ["the-first-token", "the-second-token"]);
+  await one.remove("trg_a");
+  await two.refresh("trg_a");
+  assert.equal(two.get("trg_a", "token"), undefined);
+  assert.ok(two.values().includes("the-second-token"));
+});
