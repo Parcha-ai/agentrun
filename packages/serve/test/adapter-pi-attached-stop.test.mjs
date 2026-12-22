@@ -136,6 +136,12 @@ const rootWith = (calls) => (run) => {
 
 /** What the run reads as now, through its served view: its status and state. */
 const served = async (server) => (await runViewOverStore(server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined })).view;
+/** The result a held run serves: from the hold's own row on, written just after the loop starts to hold (`holds`). */
+const heldResult = async (server) => {
+  let result = null;
+  await until(async () => (result = (await served(server)).result) !== null, "the held run serves its turn's result", 10_000);
+  return result;
+};
 const reads = async (server) => {
   const view = await served(server);
   return [view.status, view.state];
@@ -168,11 +174,11 @@ test("a client's stop of an attached pi run ends its turn, not the run: it holds
       // Held, it reads between turns, as a Codex run its client holds does: never waiting on a person after the stop.
       assert.deepEqual(await reads(server), ["working", "idle"], "held after the client's stop: between turns");
       // The stopped turn finished no answer, so its result has none; the next turn's is served once that one holds.
-      assert.deepEqual((await served(server)).result, { output: null, final_answer: null });
+      assert.deepEqual(await heldResult(server), { output: null, final_answer: null });
       await sendCommand(server, "run-1", { kind: "steer", body: { text: "Now say this.", message_id: CLIENT_ID } });
       await until(() => seen.holds === 2, "the run holds again after the client's turn", 10_000);
       assert.deepEqual(await reads(server), ["working", "idle"], "held after the client's turn: between turns");
-      assert.match((await served(server)).result.final_answer, /Now say this/);
+      assert.match((await heldResult(server)).final_answer, /Now say this/);
       // The client leaves: the hold is over, and with nothing more to send, so is the run.
       seen.here = false;
     },
@@ -239,7 +245,7 @@ test("a message sent while the turn runs, then a client's stop: the run holds an
       await steer(server, "Queued words.");
       await session.interrupt();
       await until(() => seen.holds === 2, "the run holds after the queued message's turn", 10_000);
-      assert.match((await served(server)).result.final_answer, /Queued words/, "its answer is served");
+      assert.match((await heldResult(server)).final_answer, /Queued words/, "its answer is served");
       await sendCommand(server, "run-1", { kind: "steer", body: { text: "And then this.", message_id: CLIENT_ID } });
       await until(() => seen.holds === 3, "the run holds after the message sent after it", 10_000);
       seen.here = false;
