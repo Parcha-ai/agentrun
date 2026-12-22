@@ -349,10 +349,10 @@ const unanswered = (result: McpCallResult): McpCallResult => {
   return result;
 };
 /** A tool's answer as a workflow node's value (McpGateway.call's `whole`): its `text`, else, where that is no JSON, its
- *  structured content. Its `other` blocks (an image, a file) are no part of a value, so an answer that has some and no JSON
- *  is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. */
+ *  structured content; a failed call's is its own words. Its `other` blocks (an image, a file) are no part of a value, so
+ *  an answer that has some and no JSON is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. */
 function wholeAnswer(server: string, tool: string, { text, other }: { text: string; other: number }, structured: (() => string) | undefined, isError: boolean): McpCallResult {
-  const value = structured && !isJson(text) ? structured() : text;
+  const value = structured && !isError && !isJson(text) ? structured() : text;
   if (other > 0 && !isError && !isJson(value)) return said(`${mcpToolName(server, tool)} ran, and its answer is not JSON and holds ${other} block${other === 1 ? " that is" : "s that are"} not text, which a workflow's step can't read: call a tool that answers in text or JSON.`, true);
   if (value.length <= MCP_WHOLE_MAX) return said(value, isError);
   return said(`${mcpToolName(server, tool)} ran, and its answer is ${value.length} characters, more than the ${MCP_WHOLE_MAX} a workflow's step takes: ask it for less, a smaller page or fewer fields.`, true);
@@ -823,10 +823,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (outcome.quiet) return said("", result.isError === true);
       const answer = answerOf(result, clean);
       if (moderation && moderation.mode !== "off") {
-        // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer.
+        // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer, and a workflow's
+        // step may be given it in the text's place (wholeAnswer).
         const meter = meters.get(server);
         const extra = answer.other ? filedJson(result, clean, own, undefined, true)
-          : meter?.results && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
+          : (meter?.results || (outcome.whole && !isJson(answer.text))) && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
         const distinct = extra === answer.text ? undefined : extra;
         const parts = !answer.other && result.isError !== true && meter ? receiptEndpoints(server, tool.name, args, {
           text: answer.text, extra: distinct, gate: moderation.mode === "gate", localRejections: project?.localRejections,
