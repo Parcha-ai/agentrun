@@ -128,9 +128,13 @@ generated file is right, and the document is the bug.
 `<major>.<minor>`. Two sides work together when the majors match and both are 0.2 or later: from 0.2 on, a minor step
 only adds (a method, an optional field, a group), and `hello`'s groups and features say what each side has. 0.1 is
 refused, because 0.2 broke it (below). Another major, a version of another shape, or none is refused. The daemon's own version is exact: a provider hands out a computer only when its
-`hello` names the provider's daemon version, character for character. AgentRun puts the daemon in every computer, so a
-daemon of any other version is one it didn't put there. An attached driver is the one exception: its own version may be
-any ([`attach.md`](attach.md#versions)).
+`hello` names the daemon version expected of it, character for character. AgentRun puts the daemon in every computer, so
+a daemon of any other version is one it didn't put there. The version expected is the provider's own, with one case
+apart: a server that keeps a run's sandbox records the version it put in it, and a later server takes that sandbox back
+expecting the recorded version (`attach` and `connect`'s `daemonVersion`). The record is the server's own, never read
+from the computer. It counts only where the later server calls the same daemon methods as the one that wrote it, and
+everything else in the check stays, the protocol and the groups included. An attached driver is the other exception: its
+own version may be any ([`attach.md`](attach.md#versions)).
 
 **0.2** adds the `ui` group (`ui.observe`, `ui.act`), `hello.screen` and `hello.features`, the error kind `stale`,
 `apps.launch`'s `url` and `background`, and the limits the new methods need. Its one break: the `apps.ui_tree` group and

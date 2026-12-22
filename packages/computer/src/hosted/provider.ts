@@ -52,6 +52,7 @@ import { type EntryLease, type OrgoLedger, type OrgoLedgerEntry, orgoMemoryLedge
 import {
 	type AttachedComputer,
 	type AttachContext,
+	type ConnectContext,
 	type BulkRecoveryFilter,
 	type CallContext,
 	type ComputerCapabilities,
@@ -2165,7 +2166,7 @@ export class HostedProvider implements ComputerProvider {
 		const asked = typeof network === "string" || !("other" in network) ? network : undefined;
 		const gate = starting ? asked : undefined;
 		// Reads sent with the bridge's hello (#start) are of this connection where no display was started on it first.
-		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate, current === connection ? reads : undefined);
+		const found = await daemonDrift(current, this.#daemonExpected(want.user, want.daemonVersion), this.#timeouts.helloMs, signal, gate, current === connection ? reads : undefined);
 		ended("inside.reads");
 		if (!found.ok) return found;
 		const drift = [...found.value];
@@ -2242,10 +2243,10 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** What the daemon must report: the user given (uid:gid), or, with none, any one user that is not root. */
-	#daemonExpected(user?: string): DaemonExpected {
+	#daemonExpected(user?: string, version = VERSION): DaemonExpected {
 		const { kind, groups } = this.capabilities();
 		const [uid, gid] = user === undefined ? [] : user.split(":");
-		return { version: VERSION, ...(uid === undefined || gid === undefined ? {} : { uid, gid }), arch: this.host.facts.arch, kind, groups };
+		return { version, ...(uid === undefined || gid === undefined ? {} : { uid, gid }), arch: this.host.facts.arch, kind, groups };
 	}
 
 	/**
@@ -2708,7 +2709,7 @@ export class HostedProvider implements ComputerProvider {
 		return daemonWatch(this, ref, handlers, options);
 	}
 
-	async connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
+	async connect(ref: ComputerRef, { daemonVersion = VERSION }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		// The computer's first connect after its create here takes create's own connection, its daemon checked there (#kept):
@@ -2727,7 +2728,7 @@ export class HostedProvider implements ComputerProvider {
 		const { connection, archil } = opened;
 		const { kind, groups } = this.capabilities();
 		// A desktop whose display is down says linux (an X server that died): drift, on dial as on exec.
-		const drifted = helloDrift(connection.hello, { version: VERSION, kind, groups, arch: this.host.facts.arch, fence: true });
+		const drifted = helloDrift(connection.hello, { version: daemonVersion, kind, groups, arch: this.host.facts.arch, fence: true });
 		// An Archil computer's client syncs the run's folder after every call that may change it, before it answers. A synced
 		// folder's sync is its runner's (the sink is serve's), which wraps the client itself.
 		if (drifted.length === 0) return ok(archil ? { ...connection, client: syncingClient(connection.client, archilSync(connection.client)) } : connection);
@@ -2735,7 +2736,7 @@ export class HostedProvider implements ComputerProvider {
 		return this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`);
 	}
 
-	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim, onParking }: AttachContext = {}): Promise<Result<AttachedComputer>> {
+	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim, onParking, daemonVersion }: AttachContext = {}): Promise<Result<AttachedComputer>> {
 		const given = (typeof ref === "object" && ref !== null ? ref : {}) as { id?: unknown; labels?: unknown };
 		if ((given.id === undefined) === (given.labels === undefined)) return this.#fail("invalid", "attach takes { id } or { labels }, one of them");
 		if (given.id !== undefined) {
@@ -2744,7 +2745,7 @@ export class HostedProvider implements ComputerProvider {
 			const found = await this.#get(id, signal);
 			if (!found.ok) return found;
 			if (found.value === undefined || !ours(found.value.labels)) return this.#fail("not_found", `no ${this.#label} computer has the id ${id}`);
-			return this.#attached(found.value, signal, claim, false, onParking);
+			return this.#attached(found.value, signal, claim, false, onParking, daemonVersion);
 		}
 		const problem = filterProblem(given.labels);
 		if (problem) return this.#fail("invalid", problem);
@@ -2757,7 +2758,7 @@ export class HostedProvider implements ComputerProvider {
 		if (listed.value.length > 1) return this.#fail("invalid", `${listed.value.length} computers match the labels ${text}: ${listed.value.map((info) => info.ref.name).join(", ")}`);
 		const found = await this.#own((listed.value[0] as ComputerInfo).ref, signal);
 		if (!found.ok) return found;
-		return this.#attached(found.value, signal, claim, false, onParking);
+		return this.#attached(found.value, signal, claim, false, onParking, daemonVersion);
 	}
 
 	/**
@@ -2800,10 +2801,10 @@ export class HostedProvider implements ComputerProvider {
 		}
 	}
 
-	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void): Promise<Result<AttachedComputer>> {
+	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void, daemonVersion?: string): Promise<Result<AttachedComputer>> {
 		if (!this.#ledger || read.labels[OWNER_LABEL] === undefined) {
 			if (this.#ledger && claim) return this.#fail("refused", `${read.labels[NAME_LABEL]} is a run's computer: no other run takes it under a claim`);
-			return this.#checked(read, signal, undefined, false, onParking);
+			return this.#checked(read, signal, undefined, false, onParking, daemonVersion);
 		}
 		const ref = { id: read.id, name: read.labels[NAME_LABEL] as string };
 		return this.#holding(read, "attach", claim, async (lease) => {
@@ -2817,7 +2818,7 @@ export class HostedProvider implements ComputerProvider {
 			}
 			const woke = machine.state === "stopped" && machine.parked;
 			if (!woke && machine.state !== "running") return this.#fail("gone", `${ref.name} is ${machine.state}: its processes are gone, so attach does not start it again`);
-			const attached = await this.#checked(machine, signal, lease, !retry, onParking);
+			const attached = await this.#checked(machine, signal, lease, !retry, onParking, daemonVersion);
 			if (attached.ok || !woke) return attached;
 			// A failed attach that woke it leaves it paused again, even on abort, while this attach still holds it.
 			const renewed = await renewEntry(this.#ledger!, ref, lease, "being paused after a failed attach");
@@ -2831,7 +2832,7 @@ export class HostedProvider implements ComputerProvider {
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void): Promise<Result<AttachedComputer>> {
+	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void, daemonVersion?: string): Promise<Result<AttachedComputer>> {
 		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
 		// its deadline, which is the janitor's to end.
 		let machine = read;
@@ -2883,7 +2884,8 @@ export class HostedProvider implements ComputerProvider {
 			try {
 				// A host that takes a spec's user made this computer's daemon run as the one its spec named: read back, never root
 				// (an Archil computer's is the tool user); every other runs as the provider's daemon user.
-				const want = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };
+				const runsAs = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };
+				const want = { ...runsAs, ...(daemonVersion === undefined ? {} : { daemonVersion }) };
 				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
 				if (!inside.ok && inside.error.code !== "refused") return inside;
 				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
@@ -3598,6 +3600,8 @@ interface Expected {
 	/** The isolation declared for this computer: a GPU computer's own where its GPUs declare one (Modal's gVisor). */
 	isolation?: ComputerCapabilities["isolation"];
 	gpu?: boolean;
+	/** AttachContext.daemonVersion. */
+	daemonVersion?: string;
 }
 
 /** A start whose bridge carries ready (HostFacts.readyInBridge): ready-stdio's argv, and what a refusal holds and forgets. */
