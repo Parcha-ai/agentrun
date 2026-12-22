@@ -291,7 +291,7 @@ function work_(p, tile, cards) {
   if (live.length) panel("live", waits.length ? "Needs you" : "Live on AgentRun", 64 + live.length * 79.5 + 14, live.map((c) => [c.id, c.question, c.steps, c.says]), (g, hit) => live.forEach((c, i) => {
     const y = 78 + i * 79.5;
     g.box(28.5, y + 1.25, 50.5, 50.5, 25.3, null, waits.length ? C.amber : C.red, 2.5); g.face(c.agent, 32, y + 4.75, 43.5);
-    g.font(18, 600); const end = g.text(AGENT[c.agent].name, 97, y + 16); g.badge(end + 14, y + 10, 18, C.link); g.font(18).text(waits.length ? `#${c.id}` : `${c.steps} steps`, end + 29, y + 16, C.dim);
+    g.font(18, 600); const end = g.text(AGENT[c.agent].name, 97, y + 16); g.badge(end + 14, y + 10, 18, C.link); g.font(18).text(waits.length ? `#${c.id}` : `${c.steps} step${c.steps === 1 ? "" : "s"}`, end + 29, y + 16, C.dim);
     g.font(19, 600); g.wrap(waits.length ? c.question ?? c.says : c.title, w - 125, 2).forEach((line, j) => g.text(line, 97, y + 40 + j * 21.5)); hit(12, y - 8, w - 24, 72, "open", c.id);
   }));
   const fixes = [...by("review"), ...by("done")].filter((c) => c.diff).sort((a, b) => b.said_at - a.said_at), top = fixes.slice(0, 3);
@@ -350,6 +350,9 @@ async function terminal(label, command, env) {
   await call("session.new_layer", { session_id, window_id: mine.window_id, bounds, focus: true, layout: { block: { flavor: "com.superlogical.terminal.shell", label, options: { command, shell: "none", env } } } });
 }
 
+/** What you did shows at once, though your pointer is on the feed. */
+async function fresh() { state.board = await ask("/board"); state.list = []; }
+
 async function act({ what, id }) {
   const card = state.board.cards.find((c) => c.id === id);
   if (!["reply", "send"].includes(what)) state.typing = undefined;
@@ -362,8 +365,8 @@ async function act({ what, id }) {
   else if (what === "close") state.closed.add(id);
   else if (what === "search") state.search ??= "";
   else if (what === "reply" && card) state.typing ??= { id, text: "" };
-  else if (what === "send" && state.typing?.text.trim()) { const { text } = state.typing; state.typing = undefined; await ask("/message", { ticket: id, text }); state.list = []; }
-  else if (what === "like" && card?.column === "review") { await ask("/approve", { ticket: id }); state.list = []; }
+  else if (what === "send" && state.typing?.text.trim()) { const { text } = state.typing; state.typing = undefined; await ask("/message", { ticket: id, text }); await fresh(); }
+  else if (what === "like" && card?.column === "review") { await ask("/approve", { ticket: id }); await fresh(); }
   else if (what === "lead" || what === "compose") await terminal("Main agent", [process.execPath, join(here, "lead.mjs")], { BACKLOG_WORK: work, BACKLOG_CLI: cli });
   else if (what === "open" && !card?.run) state.page = id;
   else if (what === "open") { state.opened = id; await terminal(`#${id} ${card.title}`, card.agent === "pi" || card.over ? [process.execPath, join(here, "follow.mjs"), card.run] : [cli, card.agent, "--run", card.run]); }
