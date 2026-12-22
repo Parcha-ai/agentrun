@@ -1,5 +1,8 @@
 name: Package checks
 
+# What runs where. A pull request runs the least that says it can merge: the build, the type and generated-file checks, the
+# tests nearest its changes, and a side job only for a change to what that job alone tests. The merge queue runs every test
+# and every job on the commit that becomes main, and `verify` needs all of them there: the queue is the full check.
 on:
   # A branch with a pull request runs on pull_request; a push run of the same commit was a second copy of every job. A push
   # to main runs main-check.yml instead: the merge queue ran every job here on exactly the commit main moved to.
@@ -128,6 +131,8 @@ jobs:
       release_only: ${{ steps.classify.outputs.release_only == 'true' && 'true' || 'false' }}
       test_shards: ${{ steps.matrix.outputs.test_shards }}
       any_plan: ${{ steps.matrix.outputs.any_plan }}
+      pg_shards: ${{ steps.matrix.outputs.pg_shards }}
+      pg_files: ${{ steps.matrix.outputs.pg_files }}
       test_exclude: ${{ steps.classify.outputs.test_exclude || '[]' }}
     steps:
       - uses: actions/checkout@v4
@@ -179,16 +184,14 @@ jobs:
         run: node scripts/ci-shard.mjs --matrix
 
   changes:
-    # Which side jobs a pull request reaches (scripts/ci-changes.mjs): each job below that names one of these outputs in its
-    # `if:` starts only when it is 'true', so a job no changed path reaches boots no machine. A path the script does not
-    # know, a shared root (the root manifests, the lockfile, scripts/, .github/: this file among them) or a diff it cannot
-    # read turns every one on, and so does any event but a pull request: the merge queue runs every job. verify needs this
-    # job, so a failure here fails the required check rather than skipping a job unseen.
+    # Which side jobs a pull request starts (scripts/ci-changes.mjs): each job below that names one of these outputs in its
+    # `if:` starts only when it is 'true', so a job left out boots no machine. A job starts for a change to what it alone
+    # tests; a diff it cannot read turns every one on, and so does any event but a pull request: the merge queue runs every
+    # job. verify needs this job, so a failure here fails the required check rather than skipping a job unseen.
     name: changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      serve_postgres: ${{ steps.jobs.outputs.serve_postgres }}
       console: ${{ steps.jobs.outputs.console }}
       computer_docker: ${{ steps.jobs.outputs.computer_docker }}
       deploy_compose: ${{ steps.jobs.outputs.deploy_compose }}
@@ -203,6 +206,9 @@ jobs:
       macos_local_run: ${{ steps.jobs.outputs.macos_local_run }}
       binary: ${{ steps.jobs.outputs.binary }}
       receipts_spec: ${{ steps.jobs.outputs.receipts_spec }}
+      lean: ${{ steps.jobs.outputs.lean }}
+      packages: ${{ steps.jobs.outputs.packages }}
+      source: ${{ steps.jobs.outputs.source }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -224,9 +230,9 @@ jobs:
     # (scripts/ci-shard.mjs): each suite's files assigned by time to the shards of its pool (scripts/ci-shards.json), and
     # every shard job fails unless the shards cover every test file once, so a new package or test file is tested without
     # an edit here. The plan job names the shards. The lean pool runs in test-lean on these same steps, so lean waits
-    # for them alone. On a pull request the any pool's shards run only the tests its changes reach
-    # (scripts/ci-affected.mjs), or every test when it changes a shared root such as scripts/ or this file; the merge queue
-    # runs every test, so a test that selection misses fails there.
+    # for them alone. On a pull request the any pool's shards run only the tests nearest its changes
+    # (scripts/ci-affected.mjs), and `packages` and `source` start only for a change to what they read; the merge queue runs
+    # every one, so a test that selection leaves out fails there.
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
     needs: [build, plan]
     # The build job's runner (a shard takes about half as long on Blacksmith as on GitHub's).
@@ -327,8 +333,16 @@ jobs:
       # A release cut (scripts/release-cut.mjs) of the main commits beta.80 and beta.81 were released from gives their release
       # commits' trees, byte for byte. It reads the release history, which only this shard's checkout has: the other shards
       # skip the test, and here a missing history fails it.
+      # On a pull request it runs for a change to the release scripts alone: it takes a third of this shard.
+      - name: Does this change reach the release cut?
+        if: matrix.shard == 'checks' && github.event_name == 'pull_request'
+        id: release-cut
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: scripts/release-*.mjs scripts/changes.mjs scripts/is-main.mjs changes/README.md
+          what: release cut
       - name: A cut of beta.80's and beta.81's main commits is their release trees
-        if: matrix.shard == 'checks'
+        if: matrix.shard == 'checks' && (github.event_name != 'pull_request' || steps.release-cut.outputs.run == 'true')
         env:
           AGENTRUN_RELEASE_GOLDEN_REQUIRED: '1'
         run: node --test --test-name-pattern="release commit, tree" scripts/release-cut.test.mjs
@@ -380,7 +394,7 @@ jobs:
           # (spec/lean/sweep, preloaded above), for the lean job's validator sweep. Empty elsewhere: no hook.
           LEAN_SWEEP_DIR: ${{ startsWith(matrix.shard, 'lean-') && format('{0}/lean-sweep', runner.temp) || '' }}
           # A pull request's merge commit's first parent, the base as GitHub merged it: a pool ci-shards.json marks
-          # affected runs only the tests the changes since it reach. Empty in the merge queue: every test.
+          # affected runs only the tests nearest the changes since it. Empty in the merge queue: every test.
           CI_AFFECTED_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
           # scripts/ci-timings.json is measured on Blacksmith: on GitHub's runners a shard over its model does not mean the
           # weights are stale, and ci-shard does not warn of it.
@@ -412,8 +426,10 @@ jobs:
     # The lean pool's test shards: the test job's steps, runner and name, in a job of their own. `needs` names a whole
     # job, never one matrix instance, so the lean job, which reads only these shards' captures, would otherwise wait
     # for every shard of `test`. verify needs this job as it needs `test`.
+    # A pull request starts it for a change to the language, the model or the examples (the changes job); the queue always.
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
-    needs: [build, plan]
+    needs: [build, plan, changes]
+    if: needs.changes.outputs.lean == 'true'
     runs-on: *own-runner
     timeout-minutes: 36
     strategy:
@@ -424,16 +440,16 @@ jobs:
     steps: *test-steps
 
   serve-postgres:
-    # @parcha/agentrun-serve's store on Postgres (`pnpm --filter ./packages/serve run test:pg`), against a Postgres service container. verify needs
-    # it, so a red share fails the required check as a red test shard does. Five jobs, each with a database of its own and a
-    # fifth of the suite's files (`--shard`, packages/serve/scripts/test-pg-files.mjs): one job for each multi-process
-    # test (*-pg.test.mjs), whose length sets how long a job's tests take. The count here and in the step below must
-    # agree (scripts/ci-plan.test.mjs).
-    name: serve store on Postgres (${{ matrix.shard }}/5)
-    # Left out of a release-only change (the plan job), and of a pull request that reaches neither the server nor a package
-    # it depends on (the changes job). It tests the build job's output, as the test shards do.
-    needs: [build, plan, changes]
-    if: needs.plan.outputs.release_only != 'true' && needs.changes.outputs.serve_postgres == 'true'
+    # @parcha/agentrun-serve's store on Postgres (`pnpm --filter ./packages/serve run test:pg`), against a Postgres service
+    # container. The plan job names the shares and the files (scripts/ci-shard.mjs --matrix): in the merge queue five jobs,
+    # each with a database of its own and a fifth of the suite's files (packages/serve/scripts/test-pg-files.mjs), one job for
+    # each multi-process test (*-pg.test.mjs), whose length sets how long a job's tests take; on a pull request the files
+    # nearest its changes, or every one for a change to the Postgres store.
+    name: serve store on Postgres (${{ matrix.shard }})
+    # Left out of a release-only change, and of a pull request that picks none of its files. It tests the build job's output,
+    # as the test shards do.
+    needs: [build, plan]
+    if: needs.plan.outputs.release_only != 'true' && needs.plan.outputs.pg_shards != '[]'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
     runs-on: *own-runner
     # 30 min for the shard and the steps around it, and two tries at setting Node up of 3 min each (the test job says why).
@@ -441,7 +457,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: ${{ fromJSON(needs.plan.outputs.pg_shards) }}
     # The service container's own throwaway login, made for this job and gone with it; the test's URL is built from
     # these in its step, so no connection string with a password is written anywhere.
     env:
@@ -513,13 +529,14 @@ jobs:
         # requests. An empty path leaves the merge queue on the default, uncached execution path.
         env:
           NODE_COMPILE_CACHE: ${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}
-        run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}/5
+          AGENTRUN_TEST_PG_FILES: ${{ needs.plan.outputs.pg_files }}
+        run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}
 
   console:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
     # workspaces. Its typecheck, tests, build and Storybook build run here; verify needs it like the test shards.
     name: console
-    # Left out of a release-only change, and of a pull request that reaches neither the console nor what it imports.
+    # Left out of a release-only change, and of a pull request that changes neither the console nor the workflow editor.
     needs: [plan, changes]
     if: needs.plan.outputs.release_only != 'true' && needs.changes.outputs.console == 'true'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
@@ -611,41 +628,35 @@ jobs:
           git diff --exit-code packages/import/src/scan-wasm.ts
 
   verify:
-    # The one required check: it passes when every test shard (both Node versions), the store's suite on Postgres and the
-    # console passed. It reads `needs`, not the jobs API, so an API error cannot fail a required check.
-    # `needs.test.result` is the result of every matrix instance of `test`, `needs.test-lean.result` of every lean
-    # shard and `needs.serve-postgres.result` of every Postgres share, so a red one fails this job. import-wasm is the
-    # import package's scanner rebuilt from its source, byte for byte. A skipped job fails it, and so does a test matrix
-    # the plan cut, unless the plan found the change release-only: then this job checks the change out, classifies it
-    # again (scripts/release-only.mjs --verify) and passes only when its own classification agrees, the plan cut the any
-    # pool's shards and nothing more, the plan, changes, test and lean shards passed, and each job left out was skipped or
-    # passed. Otherwise the store's suite on Postgres and the console count as skipped only where the changes job said
-    # 'false' for them: on a pull request that reaches neither. The changes job says 'true' for every job in the merge
-    # queue, so there a skip fails this job.
+    # The one required check beside lean. In the merge queue it passes only when every job of this file but lean passed: a
+    # skipped, cancelled or red one fails it, so nothing reaches main that the full run did not pass. On a pull request a job
+    # the plan or the changes job left out counts as skipped; the build, those two jobs and the test shards never may be, so
+    # a skip can only be a job's own `if:`, not a red job upstream. It reads `needs`, not the jobs API, so an API error cannot
+    # fail a required check. A release-only change (the plan job) leaves out the any pool's shards, the store's suite on
+    # Postgres, the console and the scanner's rebuild: then this job checks the change out, classifies it again
+    # (scripts/release-only.mjs --verify) and passes only when its own classification agrees and the jobs left running passed.
     name: verify
-    needs: [plan, changes, test, test-lean, serve-postgres, console, import-wasm]
+    needs: [build, plan, changes, test, test-lean, serve-postgres, console, import-wasm, computer-docker, server-image, deploy-compose, runas, pane-jail, image-custody, real-chrome, phoned, console-e2e, python-client, stranger, macos-local-run, binary, receipts-spec]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Every test shard, the store's suite on Postgres, the console and the import scanner's rebuild passed
-        if: needs.plan.outputs.release_only != 'true'
+      - name: Every job this change needs passed
         env:
-          PLAN: ${{ needs.plan.result }}
-          CHANGES: ${{ needs.changes.result }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_ONLY: ${{ needs.plan.outputs.release_only }}
           EXCLUDE: ${{ needs.plan.outputs.test_exclude }}
-          RESULT: ${{ needs.test.result }}
-          LEAN_SHARDS: ${{ needs.test-lean.result }}
-          POSTGRES: ${{ needs.serve-postgres.result }}
-          POSTGRES_REACHED: ${{ needs.changes.outputs.serve_postgres }}
-          CONSOLE: ${{ needs.console.result }}
-          CONSOLE_REACHED: ${{ needs.changes.outputs.console }}
-          IMPORT_WASM: ${{ needs.import-wasm.result }}
-        run: >-
-          test "$PLAN" = success && test "$CHANGES" = success && test "$EXCLUDE" = '[]' && test "$RESULT" = success && test "$LEAN_SHARDS" = success
-          && { test "$POSTGRES" = success || { test "$POSTGRES" = skipped && test "$POSTGRES_REACHED" = false; }; }
-          && { test "$CONSOLE" = success || { test "$CONSOLE" = skipped && test "$CONSOLE_REACHED" = false; }; }
-          && test "$IMPORT_WASM" = success
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          problems=$(jq -nr --arg event "$EVENT" --arg release "$RELEASE_ONLY" --arg exclude "$EXCLUDE" --argjson needs "$NEEDS" '
+            def required: ["build", "plan", "changes", "test"];
+            def cut: ["serve-postgres", "console", "import-wasm"];
+            def may_skip: . as $job | ($event == "pull_request" and (required | index($job) == null)) or ($release == "true" and (cut | index($job) != null));
+            ($needs | to_entries[] | select(.value.result != "success")
+              | select((.value.result == "skipped" and (.key | may_skip)) | not) | "\(.key): \(.value.result)"),
+            (if $release != "true" and $exclude != "[]" then "the plan cut test shards from a change that is not release-only" else empty end)')
+          if [ -n "$problems" ]; then printf '%s\n' "$problems" | sed 's/^/::error::/'; exit 1; fi
+          echo "every job this change needs passed"
       - uses: actions/checkout@v4
         if: needs.plan.outputs.release_only == 'true'
         with:
@@ -674,6 +685,7 @@ jobs:
       - name: Release-only by this job's own classification, and every job left running passed
         if: needs.plan.outputs.release_only == 'true'
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ steps.base.outputs.sha }}
           PLAN: ${{ needs.plan.result }}
           CHANGES: ${{ needs.changes.result }}
@@ -757,7 +769,7 @@ jobs:
   deploy-compose:
     # The deploy image and stack (deploy/compose.yaml): the image built from this checkout, a server and two runners
     # from it on one store, and a run of an agent in the runner's place completed on a faux model (no key, no network).
-    # Outside the verify matrix: it needs a Docker daemon, not both Node versions. deploy/walk/reclaim.sh, the takeover
+    # A job of its own: it needs a Docker daemon. deploy/walk/reclaim.sh, the takeover
     # walk, is run by hand: it takes about three minutes, half of them waiting out a lease.
     needs: [changes, server-image]
     if: needs.changes.outputs.deploy_compose == 'true'
@@ -1024,8 +1036,7 @@ jobs:
     # directory nor the server's memory, nor anything of another live run (packages/serve/docker/image-custody.sh): the
     # image the server-image job built from this checkout (the run helper's own Go tests are the runas job's), read in both shapes,
     # the server with its runner in one process, and the two processes on a Postgres store whose URL is a canary. It runs
-    # when a change reaches the server, its runner, its launcher, its image or this file. Outside the verify matrix: it
-    # needs a Docker daemon, not both Node versions.
+    # in the merge queue, and on a pull request that changes the image or this check (scripts/ci-changes.mjs).
     needs: [changes, server-image]
     if: needs.changes.outputs.image_custody == 'true'
     runs-on: ubuntu-latest
@@ -1118,7 +1129,7 @@ jobs:
 
   real-chrome:
     # @parcha/pi-browser's suites that drive a real local Chrome (the local Chrome provider, the cdp provider, Stagehand's
-    # driver and its trace-export seal). They are not part of the verify matrix: they need one pinned browser, not both Node versions.
+    # driver and its trace-export seal). A job of their own: they need one pinned browser.
     # Chrome for Testing is used because the runner's own Chrome answers Extensions.loadUnpacked with "Method not available", so
     # Stagehand's extension cannot load in it. A missing or incapable Chrome fails a test here instead of skipping it.
     needs: [build, changes]
@@ -1162,8 +1173,7 @@ jobs:
     # phoned, the phone's driver (packages/computer/daemon-android), on a toolchain this job sets up itself (Temurin 17
     # and the pinned Android SDK zips, .github/actions/android-toolchain), so nothing gated depends on it: its build,
     # dist/phoned.jar, checked (a dex jar stamped with the package version), then its JVM tests, the phone harness and
-    # the conformance suite's phone kind against its real core over a scripted phone (pnpm --filter @parcha/agentrun-computer run test:phoned). Not part
-    # of the verify gate.
+    # the conformance suite's phone kind against its real core over a scripted phone (pnpm --filter @parcha/agentrun-computer run test:phoned).
     needs: [build, changes]
     if: needs.changes.outputs.phoned == 'true'
     runs-on: ubuntu-latest
@@ -1363,9 +1373,10 @@ jobs:
     # side of the conformance corpus, and the validator sweep. The TypeScript side of the
     # conformance corpus runs in `pnpm test` above. The sweep's workflows come from the lean
     # pool's test shards (test-lean), so it waits for them and for no other shard; it runs when
-    # one failed too, and the sweep fails if a shard's captures are missing. verify does not need it.
-    needs: [test-lean]
-    if: ${{ !cancelled() }}
+    # one failed too, and the sweep fails if a shard's captures are missing. verify does not need it: it is a required check of
+    # its own, which a pull request that changes no language, model or example skips and the merge queue never does.
+    needs: [test-lean, changes]
+    if: ${{ !cancelled() && needs.changes.outputs.lean == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:

@@ -1,7 +1,12 @@
 // The tests a change reaches: `node scripts/test-affected.mjs` maps the paths changed since a base to the test files they
-// reach and prints a command per suite that runs only those. A round runs these, and a pull request's CI runs them in its
-// any shards (scripts/ci-affected.mjs); the merge queue and main run every suite.
-//   node scripts/test-affected.mjs [--base <ref>] [--stdin] [<path>...] [--list | --json | --run] [--concurrency <n>] [--no-smoke]
+// reach and prints a command per suite that runs only those. A round runs the near ones, and so does a pull request's CI in
+// its any and Postgres shards (scripts/ci-affected.mjs); the merge queue runs every suite.
+//   node scripts/test-affected.mjs [--base <ref>] [--stdin] [<path>...] [--list | --json | --run] [--concurrency <n>] [--no-smoke] [--deep]
+// - Near, the default: a changed test, a test that imports a changed file itself, a test that names one, SMOKE, TREE_WIDE and
+//   GUARDS, and the quick tests that list the source folders (`scan`). A test over NEAR_SECONDS runs only when it changed. A
+//   serve source file is a few imports from almost every serve test, so following imports to any depth picked 2,500 of 2,560
+//   for one edit; near picks about 100. What near leaves out, the merge queue runs before the change reaches main.
+// - --deep follows imports through any number of files, and widens for a package's config and preloads: what follows below.
 // - The changed paths: those given on argv, or one per line on stdin with --stdin; with neither, every file changed since
 //   the merge base of HEAD and <ref> (default origin/untangle/cutover, else origin/main), committed, staged, unstaged and
 //   untracked, as `npm run test:changed` reads them.
@@ -45,7 +50,7 @@ import { npmSpawnSync, spawnArgvSync } from './npm-command.mjs';
 
 /** A fast test file per suite, run on every round: suite name to its file, relative to the suite's directory. */
 export const SMOKE = {
-  '@parcha/agentrun': 'test/hardening.test.mjs',
+  '@parcha/agentrun': 'test/hosted-routes.test.mjs',
   '@parcha/agentrun-client': 'test/rules.test.mjs',
   '@parcha/agentrun-computer': 'test/entry.test.mjs',
   '@parcha/agentrun-decisions': 'test/parallel.test.mjs',
@@ -81,6 +86,21 @@ export const TREE_WIDE = {
   '@parcha/agentrun-serve': ['test/docker-context.test.mjs'],
 };
 
+/** The tests that hold a list, a count or a hash of what the source declares (the routes, the package layers, a skill's length)
+ *  and import none of it by a path a change would show: near runs them for any change. Same shape as TREE_WIDE. */
+export const GUARDS = {
+  'test:release': ['scripts/check-direction.test.mjs'],
+  '@parcha/agentrun': ['test/skill.test.mjs'],
+  '@parcha/agentrun-serve': ['test/server-extraction-contract.test.mjs', 'test/server-reads-contract.test.mjs'],
+};
+
+/** Near leaves a test file that takes longer than this (scripts/ci-timings.json) to the merge queue, unless it changed. */
+export const NEAR_SECONDS = 40;
+// Near runs a test that lists source folders for any change, when it is quicker than this: no import says what it reads.
+const SCAN_SECONDS = 10;
+const LISTS = /\b(?:readdirSync|globSync|readdir|glob)\(|\bls-files\b/;
+const NAMES_SOURCE = /["'`/]src["'`/]/;
+
 /** Paths outside the packages that every suite may read: a change to one picks its importers and the smoke set only. */
 export const SHARED_ROOTS = [/^package\.json$/, /^pnpm-(?:lock|workspace)\.yaml$/, /^tsconfig\.base\.json$/, /^\.nvmrc$/, /^\.npmrc$/, /^scripts\//, /^\.github\//];
 
@@ -90,6 +110,8 @@ export const DEFAULT_BASES = ['origin/untangle/cutover', 'origin/main'];
 // The console: outside the workspaces, its own lockfile; its test files are vite.config.ts's `test.include`.
 const CONSOLE = { dir: 'apps/console', tests: ['src/**/*.test.ts', 'src/**/*.test.tsx'], run: 'vitest run' };
 const CODE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+// Names that many files share: one counts as a mention only after the file's own folder.
+const COMMON = /^(?:README\.md|SKILL\.md|CHANGELOG\.md|package\.json|tsconfig[\w.-]*\.json|index\.\w+|main\.\w+|types\.\w+)$/;
 const CONFIG = /^(?:package\.json|pnpm-(?:lock|workspace)\.yaml|tsconfig(?:\.[\w-]+)?\.json|vite(?:st)?\.config\.[cm]?[jt]s)$/;
 const toPosix = (path) => path.split(sep).join('/');
 
@@ -349,12 +371,15 @@ function reachers(reverse, tests, start) {
 // file goes by its basename, standing alone or after folders that could be its own (ownFolders below): many folders hold a
 // file of one name (each package's readme, say), and a path written through other folders names another of them. Returns
 // whether a text names the file.
-function mentionOf(path, pkg) {
+function mentionOf(path, pkg, { folder = false } = {}) {
   const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (!pkg || !path.startsWith(`${pkg.rootDir}/`)) {
     const named = new RegExp(`(?<![\\w.-])${escape(basename(path))}(?![\\w-])`, 'g');
     const folders = posix.dirname(path).split('/').filter((folder) => folder !== '.');
-    return (text) => text.matchAll(named).some((match) => ownFolders(text.slice(Math.max(0, match.index - 400), match.index), folders));
+    return (text) => text.matchAll(named).some((match) => {
+      const before = text.slice(Math.max(0, match.index - 400), match.index);
+      return ownFolders(before, folders) && (!folder || (folders.length > 0 && before.endsWith(`${folders.at(-1)}/`)));
+    });
   }
   const under = path.slice(pkg.rootDir.length + 1);
   const forms = [under];
@@ -389,6 +414,72 @@ export function ownFolders(before, folders) {
     return part === folders[f - 1] && fits(w - 1, f - 1);
   };
   return fits(written.length, folders.length);
+}
+
+const pathIn = (set, file) => (set.dir === '.' ? file : `${set.dir}/${file}`);
+
+/**
+ * The tests nearest `changed`, in select's shape: each changed test, each test that itself imports or names a changed file, the
+ * quick ones that list source folders, and SMOKE, TREE_WIDE and GUARDS. `seconds` maps a test file, from the root, to its time.
+ * A name many files share (README.md, index.ts) counts only written after its own folder.
+ */
+export function selectNear(root, changed, { sets = readTestSets(root), packages = readPackages(root), smoke = SMOKE, treeWide = TREE_WIDE, guards = GUARDS, seconds = {} } = {}) {
+  const resolve = resolver(root, packages);
+  const paths = [...new Set(changed)].sort();
+  const wanted = new Set(paths);
+  const ownerOf = (path) => packages.filter((pkg) => path.startsWith(`${pkg.dir}/`)).sort((a, b) => b.dir.length - a.dir.length)[0];
+  const stemOf = (path) => basename(path).replace(/\.d\.[cm]?ts$|\.\w+$/, '');
+  const names = paths.map((path) => ({ path, pkg: ownerOf(path), stem: stemOf(path), named: mentionOf(path, ownerOf(path), { folder: COMMON.test(basename(path)) }) }));
+  // Parsing is the slow part, so a test is parsed only where it can import a changed file: it writes the file's name in a path
+  // or a string (`/one.js`, 'one.js'), or the name of the package whose manifest exports the file.
+  const quoted = (words) => words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const stems = [...new Set(names.map(({ stem }) => stem))];
+  const exporters = [...new Set(names.filter(({ stem, pkg }) => pkg?.name && JSON.stringify([pkg.manifest.exports, pkg.manifest.main]).includes(`/${stem}.`)).map(({ pkg }) => pkg.name))];
+  const importable = paths.length ? new RegExp(`[/'"\`](?:${quoted(stems)})(?:\\.\\w|['"\`])${exporters.length ? `|['"\`](?:${quoted(exporters)})['"\`/]` : ''}`) : /$^/;
+  const picks = new Map(), counts = new Map(paths.map((path) => [path, {}])), slow = [];
+  const add = (set, file, kind, path) => {
+    const at = pathIn(set, file);
+    if (kind !== 'test' && !wanted.has(at) && seconds[at] > NEAR_SECONDS) { if (!slow.includes(at)) slow.push(at); return; }
+    const mine = picks.get(set) ?? new Map();
+    picks.set(set, mine);
+    const reasons = mine.get(file) ?? [];
+    mine.set(file, reasons);
+    if (reasons.some((seen) => seen.kind === kind && seen.changed === path)) return;
+    reasons.push({ kind, changed: path, chain: path === null ? [] : path === at ? [at] : [at, path] });
+    if (path !== null) counts.get(path)[kind] = (counts.get(path)[kind] ?? 0) + 1;
+  };
+  for (const set of paths.length ? sets : []) for (const file of set.files) {
+    const at = pathIn(set, file);
+    if (!isFile(root, at)) continue;
+    if (wanted.has(at)) add(set, file, 'test', at);
+    const text = readFileSync(join(root, at), 'utf8');
+    const imports = new Set(importable.test(text) ? scan(text, at).specifiers.map((specifier) => resolve(at, specifier)).filter((path) => wanted.has(path)) : []);
+    for (const path of imports) if (path !== at) add(set, file, 'import', path);
+    const owner = ownerOf(at);
+    for (const { path, pkg, stem, named } of names) {
+      if (path === at || pkg !== owner || imports.has(path) || !text.includes(stem)) continue;
+      if (named(text)) add(set, file, 'fallback', path);
+    }
+    if (LISTS.test(text) && NAMES_SOURCE.test(text) && !(seconds[at] > SCAN_SECONDS)) add(set, file, 'scan', null);
+  }
+  const warnings = [];
+  const always = (lists, name, kind) => {
+    for (const [suite, files] of Object.entries(lists ?? {})) for (const file of [files].flat()) {
+      const set = sets.find((one) => one.name === suite);
+      if (!set?.files.includes(file)) warnings.push(`${name} names ${suite} ${file}, which is not one of its test files here; update ${name} in scripts/test-affected.mjs`);
+      else if (kind === 'smoke' || paths.length) add(set, file, kind, null);
+    }
+  };
+  always(smoke, 'SMOKE', 'smoke');
+  always(treeWide, 'TREE_WIDE', 'tree');
+  always(guards, 'GUARDS', 'guard');
+  const suites = sets.filter((set) => picks.has(set)).map((set) => {
+    const mine = picks.get(set);
+    const files = [...mine.keys()].sort();
+    return { name: set.name, dir: set.dir, files, why: Object.fromEntries(files.map((file) => [file, mine.get(file)])), command: (options) => set.command(files, options) };
+  });
+  const notes = (path) => (Object.keys(counts.get(path)).length ? {} : { note: isFile(root, path) ? 'no test imports or names it' : 'deleted; no test names it' });
+  return { suites, paths: paths.map((path) => ({ path, kinds: counts.get(path), ...notes(path) })), warnings, slow: slow.sort() };
 }
 
 /**
@@ -526,7 +617,7 @@ export function changedSince(root, ref) {
 
 function main(args) {
   const root = process.cwd();
-  const flags = new Set(['--list', '--json', '--run', '--no-smoke', '--stdin']);
+  const flags = new Set(['--list', '--json', '--run', '--no-smoke', '--stdin', '--deep']);
   const valued = new Set(['--base', '--concurrency']);
   const options = {}, given = [];
   for (let i = 0; i < args.length; i++) {
@@ -549,7 +640,9 @@ function main(args) {
     changed = since.files;
     from = `${since.base.slice(0, 10)}, the merge base with ${since.ref}`;
   }
-  const result = select(root, changed, { smoke: options['--no-smoke'] ? {} : SMOKE });
+  const smoke = options['--no-smoke'] ? {} : SMOKE;
+  const result = options['--deep'] ? select(root, changed, { smoke })
+    : selectNear(root, changed, { smoke, seconds: existsSync(join(root, 'scripts', 'ci-shards.json')) ? readConfig(root).timings.files : {} });
   for (const warning of result.warnings) console.error(`test-affected: ${warning}`);
   const total = result.suites.reduce((sum, suite) => sum + suite.files.length, 0);
   const summary = `test-affected: ${changed.length} changed path${changed.length === 1 ? '' : 's'} (${from}) pick ${total} test file${total === 1 ? '' : 's'} in ${result.suites.length} suite${result.suites.length === 1 ? '' : 's'}`;
@@ -565,6 +658,7 @@ function main(args) {
     const counts = Object.entries(kinds).map(([kind, n]) => `${n} by ${kind}`);
     console.error(`  ${path}: ${[...counts, ...(note ? [note] : [])].join('; ')}`);
   }
+  if (result.slow?.length) console.error(`  left to the merge queue, each over ${NEAR_SECONDS} s: ${result.slow.join(', ')}`);
   if (options['--list']) {
     for (const suite of result.suites) for (const file of suite.files) console.log(suite.dir === '.' ? file : `${suite.dir}/${file}`);
     return 0;
@@ -593,7 +687,7 @@ function main(args) {
 if (isMain(import.meta)) {
   try { process.exitCode = main(process.argv.slice(2)); } catch (error) {
     if (!(error instanceof Usage)) throw error;
-    console.error(`test-affected: ${error.message}\nusage: node scripts/test-affected.mjs [--base <ref>] [--stdin] [<path>...] [--list | --json | --run] [--concurrency <n>] [--no-smoke]`);
+    console.error(`test-affected: ${error.message}\nusage: node scripts/test-affected.mjs [--base <ref>] [--stdin] [<path>...] [--list | --json | --run] [--concurrency <n>] [--no-smoke] [--deep]`);
     process.exitCode = 2;
   }
 }

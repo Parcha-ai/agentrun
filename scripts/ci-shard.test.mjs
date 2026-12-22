@@ -232,7 +232,7 @@ test("a selection that cannot be worked out fails the affected shard before anyt
   for (const command of ['npm run test -w w', 'release/ok.test.mjs']) assert.match(every.output, new RegExp(`^::group::.*${command.replaceAll('.', '\\.')}`, 'm'), every.output);
 });
 
-test("the matrix and workers agree on a narrow pull request and fall back together on a shared root", { timeout: 90_000 }, async (t) => {
+test("the matrix and workers agree on a pull request's near tests, whatever root it changes, and run everything in the queue", { timeout: 90_000 }, async (t) => {
   const root = join(scratch, 'affected');
   write(join(root, 'package.json'), { name: 'affected', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
   write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
@@ -252,11 +252,11 @@ test("the matrix and workers agree on a narrow pull request and fall back togeth
     return Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=')));
   };
   const narrow = await matrix(env);
-  assert.deepEqual(JSON.parse(narrow.test_shards), ['checks', 'packages', 'source', 'any-1']);
+  assert.deepEqual(JSON.parse(narrow.test_shards), ['checks', 'any-1'], 'the package consumers are the merge queue\'s, unless a package manifest changes');
   const first = await shard(t, root, 'any-1', { ...env, CI_ANY_PLAN: narrow.any_plan });
   assert.equal(first.status, 0, first.output);
   assert.match(first.output, /^ {2}packages\/p\/src\/one\.mjs: 1 by import$/m, first.output);
-  assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite these changes reach, not every one; the merge queue runs every test$/m, first.output);
+  assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite nearest these changes, not every one; the merge queue runs every test$/m, first.output);
   assert.match(first.output, /^::group::npm exec -w p -c "node --test --test-timeout=\d+ test\/one\.test\.mjs"$/m, first.output);
   assert.equal([...first.output.matchAll(/^::group::npm /gm)].length, 1, first.output);
   const drift = await shard(t, root, 'any-1', { CI_AFFECTED_BASE: 'missing', CI_ANY_PLAN: narrow.any_plan });
@@ -266,14 +266,16 @@ test("the matrix and workers agree on a narrow pull request and fall back togeth
   const queue = await matrix({});
   assert.deepEqual(JSON.parse(queue.test_shards), ['checks', 'packages', 'source', 'any-1', 'any-2']);
   assert.deepEqual(await matrix({ CI_AFFECTED_BASE: 'missing' }), queue);
-  // A shared root: every test, shared between the two shards as on main.
+  // A workflow or script picks what names it, like any path: the merge queue runs the rest.
   merge('.github/workflows/ci.yml', 'on: push\n');
-  assert.deepEqual(await matrix(env), queue);
-  const full = [await shard(t, root, 'any-1', env), await shard(t, root, 'any-2', env)];
-  for (const run of full) {
-    assert.equal(run.status, 0, run.output);
-    assert.match(run.output, /^ci-shard: every test runs: \.github\/workflows\/ci\.yml is a shared root, which any suite may read$/m, run.output);
-  }
+  const shared = await matrix(env);
+  assert.deepEqual(JSON.parse(shared.test_shards), ['checks', 'any-1']);
+  const none = await shard(t, root, 'any-1', env);
+  assert.equal(none.status, 0, none.output);
+  assert.doesNotMatch(none.output, /::group::npm /);
+  // The merge queue: every test, shared between the two shards.
+  const full = [await shard(t, root, 'any-1', {}), await shard(t, root, 'any-2', {})];
+  for (const run of full) assert.equal(run.status, 0, run.output);
   const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].flatMap((m) => m[1].match(/[\w/]+\.test\.mjs/g)));
   assert.deepEqual(ran.sort(), ['release/ok.test.mjs', 'test/one.test.mjs', 'test/two.test.mjs']);
 });
