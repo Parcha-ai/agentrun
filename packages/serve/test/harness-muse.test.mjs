@@ -97,12 +97,17 @@ test("its entry runs only its own models, on the gateway alone, and chooses Spar
   const unlisted = await muse.model(served, "agent-model/muse-ember-1.0", true);
   assert.deepEqual([unlisted.needs, unlisted.host], ["model", false]);
   // A list that can't be read refuses none of Muse's, and still none but Muse's is taken.
-  const down = createServer((_req, res) => res.writeHead(500).end());
+  let up = false;
+  const down = createServer((_req, res) => (up ? res.end(JSON.stringify({ data: [{ id: "muse-spark-1.3" }] })) : res.writeHead(500).end()));
   await new Promise((done) => down.listen(0, "127.0.0.1", done));
   t.after(() => down.close());
   const unread = { ...env, AGENT_MODEL_BASE_URL: `http://127.0.0.1:${down.address().port}` };
   assert.deepEqual(await muse.model(unread, "agent-model/muse-ember-1.0", true), { model: { provider: MODEL_PROVIDER, modelId: "muse-ember-1.0" } });
   assert.equal("model" in (await muse.model(unread, "agent-model/gpt-5.4", true)), false);
+  // Answering again, its list is read once the failed read is forgotten (30 seconds, or a restart), and refuses again.
+  up = true;
+  t.mock.method(performance, "now", ((real) => () => real() + 31_000)(performance.now.bind(performance)));
+  assert.equal((await muse.model(unread, "agent-model/muse-ember-1.0", true)).needs, "model");
   assert.match(unlisted.why, /agent-model\/muse-ember-1\.0 is not one: the gateway does not list muse-ember-1\.0 at GET \S+\/v1\/models/);
   assert.equal(await muse.model(env, undefined, false), undefined);
   const provider = providerFor("openai-responses", env, { provider: MODEL_PROVIDER, modelId: "muse-spark-1.3" }, "Muse Code");
