@@ -132,7 +132,7 @@ refused, because 0.2 broke it (below). Another major, a version of another shape
 a daemon of any other version is one it didn't put there. The version expected is the provider's own, with one case
 apart: a server that keeps a run's sandbox records the version it put in it, and a later server takes that sandbox back
 expecting the recorded version (`attach` and `connect`'s `daemonVersion`). The record is the server's own, never read
-from the computer. It counts only where the later server calls the same daemon methods as the one that wrote it, and
+from the computer. The hosted providers take it; the Docker provider still expects its own version. It counts only where the later server calls the same daemon methods as the one that wrote it, and
 everything else in the check stays, the protocol and the groups included. An attached driver is the other exception: its
 own version may be any ([`attach.md`](attach.md#versions)).
 
