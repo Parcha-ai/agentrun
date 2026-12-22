@@ -32,6 +32,7 @@ import type { Store } from "../store/store.js";
 import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 import { claudeClient } from "./claude-run-screen.js";
+import { codexCapWords } from "./cap-terminal.js";
 
 type RpcMessage = Record<string, unknown>;
 
@@ -309,8 +310,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // Learned from the session's own answers about its thread alone, read before screenOut frees the id: a later one
       // corrects it. A list's entries (hooks/list's are the client's own folders) never set it.
       sessionFolder = sessionFolderOf(message, message.method === undefined ? asked.get(message.id) : undefined) ?? sessionFolder;
-      const screened = screenOut(message, asked, folders);
+      let screened = screenOut(message, asked, folders);
       if (!screened) return;
+      // A model request the run's cap refused is shown as a pause, with none of the engine's figures.
+      screened = codexCapWords(screened);
       // An item streams to this client only once its start was sent to it (clientStreams' sent).
       for (const one of streams ? streams(screened) : [screened]) if (toClient(one)) streams?.sent(one);
     } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() });

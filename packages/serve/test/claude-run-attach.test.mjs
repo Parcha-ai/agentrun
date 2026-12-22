@@ -535,3 +535,12 @@ test("the list of background commands reaches a client rebuilt from its fields, 
   assert.equal(claudeFrameOut({ message: { type: "system", subtype: "init" } }, redact, "withheld"), undefined, "no other system message");
   assert.deepEqual(claudeFrameIn(JSON.stringify({ ack: "a", event: { type: "control_request", request_id: "r1", request: { subtype: "stop_task", task_id: "1" } } }), false).event.request, { subtype: "stop_task", task_id: "1" });
 });
+
+test("a request the run's cap refused is shown to a Claude terminal as a pause with no figure, live and in the history; the model's own text is left alone", () => {
+  const redact = (text) => text;
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90" }] } };
+  const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: "I mention spend_cap_reached and $0.39." }] } };
+  const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
+  assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "Paused at the run's cap.");
+  assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
+});

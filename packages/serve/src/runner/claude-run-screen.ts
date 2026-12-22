@@ -9,6 +9,7 @@
 // a held value is dropped. In, a client's `{event, ack}` alone, its event a turn (`user`) or a control request: anything
 // else is answered (its ack) or dropped, and never reaches the hub. Each ack is answered once before another under it,
 // and at most `askedMax` wait at once.
+import { claudeCapWords } from "./cap-terminal.js";
 import type { AttachableSession, AttachDoor } from "./codex-run-front.js";
 
 type Frame = Record<string, unknown>;
@@ -64,6 +65,7 @@ export function withheldMessage(message: Frame, redact: (text: string) => string
 
 /** One message as a client is sent it: redacted whole, else in its withheld shape, else undefined. */
 const shown = (message: Frame, redact: (text: string) => string): Frame | undefined => {
+  message = claudeCapWords(message);
   const text = redactedWhole(message, redact);
   return text !== undefined ? (JSON.parse(text) as Frame) : withheldMessage(message, redact);
 };
@@ -84,7 +86,7 @@ export function claudeFrameOut(frame: Frame, redact: (text: string) => string, w
     return JSON.stringify({ history: [], open: frame.open, error: HISTORY_WITHHELD });
   }
   if (isObject(frame.message)) {
-    const message = frame.message;
+    const message = claudeCapWords(frame.message);
     // The run's background commands: rebuilt from its fields, each description redacted as any message is.
     if (message.type === "system" && message.subtype === "background_tasks_changed") {
       const tasks = Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: "local_bash", description: String(one.description) })) : [];

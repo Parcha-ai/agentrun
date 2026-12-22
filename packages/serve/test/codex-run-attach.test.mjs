@@ -1370,3 +1370,13 @@ test("a background command still running holds the run past the grace, up to its
   assert.equal(again.status, 101);
   assert.equal(front.held(), true, "a terminal that attaches again holds it");
 });
+
+test("a request the run's cap refused is shown to a Codex terminal as a pause with no figure, in an error and in a resumed thread's turns", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const words = "refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90";
+  const live = { method: "error", params: { error: { message: words, codexErrorInfo: null, additionalDetails: words }, willRetry: false } };
+  assert.deepEqual(codexCapWords(live).params.error, { message: "Paused at the run's cap.", codexErrorInfo: null, additionalDetails: null });
+  const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }, { id: "u", error: { message: "something else" } }] } } };
+  assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), ["Paused at the run's cap.", "something else"]);
+  assert.match(live.params.error.message, /\$0\.39/, "the input is not changed");
+});
