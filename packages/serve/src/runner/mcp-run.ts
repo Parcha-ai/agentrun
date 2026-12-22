@@ -28,7 +28,7 @@ import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
 import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
 import { getSealedKey } from "../server-keys.js";
-import { mcpGateway, withheldResults, type McpGatewayOptions } from "../mcp-gateway.js";
+import { mcpGateway, unansweredResults, withheldResults, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
@@ -154,6 +154,14 @@ export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "set
   return { data: deps.data, capped: launch.maxCostUsd !== undefined, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
     media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
 }
+
+/** What a call of a claim's MCP tool may say beside a host tool's own context: `whole`, a workflow's call node, whose value
+ *  is the whole answer (mcp-gateway.ts MCP_WHOLE_MAX). */
+export type McpCallContext = Parameters<HostTool["call"]>[1] & { readonly whole?: true };
+
+/** What a claim's MCP tool answers (ClaimMcp.tools' `call`). `unanswered`: the call left for its server and no answer
+ *  came back (mcp-gateway.ts unansweredResults), so whether it took effect is not known. */
+export type McpToolAnswer = { readonly text: string; readonly isError?: boolean; readonly unanswered?: true };
 
 /** A claim's MCP (AdapterRunSpec.mcp): what the loop reaches the gateway by, and the claim step's own hooks. */
 export interface ClaimMcp {
@@ -458,16 +466,16 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         replay: "never",
         call: async (args, context) => {
           // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
-          const { sending, releaseApproval } = context as {
-            sending?: () => Promise<string | undefined>; releaseApproval?: () => Promise<void>;
+          const { sending, releaseApproval, whole } = context as {
+            sending?: () => Promise<string | undefined>; releaseApproval?: () => Promise<void>; whole?: true;
           };
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
           // Never cleared: a set up that failed (shadow) would take the check from another call still out.
           resultGuard = (await setUpGuard(server, tool.name)) ?? resultGuard;
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
-          const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(whole ? { whole } : {}), ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
+          const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}), ...(unansweredResults.has(result) ? { unanswered: true as const } : {}) };
           if (withheldResults.has(result)) withheld.add(answered);
           return answered;
         },
@@ -539,8 +547,8 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
             // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
             // (its price past the cap, its credential, its address) keeps it.
             const approval = checked && "spend" in checked ? checked : undefined;
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(approval?.spend ? { sending: approval.spend, releaseApproval: approval.release } : {}) } as never);
-            return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(context.whole ? { whole: true } : {}), ...(approval?.spend ? { sending: approval.spend, releaseApproval: approval.release } : {}) } as never);
+            return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}), ...((answer as McpToolAnswer).unanswered ? { unanswered: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });
           }
@@ -566,7 +574,7 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
       description: tool.description,
       inputSchema: tool.inputSchema as HostTool["inputSchema"],
       replay: "never",
-      call: (args, context) => tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) }),
+      call: (args, context) => tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...((context as McpCallContext).whole ? { whole: true as const } : {}) }),
     })),
     unconnected: held.unconnected ?? [],
     catalogOf: (tool) => byWire.get(tool)?.catalog,

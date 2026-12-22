@@ -9767,7 +9767,7 @@
           "agents"
         ],
         "summary": "Check a workflow definition without saving it",
-        "description": "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. One about a single node reads `CODE at <pointer>: <message>` (the DSL's `parsePointerWarning` reads it back), a `TOOL_NOT_LISTED` one's pointer that node's `tool`. A save of the workflow with the same tools answers the same warnings, each at its pointer under `definition.workflow`. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
+        "description": "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list (never an MCP tool, which the agent's tool settings allow or not), which a save takes and its run binds anyway. One about a single node reads `CODE at <pointer>: <message>` (the DSL's `parsePointerWarning` reads it back), a `TOOL_NOT_LISTED` one's pointer that node's `tool`. A save of the workflow with the same tools answers the same warnings, each at its pointer under `definition.workflow`. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9787,6 +9787,17 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "tool_settings": {
+                    "type": "object",
+                    "description": "The agent's own tool settings, checked as `definition.tool_settings` is. A tool a node uses that they leave at ask is a warning, since a workflow's node can't wait for an approval."
+                  },
+                  "approvals": {
+                    "enum": [
+                      "ask",
+                      "never"
+                    ],
+                    "description": "The agent's own approvals, as its definition keeps them."
                   }
                 }
               }

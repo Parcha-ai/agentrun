@@ -9724,6 +9724,8 @@ export type TestWebhookResponse = {
 export type ValidateWorkflowBody = {
   workflow: Record<string, unknown>;
   tools?: Array<string>;
+  tool_settings?: Record<string, unknown>;
+  approvals?: "ask" | "never";
 };
 export type ValidateWorkflowResponse = {
   ok: boolean;

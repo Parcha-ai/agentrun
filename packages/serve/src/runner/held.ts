@@ -45,7 +45,8 @@ export interface HeldMcpTool {
   readonly effect?: ToolEffect;
   /** ClaimMcp.annotationsOf: the tool's annotations as the run's pin holds them. */
   readonly annotations?: Readonly<Record<string, unknown>>;
-  call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<{ text: string; isError?: true }>;
+  /** `whole`: McpCallContext's; `unanswered`: McpToolAnswer's (mcp-run.ts). */
+  call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string; readonly whole?: true }): Promise<{ text: string; isError?: true; unanswered?: true }>;
 }
 
 /** The most characters of one monid answer's JSON text one channel message carries (held.monidCall): at most 8 MiB as

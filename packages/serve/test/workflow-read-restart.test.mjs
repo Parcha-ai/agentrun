@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { flowAgent, follow, scratch } from "./support.mjs";
 import { storeAtRest } from "./store-target.mjs";
 
@@ -25,10 +26,10 @@ const readFlow = (gate) => ({
 });
 
 /** A server and its runner as the CLI starts them, on `data`: its API, and a kill. */
-async function cli(t, data) {
+async function cli(t, data, env = {}) {
   const token = randomBytes(24).toString("hex");
   const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX_MODEL, "--drain-timeout", "2s"], {
-    env: { PATH: process.env.PATH ?? "", HOME: join(data, ".."), TMPDIR: process.env.TMPDIR ?? "/tmp", AGENTRUN_BOXES: "none", AGENTRUN_TELEMETRY: "0", AGENTRUN_TOKEN: token },
+    env: { PATH: process.env.PATH ?? "", HOME: join(data, ".."), TMPDIR: process.env.TMPDIR ?? "/tmp", AGENTRUN_BOXES: "none", AGENTRUN_TELEMETRY: "0", AGENTRUN_TOKEN: token, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = new Promise((resolve) => child.once("exit", resolve));
@@ -77,4 +78,46 @@ test("a served run whose server is killed mid-read: the next server retracts the
   const text = (await storeAtRest(join(data, "store.sqlite"))).map(([, bytes]) => Buffer.from(bytes).toString("utf8")).join("\n");
   assert.ok(text.includes("effect_retracted"), "the run's journal notes the read it took back");
   assert.ok(!text.includes("FROZEN_EFFECT_UNKNOWN"), "the read is never refused as an unknown effect");
+});
+
+test("a server killed while two workflows wait on an app: the next one asks the read again, and never sends the write twice", { timeout: 240_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  // Neither call is answered on the server that is killed; the read is on the next one.
+  let dead = false;
+  const answer = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+  const held = (value) => () => (dead ? answer(value) : new Promise(() => {}));
+  const input = { type: "object", properties: { line: { type: "string" } }, required: ["line"] };
+  fake.tools.find_note = { description: "Find a note.", input, annotations: { readOnlyHint: true }, run: held({ found: "milk" }) };
+  fake.tools.save_note = { description: "Save a note.", input, run: held({ saved: true }) };
+  const calls = (tool) => fake.log.filter((one) => one.method === "tools/call" && one.tool === tool).length;
+  const env = { AGENTRUN_MCP_ALLOW_LOOPBACK: "1" };
+  const first = await cli(t, data, env);
+  const server = await first.api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "none" } });
+  assert.equal(server.status, 200, JSON.stringify(server.body));
+  const started = {};
+  for (const tool of ["find_note", "save_note"]) {
+    const name = `mcp:fake/${tool}`;
+    const workflow = { v: 2, name: tool, schemas: { In: { type: "object" }, Out: { type: "object" } }, input: { schemaId: "In" }, output: { schemaId: "Out", path: "said" },
+      root: { node: "call", label: "app", via: "tool", tool: name, args: { line: "milk" }, out: "Out", as: "said", deadline_s: 120 } };
+    const made = await first.api("POST", "/agents", flowAgent(tool.replace("_", "-"), workflow, { tool_settings: { [name]: { permission: "allow" } } }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const run = await first.api("POST", `/agents/${tool.replace("_", "-")}/runs`, { input: {} });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    started[tool] = run.body.run_id;
+  }
+  for (const end = Date.now() + 60_000; calls("find_note") < 1 || calls("save_note") < 1; await sleep(50)) assert.ok(Date.now() < end, "both calls reached the app");
+  await first.kill();
+  dead = true;
+  const next = await cli(t, data, env);
+  const [read, write] = await Promise.all(["find_note", "save_note"].map(async (tool) => {
+    await follow(next.api, started[tool], ["completed", "failed", "stopped", "escalated"], { deadlineMs: RUNNER_LEASE_MS + RUNNER_POLL_MS + 90_000 });
+    return (await next.api("GET", `/runs/${started[tool]}`)).body;
+  }));
+  assert.deepEqual([read.status, read.result?.output], ["completed", { found: "milk" }], JSON.stringify(read.error ?? null));
+  assert.equal(calls("find_note"), 2);
+  assert.equal(write.status, "failed", JSON.stringify(write.result ?? null));
+  assert.equal(calls("save_note"), 1, "the write is never sent again");
+  assert.match(write.error.message, /save_note|"app"/, "the run says which call may have happened");
 });

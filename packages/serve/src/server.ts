@@ -71,7 +71,7 @@ import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
-import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
+import { FAUX_BROWSER_ENV, grantedOf, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
 import { deref, explain } from "./explain.js";
@@ -2573,7 +2573,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await localSync.current;
   });
   const { mcpListingOf, pinFirst, pinPaneMcp } = mcpRevisionPins({
-    store, stopping, metaOf, pinListingOf, mcpTools,
+    store, stopping, metaOf, pinListingOf,
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
   const pinnedOf = runRevisionSelector(agents.revision);
@@ -3504,10 +3504,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!revision || entry.agent.archivedAt) return null;
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
     if (nativeOf(body) || sdkOf(body)) return null;
-    const tools = revision.kind === "agentic" ? (body.tools ?? []) : [];
+    const tools = await grantedOf(revision);
     if (!(revision as { mcpPin?: unknown }).mcpPin && tools.some((tool) => mcpServerOf(tool) !== undefined)) return null;
     try {
-      await runnable(revision, resolvePlace(body.place as Place | undefined, await fallbackPlace(revision.kind, tools)), { capped: body.maxCostUsd !== undefined, price: readDecisionPrice, agent: entry.agent.id, reading: true });
+      await runnable(revision, resolvePlace(body.place as Place | undefined, await fallbackPlace(revision.kind, revision.kind === "agentic" ? tools : [])), { capped: body.maxCostUsd !== undefined, price: readDecisionPrice, agent: entry.agent.id, reading: true });
       return null;
     } catch (error) {
       if (error instanceof ApiError && error.code === "agent_not_runnable") return { message: error.message, fields: error.extra.fields ?? [] };
@@ -3553,7 +3553,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
-    // An agentic revision's MCP tools are checked as its save pinned them (its pin, never the server's listing now), for
+    // A revision's MCP tools are checked as its save pinned them (its pin, never the server's listing now), for
     // a server still saved here; a granted tool its pin does not hold is said first, with how to pin it.
     const pin = ((revision as { mcpPin?: unknown }).mcpPin ?? {}) as McpPin;
     // The servers its tools name are its agent's (`agent`) workspace's own, else the shared ones (metaOf), as its run's
@@ -3567,8 +3567,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const message = scopedPairedWords(computer.provider);
       throw new ApiError("agent_not_runnable", message, { fields: [{ field: "definition.computer", reason: "not_an_option", message }] });
     }
-    if (revision.kind === "agentic") {
-      const unpinned = ((revision.body as { tools?: readonly string[] }).tools ?? []).flatMap((tool, index) => {
+    {
+      // A workflow's grants are its nodes' MCP tools too, named at the workflow where its tools don't list them.
+      const grants = await grantedOf(revision);
+      const listed = ((revision.body as { tools?: readonly string[] }).tools ?? []).length;
+      const fieldOf = (index: number) => (index < listed ? `definition.tools[${index}]` : "definition.workflow");
+      const unpinned = grants.flatMap((tool, index) => {
         // A server's wildcard is pinned as the server's tools its save pinned (mcpPinOf): pinned when the pin holds it.
         const named = mcpToolOf(tool) ?? (mcpServerOf(tool) !== undefined ? { server: mcpServerOf(tool)!, tool: undefined } : undefined);
         if (!named || !metaOf(named.server, workspace)) return [];
@@ -3579,18 +3583,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // words say the cause, as the save's refusal does (mcp-servers-store.ts reached).
         const at = URL.parse(metaOf(named.server, workspace)!.url)?.hostname ?? "";
         const why = options.mcpLoopback !== true && LOOPBACK.test(at) ? `its server ${named.server} can't be listed here to pin it: ${loopbackWords(at)}` : "save the agent again to pin it.";
-        return [{ field: `definition.tools[${index}]`, reason: "not_an_option", message: `The MCP tool ${tool} was not pinned when this revision was saved: ${why}`, tool }];
+        return [{ field: fieldOf(index), reason: "not_an_option", message: `The MCP tool ${tool} was not pinned when this revision was saved: ${why}`, tool }];
       });
       if (unpinned.length) throw new ApiError("agent_not_runnable", unpinned.map((one) => one.message).join(" "), { fields: unpinned.map(({ tool: _tool, ...issue }) => issue), details: { unbound: unpinned.map((one) => one.tool), missing: {} } });
       // A granted tool of a Composio server that reads its key from the environment (api_key_env) while that variable is
       // unset, or whose address is off Composio's origin: refused by its name before the run starts, never launched
       // without the server's tools, and nothing sent (composioEnvKey).
-      const unset = ((revision.body as { tools?: readonly string[] }).tools ?? []).flatMap((tool, index) => {
+      const unset = grants.flatMap((tool, index) => {
         const server = mcpServerOf(tool);
         const saved = server !== undefined ? metaOf(server, workspace) : undefined;
         const keyEnv = saved?.keyEnv as ComposioKeyEnv | undefined;
         const got = server !== undefined && saved && keyEnv ? composioEnvKey(server, saved.url, keyEnv, mcpServers.composioOrigin) : undefined;
-        return got && "refused" in got ? [{ field: `definition.tools[${index}]`, reason: got.reason, message: got.refused, tool, keyEnv: keyEnv!, unset: got.reason === "missing" }] : [];
+        return got && "refused" in got ? [{ field: fieldOf(index), reason: got.reason, message: got.refused, tool, keyEnv: keyEnv!, unset: got.reason === "missing" }] : [];
       });
       if (unset.length) throw new ApiError("agent_not_runnable", [...new Set(unset.map((one) => one.message))].join(" "), { fields: unset.map(({ tool: _tool, keyEnv: _keyEnv, unset: _unset, ...issue }) => issue), details: { unbound: [], missing: Object.fromEntries(unset.filter((one) => one.unset).map((one) => [one.tool, [one.keyEnv]])) } });
     }
@@ -3623,7 +3627,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     const disk = diskRegion ? { region: diskRegion } : defaults;
     const checkComputer = (setting: RevisionComputer) => computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null });
-    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: pinnedTools, mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
     // A pane may have no agent disk yet or a legacy disk with no region. Keep the
@@ -3756,7 +3760,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
     // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Its
     // warnings are validate's for the same tools, each at its pointer under definition.workflow (the whole workflow for
-    // one about no node): a call node's tool its tools leave out among them (TOOL_NOT_LISTED), which its run binds anyway
+    // one about no node): a call node's built-in tool its tools leave out among them (TOOL_NOT_LISTED), which its run binds anyway
     // (tools.ts grantedTools), so it never refuses a runnable workflow. A definition that names no tools is asked with
     // none, as validate is with no `tools`: every tool is listed.
     const workflowWarnings: InputIssue[] = [];
@@ -4124,9 +4128,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     running: (origin) => runningComputers(store, (runId) => runRead(runId, origin), scopeOf()),
   });
+  const unseenMcp = (server: string) => typeof workspaceNow() === "string" && !metaPackaged().has(server);
   const validateWorkflow = workflowValidation({
     bodyOf, getEnv: () => env, getSettings: () => settings.get(),
-    blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
+    unseen: unseenMcp,
+    blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: (server) => (unseenMcp(server) ? undefined : mcpTools(server)) }),
   });
   const agentWrites = agentWriteRoutes({
     store, triggers, revisionOf: agents.revision,

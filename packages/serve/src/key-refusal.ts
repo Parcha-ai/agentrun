@@ -157,6 +157,15 @@ export function redactedAnswer(text: string, secrets: readonly string[]): string
   return heldIn(seen, secrets, out) ? "[redacted]" : out;
 }
 
+/** Whether redactedAnswer withholds a stretch of `text`: "[redacted]" stands for more than a value or a secret shape cut
+ *  where it is, so the rest is not all of the text's own words. True of a run past a piece, of a piece no cut in place
+ *  clears and of a text withheld whole. For a reader that takes a text whole or not at all (a workflow's step). */
+export function withholdsPart(text: string, secrets: readonly string[]): boolean {
+  if (!text) return false;
+  const { out, seen, withheld } = inPieces(text, secrets);
+  return withheld || heldIn(seen, secrets, out);
+}
+
 /** `text`, a call's result as a grader's read shows it (timeline calls, tool_result_text), with no held secret in it:
  *  read in pieces as redactedAnswer reads an answer, each piece redacted, then shown as `show` makes it (the timeline's
  *  scrubUrls), then one pass over the pieces (heldIn). Every check reads the text as it came, redacted, and not only as
@@ -219,7 +228,7 @@ type Read = { text: string; cuts: readonly Span[]; from?: number; hidden?: Span 
  *  value or a shape the cut split. With `enough`, no piece is read once the pieces show more than `enough` characters,
  *  and the text where they stopped, `hold` characters the matcher sees of it (peek), goes to the pass the same way.
  *  Each piece is redacted, then shown as `show` makes it: `out` is what the pieces show, the pass reads them unshown. */
-function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[] } {
+function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[]; withheld: boolean } {
   const hold = widestForm(secrets);
   const fold = foldsHeld(secrets);
   const out: string[] = [];
@@ -227,6 +236,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
   const reads: Read[] = [];
   let shown = 0;
   let unread = false;
+  let withheld = false;
   // The run runCut is cutting: where it starts in `text`, and its first piece's index in `out`.
   let run: { from: number; at: number } | undefined;
   let from = 0;
@@ -258,11 +268,13 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
         reads.push({ text: both, cuts: [[0, both.length]], hidden: [start, to] });
       }
       out.push("[redacted]");
+      withheld = true;
       shown += "[redacted]".length;
       run = undefined;
     } else {
       const cut = cutSecrets(raw, secrets, Buffer.byteLength(raw));
       const part = cut === "whole" ? "[redacted]" : cut.out;
+      withheld ||= cut === "whole";
       reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans, from });
       // A piece that ends inside a run (runCut's): its run goes on in the next piece.
       if (to < text.length && /\S/.test(text[to - 1] ?? "") && /\S/.test(text[to] ?? "")) run ??= { from, at: out.length };
@@ -306,7 +318,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
   const [shows, cutShapes] = [out.join(""), shapes.join("")];
   // Each of the three joins read once.
   scanned.chars += raw.length + shows.length + cutShapes.length;
-  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: bounded && shown <= enough, readTo: from, sourceCuts };
+  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: bounded && shown <= enough, readTo: from, sourceCuts, withheld };
 }
 
 /** text from `from` on, each run of whitespace in it written short (collapsed), as far as `count` characters every view

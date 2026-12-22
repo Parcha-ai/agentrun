@@ -10305,6 +10305,8 @@ export interface operations {
     body: {
       workflow: Record<string, unknown>;
       tools?: string[];
+      tool_settings?: Record<string, unknown>;
+      approvals?: "ask" | "never";
     };
     answer: {
       ok: boolean;

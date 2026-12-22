@@ -56,6 +56,10 @@ test("a call node whose tool the revision's tools do not list is a TOOL_NOT_LIST
     ["TOOL_NOT_LISTED", "/root/steps/1/branches/fast/body/tool"],
     ["TOOL_NOT_LISTED", "/root/steps/1/branches/slow/body/tool"],
   ]);
+  // An MCP tool is held to the agent's tool settings, which say on their own whether its step may call it.
+  const app = workflowDoc();
+  app.root.steps[0] = { ...app.root.steps[0], tool: "mcp:slack/SLACK_SEND_MESSAGE" };
+  assert.deepEqual((await workflowIssues(app, ["prices.quote", "prices.slow_quote"])).warnings, []);
   // A branch's name may hold ": ": the pointer through it reads back whole.
   const colon = workflowDoc();
   colon.root.steps[1].branches = { fast: colon.root.steps[1].branches.fast, "tier: slow": colon.root.steps[1].branches.slow };

@@ -472,13 +472,17 @@ test("a scoped request reads its own agent's package, a revision's skills and it
   const forgot = await inW1(server, "DELETE", `/v2/agents/${agent}/sign-ins/google`);
   assert.deepEqual([forgot.status, forgot.body.error?.details?.reason], [403, "not_scoped"], forgot.text);
 
-  // validateWorkflow: a workflow binds no MCP tool here, so a tool of the operator's server reads as one of a server saved
-  // nowhere, whatever the check reads of the saved servers.
+  // validateWorkflow: a tool of the operator's server reads as one of a server saved nowhere, and neither is refused: the
+  // save, which reaches the operator's, checks it. The workspace's own server is read.
   const check = (tool) => inW1(server, "POST", "/v2/workflows/validate", { body: { workflow: answerFlow(), tools: [tool] } });
   const named = await check("mcp:opsonly/add");
   const unsaved = await check("mcp:nowhere/add");
   assert.equal(named.status, 200, named.text);
   assert.equal(named.text.replaceAll("opsonly", "<server>"), unsaved.text.replaceAll("nowhere", "<server>"));
+  assert.deepEqual([named.body.ok, named.body.warnings.length], [true, 1], named.text);
+  assert.match(named.body.warnings[0], /opsonly is not one of this workspace's own/);
+  const [good, wrong] = [await check("mcp:w1own/add"), await check("mcp:w1own/no_such_tool")];
+  assert.deepEqual([good.body.ok, wrong.body.ok], [true, false], wrong.text);
 });
 
 test("a scoped request reads the marketplace's list with the package here only where its workspace sees one: a bundled package for every workspace, an import for its own alone", { timeout: 120_000 }, async (t) => {
