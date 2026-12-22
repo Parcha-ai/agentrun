@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
+import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { FiringMoved, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
@@ -1623,6 +1624,7 @@ test("an edit of a polled source that lands while an old poll writes its cursor 
     mint: () => "unused",
     get: (trigger, field) => kept.get(`${trigger}\n${field}`),
     remove: async (trigger) => [...kept.keys()].filter((key) => key.startsWith(`${trigger}\n`)).forEach((key) => kept.delete(key)),
+    refresh: async () => {},
     set: async (trigger, field, value) => {
       if (field === "at" && value === "2") {
         gate = held();
@@ -2408,4 +2410,97 @@ test("a follower whose read of its conversation straddles the opener's start rea
   assert.equal(between.start, undefined, "the host's start ran between the reads");
   const row = await firing(reply.firing.key);
   assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 0], `handed to the host for the run, never sent here: ${JSON.stringify(row)}`);
+});
+
+test("two servers whose timers fire for one time: a polled source is polled once, from the cursor the other server kept", async (t) => {
+  const MINUTE = 60_000;
+  const grid = { step: MINUTE, latest: (at, now) => at + Math.floor((now - at) / MINUTE) * MINUTE, next: (at) => at + MINUTE };
+  const from = [];
+  const spec = { scope: "trigger", fields: { cursor: { public: true }, last_check: { public: true } } };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [], settings: spec,
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => grid,
+    poll: async (_source, { setting }) => {
+      from.push(setting("cursor"));
+      return { check: { ok: true, message: "Read." }, cursor: { cursor: `after-${from.length}` } };
+    },
+  };
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const key = Buffer.alloc(32, 7);
+  // Each server reads its settings at its start, before the trigger is made on the first.
+  const server = async () => {
+    const settings = sealedSettingsOverStore(on.store, "watch", spec, key, () => {});
+    await settings.load();
+    return engine(t, { adapters: [watch], settings: () => settings }, { on });
+  };
+  const one = await server();
+  const two = await server();
+  const made = await one.triggers.create({ ...body({}), source: { kind: "watch" } });
+  // An edit through the second server arms its timer too.
+  await two.triggers.update(made.id, { name: "renamed" });
+  const next = async () => (await on.store.triggers.get(made.id)).nextAt;
+  for (const at of ["2026-06-01T00:01:00Z", "2026-06-01T00:02:00Z"]) {
+    from.length = 0;
+    await armed(one.clock, at);
+    await armed(two.clock, at);
+    two.clock.to(at);
+    one.clock.to(at);
+    await until(async () => (await next()) === Date.parse(at) + MINUTE, "its next time");
+    await until(() => from.length === 1, "one poll");
+    await armed(one.clock, new Date(Date.parse(at) + 90_000).toISOString());
+    await armed(two.clock, new Date(Date.parse(at) + 90_000).toISOString());
+    await sleep(50);
+    assert.equal(from.length, 1);
+    assert.ok(from[0], "polled from a kept cursor");
+  }
+});
+
+test("a poll whose cursor the store does not give is a failed check, and the source is not read", async (t) => {
+  let polls = 0;
+  const kept = new Map();
+  const settings = {
+    mint: () => "unused", remove: async () => {}, get: (_, field) => kept.get(field), set: async (_, field, value) => void kept.set(field, value),
+    refresh: async () => { throw new Error("connection lost"); },
+  };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [],
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => ({ step: 60_000, latest: (at) => at, next: (at) => at + 60_000 }),
+    poll: async () => (polls++, { check: { ok: true, message: "Read." } }),
+  };
+  const { triggers } = await engine(t, { adapters: [watch], settings: () => settings });
+  const made = await triggers.create({ ...body({}), source: { kind: "watch" } });
+  assert.equal(polls, 0);
+  assert.equal(made.last_check.ok, false);
+  assert.doesNotMatch(made.last_check.message, /connection lost/);
+});
+
+test("a time another server took, or an edit moved, is not taken again: nothing is recorded and the later time stands", async (t) => {
+  const { store } = await engine(t, {});
+  const first = Date.parse("2026-06-01T01:00:00Z");
+  const later = first + 60_000;
+  await store.triggers.create({ id: "trg_a", agentId: "a", name: "hourly", enabled: true, source: { kind: "schedule" }, target: { kind: "start_run", agent_id: "a" }, nextAt: later, catchupWindowS: 60 });
+  const missed = [{ key: "fir_a", by: "schedule", nominalAt: first, status: "missed", count: 1 }];
+  assert.equal(await store.triggers.record("trg_a", missed, { patch: { nextAt: first + 1 }, ifNextAt: first }), undefined);
+  assert.equal(await store.triggers.update("trg_a", { nextAt: first + 1 }, undefined, { ifNextAt: first }), undefined);
+  assert.equal((await store.triggers.get("trg_a")).nextAt, later);
+  assert.deepEqual(await store.triggers.firings("trg_a"), []);
+  assert.deepEqual(await store.triggers.record("trg_a", missed, { patch: { nextAt: later + 1 }, ifNextAt: later }), { created: [true] });
+});
+
+test("an edit that leaves the clock alone keeps the next time a timer moved on while it was checked", async (t) => {
+  const moved = Date.parse("2026-06-01T09:00:00Z");
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  let move = false;
+  const store = through(on.store, { triggers: { update: async (write, id) => {
+    if (move) {
+      move = false;
+      await on.store.triggers.update(id, { nextAt: moved });
+    }
+    return write();
+  } } });
+  const { triggers } = await engine(t, {}, { on: { ...on, store } });
+  const made = await triggers.create(body({ every_s: 3600 }));
+  move = true;
+  const renamed = await triggers.update(made.id, { name: "renamed" });
+  assert.deepEqual([renamed.name, Date.parse(renamed.next_at)], ["renamed", moved]);
 });

@@ -1118,8 +1118,9 @@ export interface NewTrigger {
  *  undefined otherwise, as when there is no such trigger. `ifUpdatedAt`: the row's updatedAt is still this one.
  *  `ifSource`: its source is still this one, as the store keeps it; two writes in one millisecond share an updatedAt, so a
  *  write that must never land over another source write (a seal, an edit) gives both. */
-/** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). */
-export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string };
+/** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). `ifNextAt`: this is still its next
+ *  time, so of the servers whose timers fired for one time, one takes it. */
+export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
 /** The receipt read by a host operation before it tried to act. */
 type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;
@@ -1319,11 +1320,12 @@ export interface Triggers {
   scoped(kind: string, scope: string): Promise<string[]>;
   /** `firings` recorded and the trigger's `patch` applied, in one transaction; a key already there is not recorded again
    *  (`created` false for it). With `room`, a due firing is refused (TriggerFull, nothing written) while the trigger holds
-   *  `room` due already. Undefined when there is no such trigger. With `conversation` (a conversation's event, its one
+   *  `room` due already. Undefined when there is no such trigger, or, with `ifNextAt`, when that is no longer its next
+   *  time (another server took it, or an edit moved it): nothing is written. With `conversation` (a conversation's event, its one
    *  firing): when that firing is recorded now, the conversation's row must still be as the claim read it, else
    *  ConversationMoved and nothing is written; with the claim's `opener`, the row names that firing as its opener, in the
    *  same transaction (claimConversation). */
-  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim; device?: DeviceAdmission }): Promise<{ created: boolean[] } | undefined>;
+  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; ifNextAt?: number; room?: number; conversation?: ConversationClaim; device?: DeviceAdmission }): Promise<{ created: boolean[] } | undefined>;
   /** A device event must still belong to the same enabled subscription when its run starts. */
   deviceActivation(triggerId: string): Promise<string | undefined>;
   /** The firing's row, shown or kept for its day. */
@@ -2368,8 +2370,8 @@ export interface TriggerSettingRow {
 }
 
 export interface TriggerSettings {
-  /** Every (scope, field) the adapter has, by scope then field. */
-  get(adapter: string): Promise<TriggerSettingRow[]>;
+  /** Every (scope, field) the adapter has, by scope then field; with `scope`, that scope's alone. */
+  get(adapter: string, scope?: string): Promise<TriggerSettingRow[]>;
   /** Saves (inserts or replaces in place) the sealed value for the adapter's scope and field. */
   put(setting: { adapter: string; scope: string; field: string; sealed: string }): Promise<void>;
   /** A scope's fields go (a deleted trigger's). */
