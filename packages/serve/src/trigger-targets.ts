@@ -200,7 +200,7 @@ export type MessageHanded = { readonly admittedAt: number; readonly sealed?: Lau
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
 export type TriggerTargets = {
-  targetIssues(target: Target): Promise<InputIssue[]>;
+  targetIssues(target: Target, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
   message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode }): Promise<void | { skipped: string }>;
@@ -290,7 +290,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   }
   return {
     targetRefusal,
-    async targetIssues(target) {
+    async targetIssues(target, { awaitsEvent = false } = {}) {
       if (target.kind === "message_run") {
         const run = await deps.momentOf(target.run_id);
         if (!run) return [{ field: "target.run_id", reason: "not_found", message: `no run ${target.run_id}` }];
@@ -319,7 +319,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
             ...nativeRunOverrides(target).map((field) => ({ field: `target.${field}`, reason: "not_allowed", message: NATIVE_RUN_OVERRIDES_UNSUPPORTED })),
           ]
         : [];
-      const wrong = revision ? await deps.start.explainRun(await deps.start.inputIssuesOf(revision, target.input), { input: target.input }, revision) : [];
+      const wrong = revision ? await deps.start.explainRun(await deps.start.inputIssuesOf(revision, target.input, { awaitsEvent }), { input: target.input }, revision) : [];
       return [...start, ...wrong.map((issue) => ({ ...issue, field: `target.${issue.field}` }))];
     },
     async start(target, given, trigger, from, title, previous, host) {

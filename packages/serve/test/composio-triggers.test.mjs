@@ -13,7 +13,7 @@ import { ComposioTriggers } from "../dist/composio-triggers.js";
 import { ISSUE_ADDED, STAR_ADDED, startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { secretWritePath, serve } from "./support.mjs";
-import { firings, made, until } from "./trigger-support.mjs";
+import { firings, hookServer, made, until } from "./trigger-support.mjs";
 
 secretWritePath(["PUT"], /^\/settings\/mcp-servers\/[^/]+\/composio$/);
 secretWritePath(["POST"], /^\/settings\/mcp-servers\/[^/]+\/composio\/rotate-secret$/);
@@ -419,6 +419,92 @@ test("a delivery starts only its own trigger, matched by instance id; two trigge
   assert.equal((await deliver(s.baseUrl, hook, delivery(a.source.instance_id), "cmp_whsec-not-the-one-1234567890")).status, 401);
   assert.equal((await deliver(s.baseUrl, `cph_${"0".repeat(24)}`, delivery(a.source.instance_id), secret)).status, 401);
   assert.equal((await fetch(`${s.baseUrl}/hooks/composio`, { method: "POST", body: "{}" })).status, 401);
+});
+
+/** A workflow whose one code node copies what it read of the event into its output, so a run's output is what arrived. */
+const eventFlow = (input) => ({
+  v: 2, name: "on-event",
+  schemas: {
+    ...(input ? { In: input } : {}),
+    Out: { type: "object", properties: { event: {}, me: {} } },
+  },
+  ...(input ? { input: { schemaId: "In" } } : {}),
+  output: { schemaId: "Out", path: "seen" },
+  root: { node: "chain", steps: [{ node: "code", label: "copy", code: "(s) => ({ event: s.event ?? null, me: s.me ?? null })", as: "seen" }] },
+});
+const ISSUE = { type: "object", required: ["title", "number"], properties: { title: { type: "string" }, number: { type: "number" } } };
+const workflowAgent = async (s, id, input) => {
+  const res = await s.api("POST", "/agents", { definition: { id, version: 1, name: id, workflow: eventFlow(input) } });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
+};
+const eventTrigger = (agentId, input, repo) => issueTrigger({ owner: "many-drop", repo }, { target: { kind: "start_run", agent_id: agentId, input, max_cost_usd: 0.5 } });
+
+test("a workflow with structured input is given the event as `event`: required or not, whatever sample was saved, beside the trigger's own fields", async (t) => {
+  const s = await setup(t);
+  await workflowAgent(s, "typed", { type: "object", required: ["event", "me"], properties: { event: ISSUE, me: { type: "string" } } });
+  await workflowAgent(s, "open");
+  const secret = () => s.composio.subscriptions[0].secret;
+  const input = async (trigger) => {
+    assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
+    assert.equal((await deliver(s.baseUrl, hookOf(s), delivery(trigger.body.source.instance_id, { title: "fix the build", number: 7 }), secret())).status, 202);
+    const [firing] = await firings(s.api, trigger.body.id, 1);
+    assert.equal(firing.status, "started", JSON.stringify(firing));
+    return (await s.api("GET", `/runs/${firing.run_id}`)).body.input;
+  };
+  // Saved before any event exists, with only the fields the trigger's owner gives.
+  assert.deepEqual(await input(await s.api("POST", "/triggers", eventTrigger("typed", { me: "@sam" }, "a"))), { me: "@sam", event: { title: "fix the build", number: 7 } });
+  // A saved sample is what a run started by hand reads; an event takes its place.
+  assert.deepEqual(await input(await s.api("POST", "/triggers", eventTrigger("typed", { me: "@sam", event: { title: "sample", number: 0 } }, "b"))), { me: "@sam", event: { title: "fix the build", number: 7 } });
+  assert.deepEqual(await input(await s.api("POST", "/triggers", eventTrigger("open", {}, "c"))), { event: { title: "fix the build", number: 7 } });
+});
+
+test("a host its launch hook hands the firing to is given the event as an object too", async (t) => {
+  const hook = await hookServer(t);
+  const s = await setup(t, { server: { launchHook: { url: hook.url, secret: `whsec_${randomBytes(24).toString("base64")}` } } });
+  await workflowAgent(s, "typed", { type: "object", required: ["event", "me"], properties: { event: ISSUE, me: { type: "string" } } });
+  const trigger = await s.api("POST", "/triggers", eventTrigger("typed", { me: "@sam" }, "a"));
+  await deliver(s.baseUrl, hookOf(s), delivery(trigger.body.source.instance_id, { title: "fix the build", number: 7 }), s.composio.subscriptions[0].secret);
+  await firings(s.api, trigger.body.id, 1);
+  assert.deepEqual(hook.got.map(({ sent }) => sent.input), [{ me: "@sam", event: { title: "fix the build", number: 7 } }]);
+});
+
+test("a trigger's own fields are still checked at its save, and an event its workflow has no place for is refused there", async (t) => {
+  const s = await setup(t);
+  await workflowAgent(s, "typed", { type: "object", required: ["event", "me"], properties: { event: ISSUE, me: { type: "string" } } });
+  await workflowAgent(s, "closed", { type: "object", required: ["me"], additionalProperties: false, properties: { me: { type: "string" } } });
+  const missing = await s.api("POST", "/triggers", eventTrigger("typed", {}, "a"));
+  assert.equal(missing.status, 422, JSON.stringify(missing.body));
+  assert.match(JSON.stringify(missing.body.error), /me/);
+  const nowhere = await s.api("POST", "/triggers", eventTrigger("closed", { me: "@sam" }, "b"));
+  assert.equal(nowhere.status, 422, JSON.stringify(nowhere.body));
+  assert.match(nowhere.body.error.message, /no `event`/);
+});
+
+test("an event its workflow does not take fails the firing with the reason in the trigger's history, never a run without it", async (t) => {
+  const s = await setup(t);
+  await workflowAgent(s, "typed", { type: "object", required: ["event"], properties: { event: ISSUE } });
+  const trigger = await s.api("POST", "/triggers", eventTrigger("typed", {}, "a"));
+  assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
+  await deliver(s.baseUrl, hookOf(s), delivery(trigger.body.source.instance_id, { title: "no number" }), s.composio.subscriptions[0].secret);
+  const [firing] = await firings(s.api, trigger.body.id, 1);
+  assert.equal(firing.status, "failed", JSON.stringify(firing));
+  assert.equal(firing.run_id, null);
+  assert.match(JSON.stringify(firing.error), /event/);
+});
+
+test("an event past the kept size still arrives as an object: its longest strings are cut and say so, its short fields whole", async (t) => {
+  const s = await setup(t);
+  await workflowAgent(s, "typed", { type: "object", required: ["event"], properties: { event: ISSUE } });
+  const trigger = await s.api("POST", "/triggers", eventTrigger("typed", {}, "a"));
+  const sent = { title: "fix the build", number: 7, body: "é".repeat(40_000), raw: { data: "x".repeat(60_000) } };
+  await deliver(s.baseUrl, hookOf(s), delivery(trigger.body.source.instance_id, sent), s.composio.subscriptions[0].secret);
+  const [firing] = await firings(s.api, trigger.body.id, 1);
+  assert.equal(firing.status, "started", JSON.stringify(firing));
+  const { event } = (await s.api("GET", `/runs/${firing.run_id}`)).body.input;
+  assert.equal(event.title, "fix the build");
+  assert.equal(event.number, 7);
+  assert.match(event.body, /^é{100,}.*\[cut: 40000 characters\]$/);
+  assert.match(event.raw.data, /^x{100,}.*\[cut: 60000 characters\]$/);
 });
 
 test("the filter holds: a delivery its accept doesn't take is ignored, one it takes fires", async (t) => {

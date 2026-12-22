@@ -2,6 +2,7 @@ import { missingArtifact } from "../workflow-run.js";
 import type { Revision } from "../agent-rows.js";
 import type { AgentEntry, agentRevision } from "../agents-store.js";
 import type { InputIssue } from "../errors.js";
+import { EVENT_INPUT } from "../trigger-adapter.js";
 import { EXTERNAL_NAME, inputIssues, inputSchemaOf, isObject, type Json, unknownFields } from "../validate.js";
 
 export function runRevisionSelector(lookup: (agentId: string, revisionId: string) => ReturnType<typeof agentRevision>) {
@@ -16,12 +17,45 @@ export function runRevisionSelector(lookup: (agentId: string, revisionId: string
 }
 
 /** A run's input: an agentic run's what its revision's input schema in force takes (`{content: string}` with none), a
- *  workflow run's what its workflow's input schema takes. */
-export async function inputIssuesOf(revision: Revision, input: Json) {
-  if (revision.kind === "agentic") return inputIssues(input, inputSchemaOf((revision.body as { inputSchema?: unknown }).inputSchema));
+ *  workflow run's what its workflow's input schema takes. `awaitsEvent`: a trigger's saved input, whose `event` comes with
+ *  each firing (triggers.ts takesEvent): checked without it, and refused where it has nowhere to go. */
+export async function inputIssuesOf(revision: Revision, input: Json, { awaitsEvent = false }: { readonly awaitsEvent?: boolean } = {}) {
+  const awaited = awaitsEvent && input[EVENT_INPUT] === undefined;
+  if (revision.kind === "agentic") {
+    const schema = inputSchemaOf((revision.body as { inputSchema?: unknown }).inputSchema);
+    return awaited ? awaitedEventIssues(schema) ?? inputIssues(input, eventToCome(schema)) : inputIssues(input, schema);
+  }
   const { validateWorkflow } = await import("@parcha/agentrun-dsl");
-  return workflowInputIssues(validateWorkflow, revision, input);
+  if (!awaited || revision.kind !== "workflow") return workflowInputIssues(validateWorkflow, revision, input);
+  const { workflow } = revision.body;
+  const nowhere = awaitedEventIssues(workflowInputSchema(workflow as unknown as Json));
+  return nowhere ?? workflowInputIssues(validateWorkflow, { ...revision, body: { ...revision.body, workflow: workflowEventToCome(workflow as unknown as Json) as never } }, input);
 }
+
+/** The schema `workflow` declares for its input, or undefined when it declares none. */
+function workflowInputSchema(workflow: Json): Json | undefined {
+  const id = isObject(workflow.input) ? workflow.input.schemaId : undefined;
+  const schema = typeof id === "string" && isObject(workflow.schemas) ? workflow.schemas[id] : undefined;
+  return isObject(schema) ? schema : undefined;
+}
+
+/** `workflow` as an input whose event is still to come is checked against: its input schema no longer asking for it. */
+export function workflowEventToCome(workflow: Json): Json {
+  const schema = workflowInputSchema(workflow);
+  return schema ? { ...workflow, schemas: { ...(workflow.schemas as Json), [(workflow.input as Json).schemaId as string]: eventToCome(schema) } } : workflow;
+}
+
+/** `schema` with its event still to come: no longer asking for it. */
+export const eventToCome = (schema: Json): Json => (Array.isArray(schema.required) ? { ...schema, required: schema.required.filter((key) => key !== EVENT_INPUT) } : schema);
+
+/** Why a run of `schema` can't be given an event, or undefined when it can: a closed object that names no such field. */
+function awaitedEventIssues(schema: Json | undefined): InputIssue[] | undefined {
+  if (schema?.additionalProperties !== false || (isObject(schema.properties) && Object.hasOwn(schema.properties, EVENT_INPUT))) return undefined;
+  return [{ field: `input.${EVENT_INPUT}`, reason: "missing", message: `The input has no \`${EVENT_INPUT}\` field, so what this trigger receives has nowhere to go: add an \`${EVENT_INPUT}\` object to the agent's input, or a text \`content\`.` }];
+}
+
+/** As a template's check asks it (templates.ts): the workflow alone, with no saved revision. */
+export const workflowAwaitedEventIssues = (workflow: Json) => awaitedEventIssues(workflowInputSchema(workflow));
 
 /** A workflow run's input against its workflow's input schema, as the DSL checks it before the first node. */
 export function workflowInputIssues(validateWorkflow: typeof import("@parcha/agentrun-dsl").validateWorkflow, revision: Revision, input: Json): InputIssue[] {

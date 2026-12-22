@@ -695,7 +695,7 @@ export interface StartDeps {
   /** The revision a run starts on (routes/run-input.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
   pinnedOf(entry: AgentEntry, body: Json): Promise<{ revision: Revision; version: number } | undefined>;
   /** A run's input against its revision's input schema (routes/run-input.ts inputIssuesOf). */
-  inputIssuesOf(revision: Revision, input: Json): Promise<InputIssue[]>;
+  inputIssuesOf(revision: Revision, input: Json, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   /** The issues told from the revision they would start on, with its hints (server.ts explainRun). */
   explainRun(issues: InputIssue[], body: Json, revision: Revision | null | undefined): Promise<InputIssue[]>;
   /** Marks an input refusal as told from a revision (server.ts told). */
