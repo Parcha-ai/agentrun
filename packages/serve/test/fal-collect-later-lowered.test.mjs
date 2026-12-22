@@ -71,7 +71,7 @@ async function falRun(t, { priced, ready, collects = 0 }) {
       }
       return { text: JSON.stringify(result.details) };
     };
-    return { ...base, modelKey: { fresh: async () => {} }, release: async () => {}, session: { ...base.session, tools: [{ ...base.session.tools[0], call }] } };
+    return { ...base, modelKey: { fresh: async () => {}, everHeld: () => true }, release: async () => {}, session: { ...base.session, tools: [{ ...base.session.tools[0], call }] } };
   }, { now: () => now });
   const runner = startRunner({ store: db.runners[0], createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 20 });
   t.after(async () => {

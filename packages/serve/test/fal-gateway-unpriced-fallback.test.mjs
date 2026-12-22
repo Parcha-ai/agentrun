@@ -450,7 +450,7 @@ async function falRun(t, { submit = {}, result = { seed: 7 }, collects = 0 }) {
       for (let n = 0; n < collects; n++) answers.push((await tool.execute({ model: MODEL, request_id: REQ }, { callId: `collect-${n}` }, { abortSignal: context.signal })).details);
       return { text: JSON.stringify(done.details) };
     };
-    return { ...base, modelKey: { fresh: async () => {} }, release: async () => {}, session: { ...base.session, tools: [{ ...base.session.tools[0], call }] } };
+    return { ...base, modelKey: { fresh: async () => {}, everHeld: () => true }, release: async () => {}, session: { ...base.session, tools: [{ ...base.session.tools[0], call }] } };
   });
   const runner = startRunner({ store: db.runners[0], createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 20 });
   t.after(async () => {

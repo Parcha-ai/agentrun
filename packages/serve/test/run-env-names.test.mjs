@@ -214,6 +214,7 @@ const NOT_FOR_RUN = {
   OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "as OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT",
   SENTRY_ENVIRONMENT: "the runner's own error reporting: run-env.ts RUNNER_ONLY keeps every SENTRY_* to the runner",
   AGENTRUN_CARRIED_KEYS: "which keys a run carries: childEnv sets it for the run (redact.ts CARRIED_NAMES_ENV), never from the runner's",
+  AGENTRUN_JEV_SERVER_PAYS: "whether the server pays for the run's Jev: childEnv sets it for the run (absorbed.ts SERVER_PAYS_JEV_ENV), never from the runner's",
   AGENTRUN_VIEWER_FD: "the live viewer's descriptor: childEnv sets it for the run (browser-live.ts VIEWER_FD_ENV), never from the runner's",
   AGENTRUN_CODEX_ATTACH_FD: "a Codex session's front's descriptor: childEnv sets it for the run (runner/codex-run-front.ts ATTACH_FD_ENV), never from the runner's",
   AGENTRUN_RUN_OOM_SCORE_ADJ: "the score a run's process raises itself to for the OOM kill: childEnv sets it for the run (oom-score.ts RUN_OOM_SCORE_ENV), never from the runner's",
