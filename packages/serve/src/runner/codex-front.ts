@@ -78,6 +78,9 @@ export type SessionEnd = { readonly code: number; readonly reason: string };
 export const RUN_ENDED: SessionEnd = { code: 1000, reason: "the run ended" };
 /** The session stopped while its run goes on (it parked, its runner stopped): a client may attach again. */
 export const SESSION_GONE: SessionEnd = { code: 1001, reason: "the session stopped" };
+/** The run paused with nothing to do (idle-pause.ts): a client attaches again when a person asks it to, or once a
+ *  message has woken the run. */
+export const RUN_PAUSED: SessionEnd = { code: 1000, reason: "the run is paused" };
 /** How long a client told the session's end has to answer its close frame before it is dropped. */
 export const END_GRACE_MS = 1_000;
 

@@ -397,6 +397,30 @@ export type RunList = {
     };
     behind: boolean;
     held: boolean;
+    idle_paused?: true;
+    spend?: {
+      turn: number;
+      tools: {
+        lines: Array<{
+          turn: number;
+          charged_by: string | null;
+          usd: string;
+        }>;
+        incomplete: boolean;
+      };
+      time: {
+        lines: Array<{
+          turn: number;
+          provider: string;
+          resource: string;
+          gpu_type: string | null;
+          unit: string;
+          quantity: string;
+          unheld_quantity: string;
+        }>;
+        incomplete: boolean;
+      };
+    };
   }>;
 };
 
@@ -411,6 +435,7 @@ export type RunSummary = {
   created_at: Timestamp;
   ended_at: Timestamp | null;
   cost: Cost;
+  idle_paused?: true;
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -913,6 +938,12 @@ export type Run = {
   egress?: "open";
   cap_pricing?: "expected";
   raises?: "never";
+  idle_paused?: true;
+  waiting?: {
+    for: "runner";
+    ahead: number;
+    message: string;
+  };
   paid_calls_refused?: Array<{
     provider: string;
     allowance: "none" | "short" | null;
@@ -1856,6 +1887,7 @@ export type Features = {
   run_onepassword?: boolean;
   github_operator?: boolean;
   model_login?: boolean;
+  model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
   run_mcp_grants?: boolean;
@@ -1990,6 +2022,7 @@ export type Limits = {
     max: Usd;
   } | null;
   fal_quote_max_body_bytes?: number;
+  sealed_model_login_max_bytes?: number;
   free_model_requests?: number;
 };
 
@@ -7065,6 +7098,7 @@ export interface ListAllRunsParams {
   to?: string;
   model?: string;
   view?: "light";
+  spend?: "true";
 }
 export type ListAllRunsResponse = RunList;
 
@@ -9961,7 +9995,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   handBackRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/hand-back","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearning: {"method":"GET","path":"/runs/{run_id}/learning","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model","view"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model","view","spend"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   sendMessage: {"method":"POST","path":"/runs/{run_id}/messages","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},

@@ -62,7 +62,7 @@ export const PI = {
     let path;
     try {
       let made = false;
-      if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", model: PI_MODEL }));
+      if (runId === undefined) ({ runId, made, agent } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
       capLine = values.run !== undefined ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
       path = attachPath(target, runId, "pi");
       // A run this command started that its TUI never came to is cancelled while it holds no work but this command's (as
@@ -76,7 +76,7 @@ export const PI = {
       starting = ownRun ? startingSignals((signal) => ownRun("its terminal never attached", signal === "SIGHUP" ? QUIET : io)) : undefined;
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
       // 429), but for its 404: a session not up yet.
-      await paneUp({ cli, target, io, runId, path, name: "pi", label: "pi session", refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
+      await paneUp({ cli, target, io, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined && values.run === undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
       starting?.off();

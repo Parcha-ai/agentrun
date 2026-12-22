@@ -31,7 +31,7 @@ test("the built-in table is the one list: HARNESSES and ADAPTER_FACTS are its id
   const env = { AGENTRUN_SERVE_DATA: await scratch(t) };
   assert.deepEqual([...harnessIds(env)], ["pi", "claude-agent", "codex", "opencode"]);
   assert.deepEqual([...HARNESSES], [...harnessIds(env)], "HARNESSES is the built-in table's ids, listed wherever the table is");
-  assert.deepEqual(Object.keys(harnessTable(env)), [...HARNESSES, "goose", "cursor", "agy"], "and goose, cursor and agy after them, each listed once it is installed");
+  assert.deepEqual(Object.keys(harnessTable(env)), [...HARNESSES, "goose", "cursor", "agy", "muse", "grok"], "and goose, cursor, agy, Muse and Grok after them, each listed once it is installed");
   assert.deepEqual([...ADAPTER_FACTS], HARNESSES.flatMap((id) => (harnessTable(env)[id].facts ? [harnessTable(env)[id].facts] : [])), "ADAPTER_FACTS is their entries' facts");
   for (const entry of Object.values(harnessTable(env))) assert.equal(factsOf(env, entry.id), entry.facts, `${entry.id}'s facts, by its id, are its entry's`);
 });

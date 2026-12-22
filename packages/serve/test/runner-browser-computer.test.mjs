@@ -4,10 +4,11 @@
 // with the raw-CDP driver over the CDP URL the provider's connect hands over. Browserbase, Kernel and the local Chrome
 // take this one path. The provider here is a stand-in in the computer module's shape whose connect hands over a
 // signed-looking URL of pi-browser's fake page (fixtures/fake-ax-page); the model is a scripted origin. Each CLI harness
-// (claude-agent, codex, opencode, goose, cursor and agy, on run-adapters' faux harness) is handed the same browser's tools as
-// host tools, on the same claim: a run's snapshot and click, its resume with a browser call in flight, the agent's
-// hand-over to the person and the person's own take-over in the live view, each on every one of them. Goose and Cursor
-// also run the snapshot and click on their own ACP adapter, with the ACP package's fake agent as their binary.
+// (claude-agent, codex, opencode, goose, cursor, agy, muse and grok, on run-adapters' faux harness) is handed the same
+// browser's tools as host tools, on the same claim: a run's snapshot and click, its resume with a browser call in
+// flight, the agent's hand-over to the person and the person's own take-over in the live view, each on every one of
+// them. Goose and Cursor also run the snapshot and click on their own ACP adapter, with the ACP package's fake agent as
+// their binary.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -174,7 +175,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
 
 /** Each adapter harness (a CLI harness: every harness the table has facts for, the test below holds the list to it): its
  *  launch's model and its gateway environment (the faux harness's session proxy), as runner-ask-person-harnesses.test.mjs
- *  runs them. Goose, Cursor and agy are the owner's to install, so they are in the table only where the ACP harnesses'
+ *  runs them. Goose, Cursor, agy, Muse and Grok are the owner's to install, so they are in the table only where the ACP harnesses'
  *  package is beside serve, as it is here. Cursor's model is its owner's plan: its session has no proxy of ours, and the
  *  faux harness runs it on none. */
 const fake = (name) => `not-a-secret-${name}`;
@@ -188,6 +189,10 @@ const CLI_HARNESSES = {
   cursor: { model: { provider: "cursor", modelId: "default" }, env: () => ({ CURSOR_API_KEY: fake("cursor") }) },
   // agy runs a Gemini model of serve's gateway here (harness-agy.ts agyModel).
   agy: { model: { provider: "agent-model", modelId: "gemini-4-neon" }, env: GATEWAY.env },
+  // Muse runs a Meta model serve's gateway lists (harness-muse.ts museServed): this gateway lists it.
+  muse: { model: { provider: "agent-model", modelId: "muse-spark-1.3" }, env: GATEWAY.env, models: ["muse-spark-1.3"] },
+  // Grok runs a model serve's gateway lists (harness-grok.ts grokModel): this gateway lists it.
+  grok: { model: { provider: "agent-model", modelId: "grok-4.7" }, env: GATEWAY.env, models: ["grok-4.7"] },
 };
 const CLI = Object.keys(CLI_HARNESSES);
 
@@ -198,9 +203,9 @@ const CLI = Object.keys(CLI_HARNESSES);
  *  computer; `plane`, the launch's tool plane; `env`, more of the runner's env; `keys`, more keys saved sealed; `body`,
  *  more of the agent's body. */
 async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snapshot the browser and click its Add button.", table = fauxTable(FAUX_HARNESS), options = {}) {
-  const gw = await startFauxGateway();
+  const { model, env: gatewayEnv, models } = CLI_HARNESSES[harness];
+  const gw = await startFauxGateway(models ? { models } : {});
   t.after(() => gw.close());
-  const { model, env: gatewayEnv } = CLI_HARNESSES[harness];
   const computer = options.computer === null ? {} : { computer: options.computer ?? BROWSER_COMPUTER };
   const opened = await storeWith(t, { harness, instructions, tools, ...computer, ...options.body }, { ...PI_LAUNCH, harness, model, ...(options.plane ? { plane: options.plane } : {}) }, options.keys);
   const handed = join(opened.dir, "handed.jsonl");

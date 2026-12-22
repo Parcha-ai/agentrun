@@ -19,7 +19,7 @@ const hooks = registerHooks({
     };
   },
 });
-const { FAUX, scratch, startServe } = await import("./support.mjs").finally(() => hooks.deregister());
+const { FAUX, scratch, startServe, withEnv } = await import("./support.mjs").finally(() => hooks.deregister());
 const disk = await import(uploads);
 const { openStore } = await import("../dist/store/index.js");
 const { LocalSources } = await import("../dist/source-sync/local.js");
@@ -57,6 +57,52 @@ test("API-only skips socket ticks and disabled retention schedules no deletion",
 test("a share host keeps the ledger interval but never schedules source sync", async t => {
   const { every } = await setup(t, { shareHost: true });
   assert.equal(every(30_000).length, 1);
+});
+
+async function checkRetry(timer, operation, lines, failure) {
+  operation.mock.mockImplementationOnce(async () => { throw new Error("unavailable"); });
+  timer.fire();
+  await setImmediate();
+  assert.equal(operation.mock.callCount(), 1);
+  assert.match(lines.join("\n"), failure);
+  assert.equal(timer.cleared, false);
+  timer.fire();
+  await setImmediate();
+  assert.equal(operation.mock.callCount(), 2);
+}
+
+test("a failed route tick logs the error and reads paired computers again next tick", async t => {
+  withEnv(t, { AGENTRUN_LOG: "quiet" });
+  const lines = [];
+  const { every, store } = await setup(t, { log: line => lines.push(line) });
+  const list = t.mock.method(store.pairedComputers, "list", async () => []);
+  await checkRetry(every(1000)[0], list, lines, /event=computer_route_tick_failed error=unavailable level=error/);
+});
+
+test("a failed upload sweep logs the error and sweeps again next tick", async t => {
+  const lines = [];
+  const { every } = await setup(t, { log: line => lines.push(line) });
+  const sweep = t.mock.method(disk.current, "sweep", async () => []);
+  await checkRetry(every(3_600_000)[0], sweep, lines, /event=uploads_sweep_failed why=unavailable level=error/);
+});
+
+test("a failed refused-run sweep reports the error on stderr and retries next tick", async t => {
+  const { every, store } = await setup(t);
+  const lines = [];
+  t.mock.method(process.stderr, "write", line => { lines.push(line); return true; });
+  t.mock.method(store.runners, "live", async () => [{ refused: "busy" }]);
+  const fail = t.mock.method(store.runs, "failUnclaimed", async () => []);
+  await checkRetry(every(2000)[0], fail, lines, /runs queued while no runner here can take them could not be failed: unavailable/);
+});
+
+test("refuseRuns after close writes no runner presence", async t => {
+  const { server, store } = await setup(t);
+  const rows = [];
+  t.mock.method(store.runners, "put", async row => { rows.push(row.refused); return true; });
+  await server.close();
+  server.refuseRuns("busy");
+  await setImmediate();
+  assert.deepEqual(rows, []);
 });
 
 test("each queued sweep uses the configured age and checks current run ownership", async t => {

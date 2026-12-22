@@ -7,7 +7,7 @@ import { type AnswerRule, answerRule, asksOutQuestions, callSchema, EMPTY_SCHEMA
 import { addQuestion } from "../lib/questions";
 import { ConditionField } from "./ConditionField";
 import { ArgsField, argsFit, argsSchemaOf } from "./ArgsField";
-import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
+import { type Completion, fillsPlaceholders, placeholderCompletions, stepName, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
@@ -284,20 +284,20 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                         : state
                           ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
-                            complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep, words)} onValue={(next) => write(field, next)}
+                            complete={(prefix, deep) => placeholderCompletions(doc, path, field.name, prefix, deep, words)} onValue={(next) => write(field, next)}
                             extra={isTextMap(node.images) ? Object.keys(node.images).map((token) => ({ value: token, label: token, description: format(words.imageHelp, { name: token }) })) : []}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : images
                             ? <StateMapField label={field.label} value={value as Record<string, string> | undefined} whole={false} words={{ key: words.imageToken, value: words.image, add: words.addImage, hint: words.imageHint }} json={false}
-                              complete={(prefix, deep) => completions(doc, path, field.name, prefix, deep, words)}
+                              complete={(prefix, deep) => placeholderCompletions(doc, path, field.name, prefix, deep, words)}
                               onValue={(next) => write(field, next && Object.keys(next).length ? next : undefined)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : args
-                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => completions(doc, path, field.name, prefix, true, words)}
+                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => placeholderCompletions(doc, path, field.name, prefix, true, words)}
                               onValue={(next) => write(field, next)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                             : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                              complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix, undefined, words) : undefined}
+                              complete={reads.fills.has(field.name) ? (prefix) => placeholderCompletions(doc, path, field.name, prefix, undefined, words) : undefined}
                               onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
                               onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
                 </Field>
@@ -351,10 +351,14 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
 
 function Advanced({ issue, children }: { issue?: string; children: React.ReactNode }) {
   const ref = React.useRef<HTMLDetailsElement>(null);
+  const shown = React.useRef(false);
   React.useEffect(() => {
+    // A check can answer while someone edits another field. That field keeps the focus.
+    const editing = shown.current && ref.current?.closest("[data-node-form]")?.contains(document.activeElement);
+    shown.current = true;
     if (!issue || !ref.current) return;
     ref.current.open = true;
-    ref.current.querySelector<HTMLElement>(`[data-field="${issue}"] :is(input, textarea, button):not(:disabled)`)?.focus();
+    if (!editing) ref.current.querySelector<HTMLElement>(`[data-field="${issue}"] :is(input, textarea, button):not(:disabled)`)?.focus();
   }, [issue]);
   return <details ref={ref}>{children}</details>;
 }
@@ -510,10 +514,7 @@ function MentionsNotice({ doc, renamed }: { doc: WorkflowDocument; renamed: Rena
   return (
     <span data-mentions="" className="block">
       {format(words.mentions, { name: renamed.from })}:{" "}
-      {renamed.mentions.map((mention, i) => {
-        const label = nodeAt(doc, mention)?.label;
-        return <span key={mention}>{i > 0 && ", "}{typeof label === "string" ? `${label} (${mention})` : mention}</span>;
-      })}
+      {renamed.mentions.map((mention, i) => <span key={mention}>{i > 0 && ", "}{stepName(doc, mention)}</span>)}
       .
     </span>
   );

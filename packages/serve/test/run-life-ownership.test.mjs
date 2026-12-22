@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { PgConnection, SQLITE } from "../dist/store/index.js";
 import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOver } from "../dist/store/sqlite/store.js";
@@ -73,8 +74,8 @@ async function record(dialect) {
 // Captured before extracting the writes. Include SQL whitespace, locks,
 // parameters in bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "9c70974e7b5604bea93375a608369782a10c80cf3eaba3b716f672ae0504299e"],
-  [postgresDialect("ownership"), "5f1453398c4d2a430928d0235cf61ca0021e0b8c7a24ed393782304ae20dcf86"],
+  [SQLITE, "a8e441b8e74d7227c2c41cb4390949a7bfa551bb7e2771a87a6f89b03fb3fe6c"],
+  [postgresDialect("ownership"), "ddf0373eb8ef41437aa144ffab453cfda85a19c2eb94f341a3357aead9a7719b"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
@@ -86,7 +87,7 @@ async function observe(t, store, file) {
   const db = await raw(file);
   t.after(() => db.close());
   const wakes = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   return async () => {
     const rows = {};
     for (const name of ["runs", "run_changes", "run_attempts", "hand_backs", "computer_viewers", "agent_attaches", "commands"]) {

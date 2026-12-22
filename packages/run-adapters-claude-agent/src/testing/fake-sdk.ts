@@ -99,7 +99,8 @@ export interface FakeSdkOptions {
    * What the "model" says after a `call` returns, in place of `<tool> returned: <result>`: given the tool, its result and
    * the steers folded into the turn. Said as text events too (as with `remoteModel`), so a host's record of what the
    * model said carries it. Also the first reply of a resumed session whose transcript ends on a result the host wrote
-   * there (a call that ran on the resume): the model reads that result on its next turn, as the CLI's does.
+   * there (a call that ran on the resume): the model reads that result on its next turn, as the CLI's does, with the
+   * message the resume was handed as its steer.
    */
   reply?: (call: { name: string; result: string; steers: readonly string[] }) => string;
   /** Each `PreToolUse` decision a built-in got (with the input the hook rewrote, if it did). */
@@ -662,7 +663,8 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           } else {
             const read = readBack;
             readBack = undefined;
-            const reply = read && fake.reply ? fake.reply({ ...read, steers: [] }) : text.startsWith('[Recovery]') ? 'Recovered from the log.' : `echo: ${text}`;
+            // The message the resume is handed (a steer placed again) is folded into the turn that reads the result.
+            const reply = read && fake.reply ? fake.reply({ ...read, steers: [text] }) : text.startsWith('[Recovery]') ? 'Recovered from the log.' : `echo: ${text}`;
             yield* speak(reply);
             const b = entry('assistant', { message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
             await mirror([b]);

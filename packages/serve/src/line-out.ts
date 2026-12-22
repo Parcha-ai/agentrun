@@ -23,7 +23,7 @@ import fs from "node:fs";
 import type { LogShipper } from "./otel/logs.js";
 import { logsOn } from "./otel/logs-on.js";
 import { otelEnv } from "./otel/sentry-env.js";
-import { logLine } from "./print.js";
+import { logLine } from "./log-line.js";
 
 /** The most bytes a fd's queue holds, the write in flight included. */
 export const LINE_QUEUE_BYTES = 4 * 1024 * 1024;

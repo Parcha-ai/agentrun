@@ -13,6 +13,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { tmpdir } from "node:os";
+import { WebSocket } from "ws";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -230,8 +231,14 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
     }));
   }
   const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: ownProcess ? undefined : SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
-  built = await spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
-  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store, heldCalls };
+  const build = () => spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
+  built = await build();
+  /** The spec built again for the same claim, as a pass run again builds it: the last one released first. */
+  const rebuild = async () => {
+    await built.release?.();
+    return (built = await build());
+  };
+  return { spec: built, rebuild, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store, heldCalls };
 }
 
 /** The shared computerForClaim(launch, store, deps), stood in for a runner place: no computer, and its release counted.
@@ -1125,4 +1132,47 @@ test("a CLI run receives the launch's operator section before its environment an
   const { environmentLine } = await import("../dist/environment.js");
   const { spec } = await specOn(t, "codex", { prepare: (data) => linkHarnesses(data), launch: { operatorSystem: "Use headings." } });
   assert.deepEqual(spec.session.system.slice(0, 3), ["Use headings.", environmentLine(), "Answer."]);
+});
+
+// A pass run again after a fault builds the claim's spec again (adapter-loop.ts passes): the computer's notice is the
+// claim's, so a client of the front that build opens is not told a second time.
+test("a claim's spec built again tells a Codex client nothing it was told of the run's computer before", { timeout: 60_000 }, async (t) => {
+  const gateway = await responsesGateway(t, "unused");
+  const forClaim = async (_launch, _store, computer) => {
+    computer.onConnected?.({ provider: "E2B", kind: "sandbox", hello: { os: "linux", arch: "amd64" }, kept: true });
+    return { release: async () => {} };
+  };
+  const made = await specOn(t, "codex", {
+    deps: { computerForClaim: forClaim },
+    env: { AGENT_MODEL_BASE_URL: gateway.origin, [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [CODEX_STAND_IN], env: { FAKE_CODEX_MODEL: "remote" } }) },
+  });
+  /** `built`'s session opened, one client's thread started on its front, and the warnings that client got. */
+  const warned = async (built) => {
+    const sessions = memorySessionStore();
+    const stopped = new AbortController();
+    const session = await built.adapter.open(built.session, { store: sessions, writer: await sessions.open(built.session.key), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: stopped.signal, onEvent: () => {} });
+    const at = await readAgentAttach(made.store, SEAL_KEY, made.claim.runId, "codex");
+    const ws = new WebSocket(`ws://127.0.0.1:${at.port}`, { headers: { authorization: `Bearer ${at.token}` } });
+    const got = [];
+    try {
+      ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+      await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+      const ask = async (id, method, params) => {
+        ws.send(JSON.stringify({ id, method, params }));
+        await until(() => got.some((one) => one.id === id), () => `${method} answered: ${JSON.stringify(got)}`);
+      };
+      await ask(1, "initialize", { clientInfo: { name: "test", version: "0" } });
+      await ask(2, "thread/resume", {});
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return got.filter((one) => one.method === "warning").map((one) => one.params.message);
+    } finally {
+      ws.terminate();
+      stopped.abort();
+      await session.close().catch(() => {});
+    }
+  };
+  const first = await warned(made.spec);
+  assert.equal(first.length, 1, JSON.stringify(first));
+  assert.match(first[0], /same sandbox/);
+  assert.deepEqual(await warned(await made.rebuild()), [], "told once in the claim");
 });

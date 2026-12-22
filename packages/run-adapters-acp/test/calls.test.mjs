@@ -681,3 +681,22 @@ test("otherServer gives the server a recipe's server field names when it is not 
   assert.equal(otherServer({ toolCallId: 'c', rawInput: {} }, at), undefined);
   assert.equal(otherServer(said('agentrun'), announcesAt(GOOSE, 'ar3f12ab')), undefined, 'no server field');
 });
+
+test("Muse's prefix, `mcp__agentrun__` (two _ on each side of our server's name), is one a recipe may declare; it joins by two, and a start's own name reads into it", async () => {
+  const { ANNOUNCES_PREFIX, announcedTool, announcesAt, joinsByOne, mcpServerName, namedPerStart } = calls;
+  const { announcesProblems } = await import('../dist/recipe.js');
+  const MUSE = Object.freeze({ tool: 'name', prefix: 'mcp__agentrun__' });
+  for (const prefix of ['mcp__agentrun__', 'mcp-_agentrun_-', 'agentrun__', 'mcp_agentrun_']) assert.match(prefix, ANNOUNCES_PREFIX, prefix);
+  for (const prefix of ['mcp___agentrun__', 'mcp__agentrun___', 'a_b__agentrun__', '__agentrun__', 'mcp__agentrunx__', 'mcp__github__']) assert.doesNotMatch(prefix, ANNOUNCES_PREFIX, prefix);
+  assert.deepEqual(announcesProblems(MUSE, 'toolCallId'), []);
+  assert.equal(joinsByOne(MUSE), false, 'two characters join it: no server of another name spells ours');
+  assert.equal(namedPerStart(MUSE), false);
+  assert.equal(mcpServerName(MUSE), 'agentrun', 'no tie, no name of its own');
+  const own = mcpServerName(MUSE, 'toolCallId');
+  assert.match(own, new RegExp(`^${calls.START_SERVER}$`), 'the toolCallId tie names the server per start, as the title tie does');
+  const at = announcesAt(MUSE, own);
+  assert.deepEqual(at, { tool: 'name', prefix: `mcp__${own}__` });
+  assert.equal(announcedTool({ toolCallId: 'c', name: `mcp__${own}__look_up` }, at, TOOLS), 'look_up');
+  for (const name of ['mcp__agentrun__look_up', `mcp__${own}__drop`, `mcp__${own}_look_up`, `mcp__github__look_up`]) assert.equal(announcedTool({ toolCallId: 'c', name }, at, TOOLS), null, name);
+  assert.match(announcesProblems(undefined, 'toolCallId').join(' '), /toolCallId tie .*needs announces/);
+});

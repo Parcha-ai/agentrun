@@ -414,15 +414,22 @@ async function listModels(root: string, key: string | undefined, fetcher: typeof
 
 /** What serve's gateway listed at its last read (gatewayLists), by its base and a digest of its key. */
 const listings = new Map<string, Promise<GatewayTest>>();
+/** When a gateway's list last could not be read (gatewayLacks), by the same key as `listings`. */
+const unreadAt = new Map<string, number>();
+/** How long after a failed read gatewayLacks asks nothing again. */
+const UNREAD_KEPT_MS = 30_000;
+/** A gateway as `listings` names it: its base and a digest of its key. */
+const gatewayAt = (base: string, key: string | undefined): string => `${base}\n${key ? createHash("sha256").update(key).digest("hex") : ""}`;
 
 /**
  * Whether serve's gateway (AGENT_MODEL_BASE_URL, asked with AGENT_MODEL_API_KEY) lists `id`, as a run sends it there, at
  * GET <base>/v1/models: `{listed: true}`, else why not, in words. The list is read once per gateway and kept; a miss
  * reads it again, so a model the gateway serves since is found, and a read that fails is not kept. Calls at once share
- * one read. A server with no gateway key, whose runs each bring their own, is listed every id its gateway refuses to
- * list to it: the server can't ask, and the run's key decides.
+ * one read. `unread`: the list could not be read, so it says nothing of `id`. A server with no gateway key, whose runs
+ * each bring their own, is listed every id its gateway refuses to list to it: the server can't ask, and the run's key
+ * decides.
  */
-export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: typeof fetch = fetch): Promise<{ listed: true } | { listed: false; why: string }> {
+export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: typeof fetch = fetch): Promise<{ listed: true } | { listed: false; why: string; unread?: true }> {
   let root: string;
   try {
     root = modelGatewayBase(env[BASE_VAR] ?? "");
@@ -430,7 +437,7 @@ export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: 
     return { listed: false, why: (error as Error).message.replace(/\.$/, "") };
   }
   const key = env[GATEWAY_KEY_ENV] || undefined;
-  const at = `${root}\n${key ? createHash("sha256").update(key).digest("hex") : ""}`;
+  const at = gatewayAt(root, key);
   const read = (): Promise<GatewayTest> => {
     // The whole list (MAX_TEST_BYTES bounds it), not the settings page's first MAX_LISTED: a model past those is listed.
     const reading = listModels(root, key, fetcher, undefined, Infinity).catch((error): GatewayTest => ({ ok: false, why: String((error as Error)?.message ?? error) }));
@@ -449,11 +456,28 @@ export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: 
   // A server that holds no gateway key, where each run brings its own (model_key), has no key to ask the list with: a
   // gateway that refuses it says nothing of what it serves, so the model is kept and the run's own key decides.
   if (!key && !answer.ok && answer.refused) return { listed: true };
-  return { listed: false, why: answer.ok ? `the gateway does not list ${id} at GET ${root}/v1/models` : `the gateway's list of models could not be read: ${answer.why.replace(/\.$/, "")}` };
+  if (answer.ok) return { listed: false, why: `the gateway does not list ${id} at GET ${root}/v1/models` };
+  return { listed: false, why: `the gateway's list of models could not be read: ${answer.why.replace(/\.$/, "")}`, unread: true };
 }
 
-/** Forgets every gateway's list (gatewayLists), as a restart does: for tests. */
-export const forgetGatewayLists = (): void => listings.clear();
+/** Why serve's gateway does not serve `id`, by a list that was read and lacks it (gatewayLists); undefined when it lists
+ *  it or its list can't be read now. After a failed read nothing is asked for UNREAD_KEPT_MS, so a gateway that hangs
+ *  costs one timeout, not one for each model a harness offers as the server starts. */
+export async function gatewayLacks(env: NodeJS.ProcessEnv, id: string): Promise<string | undefined> {
+  const at = gatewayAt(env[BASE_VAR] ?? "", env[GATEWAY_KEY_ENV] || undefined);
+  const failed = unreadAt.get(at);
+  if (failed !== undefined && performance.now() - failed < UNREAD_KEPT_MS) return undefined;
+  const answer = await gatewayLists(env, id);
+  if (answer.listed || !answer.unread) unreadAt.delete(at);
+  else unreadAt.set(at, performance.now());
+  return answer.listed || answer.unread ? undefined : answer.why;
+}
+
+/** Forgets every gateway's list (gatewayLists) and failed read (gatewayLacks), as a restart does: for tests. */
+export const forgetGatewayLists = (): void => {
+  listings.clear();
+  unreadAt.clear();
+};
 
 /** The gateway's own words after a refusal: its JSON's error message, else its text, short. */
 function detail(text: string, scrub: (text: string) => string): string {

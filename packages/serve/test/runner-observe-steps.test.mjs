@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness } from "@earendil-works/pi-durable";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -79,7 +80,7 @@ async function drive(t, { pi, restart } = {}) {
   await queued(store);
   const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
   const lines = [], events = [], requests = [], writes = [], wakes = [], patches = [];
-  t.after(store.watchCommands((event) => wakes.push(event)));
+  t.after(watchCommandsAt(store.where, (event) => wakes.push(event)));
   const journal = () => {
     const j = store.journal(claim);
     const commit = j.commit.bind(j);

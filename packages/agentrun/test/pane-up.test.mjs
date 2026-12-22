@@ -141,7 +141,7 @@ for (const name of ["codex", "claude", "pi"]) {
       // The phase the default `say` prints while the session comes up.
       [0, 200, { run_id: "run-9", status: "running", phase: HOSTILE }, `agentrun ${name}: boot ]0;PWNED [2J evil next line x`],
       [1, 409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } }, "GET /runs/run-9: conflictboot ]0;PWNED [2J evil next line x"],
-      [1, 200, { run_id: "run-9", status: "failed", error: { message: HOSTILE } }, `Run run-9 ended (failed) before its ${name} session came up: boot ]0;PWNED [2J evil next line x`],
+      [1, 200, { run_id: "run-9", status: "failed", error: { message: HOSTILE } }, `Run run-9 has ended (failed): it has no ${name} session to attach to: boot ]0;PWNED [2J evil next line x`],
     ];
     for (const [code, status, body, line] of cases) {
       said.length = 0;
@@ -185,4 +185,21 @@ test("a TUI command's refused start says the server's words on one line, cut, at
   const answer = out.join("");
   assert.ok(answer.startsWith("first line\nbootevil\nnext line x"), JSON.stringify(answer.slice(0, 80)));
   assert.doesNotMatch(answer.replace(/\n/g, ""), ACTED_ON, "the answer's lines kept, nothing a terminal acts on");
+});
+
+test("a wait for a session says once why the run's read says it waits, and goes on until the session is up", { timeout: 30_000 }, async (t) => {
+  let reads = 0;
+  const server = createServer((req, res) => {
+    reads += 1;
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-9", status: "running", phase: "starting", waiting: { message: "waiting for a free runner" } }));
+  });
+  server.on("upgrade", (_req, socket) => socket.end(reads > 1 ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { env } = scratch("pane-up-waiting");
+  const said = [];
+  const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  const code = await runLocal(wait(false), ["wait", "--base-url", `http://127.0.0.1:${server.address().port}/v2`], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+  assert.equal(code, 0, said.join(""));
+  assert.equal(said.join("").split("waiting for a free runner").length, 2, said.join(""));
 });

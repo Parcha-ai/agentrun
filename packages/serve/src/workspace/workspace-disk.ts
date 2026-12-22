@@ -3,6 +3,8 @@
 //   repos/              the server's full bare mirrors of the workspace's repositories, repos/<owner>/<name>.git (repo-mirror.ts)
 //   desk/               what every agent of the workspace reads: desk/AGENTS.md, the workspace's instructions
 //   agents/<agent>/     one folder per agent (agentDirName, as on an agent's own disk), holding its AGENTS.md
+//   .model-logins/      sealed model logins a host keeps, one per connection (model-login-store.ts): made by the first
+//                       write of one, and refused by every file route
 // The disk is made on request (ensureWorkspaceDisk: POST /v2/workspace/disk, for a new workspace or one that has run for
 // a while), never as a side effect of a read. It is named agentrun-<server id>-<part> (workspaceDiskNameOf), idempotent by
 // that name, and stored on the workspace (workspaceDiskOf), as an agent's own disk is stored on the agent: made, stored
@@ -22,6 +24,10 @@ import { agentDirName } from "./paths.js";
 
 /** The folders at a workspace disk's root, in the order they are made. */
 export const WORKSPACE_FOLDERS = ["wt", "repos", "desk", "agents"] as const;
+
+/** The reserved folder at the root for a host's sealed model logins (model-login-store.ts). Not one of WORKSPACE_FOLDERS:
+ *  no route lists, reads or writes it as files. */
+export const MODEL_LOGINS_FOLDER = ".model-logins";
 
 /** The workspace's instructions, read by every agent of it, as a key from the disk's root. */
 export const DESK_INSTRUCTIONS = "desk/AGENTS.md";

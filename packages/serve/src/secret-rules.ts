@@ -1911,8 +1911,18 @@ const PROSE_WORDS = /^[A-Za-z]{1,64}(?:[-/][A-Za-z]{1,64}){0,8}$/;
  *  lower-case). With one sentence mark and prose after it (`password: CopperLumen! then`) the letters are read as the
  *  colon's value, not a word or a code name. The trade, both ways: a password like `Copperlumen!` or `copperLumen!`
  *  reads as `required!` or `apiToken.` does, and is kept; a product's name in that slot (`api_key: OpenRouter, then`)
- *  reads as `CopperLumen!` does, and is cut. With no mark after it (`api_key: OpenRouter gives you one`) it stays. */
+ *  reads as `CopperLumen!` does, and is cut. With no mark after it (`api_key: OpenRouter gives you one`) it stays,
+ *  but under a password's name (passwordName), where a person types the password itself: `password: CopperLumen then`
+ *  is cut. The accepted cost: a product's name in that slot (`password: JavaScript apps need one`) is cut too. Lower
+ *  case, a capital first alone and words a `-` joins (`password: copperlumen then`) read as prose does, and are kept. */
 const HUMPED_LETTERS = /^[A-Z][A-Za-z]{0,62}[a-z][A-Z][A-Za-z]{0,63}$/;
+/** The words that end a password's name, and whether `name`, one labelsSecret calls a secret's, is one: its last
+ *  segment is such a word (`db_password`, `dbPassword`, `DB_PASS_2`), or it is one of PASSWORD_NAMES. */
+const PASSWORD_WORDS: ReadonlySet<string> = new Set(["PASSWORD", "PASSWD", "PASSPHRASE", "PASS", "PWD"]);
+const passwordName = (name: string): boolean => {
+  const segments = name.replace(CAMEL_HUMP, "$1_$2").toUpperCase().split(NAME_SEPARATORS).filter((part) => part !== "" && !DIGITS_ONLY.test(part));
+  return PASSWORD_WORDS.has(segments.at(-1) ?? "") || PASSWORD_NAMES.has(segments.join("_"));
+};
 /** The one sentence mark a humped value may end with. */
 const ONE_MARK = /^[!?.,]$/;
 /** What follows a prose value on its line: its sentence's punctuation (`;` among it) or none, then the line's end or
@@ -1922,14 +1932,14 @@ const PROSE_AFTER = /^[.,;:!?]{0,3}(?:$|[ \t\r]{1,8}(?![ \t\r=:]))/;
  *  Password: v for the staging box`), or undefined. Only a name labelsSecret calls a secret's reaches it. The value ends
  *  at a blank or at sentence punctuation (left out of the cut), and has a value's shape: PROSE_VALUE_MIN characters or
  *  more, a digit or a symbol in it (PROSE_WORDS), and no code name (codeName: a member chain, or letters and `_` alone);
- *  or letters alone with a hump that one sentence mark ends (HUMPED_LETTERS: `password: CopperLumen! then`). Words are
- *  no value: `password: required for login` and `password: required! Please` stay. Every other bare slot keeps the
- *  line-end rule. */
-const colonProseEnd = (text: string, value: string, end: number, lines: LineBounds): number | undefined => {
+ *  or letters alone with a hump (HUMPED_LETTERS) that one sentence mark ends (`token: CopperLumen! then`) or that a
+ *  password's name labels (`password: CopperLumen then`). Words are no value: `password: required for login` and
+ *  `password: required! Please` stay. Every other bare slot keeps the line-end rule. */
+const colonProseEnd = (text: string, name: string, value: string, end: number, lines: LineBounds): number | undefined => {
   const shown = value.replace(SENTENCE_MARKS, "");
   const at = end - (value.length - shown.length);
-  const marked = ONE_MARK.test(value.slice(shown.length)) && HUMPED_LETTERS.test(shown);
-  if (shown.length < PROSE_VALUE_MIN || (!marked && (PROSE_WORDS.test(shown) || codeName(shown)))) return undefined;
+  const humped = HUMPED_LETTERS.test(shown) && (ONE_MARK.test(value.slice(shown.length)) || passwordName(name));
+  if (shown.length < PROSE_VALUE_MIN || (!humped && (PROSE_WORDS.test(shown) || codeName(shown)))) return undefined;
   return PROSE_AFTER.test(text.slice(at, Math.min(lines.end(at), at + 16))) ? at : undefined;
 };
 const configAssign = (text: string, nameGroup: number, lines: LineBounds, source?: string) => (m: RegExpExecArray): Hit | undefined => {
@@ -1947,7 +1957,7 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   // A bare value is its line's whole value (a flow map, `{password: x}`, is beta 2's backlog: it reads as code's), or a
   // colon's value-shaped one that prose follows on its line (colonProseEnd), cut up to its sentence's punctuation.
   const whole = lineEndAt(text, hit.end, lines);
-  const prose = !whole && nameGroup === 2 ? colonProseEnd(text, value, hit.end, lines) : undefined;
+  const prose = !whole && nameGroup === 2 ? colonProseEnd(text, name, value, hit.end, lines) : undefined;
   if (!whole && prose === undefined) return undefined;
   if (nameGroup === 1 && (codeName(value) || referenceStart(text, value, hit.end)) && memberWrite(text, m.indices![1]![0], hit.end, lines)) return undefined;
   // The slot is config's unless code's evidence stands (what can't be decided is config's, cut); a
