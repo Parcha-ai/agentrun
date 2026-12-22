@@ -26,7 +26,7 @@ import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearning
 import { resultGuardFrom, webJevOff } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
-import { guardBeforeCall } from "./result-guard-setup.js";
+import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
 import { getSealedKey } from "../server-keys.js";
 import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
@@ -225,7 +225,7 @@ type ResultGuardClaim = Pick<McpForClaimOptions, "media" | "store" | "data" | "c
 /** All gateways, including the one held by the runner for a child, and the claim's monid calls (monid-run.ts) use the
  *  runner's identity and operator judge. Set up before a call (result-guard-setup.ts): a server row, or in gate a saved
  *  key, that can't be read throws, so nothing is sent and the next call reads it again. */
-export async function resultGuardForClaim(options: ResultGuardClaim): Promise<McpGatewayOptions["resultGuard"]> {
+export async function resultGuardForClaim(options: ResultGuardClaim): Promise<SetUpGuard | undefined> {
   const env = options.media?.env ?? {};
   const mode = resultGuardFrom(env);
   if (mode === "off") return undefined;
@@ -255,12 +255,19 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Mc
     return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
   }
   let judgeEnv = env;
+  let kept = false;
+  let unread = false;
+  let noInjection = false;
   if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
-    const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => {
+    const sealedKeys = { get: async (name: string) => { const row = await options.store.sealedKeys.get(name); kept = row !== undefined; return row; } };
+    const saved = await getSealedKey({ sealedKeys }, options.sealKey, JEV_KEY_ENV).catch(() => {
       // In gate a failed read is not taken for no key, which would leave the claim without the injection check.
       if (mode === "gate") throw new Error("the saved key of this server's result check could not be read, so nothing was sent");
+      unread = true;
       return undefined;
     });
+    // A key saved that gave no value: a failed read, or a row that does not open.
+    noInjection = !saved && (unread || kept);
     if (saved) {
       judgeEnv = copyEnv(env);
       Object.defineProperty(judgeEnv, JEV_KEY_ENV, { value: saved, enumerable: false });
@@ -268,7 +275,8 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Mc
   }
   const judge = judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
   const decider = typeof judge === "function" ? judge() : judge;
-  return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId) };
+  // A failed read (shadow alone gets this far) serves this call, and the next one reads the key again.
+  return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId), ...(noInjection ? { noInjection: true as const } : {}), ...(unread ? { unkept: true as const } : {}) };
 }
 
 /** The run's MCP for one claim: undefined when it grants no MCP tool. Throws McpClaimRefused (a granted tool its pin lacks,

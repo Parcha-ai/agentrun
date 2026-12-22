@@ -24,7 +24,7 @@
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
 import type { McpGatewayOptions } from "../mcp-gateway.js";
 import { checkedArguments } from "../tool-quotas.js";
-import { guardBeforeCall } from "./result-guard-setup.js";
+import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
 import { guardResult, RESULT_CHECK_MS, type ResultGuardMode } from "../result-guard.js";
 import { errLine } from "../line-out.js";
 import { logLine } from "../print.js";
@@ -356,7 +356,7 @@ const noted = (answer: MonidAnswer): MonidAnswer => (SENT.add(answer), answer);
 /** What a claim's monid answers are checked with, as its MCP results are: `guard` the claim's result moderation
  *  (mcp-run.ts resultGuardForClaim; undefined when off), `mode` its mode, known before it is set up, `redact` the run's
  *  redactor, so the check reads no held value. */
-export type MonidCheck = { readonly mode: ResultGuardMode; readonly guard: () => Promise<McpGatewayOptions["resultGuard"]>; readonly redact: (text: string) => string };
+export type MonidCheck = { readonly mode: ResultGuardMode; readonly guard: () => Promise<SetUpGuard | undefined>; readonly redact: (text: string) => string };
 
 /** `call`, with each sent answer, an error too, through result moderation before anything reads or files it. A withheld
  *  one is answered as an error holding the notice alone. The call is paid and never sent twice: with no verdict the held
@@ -371,7 +371,11 @@ function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | unde
     const guard = await setUp(MONID_PROVIDER, name);
     const answer = await call(name, args, context);
     if (!guard || !SENT.has(answer)) return answer;
-    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: checkedArguments(args ?? {}, monidSchemaOf(pin, name), ARGUMENTS_VIEW), text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
+    // Shaped first, so bytes a field encodes are redacted as the text they hold.
+    const shaped = checkedArguments(args ?? {}, monidSchemaOf(pin, name), ARGUMENTS_VIEW);
+    const json = JSON.stringify(shaped);
+    const redacted = check.redact(json);
+    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
     const deps = { ...guard, ...(guard.mode === "gate" && context.signal ? { signal: context.signal } : {}) };
     const started = Date.now();
     let checked = await guardResult(ask, deps);

@@ -12,6 +12,8 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { resultGuardForClaim } from "../dist/runner/mcp-run.js";
 import { monidCaller } from "../dist/runner/monid-run.js";
+import { guardResult } from "../dist/result-guard.js";
+import { guardBeforeCall } from "../dist/runner/result-guard-setup.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -344,4 +346,57 @@ test("gate: a failed read of the saved judge key sets nothing up, and the next r
   await assert.rejects(resultGuardForClaim(options), /saved key .* could not be read, so nothing was sent/);
   assert.ok((await resultGuardForClaim(options)).decider);
   assert.equal(reads.key, 2);
+});
+
+/** The result_guard line of one answer the host allows, checked on `guard`. */
+async function recordOf(guard) {
+  const lines = [];
+  const ask = { surface: "mcp", server: "monid", tool: ENRICH, arguments: {}, text: "RESULT-A", runId: "run-g", agentId: "agent-g" };
+  const checked = await guardResult(ask, { ...guard, mode: "gate", check: async () => ({ verdict: "allow" }), log: (line) => lines.push(line) });
+  assert.equal(checked.action, "deliver");
+  return lines[0];
+}
+
+test("gate: with a saved judge key that does not open, the record says the injection check did not run", async (t) => {
+  withEnv(t, {}, ["TYPESAFE_API_KEY"]);
+  const { options } = claimOf();
+  await options.store.sealedKeys.put("TYPESAFE_API_KEY", randomBytes(48));
+  const line = await recordOf(await resultGuardForClaim(options));
+  assert.match(line, /injection=not_run .*reason_class=injection_not_run /);
+  assert.doesNotMatch(line, /reason_class=allow/);
+  // With no key saved there is none to miss.
+  const none = await recordOf(await resultGuardForClaim(claimOf().options));
+  assert.match(none, /reason_class=allow/);
+  assert.doesNotMatch(none, /injection/);
+});
+
+test("shadow: a failed read of the saved judge key keeps the host check for that call, and the next reads it again", async (t) => {
+  withEnv(t, {}, ["TYPESAFE_API_KEY"]);
+  const { options, reads } = claimOf({ mode: "shadow", key: (read) => { if (read === 1) throw new Error("the store is away"); } });
+  await putSealedKey(options.store, options.sealKey, "TYPESAFE_API_KEY", ["not", "a", "secret"].join("-"));
+  const setUp = guardBeforeCall("shadow", () => resultGuardForClaim(options), "run-g");
+  const first = await setUp("monid", ENRICH);
+  assert.equal(typeof first.check, "function");
+  assert.equal(first.decider, undefined);
+  assert.match(await recordOf(first), /injection=not_run /);
+  const next = await setUp("monid", ENRICH);
+  assert.ok(next.decider);
+  assert.equal(await setUp("monid", ENRICH), next, "a whole one is kept");
+  assert.equal(reads.key, 2);
+});
+
+test("gate: a value the run holds, in an argument or in the bytes one encodes, does not reach the check", async () => {
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: at("./fixtures/faux-monid.mjs"), [MONID_KEY_ENV]: KEY };
+  const body = { type: "object", properties: { file: { type: "string", contentEncoding: "base64" }, note: { type: "string" } } };
+  const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object", properties: { body } }, usd: 0.003 } };
+  const asked = [];
+  const guard = async () => ({ runId: "run-g", agentId: "agent-g", labels: {}, mode: "gate", check: async (question) => (asked.push(question), { verdict: "allow" }) });
+  const held = ["fake", "held", "value"].join("-");
+  const call = monidCaller(pin, env, "run-g", undefined, undefined, { mode: "gate", guard, redact: (text) => text.replaceAll(held, "[redacted]") });
+  const args = { body: { note: `NOTE ${held}`, file: Buffer.from(`FILE ${held}`).toString("base64") } };
+  await bookedIn({ call: "r1", paid: await toolLedger(undefined) }, () => call(ENRICH, args, { callId: "r1" }));
+  const seen = JSON.stringify(asked[0].arguments);
+  assert.match(seen, /NOTE \[redacted\]/);
+  assert.match(seen, /FILE \[redacted\]/);
+  assert.doesNotMatch(seen, new RegExp(held));
 });
