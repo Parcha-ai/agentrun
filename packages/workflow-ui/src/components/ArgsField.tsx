@@ -12,7 +12,7 @@ import { DraftText } from "./DraftText";
 
 /** What the form reads of a tool's input schema: its arguments, and the ones it needs. */
 export type ArgsSchema = { properties: Record<string, ArgSchema>; required?: readonly string[] };
-type ArgSchema = { type?: string | string[]; anyOf?: unknown; oneOf?: unknown; enum?: unknown[]; description?: string; minimum?: number; maximum?: number; default?: unknown };
+type ArgSchema = { type?: string | string[]; anyOf?: unknown; oneOf?: unknown; enum?: unknown[]; title?: unknown; description?: string; minimum?: number; maximum?: number; default?: unknown };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -70,6 +70,9 @@ function readArg(name: string, arg: ArgSchema, text: string, words: Labels): { o
   return { ok: false, message: format(kinds.includes("boolean") ? words.booleanError : words.numberError, { name }) };
 }
 
+/** What a person reads for an argument: the title its schema gives, or its name. */
+const nameOf = (name: string, arg: ArgSchema): string => (typeof arg.title === "string" && arg.title.trim()) || name;
+
 /** What an argument is for, its bounds and its default, under its name. */
 function noteOf(arg: ArgSchema, words: Labels): string | undefined {
   const bounds = arg.minimum !== undefined && arg.maximum !== undefined ? format(words.range, { min: arg.minimum, max: arg.maximum }) : arg.minimum !== undefined ? format(words.minimum, { min: arg.minimum }) : arg.maximum !== undefined ? format(words.maximum, { max: arg.maximum }) : "";
@@ -97,6 +100,7 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
       {Object.entries(schema.properties).map(([name, arg]) => {
         const current = value?.[name];
         const required = schema.required?.includes(name) ?? false;
+        const called = nameOf(name, arg);
         const literals = Array.isArray(arg.enum) ? arg.enum.filter((one): one is string => typeof one === "string") : [];
         const choice = typing.has(name) ? TYPED
           : typeof current === "string" && listed.has(current) ? current
@@ -105,8 +109,8 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
         const kinds = types(arg);
         return (
           <div key={name} data-arg={name} className="space-y-1.5">
-            <Field label={name} required={required} note={noteOf(arg, words)}>
-              <Picker label={format(words.argument, { name })} value={choice} placeholder={required ? words.pickOne : words.notSet} className="w-full"
+            <Field label={called} required={required} note={noteOf(arg, words)}>
+              <Picker label={format(words.argument, { name: called })} value={choice} placeholder={required ? words.pickOne : words.notSet} className="w-full"
                 options={[...(required ? [] : [{ value: "", label: words.notSet }]), ...names, ...literals.map((one) => ({ value: `${LITERAL}${one}`, label: one })),
                   { value: TYPED, label: words.aValue, description: kinds.length ? format(words.typedAs, { type: kinds.join(` ${words.or} `) }) : words.manual }]}
                 onChange={(next) => {
@@ -117,10 +121,10 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
             {choice === TYPED && (
               // Text may run to several lines (an llm call's prompt): Shift with Enter breaks the line, and Enter writes it,
               // as leaving it does, without a line break it ends on (a path's stray one would name another file).
-              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={format(words.typed, { name: format(words.argument, { name }) })} value={current === undefined ? "" : typeof current === "object" ? JSON.stringify(current) : String(current)}
+              <DraftText one={!kinds.includes("string") && kinds.length > 0} enterSaves code label={format(words.typed, { name: format(words.argument, { name: called }) })} value={current === undefined ? "" : typeof current === "object" ? JSON.stringify(current) : String(current)}
                 placeholder={kinds.includes("string") ? words.argText : kinds.includes("array") ? '["…"]' : kinds.join(` ${words.or} `)}
                 onCommit={(text) => {
-                  const read = readArg(name, arg, text, words);
+                  const read = readArg(called, arg, text, words);
                   if (!read.ok) { onError(read.message); return false; }
                   setTyping((all) => new Set([...all].filter((at) => at !== name)));
                   set(name, read.value);

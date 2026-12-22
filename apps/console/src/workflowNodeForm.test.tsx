@@ -677,7 +677,7 @@ describe("NodeForm, choices from the server", () => {
     expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
   });
   it("takes a list or an object an app's tool needs, typed as JSON and drawn again, and refuses one that is not", async () => {
-    const LABELS_IN = { type: "object", required: ["labels"], properties: { labels: { type: "array", items: { type: "string" } }, extra: { type: "object" }, cc: { anyOf: [{ type: "array" }, { type: "null" }] } } };
+    const LABELS_IN = { type: "object", required: ["labels"], properties: { labels: { type: "array", items: { type: "string" } }, extra: { type: "object" }, cc: { title: "Copy to", anyOf: [{ type: "array" }, { type: "null" }] } } };
     const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: LABELS_IN } : tool) };
     const CALL = "/root/steps/9/branches/0";
     const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
@@ -693,7 +693,8 @@ describe("NodeForm, choices from the server", () => {
     expect(onDoc).not.toHaveBeenCalled();
     await typed("labels", '["INBOX", "{topic}"]');
     await typed("extra", '{"kind": "{topic}"}');
-    await typed("cc", '["a@example.com"]');
+    // An argument the schema titles is asked for by its title, and written by its name.
+    await typed("Copy to", '["a@example.com"]');
     const next = setField(doc, CALL, "args", { labels: ["INBOX", "{topic}"], extra: { kind: "{topic}" }, cc: ["a@example.com"] }).doc;
     expect(onDoc.mock.calls.at(-1)![0]).toEqual(next);
     await typed("extra", '{"kind": ');
