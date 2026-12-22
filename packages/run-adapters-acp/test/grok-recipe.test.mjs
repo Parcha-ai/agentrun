@@ -113,7 +113,7 @@ test("anything else below Grok trips: a shell under its agent host, its agent ho
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: host.pid, exe: '/usr/bin/bash', argv: ['bash', '-ilc', 'touch x'] }])?.pid, 4200);
   assert.equal(strayIn([...TREE.processes, { pid: 4200, parent: TREE.agent, exe: `${RT}/node/bin/node`, argv: [`${RT}/node/bin/node`, '-e', 'require("child_process")'] }])?.pid, 4200);
   assert.equal(strayIn(TREE.processes.map((p) => (p.pid === watchdog.pid ? { ...p, argv: ['/bin/sh', '-c', 'cat; sh'] } : p)))?.pid, watchdog.pid);
-  const elsewhere = helped(TREE.processes, { home: '/srv/run/s2/grok-home' });
+  const elsewhere = helped(TREE.processes, { home: '/opt/run/s2/grok-home' });
   assert.equal(elsewhere.has(host.pid), false, "an agent host on another start's HOME is not this one's");
 });
 

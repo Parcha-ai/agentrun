@@ -1,6 +1,6 @@
 {
  "agent": 4100,
- "home": "/srv/run/s1/grok-home",
+ "home": "/opt/run/s1/grok-home",
  "processes": [
   {
    "pid": 4101,
@@ -41,7 +41,7 @@
     "<supervisor script>",
     "grok-agent-host-supervisor",
     "/tmp/agentrun-grok-0bab44f4dbbfbf73/daemon.sock",
-    "/srv/run/s1/grok-home/.grok/agent-host/daemon-d990a9e1fa7fe07b-4100.remote-settings.json",
+    "/opt/run/s1/grok-home/.grok/agent-host/daemon-d990a9e1fa7fe07b-4100.remote-settings.json",
     "99",
     "1",
     "/opt/agentrun/grok/runtime/c465c84182e387a6ca04504d7a5237662061210e6299c51edd224312ea5bfd7d/node/bin/node",
@@ -55,7 +55,7 @@
     "--listen",
     "unix:///tmp/agentrun-grok-0bab44f4dbbfbf73/daemon.sock",
     "--blobs-dir",
-    "/srv/run/s1/grok-home/.grok/agent-host",
+    "/opt/run/s1/grok-home/.grok/agent-host",
     "--stop-on-stdin-close",
     "--local-loop",
     "--model-id",
@@ -88,7 +88,7 @@
     "--listen",
     "unix:///tmp/agentrun-grok-0bab44f4dbbfbf73/daemon.sock",
     "--blobs-dir",
-    "/srv/run/s1/grok-home/.grok/agent-host",
+    "/opt/run/s1/grok-home/.grok/agent-host",
     "--stop-on-stdin-close",
     "--local-loop",
     "--model-id",

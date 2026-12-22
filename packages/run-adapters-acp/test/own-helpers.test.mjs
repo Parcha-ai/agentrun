@@ -198,7 +198,7 @@ test('a listed program with other arguments is a stray: one argument more, one c
   const env = { ...WATCH, exe: '/usr/bin/env', argv: ['env', '-i', `socket=${TREE.home}/.agent/agent-host/daemon-${AGENT}.sock`, `remove_after_exit=${settings}`, 'stop_bound=99', 'child=12; rm -rf ~', `group=${SUPER.pid}`, '/bin/sh', '-c', WATCHDOG] };
   assert.equal(strayIn(swap(WATCH.pid, () => env))?.pid, WATCH.pid, 'words where a number goes');
   // The holes are this start's: another HOME, or the pid of a process that is not the agent, is not the helper.
-  assert.equal(strayIn(TREE.processes, { home: '/srv/run/s2/h' })?.pid, SUPER.pid, 'another start\'s HOME');
+  assert.equal(strayIn(TREE.processes, { home: '/opt/run/s2/h' })?.pid, SUPER.pid, 'another start\'s HOME');
   assert.equal(strayIn(swap(DAEMON.pid, (p) => ({ argv: p.argv.map((a) => (a === `/proc/${AGENT}/exe` ? '/proc/1/exe' : a)) })))?.pid, DAEMON.pid, 'another pid where the agent\'s goes');
 });
 
@@ -209,7 +209,7 @@ test('the rest of the supervisor\'s arguments must be the daemon\'s: a superviso
 });
 
 test('a copy of a helper\'s program at another path is a stray, whatever its arguments', () => {
-  assert.equal(strayIn(swap(4105, () => ({ exe: '/srv/run/s1/h/cat' })))?.pid, 4105);
+  assert.equal(strayIn(swap(4105, () => ({ exe: '/opt/run/s1/h/cat' })))?.pid, 4105);
   assert.equal(strayIn(swap(DAEMON.pid, () => ({ exe: `${RT}/node/bin/node` })))?.pid, DAEMON.pid, 'the install\'s own file, where the link points elsewhere');
   // A helper whose program is not on this host resolves to nothing, and no process is taken for it.
   assert.equal(strayIn(TREE.processes, { helpers: RESOLVED.map((h) => (h.name === 'pipe' ? { ...h, exe: undefined, file: undefined } : h)) })?.pid, 4105);
@@ -293,29 +293,29 @@ const strayWith = (changes, more = {}) => {
 
 test('a helper whose environment carries a loader variable the agent was not started with is a stray: its file and arguments run other code', () => {
   for (const [pid, added] of [
-    [DAEMON.pid, 'NODE_OPTIONS=--require /srv/run/s1/h/x.cjs'],
-    [4105, 'LD_PRELOAD=/srv/run/s1/h/x.so'],
-    [SUPER.pid, 'BASH_ENV=/srv/run/s1/h/x.sh'],
+    [DAEMON.pid, 'NODE_OPTIONS=--require /opt/run/s1/h/x.cjs'],
+    [4105, 'LD_PRELOAD=/opt/run/s1/h/x.so'],
+    [SUPER.pid, 'BASH_ENV=/opt/run/s1/h/x.sh'],
     [4107, 'GIT_CONFIG_COUNT=1'],
-    [4101, 'OPENSSL_CONF=/srv/run/s1/h/x.cnf'],
-    [4101, 'OPENSSL_MODULES=/srv/run/s1/h'],
-    [4101, 'OPENSSL_ENGINES=/srv/run/s1/h'],
-    [4107, 'GCONV_PATH=/srv/run/s1/h'],
+    [4101, 'OPENSSL_CONF=/opt/run/s1/h/x.cnf'],
+    [4101, 'OPENSSL_MODULES=/opt/run/s1/h'],
+    [4101, 'OPENSSL_ENGINES=/opt/run/s1/h'],
+    [4107, 'GCONV_PATH=/opt/run/s1/h'],
   ]) assert.equal(strayWith({ [pid]: [...ENVS[pid], added] })?.pid, pid, added);
   // Read as the kernel holds it: a name twice is judged each time.
-  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, 'LD_PRELOAD='], [4105]: [...ENVS[4105], 'LD_PRELOAD=', 'LD_PRELOAD=/srv/run/s1/h/x.so'] })?.pid, 4105, 'a second LD_PRELOAD');
+  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, 'LD_PRELOAD='], [4105]: [...ENVS[4105], 'LD_PRELOAD=', 'LD_PRELOAD=/opt/run/s1/h/x.so'] })?.pid, 4105, 'a second LD_PRELOAD');
 });
 
 test('a loader variable the agent was started with, with the same value, is the agent\'s own and no stray; with another value it is', () => {
   const own = ['NODE_OPTIONS=--max-old-space-size=512', 'LD_LIBRARY_PATH=/opt/agent/lib'];
   // The daemon carries both as the agent has them; the watchdog, under `env -i`, carries neither.
   assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, ...own], [DAEMON.pid]: [...ENVS[DAEMON.pid], ...own] }), undefined);
-  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, ...own], [DAEMON.pid]: [...ENVS[DAEMON.pid], 'NODE_OPTIONS=--max-old-space-size=512 --require /srv/run/s1/h/x.cjs', own[1]] })?.pid, DAEMON.pid);
+  assert.equal(strayWith({ [AGENT]: [...AGENT_ENV, ...own], [DAEMON.pid]: [...ENVS[DAEMON.pid], 'NODE_OPTIONS=--max-old-space-size=512 --require /opt/run/s1/h/x.cjs', own[1]] })?.pid, DAEMON.pid);
 });
 
 test('a loader variable a helper\'s entry pins is that helper\'s with its exact value only, and an environment that cannot be read is no helper\'s', () => {
   const git = byPid(4106);
-  assert.equal(strayWith({ [git.pid]: [...AGENT_ENV, `GIT_CONFIG_PARAMETERS=${GIT_CONFIG} 'core.fsmonitor=/srv/run/s1/h/x.sh'`] })?.pid, git.pid, 'another value');
+  assert.equal(strayWith({ [git.pid]: [...AGENT_ENV, `GIT_CONFIG_PARAMETERS=${GIT_CONFIG} 'core.fsmonitor=/opt/run/s1/h/x.sh'`] })?.pid, git.pid, 'another value');
   assert.equal(strayIn(TREE.processes, { helpers: RESOLVED.map((h) => (h.name === 'git-top' ? { ...h, env: undefined } : h)) })?.pid, git.pid, 'not pinned');
   assert.equal(strayWith({ [DAEMON.pid]: undefined })?.pid, DAEMON.pid, 'unreadable, and it still runs');
   assert.equal(strayWith({ 4107: undefined }, { ended: (pid) => pid === 4107 }), undefined, 'unreadable, and it ended while the walk read it');
@@ -324,7 +324,7 @@ test('a loader variable a helper\'s entry pins is that helper\'s with its exact 
 test('a helper is judged by the environment its walk read, though it has ended since: a short probe cannot leave before a later read', () => {
   // The probe the walk read with NODE_OPTIONS, ended (nothing of it can be read again now), is a stray all the same.
   const gone = { ended: () => true, again: () => undefined };
-  const injected = [...AGENT_ENV, 'NODE_OPTIONS=--require /srv/run/s1/h/x.cjs'];
+  const injected = [...AGENT_ENV, 'NODE_OPTIONS=--require /opt/run/s1/h/x.cjs'];
   assert.equal(strayWith({ 4101: injected }, { ...gone, environ: (pid) => (pid === AGENT ? AGENT_ENV : undefined) })?.pid, 4101);
   // And so is its file: another inode, read by the walk, ended since.
   assert.equal(strayIn(swap(4101, () => ({ file: { dev: 1, ino: 99 } })), { reads: readsOf(TREE.processes, gone) })?.pid, 4101, 'its file');
