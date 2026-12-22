@@ -192,7 +192,7 @@ test("a held value the command prints is cut on the client's screen and in the t
   const shell = { cwd: "/workspace", maxMs: 30 * 60_000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: `token ${SECRET}\n`, timedOut: false }) };
   const { got, send, records } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: `echo token ${SECRET}` });
-  await until(() => records.length === 1, "the record");
+  await until(() => records.length === 1 && got.some((m) => m.method === "turn/completed"), "the record and the turn's end");
   const all = JSON.stringify(got);
   assert.ok(!all.includes(SECRET) && !records[0].includes(SECRET), `a held value got out:\n${all}\n${records[0]}`);
   assert.equal(commandTurn(got).completed.aggregatedOutput, "token [redacted]\n");
@@ -1088,7 +1088,7 @@ test("a held value written to standard output in three pieces, with error output
   const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), await realRedact([token]), () => [token]);
   const { send, got, records, rows } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: "print-token" });
-  await until(() => records.length === 1 && rows.length === 1, "the record and the row");
+  await until(() => records.length === 1 && rows.length === 1 && got.some((m) => m.method === "turn/completed"), "the record, the row and the turn's end");
   const shown = JSON.stringify(got);
   for (const piece of pieces) {
     assert.ok(!shown.includes(piece), `the client was sent ${piece}`);
@@ -1117,7 +1117,7 @@ test("a held value in wrapped base64 whose start ends standard output and whose 
   const shell = computerShell(hands, "/workspace", async () => ({ release: () => {} }), await realRedact([value]), () => [value]);
   const { send, got, records, rows } = await front(t, { shell, check: async (text) => text });
   send("thread/shellCommand", { threadId: "th-1", command: "print-wrapped" });
-  await until(() => records.length === 1 && rows.length === 1, "the record and the row");
+  await until(() => records.length === 1 && rows.length === 1 && got.some((m) => m.method === "turn/completed"), "the record, the row and the turn's end");
   const shown = JSON.stringify(got);
   for (const line of lines) {
     const piece = line.slice(0, 16);
