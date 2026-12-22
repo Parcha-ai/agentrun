@@ -120,11 +120,17 @@ request's Artifacts tab, and leave its result and a link in the body:
 gh api --method PUT "repos/$R/pulls/<n>/artifacts/<name>" -f type=generic -F body=@<file> --jq .number
 ```
 
-It prints the number in the artifact's URL, `https://github.com/$R/pull/<n>/artifacts/<number>`. Name
-the walkthrough `Code tour` (`Code%20tour` in the path) and a proof `Proof`, and say in the text which head it describes. Publishing
-the same name again replaces it. An artifact here is public, so hard rule 2 covers it. Readers turn the
-tab on themselves: anything the maintainer needs for the decision stays in the body, and so does the
-whole text when GitHub refuses the artifact.
+It prints the number in the artifact's URL, `https://github.com/$R/pull/<n>/artifacts/<number>`.
+Publishing the same name again replaces it.
+
+- **`Proof`:** add `-f commit_oid=<full head SHA it tested>`. GitHub then hides it from the default list
+  after a push. When the push did not change what it covers, publish it again with the new head.
+- **`Code tour`** (`Code%20tour` in the path): leave `commit_oid` out, or every push hides it. Name the
+  head it was written at in the text.
+
+An artifact here is public, so hard rule 2 covers it. Readers turn the tab on themselves: anything the
+maintainer needs for the decision stays in the body, and so does the whole text when GitHub refuses the
+artifact.
 
 ## Step 5: CI and threads
 
