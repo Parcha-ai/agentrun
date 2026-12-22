@@ -26,6 +26,7 @@ import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearning
 import { resultGuardFrom, webJevOff } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
+import { guardBeforeCall } from "./result-guard-setup.js";
 import { getSealedKey } from "../server-keys.js";
 import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
@@ -221,41 +222,45 @@ async function workspaceServer(store: { mcp: Pick<Store["mcp"], "server"> }, wor
 
 type ResultGuardClaim = Pick<McpForClaimOptions, "media" | "store" | "data" | "claim" | "sealKey">;
 
-/** resultGuardForClaim for a claim's monid calls, which are paid: a server row that can't be read throws here, where
- *  resultGuardForClaim would answer a check with no verdict for every result, so nothing is sent and the next call reads
- *  the row again (monid-run.ts checkedAnswers). */
-export async function monidResultGuardForClaim(options: ResultGuardClaim): Promise<McpGatewayOptions["resultGuard"]> {
-  if (resultGuardFrom(options.media?.env ?? {}) === "off") return undefined;
-  const settings = options.store.settings;
-  const row = await readLearningJudge(settings);
-  if (row === "unreadable") throw new Error("whether this server checks tool results could not be read, so nothing was sent");
-  // The setup decides on this read, never on a second one that could fail.
-  return resultGuardForClaim(options, {
-    get: async (key) => (key === LEARNING_JUDGE_KEY ? row : settings.get(key)),
-    putIfAbsent: (...args) => settings.putIfAbsent(...args),
-    removeIf: (...args) => settings.removeIf(...args),
-    replaceIf: (...args) => settings.replaceIf(...args),
-  });
-}
-
 /** All gateways, including the one held by the runner for a child, and the claim's monid calls (monid-run.ts) use the
- *  runner's identity and operator judge. */
-export async function resultGuardForClaim(options: ResultGuardClaim, settings: AskStore = options.store.settings): Promise<McpGatewayOptions["resultGuard"]> {
+ *  runner's identity and operator judge. Set up before a call (result-guard-setup.ts): a server row, or in gate a saved
+ *  key, that can't be read throws, so nothing is sent and the next call reads it again. */
+export async function resultGuardForClaim(options: ResultGuardClaim): Promise<McpGatewayOptions["resultGuard"]> {
   const env = options.media?.env ?? {};
   const mode = resultGuardFrom(env);
   if (mode === "off") return undefined;
+  const runId = options.claim.runId;
+  const claimed = async () => {
+    const run = await options.store.runs.get(runId);
+    if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
+    return run;
+  };
+  const row = await readLearningJudge(options.store.settings);
+  if (row === "unreadable") {
+    // A lost claim stops the call in shadow too, which goes on past any other failure.
+    await claimed();
+    throw new Error("whether this server checks tool results could not be read, so nothing was sent");
+  }
+  // The setup decides on this read, never on a second one that could fail.
+  const settings: AskStore = {
+    get: async (key) => (key === LEARNING_JUDGE_KEY ? row : options.store.settings.get(key)),
+    putIfAbsent: (...args) => options.store.settings.putIfAbsent(...args),
+    removeIf: (...args) => options.store.settings.removeIf(...args),
+    replaceIf: (...args) => options.store.settings.replaceIf(...args),
+  };
   const check = await connectorResultCheckOf(settings, options.data);
   if (!check) return undefined;
-  const runId = options.claim.runId;
-  const run = await options.store.runs.get(runId);
-  if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
-  const { agentId, labels } = run;
+  const { agentId, labels } = await claimed();
   if (hostedJev(env)) {
     return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
   }
   let judgeEnv = env;
   if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
-    const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined);
+    const saved = await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => {
+      // In gate a failed read is not taken for no key, which would leave the claim without the injection check.
+      if (mode === "gate") throw new Error("the saved key of this server's result check could not be read, so nothing was sent");
+      return undefined;
+    });
     if (saved) {
       judgeEnv = copyEnv(env);
       Object.defineProperty(judgeEnv, JEV_KEY_ENV, { value: saved, enumerable: false });
@@ -327,6 +332,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
   // The claim is open from here: a read or the gateway's construction that throws lets it go before the throw, since a
   // caller handed no release could never let it go itself.
   let gateway: ReturnType<typeof mcpGateway>;
+  let resultGuard: McpGatewayOptions["resultGuard"];
+  const setUpGuard = guardBeforeCall(resultGuardFrom(media?.env ?? {}), () => resultGuardForClaim(options), options.claim.runId);
   const mcpTools = async () => {
     const turn = (await options.store.usageSnapshots?.head(options.claim.runId))?.turnId;
     return turn ? options.protectedMcp!(options.claim, turn) : null;
@@ -353,7 +360,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         },
       } : {}),
       pin,
-      resultGuard: await resultGuardForClaim(options),
+      // Set by each call before it leaves (below).
+      get resultGuard() { return resultGuard; },
       credentials: step.credentials,
       // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
       // private-network hosts read now, and dialled at the address checked: a name that resolves somewhere private since the
@@ -447,6 +455,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
+          resultGuard = await setUpGuard(server, tool.name);
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },

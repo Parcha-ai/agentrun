@@ -720,6 +720,57 @@ for (const source of ["withSecrets", "sealed store", "gateway", "gateway unavail
   assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");
 });
 
+for (const [mode, failing] of [["gate", "learning_judge"], ["shadow", "learning_judge"], ["gate", "TYPESAFE_API_KEY"]]) test(`${mode}: one failed read of ${failing} at an MCP call ${mode === "gate" ? "sends nothing" : "holds nothing"}, and the next call is checked`, async t => {
+  const checkLocal = localResultChecks(t);
+  withEnv(t, {}, ["TYPESAFE_API_KEY"]);
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store, dir } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  const env = { AGENTRUN_RESULT_GUARD: mode, AGENTRUN_SERVE_FAUX: FAUX_MCP, AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname };
+  await putSealedKey(store, sealKey, "TYPESAFE_API_KEY", (await import("./fixtures/faux-jev.mjs")).CANARY);
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const url = fake.url;
+  const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: `Bearer ${TOKEN}` } }, url);
+  await store.mcp.put({ name: "fake", url, auth: "bearer", sealed, tools: [{ name: "add", input_schema: { type: "object" } }] });
+  await queued(store, "run-1", { mcpPin: { fake: { url, tools: [{ name: "add", inputSchema: { type: "object" } }] } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  let failed = 0;
+  const [rows, name] = failing === "learning_judge" ? [store.settings, failing] : [store.sealedKeys, failing];
+  const get = rows.get.bind(rows);
+  t.mock.method(rows, "get", async (key) => {
+    if (key === name && !failed++) throw new Error("the store is away");
+    return get(key);
+  });
+  const mcp = await mcpForClaim({ data: dir, claim, store, sealKey, media: { env }, loopback: true, grants: ["mcp:fake/add"],
+    harness: { commit: async () => undefined }, work: () => dir, redact: heldRedactor(keepText) });
+  t.after(() => mcp.release());
+  const add = (callId) => mcp.tools[0].call({ a: 2, b: 3 }, { callId, signal: new AbortController().signal });
+  if (mode === "gate") {
+    await assert.rejects(add("call-1"), /could not be read, so nothing was sent/);
+    assert.equal(calls(fake).length, 0);
+  } else {
+    assert.equal((await add("call-1")).text, "5");
+    assert.equal(hook.got.length, 0);
+  }
+  // The faux judge finds an injection in the answer, so a checked one is withheld in gate.
+  const next = await add("call-2");
+  assert.equal(next.text, mode === "gate" ? "this tool result was withheld by result moderation mcp:fake/add" : "5");
+  for (let tries = 0; !hook.got.length && tries < 100; tries++) await sleep(50);
+  assert.equal(hook.got.length, 1);
+  assert.equal(calls(fake).length, mode === "gate" ? 1 : 2);
+  checkLocal();
+});
+
 test("shadow startup reports the configured MCP judge without warning", async t => {
   const { hookServer } = await import("./trigger-support.mjs");
   const { mintSecret } = await import("../dist/standard-webhooks.js");
