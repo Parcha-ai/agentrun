@@ -74,9 +74,11 @@ if (matrix) {
   }
   // The any pool's shards that get the PDF and video tools: in the queue every one, on a pull request one with a test its
   // changes picked that names them (a suite run whole is not read, so it counts as naming them). The tests every change
-  // runs need none: a few mention ffmpeg, and skip the one check that plays a file with it.
-  const { namesDocumentTools } = await import('./ci-affected.mjs');
-  const toolShards = Object.entries(shards).filter(([, shard]) => shard.pool === 'any' && (!shard.affected || shard.units.some((unit) => unit.kind !== 'file' || (affected.near.has(unit.path) && namesDocumentTools(root, unit.path))))).map(([name]) => name);
+  // runs need none: a few mention ffmpeg, and skip the one check that plays a file with it. ci-affected.mjs is read only for a
+  // pull request's picks, as it needs TypeScript, which the queue's plan job does not install.
+  const reads = affected && !affected.full ? (await import('./ci-affected.mjs')).namesDocumentTools : undefined;
+  const needsTools = (unit) => unit.kind !== 'file' || (affected.near.has(unit.path) && reads(root, unit.path));
+  const toolShards = Object.entries(shards).filter(([, shard]) => shard.pool === 'any' && (!reads || !shard.affected || shard.units.some(needsTools))).map(([name]) => name);
   const output = `test_shards=${JSON.stringify(testMatrix(shards, consumers))}\nany_plan=${fingerprint}\ntool_shards=${JSON.stringify(toolShards)}\npg_shards=${JSON.stringify(pg.shares)}\npg_files=${pg.files}\n`;
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);
   process.stdout.write(output);

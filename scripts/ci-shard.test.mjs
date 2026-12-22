@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const script = fileURLToPath(new URL('./ci-shard.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'ci-shard-'));
@@ -305,6 +305,9 @@ test("a pull request's shard gets the PDF and video tools when a test its change
     merge(`packages/p/src/${name}.mjs`, 'export const one = 2;\n');
     assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'HEAD^1' }), wanted, name);
   }
-  assert.deepEqual(await toolShards({}), ['any-1', 'any-2'], 'the queue');
+  // The queue's plan job installs nothing (ci.yml): its plan reads no package, TypeScript among them.
+  const bare = join(root, 'bare.mjs');
+  write(bare, "import { registerHooks } from 'node:module'; registerHooks({ resolve(name, context, next) { if (!/^(node:|file:|[./])/.test(name)) throw new Error(`${name} is not installed`); return next(name, context); } });");
+  assert.deepEqual(await toolShards({ NODE_OPTIONS: `--import=${pathToFileURL(bare).href}` }), ['any-1', 'any-2'], 'the queue');
   assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'missing' }), ['any-1', 'any-2'], 'a change that cannot be read');
 });
