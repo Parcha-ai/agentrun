@@ -1711,6 +1711,29 @@ export interface components {
       };
       behind: boolean;
       held: boolean;
+      spend?: {
+        turn: number;
+        tools: {
+          lines: {
+            turn: number;
+            charged_by: string | null;
+            usd: string;
+          }[];
+          incomplete: boolean;
+        };
+        time: {
+          lines: {
+            turn: number;
+            provider: string;
+            resource: string;
+            gpu_type: string | null;
+            unit: string;
+            quantity: string;
+            unheld_quantity: string;
+          }[];
+          incomplete: boolean;
+        };
+      };
     }[];
   };
   RunResult: {
