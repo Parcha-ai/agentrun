@@ -581,6 +581,25 @@ function typed(error: unknown, deadlineMs?: number): Error {
 
 type Queryable = Pick<pg.PoolClient, "query">;
 
+/** Whether `sql` only reads, so running it twice changes nothing: one SELECT (no second statement), taking no row lock,
+ *  calling none of Postgres's functions that act (pg_notify, pg_advisory_lock, set_config, nextval, setval and the like,
+ *  all named pg_*, set_* or *val). Anything else (INSERT ... RETURNING, a writing WITH, VACUUM) is not one. */
+export const pureRead = (sql: string): boolean => /^\s*SELECT\b/i.test(sql) && !sql.includes(";") && !/\bFOR\s+(UPDATE|NO\s+KEY|SHARE|KEY)\b/i.test(sql) && !/\b(pg_\w+|set_\w+|nextval|setval|lo_\w+|dblink\w*)\s*\(/i.test(sql);
+
+/** Postgres's codes for a session it ended (57P01 an admin shutdown, 57P02 a crash shutdown) and Node's for a socket
+ *  reset or broken under a write. */
+const DEAD_CODES: ReadonlySet<string> = new Set(["57P01", "57P02", "ECONNRESET", "EPIPE"]);
+
+/** Whether `error`, or one it was made from, says the connection it was sent on was dead: a code above, or pg's words
+ *  for a connection that ended under it (sessionEnded). A silent one (Unanswered) is not: its statement may still run. */
+export function deadConnection(error: unknown): boolean {
+  for (let e = error as { code?: unknown; cause?: unknown } | undefined, depth = 0; e && depth < 5; e = e.cause as typeof e, depth++) {
+    if (e instanceof Unanswered) return false;
+    if ((typeof e.code === "string" && DEAD_CODES.has(e.code)) || (e.code !== "25P03" && sessionEnded(e))) return true;
+  }
+  return false;
+}
+
 async function step(client: Queryable, statement: Statement, columnsOf: (index: string) => Promise<string[]>, deadlineMs?: number): Promise<StatementResult> {
   let result: pg.QueryResult;
   try {
@@ -911,8 +930,8 @@ export class PgConnection implements StoreConnection {
         client.release();
         return result;
       } catch (error) {
-        // A statement's own failure leaves its client fine; a silent one is destroyed.
-        client.release(error instanceof Unanswered ? error : undefined);
+        // A statement's own failure leaves its client fine; a silent or dead one is destroyed, never handed out again.
+        client.release(error instanceof Unanswered || deadConnection(error) ? (error as Error) : undefined);
         throw error;
       }
     });
@@ -964,12 +983,25 @@ export class PgConnection implements StoreConnection {
     });
   }
 
+  /** `statement` on its own (#single), sent once more on another client when it is a plain read (pureRead) and its first
+   *  client was found dead as it was sent (deadConnection): a pooled connection the database dropped while it sat idle
+   *  (a restart, a failover). A second failure is the call's. Anything else is sent once: a write, or a statement that may
+   *  act, could have landed before the connection died. */
+  async #read(statement: Statement): Promise<StatementResult> {
+    try {
+      return await this.#single(statement);
+    } catch (error) {
+      if (!pureRead(statement.sql) || !deadConnection(error)) throw error;
+      return this.#single(statement);
+    }
+  }
+
   async get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
-    return (await this.#single({ sql, params })).rows[0] as T | undefined;
+    return (await this.#read({ sql, params })).rows[0] as T | undefined;
   }
 
   async all<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
-    return (await this.#single({ sql, params })).rows as T[];
+    return (await this.#read({ sql, params })).rows as T[];
   }
 
   /** One statement on its own (autocommit), its changes counted: the shared code's run outside a transaction. */
