@@ -129,13 +129,13 @@ test("a slot whose reap does not end every process of its user is retired before
   for (const end = Date.now() + 30_000; !lines.some((line) => line.includes("slot 0 is retired")); await sleep(50)) {
     assert.ok(Date.now() < end, `the slot was never retired: ${lines.join("\n")}; the helper was asked: ${helperLog().join(" | ")}`);
   }
-  assert.ok(lines.some((line) => line === `run ${runId}: slot 0 is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`), lines.join("\n"));
+  assert.ok(lines.some((line) => line === `run ${runId}: slot 0 is retired: the runner could not confirm cleanup and will not reuse it until restart`), lines.join("\n"));
   // The helper is asked one thing: the slot's reap, before any folder of the run is laid (a reap at a run's end gives its
   // folders back, --fix); never to run anything on it.
   await sleep(500);
   const asked = helperLog();
   assert.equal(asked.length, 1, `the helper is asked only the slot's reap: ${asked.join(" | ")}`);
-  assert.match(asked[0], /^reap 0 /, asked[0]);
+  assert.match(asked[0], /^reap 0 --check-ipc /, asked[0]);
   assert.ok(!asked[0].includes("--fix"), `reaped before the run's folders were laid: ${asked[0]}`);
   assert.notEqual((await server.api("GET", `/runs/${runId}`)).body.state, "completed");
 });

@@ -257,7 +257,14 @@ export async function runIsolationOf(env: NodeJS.ProcessEnv, loops: number | und
     if (asked === "slot") throw new RunIsolationRefused(`${RUN_USER_ENV}=slot requires ${helper} for each run's own user. Restore the helper or reinstall the AgentRun image.`);
     return { kind: "process", why: "no helper on this host" };
   }
-  const checked = await execText(helper, ["check"], 10_000);
+  const checked = await execText(helper, ["check", "--check-ipc"], 10_000);
+  // An older helper rejects --check-ipc (exitUsage). A matching one reports unreadable tables with exitIPC.
+  if (checked.code === 2 || checked.code === 3) {
+    throw new RunIsolationRefused(
+      `This runner will not claim runs: it cannot check System V IPC for per-run users (${checked.stderr.trim() || "helper usage error"}). ` +
+        "Use the matching agentrun-runas helper and keep /proc/sysvipc/shm, sem and msg readable.",
+    );
+  }
   if (checked.code !== 0) {
     throw new RunIsolationRefused(
       `This runner will not claim runs: it cannot start a run as a user of its own (${checked.stderr.trim() || `${helper} check exited ${checked.code}`}). ` +
@@ -426,7 +433,7 @@ async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, 
 }
 
 /** The host's shared folders a slot's uid can leave a file in, each swept at its reap (/var/lock is /run/lock's link on
- *  Debian, swept as itself where it is a folder of its own). SysV IPC is not swept. */
+ *  Debian, swept as itself where it is a folder of its own). The helper checks SysV IPC separately, without removing objects. */
 const SWEPT = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/lock", "/dev/mqueue"] as const;
 
 /** At a claim, before anything of the run is placed: its top folders and everything in them the server's user's again
@@ -439,10 +446,10 @@ export async function takeBackRunFolders(isolation: Extract<RunIsolation, { kind
 /** After the run's process ended: every process of the slot's uid killed, its files in the shared temporary folders
  *  removed, and its top folders with everything in them given back to the server's user (the helper's `own runner`:
  *  the server's uid and group, folders 2770), which the slot's next run cannot enter. Whether the reap held: the helper
- *  kills until no process of the uid is left, and says so, and the folders were given back; false when a process still
- *  is, or either step could not run (the slot is then never run on again by this runner). */
+ *  found no remaining process or SysV IPC object of the uid and the folders were given back. A failed check retires
+ *  the slot, including on the first reap after a restart. */
 export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>, slot: number, tops: readonly string[], log: (line: string) => void): Promise<boolean> {
-  const reaped = await execText(isolation.helper, ["reap", String(slot), ...SWEPT.flatMap((dir) => ["--sweep", dir])], 120_000);
+  const reaped = await execText(isolation.helper, ["reap", String(slot), "--check-ipc", ...SWEPT.flatMap((dir) => ["--sweep", dir])], 120_000);
   if (reaped.code !== 0) log(`slot ${slot}'s reap said: ${reaped.stderr.trim()}`);
   // Given back whether or not the reap held: a process of the slot's uid still alive then reaches its folders no more.
   let back = true;
@@ -2425,7 +2432,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     if (slot === undefined || !slots) return;
     if (reaped) return slots.give(slot);
     slots.retire(slot);
-    log(`run ${runId}: slot ${slot} is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`);
+    log(`run ${runId}: slot ${slot} is retired: the runner could not confirm cleanup and will not reuse it until restart`);
   };
   /** Whether the run's process never started (its spawn's error): no death, its start fails as before. */
   let unstarted = false;

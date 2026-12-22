@@ -8889,7 +8889,11 @@ carries no cost at all, as from a provider that does not price the model. The te
   uid is killed, one in a session of its own included, its files in `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock`
   (`/var/lock`) and `/dev/mqueue` are removed, and its folders and everything in them go back to node
   (`agentrun-runas own runner`), which the slot's next run cannot enter. A give-back that fails retires the slot, as a
-  reap that does not hold does. SysV IPC objects (`ipcs`) a run leaves are not removed.
+  reap that does not hold does. Before and after each run or pane, the helper checks the System V shared memory,
+  semaphore and message queue tables. A slot stays retired for this runner's lifetime if its uid owns or created a
+  remaining object or the check fails. The helper leaves the objects alone. A restarted runner checks again before
+  using the slot. Per-run users require the matching helper and readable tables under `/proc/sysvipc`. If the helper
+  cannot read their headers at startup, the runner refuses to claim work.
   `GET /v2/capabilities` says `run_isolation: "uid"`. A runner shared by many customers: see the threat model,
   [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md).
 - The AgentRun image defaults to `AGENTRUN_RUN_USER=slot` even when the setting is empty. If the image is missing
