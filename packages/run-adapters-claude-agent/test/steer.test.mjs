@@ -162,6 +162,69 @@ test('two messages at once right after a stop, one of them the message the stop 
   }
 });
 
+test('a second stop while the message the first left unread is being placed again: nothing runs, and the next message brings it along, once', async (t) => {
+  const { s, events, seen, started, release } = await session(t, 'step:two-stops');
+  await s.send('go');
+  await started;
+  await s.steer('words of req-1', 'req-1');
+  const stopped = s.interrupt();
+  release();
+  await stopped;
+  const handed = seen.length;
+  const recovering = s.recover();
+  await s.interrupt();
+  await recovering;
+  assert.equal((await s.turnEnd()).status, 'interrupted', 'the second stop stopped it');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([s.state, seen.length], ['open_turn', handed], 'the CLI was handed nothing');
+  await s.send('and now this');
+  assert.equal((await s.turnEnd()).status, 'completed');
+  assert.equal(seen.map((m) => m.text).join('\n').split('words of req-1').length - 1, 1, JSON.stringify(seen));
+  assert.ok(events.some((e) => e.type === 'message_taken' && e.ids.includes('req-1')));
+});
+
+test("the runner's own text sent as a stop comes starts no turn after it: the next message brings it along, once", async (t) => {
+  const note = 'agentrun:background-ended:1';
+  for (const delay of [0, 1, 2, 4, 8, 16]) {
+    const { s, events, seen, started, release } = await session(t, `step:own-text-${delay}`);
+    await s.send('go');
+    await started;
+    const placing = s.steer('the suite ended', note).catch((error) => error);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const stopped = s.interrupt();
+    release();
+    await Promise.all([stopped, placing]);
+    const handed = seen.length;
+    await s.steer('the suite ended', note);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual([s.state, seen.length, events.filter((e) => e.type === 'turn_end').length], ['open_turn', handed, 1], `after ${delay} ms: the stopped turn stays stopped`);
+    await s.send('and now this');
+    assert.equal((await s.turnEnd()).status, 'completed');
+    assert.equal(seen.slice(handed).map((m) => m.text).join('\n').split('the suite ended').length - 1, 1, `after ${delay} ms: ${JSON.stringify(seen)}`);
+    await s.close();
+  }
+});
+
+test("a person's unread message and the runner's own text, sent as a stop comes: one turn after it, with each once", async (t) => {
+  const note = 'agentrun:background-ended:1';
+  for (const delay of [0, 1, 2, 4, 8, 16]) {
+    const { s, events, seen, started, release } = await session(t, `step:both-${delay}`);
+    await s.send('go');
+    await started;
+    await s.steer('words of req-1', 'req-1');
+    const placing = s.steer('the suite ended', note).catch((error) => error);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const stopped = s.interrupt();
+    release();
+    await Promise.all([stopped, placing]);
+    await again(s, events, 'req-1');
+    assert.equal((await s.turnEnd()).status, 'completed', `after ${delay} ms`);
+    const handed = seen.map((m) => m.text).join('\n');
+    assert.deepEqual(['words of req-1', 'the suite ended'].map((words) => handed.split(words).length - 1), [1, 1], `after ${delay} ms: ${JSON.stringify(seen)}`);
+    await s.close();
+  }
+});
+
 test('a steer placed as the turn ends, at every point of its ending: the model is handed it once, and the turn the session reports then covers it', async (t) => {
   // From the call's end through the turn's last write: the steer lands mid-turn, as the drive's inbox closes, or after.
   for (const delay of [0, 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 200]) {

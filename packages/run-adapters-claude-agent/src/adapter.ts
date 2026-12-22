@@ -13,7 +13,7 @@ import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
@@ -779,9 +779,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
               if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
             }
-            // One a stop left unsent: its turn needs a drive the stop has not halted.
-            if (!turning() && pendingSubmissions(folded).length > 0) await ready();
-            kick();
+            // What a stop left unsent starts nothing here, on the drive the stop halted: recover() sends it, or the next message.
+            if (!drive.signal.aborted) kick();
             return;
           }
           // A drive an interrupt halted is opened again before anything is written through it.
@@ -802,9 +801,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
+          const stops = session.haltEpoch;
           await ready();
           // A message that came meanwhile started the turn: it carries what the stopped one left unread too.
-          if (!turning()) void run();
+          if (turning()) return;
+          // Another stop, while the drive opened again, stops this turn too.
+          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
+          void run();
         },
         async settleOpenTurn(options = {}) {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to settle");
