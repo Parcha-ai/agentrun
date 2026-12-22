@@ -2,7 +2,7 @@
 // end once, with how it ended, how long it ran and the log's last lines; none for an end a tool's answer already gave.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { armBackground, createRegistry, liveBackground, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundWatched, createRegistry, lookBackground } from "@parcha/agentrun-kernel/kernel";
 import { localHands, until } from "./registry-support.mjs";
 
 const answer = (text) => async () => ({ text });
@@ -36,9 +36,10 @@ test("an end is found once with its id, how it ended, its command and the log's 
   const told = new Set();
   let found;
   await until(async () => ((found = await lookBackground(hands, told)), found?.length === 1), "the end");
-  assert.deepEqual({ ...found[0], ranMs: typeof found[0].ranMs }, { id: "1", command: "echo first; echo boom >&2; exit 1", how: "exited with code 1", ranMs: "number", tail: "first\nboom\n", log: "background/1/output.log" });
-  assert.equal(await liveBackground(hands), false);
-  told.add("1");
+  assert.match(found[0].key, /^1@\d+$/);
+  assert.deepEqual({ ...found[0], key: "k", ranMs: typeof found[0].ranMs }, { key: "k", id: "1", command: "echo first; echo boom >&2; exit 1", how: "exited with code 1", ranMs: "number", tail: "first\nboom\n", log: "background/1/output.log" });
+  assert.equal(backgroundWatched(hands), true, "an end not told yet keeps the look");
+  told.add(found[0].key);
   assert.deepEqual(await lookBackground(hands, told), [], "told once: nothing more to say");
   const lists = seen.lists;
   assert.equal(await lookBackground(hands, told), undefined, "nothing runs and every end is told: no look");
@@ -79,7 +80,6 @@ test("a run found with a start in its record is looked at once, as a restart doe
   assert.equal(await lookBackground(hands, new Set()), undefined);
   armBackground(hands);
   await ended(hands, new Set());
-  assert.equal(await liveBackground(hands), false);
 });
 
 test("a log's end is cut to whole lines, about 2 KB", async (t) => {
@@ -91,4 +91,24 @@ test("a log's end is cut to whole lines, about 2 KB", async (t) => {
   assert.ok(found[0].tail.length <= 2048 && found[0].tail.length > 1500, String(found[0].tail.length));
   assert.match(found[0].tail, /^line-\d+-é\n/);
   assert.match(found[0].tail, /line-400-é\n$/);
+});
+
+test("a process started while a look is being made stays watched, though that look's list has none running", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const r = registry();
+  await r.invoke("bash_background", { command: "exit 1" }, { hands });
+  let found;
+  await until(async () => ((found = await lookBackground(hands, new Set())), found?.length === 1), "the end");
+  const list = hands.processes.list.bind(hands.processes);
+  let during = async () => void (await r.invoke("bash_background", { command: "sleep 30" }, { hands }));
+  hands.processes.list = async () => {
+    const seen = await list();
+    const start = during;
+    during = undefined;
+    await start?.();
+    return seen;
+  };
+  assert.deepEqual(await lookBackground(hands, new Set([found[0].key])), [], "the look's own list had none running");
+  assert.equal(backgroundWatched(hands), true, "the start made meanwhile keeps the next look");
 });

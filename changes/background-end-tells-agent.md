@@ -8,4 +8,4 @@ A Claude or Codex run whose last terminal closed or dropped now stays held, for 
 
 The Claude terminal's list of background commands (`/bashes`) is filled: the runner sends the commands alive after every attach (an empty list too) and again when one starts, ends or is stopped. Its `x` key, which stops a command by id, is refused in words ("ask the agent to stop it").
 
-An attached Claude or Codex terminal is shown "Paused at the run's cap." when the run's cap refuses a model request, with none of the engine's figures. The run's record, its API read and what the model reads keep the engine's words.
+An attached Claude or Codex terminal is shown "Paused at the run's cap." when the run pauses at its cap, and "The run's cap stopped this request." when no raise would send it, with none of the engine's figures. The run's record, its API read and what the model reads keep the engine's words.

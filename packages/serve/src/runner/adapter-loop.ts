@@ -1347,10 +1347,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  turn in flight where its session steers, else as the run's next turn (afterTurn, which ends a hold for clients). Never
    *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
    *  the next look tells it again. */
-  const tellBackground = async (words: string, ids: readonly string[]): Promise<boolean> => {
+  const tellBackground = async (words: string, keys: readonly string[]): Promise<boolean> => {
     if (!gate || !session || !cliRecord || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason || deps.signal.aborted) return false;
     if (session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined) return false;
-    const requestId = backgroundRequest(ids);
+    const requestId = backgroundRequest(keys);
     if (session.state === "open_turn" && session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
     afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
     return true;
@@ -3560,8 +3560,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const ends = await lookBackground(hands, told);
               showTasks();
               if (!ends?.length || (await wrapUp()) !== undefined) return;
-              const ids = ends.map((end) => end.id);
-              if (await tellBackground(backgroundWords(ends, deps.redact), ids)) for (const id of ids) told.add(id);
+              const keys = ends.map((end) => end.key);
+              if (await tellBackground(backgroundWords(ends, deps.redact), keys)) for (const key of keys) told.add(key);
             } catch (error) {
               options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
             } finally {

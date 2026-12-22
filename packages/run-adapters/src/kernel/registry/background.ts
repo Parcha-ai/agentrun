@@ -41,9 +41,10 @@ const wordsOf = (error: unknown): string => (error instanceof Error ? error.mess
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /** What the tools have shown of each computer's processes: `armed` while a start says one may still run (the runner looks
- *  only then), `read` the ids whose end a tool's answer told the model. */
-const watched = new WeakMap<Processes, { armed: boolean; read: Set<string>; alive: { id: string; command: string }[]; listeners: Set<() => void> }>();
-const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, read: new Set(), alive: [], listeners: new Set() }).get(processes)!;
+ *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `read` the ids whose end a
+ *  tool's answer told the model. */
+const watched = new WeakMap<Processes, { armed: boolean; starts: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Set<() => void> }>();
+const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, starts: 0, read: new Set(), alive: [], listeners: new Set() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((listen) => listen());
 
@@ -194,7 +195,9 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
     }
   });
   const log = logOf(id);
-  watchOf(processes).armed = true;
+  const watch = watchOf(processes);
+  watch.armed = true;
+  watch.starts += 1;
   changed(processes);
   return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}. You are told when it ends, so there is no need to poll. Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal.`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
@@ -340,12 +343,6 @@ export async function endBackground(hands: Hands): Promise<number> {
   return running.length;
 }
 
-/** Whether the run has a background process running now: one look at the computer's processes, none where it has no
- *  processes. */
-export async function liveBackground(hands: Hands): Promise<boolean> {
-  return hands.processes !== undefined && (await backgrounds(hands.processes)).some((info) => info.running);
-}
-
 /** Whether the runner's look has reason to think a background process still runs or an end is untold: set by a start, kept
  *  by each look while one runs or an end waits to be told. Costs no look; false before any start. */
 export function backgroundWatched(hands: Hands): boolean {
@@ -372,8 +369,10 @@ export function armBackground(hands: Hands): void {
   if (hands.processes) watchOf(hands.processes).armed = true;
 }
 
-/** A background process that ended, as the model is told of it. */
-export type BackgroundEnd = { readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly tail: string; readonly log: string };
+/** A background process that ended, as the model is told of it. `key` names it among all the run's: a box that lost the
+ *  run's files gives its ids again. */
+export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly tail: string; readonly log: string };
+const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
 /** How much of a log's end an end carries. */
 const TAIL_BYTES = 2048;
 
@@ -390,21 +389,22 @@ async function tailOf(processes: Processes, info: ProcessInfo): Promise<string> 
 }
 
 /** One look for the runner, which the model's request never pays for: the background processes that ended and whose end
- *  neither `told` (ids the runner told already) nor a tool's answer gave the model, oldest first. A single `list`, made
+ *  neither `told` (the keys the runner told already) nor a tool's answer gave the model, oldest first. A single `list`, made
  *  only while a start armed it; it disarms once nothing runs and every end was reported. Undefined when no look was made
  *  (nothing armed, or no processes), or when the computer did not answer (the next look tries again). */
 export async function lookBackground(hands: Hands, told: ReadonlySet<string>, now = Date.now()): Promise<readonly BackgroundEnd[] | undefined> {
   const processes = hands.processes;
   const watch = processes && watched.get(processes);
   if (!processes || !watch?.armed) return undefined;
+  const { starts } = watch;
   const listed = await backgrounds(processes).catch(() => undefined);
   if (!listed) return undefined;
-  const ended = listed.filter((info) => !info.running && !told.has(idIn(info)) && !watch.read.has(idIn(info)));
-  watch.armed = listed.some((info) => info.running) || ended.length > 0;
+  const ended = listed.filter((info) => !info.running && !told.has(keyOf(info)) && !watch.read.has(idIn(info)));
+  watch.armed = watch.starts !== starts || listed.some((info) => info.running) || ended.length > 0;
   watch.alive = listed.filter((info) => info.running).map((info) => ({ id: idIn(info), command: commandOf(info).replace(/\s+/g, " ").slice(0, 120) }));
   const ends: BackgroundEnd[] = [];
   for (const info of ended) {
-    ends.push({ id: idIn(info), command: commandOf(info).replace(/\s+/g, " ").slice(0, 120), how: stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), tail: await tailOf(processes, info), log: logOf(idIn(info)) });
+    ends.push({ key: keyOf(info), id: idIn(info), command: commandOf(info).replace(/\s+/g, " ").slice(0, 120), how: stateWords(stateOf(info)), ranMs: Math.max(0, (info.endedAt ?? now) - info.startedAt), tail: await tailOf(processes, info), log: logOf(idIn(info)) });
   }
   return ends.sort((a, b) => Number(a.id) - Number(b.id));
 }

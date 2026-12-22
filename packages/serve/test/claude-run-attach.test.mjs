@@ -536,11 +536,21 @@ test("the list of background commands reaches a client rebuilt from its fields, 
   assert.deepEqual(claudeFrameIn(JSON.stringify({ ack: "a", event: { type: "control_request", request_id: "r1", request: { subtype: "stop_task", task_id: "1" } } }), false).event.request, { subtype: "stop_task", task_id: "1" });
 });
 
+test("the runner's own words reach a client as a notice, live and in the history, redacted as any message is", () => {
+  const redact = (text) => text.replaceAll("hunter2", "[redacted]");
+  const said = { type: "system", subtype: "informational", level: "info", content: "Background process 1 ended: hunter2", uuid: "n1", session_id: "s" };
+  const shown = { ...said, content: "Background process 1 ended: [redacted]" };
+  assert.deepEqual(JSON.parse(claudeFrameOut({ message: said }, redact, "withheld")), { message: shown });
+  assert.deepEqual(JSON.parse(claudeFrameOut({ history: [said, { type: "system", subtype: "init" }], open: false }, redact, "withheld")).history, [shown]);
+});
+
 test("a request the run's cap refused is shown to a Claude terminal as a pause with no figure, live and in the history; the model's own text is left alone", () => {
   const redact = (text) => text;
   const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90" }] } };
   const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: "I mention spend_cap_reached and $0.39." }] } };
   const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "Paused at the run's cap.");
+  const forGood = { ...refusal, message: { ...refusal.message, content: [{ type: "text", text: "API Error: 400 spend_cap_reached: Not sent: the next model request's model has no price here, so the run's cap of $0.53 cannot be kept: the run is out of budget." }] } };
+  assert.equal(text(claudeFrameOut({ message: forGood }, redact, "w")), "The run's cap stopped this request.", "no pause is said where none waits");
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });

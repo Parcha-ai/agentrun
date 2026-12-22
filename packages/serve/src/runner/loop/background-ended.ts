@@ -6,19 +6,19 @@ import { KINDS, toolCalls } from "../journal-kinds.js";
  *  names the processes it told, so the run's journal says which were told and a later claim tells none twice. */
 export const BACKGROUND_ORIGIN = { kind: "server", reason: "background_ended" } as const satisfies MessageOrigin;
 const REQUEST = "agentrun:background-ended:";
-export const backgroundRequest = (ids: readonly string[]): string => `${REQUEST}${ids.join(",")}`;
+export const backgroundRequest = (keys: readonly string[]): string => `${REQUEST}${keys.join(",")}`;
 /** How often the runner looks at the run's background processes while one may be running. */
 export const BACKGROUND_LOOK_MS = 5_000;
 
 type Row = { readonly kind: string; readonly data?: unknown; readonly model?: unknown };
 
-/** The ids of the processes the journal shows told, and whether it shows a background start at all (a look is due). */
+/** The keys of the processes the journal shows told, and whether it shows a background start at all (a look is due). */
 export function backgroundIn(entries: readonly Row[]): { told: Set<string>; started: boolean } {
   const told = new Set<string>();
   for (const entry of entries) {
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
     if (originOf(data?.origin)?.kind !== "server" || typeof data?.requestId !== "string" || !data.requestId.startsWith(REQUEST)) continue;
-    for (const id of data.requestId.slice(REQUEST.length).split(",")) told.add(id);
+    for (const key of data.requestId.slice(REQUEST.length).split(",")) told.add(key);
   }
   return { told, started: toolCalls(entries, "bash_background").ran.size > 0 };
 }

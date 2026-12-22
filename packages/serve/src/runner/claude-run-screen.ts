@@ -21,8 +21,10 @@ const ACK = /^[A-Za-z0-9_-]{1,64}$/;
 /** The SDK messages a client is sent live, and those of a history (the hub's). */
 const LIVE = new Set(["user", "assistant", "result", "control_response"]);
 const PAST = new Set(["user", "assistant"]);
+/** The runner's own words as the hub says them (attach.ts notice), live and in a history: no other system message is sent. */
+const isNotice = (message: Frame): boolean => message.type === "system" && message.subtype === "informational";
 /** The fields a message keeps in its withheld shape: what names and places it, never words of the run's. */
-const KEPT = new Set(["type", "subtype", "uuid", "session_id", "parent_tool_use_id", "role", "id", "tool_use_id", "request_id", "stop_reason", "is_error"]);
+const KEPT = new Set(["type", "subtype", "level", "uuid", "session_id", "parent_tool_use_id", "role", "id", "tool_use_id", "request_id", "stop_reason", "is_error"]);
 /** The most one live message may take, as sent: past it, its words are withheld (it is sent in its shape). The hub sends
  *  a history no larger (HISTORY_MAX), and the front drops a client left this far past twice behind (ATTACH_SEND_MAX). */
 export const CLAUDE_FRAME_MAX = 4 << 20;
@@ -75,7 +77,7 @@ const shown = (message: Frame, redact: (text: string) => string): Frame | undefi
  *  left no longer JSON. */
 export function claudeFrameOut(frame: Frame, redact: (text: string) => string, withheld: string): string | undefined {
   if (Array.isArray(frame.history) && typeof frame.open === "boolean") {
-    const history = frame.history.flatMap((one) => (isObject(one) && PAST.has(one.type as string) ? [shown(one, redact)].filter((kept): kept is Frame => kept !== undefined) : []));
+    const history = frame.history.flatMap((one) => (isObject(one) && (PAST.has(one.type as string) || isNotice(one)) ? [shown(one, redact)].filter((kept): kept is Frame => kept !== undefined) : []));
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
     const out = JSON.stringify({ history, open: frame.open, ...(frame.truncated === true ? { truncated: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
     // Each message was redacted alone: the history whole is checked once more, and withheld whole when its redaction
@@ -93,7 +95,7 @@ export function claudeFrameOut(frame: Frame, redact: (text: string) => string, w
       const text = redactedWhole({ message: { type: "system", subtype: "background_tasks_changed", tasks } }, redact);
       return text ?? JSON.stringify({ message: { type: "system", subtype: "background_tasks_changed", tasks: tasks.map((one) => ({ ...one, description: "[redacted]" })) } });
     }
-    if (!LIVE.has(message.type as string)) return undefined;
+    if (!LIVE.has(message.type as string) && !isNotice(message)) return undefined;
     const text = redactedWhole({ message }, redact);
     if (text !== undefined && Buffer.byteLength(text) <= CLAUDE_FRAME_MAX) return text;
     // An answer the client waits on goes as an error under its request's id; any other message in its shape.

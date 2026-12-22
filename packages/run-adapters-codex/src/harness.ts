@@ -1614,7 +1614,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const codexTurn = async (text: string, clientId: string, answers: readonly string[] = []): Promise<TurnOutcome> => {
         // A Codex turn of its own: the model proxy, which refuses answer requests once a turn's answer stopped, admits them.
         machine.openTurn?.();
-        if (fromRunner(clientId)) options.attach?.runnerMessage?.();
         // The invocation's first message carries, once, what the model must hear about the sandbox (its files were lost).
         if (notes) {
           if (!clientId.startsWith(RECOVER_PREFIX)) journal.message({ type: 'message', role: 'user', text: notes, synthetic: 'environment' });
@@ -1727,7 +1726,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
               for (const s of ctx.pending().filter((x) => x.kind === 'steer')) {
                 if (stopped) return;
                 await invocation.fg.run(() => placeSubmissions(ctx, [s]));
-                if (fromRunner(s.id)) options.attach?.runnerMessage?.();
                 try {
                   await rpc.request('turn/steer', { threadId, expectedTurnId: t.id, clientUserMessageId: s.id, input: [{ type: 'text', text: s.text ?? '', text_elements: [] }] });
                   // Codex holds it for the turn's next step: the host's record of the steer follows (message_taken).
@@ -1984,9 +1982,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
 /** The client id prefix of a recovery note's turn: `recover:<n>`, then `:<id>,<id>` for the submissions it carries. */
 export const RECOVER_PREFIX = 'recover:';
-/** Whether a message's id says the runner wrote it (a recovery note, "agentrun:continue", a background process's end): its
- *  clients are shown a notice, never a prompt. */
-const fromRunner = (id: string): boolean => id.startsWith(RECOVER_PREFIX) || id.startsWith('agentrun:');
 
 /** The client id a recovery note's turn is sent with. */
 export function recoveryClientId(n: number, carried: readonly Submission[]): string {
