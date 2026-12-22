@@ -270,6 +270,8 @@ export interface LastWorkingRun {
   readonly behind: boolean;
   /** A runner holds the run now. */
   readonly held: boolean;
+  /** Paused with nothing to do (idle-pause.ts), read from its row: current whatever `behind` says. */
+  readonly idlePaused: boolean;
 }
 /** What a run has booked outside its transcript (Runs.bookings): its paid-tools session's entries and the first entry of
  *  its decisions' session, its operator-paid decisions by claim (none: undefined), and, of a run whose paid calls
@@ -1651,7 +1653,7 @@ export interface Runs {
    *  runner's alone: with `runner`, the claimer, such a run is left out; without it every run is counted. So is a run
    *  handed back for its runner's drain, to a claimer of that claim's build, while a runner of another build is there
    *  (DRAIN_HAND_BACK_HELD_MS). */
-  claimable(options?: { limit?: number; runner?: string }): Promise<string[]>;
+  claimable(options?: { limit?: number; runner?: string; parkedStops?: boolean }): Promise<string[]>;
   /** The epoch a runner's claim holds run `runId` at now, judged by the store's own clock (the one claims are stamped
    *  and fenced by), never a reader's; undefined when no claim holds it (none, released, or run out) or there is no
    *  such run. */

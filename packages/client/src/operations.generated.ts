@@ -397,6 +397,7 @@ export type RunList = {
     };
     behind: boolean;
     held: boolean;
+    idle_paused?: true;
     spend?: {
       turn: number;
       tools: {
@@ -434,6 +435,7 @@ export type RunSummary = {
   created_at: Timestamp;
   ended_at: Timestamp | null;
   cost: Cost;
+  idle_paused?: true;
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -936,6 +938,12 @@ export type Run = {
   egress?: "open";
   cap_pricing?: "expected";
   raises?: "never";
+  idle_paused?: true;
+  waiting?: {
+    for: "runner";
+    ahead: number;
+    message: string;
+  };
   paid_calls_refused?: Array<{
     provider: string;
     allowance: "none" | "short" | null;

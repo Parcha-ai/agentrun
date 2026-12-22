@@ -16,6 +16,7 @@ import { createServer as createHttps } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
+import { PAUSED_WORDS, RUN_PAUSED } from "./pane.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
  *  and their subdomains only, and the proxy ends TLS for them only. */
@@ -208,8 +209,12 @@ const MAX_BODY = 16 * 1024 * 1024;
  * conversation could not be read, or the socket closes first, or it is not in within `firstMs`: no TUI should open on an
  * empty conversation, nor wait on one that never comes. `started` is the model the run was started on, where the caller
  * knows it: the run's until its history names one. A connection lost and back within `quietMs` is not spoken of.
+ * `idlePaused()` reads whether the run is paused with nothing to do: asked when a dial after a lost connection finds
+ * no session (the throw's `status` 404), as one of a run that paused meanwhile does (a laptop asleep through the pause never
+ * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
+ * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000 }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, wakeMs = 120_000, idlePaused = async () => false, capped = async () => undefined }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -222,6 +227,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const acks = new Map();
   let socket;
   let shut = false;
+  // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
+  // (`woken()`, which `wake(false)` answers). `live`: told once the session's history is in again.
+  let paused = false;
+  // What was said of the cap a woken run waits at: said once, however often it is dialed, and to each turn typed meanwhile.
+  let atCap;
+  let wake;
+  let live = [];
+  const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
   let started = false;
   let last;
   let model = MODEL_NAME.test(startedOn ?? "") ? startedOn : undefined;
@@ -290,19 +303,51 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       for (const message of frame.history) serve(message);
       if (frame.open === false && last !== "result") idle();
       started = true;
+      paused = false;
+      atCap = undefined;
+      for (const resolve of live.splice(0)) resolve();
       return settleFirst.resolve();
     }
     if (isObject(frame.message)) return serve(frame.message);
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
+  // The run paused: said once, and nothing dials until a person or a message wakes it. Whether a person asked.
+  const pausedHere = () => {
+    paused = true;
+    // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
+    clearTimeout(lost);
+    lost = undefined;
+    note(`agentrun: the run is ${PAUSED_WORDS} So does your next message here.`);
+    return untilWoken();
+  };
+
   const dial = async () => {
+    let asked = false;
     while (!shut) {
       let ws;
       try {
-        ws = await attach();
+        ws = await attach({ wake: asked });
       } catch (error) {
         clearTimeout(lost);
+        const noSession = error.status === 404;
+        if (paused && noSession && !shut) {
+          // Not up yet (a woken run still waiting for a runner), or woken straight to its cap: paused still, and tried again
+          // when asked.
+          const waits = await capped().catch(() => undefined);
+          if (shut) return;
+          if (!waits) note(error.message);
+          else if (waits !== atCap) note(`agentrun: the run ${waits}`);
+          atCap = waits;
+          // A turn that waits for the wake is answered now: no session comes before the cap is raised.
+          if (atCap) for (const resolve of live.splice(0)) resolve();
+          asked = await untilWoken();
+          continue;
+        }
+        if (started && noSession && !shut && (await idlePaused().catch(() => false)) && !shut) {
+          asked = await pausedHere();
+          continue;
+        }
         settleFirst.reject(error);
         return endWith({ error });
       }
@@ -315,6 +360,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       socket = undefined;
       for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
       if (shut) return;
+      asked = false;
+      if (started && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) {
+        asked = await pausedHere();
+        continue;
+      }
       if (!started || !REDIAL.has(code)) {
         settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
         return endWith({ code, reason });
@@ -337,6 +387,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_response") return void sendFrame({ event: payload });
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
+    if (paused) {
+      let timer;
+      const back = new Promise((resolve) => (live.push(resolve), (timer = setTimeout(resolve, wakeMs))));
+      wake?.(true);
+      await back;
+      clearTimeout(timer);
+      if (paused) return atCap ? `agentrun: the run ${atCap}` : "agentrun: the run is still waking: send it again in a moment";
+    }
     const ack = ACK_ID();
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
@@ -470,6 +528,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (shut) return;
     shut = true;
     clearTimeout(lost);
+    wake?.(false);
+    for (const resolve of live.splice(0)) resolve();
     for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });
     try {
       socket?.close(1000);
@@ -496,7 +556,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false) };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

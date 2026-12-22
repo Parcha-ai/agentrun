@@ -100,6 +100,12 @@ export interface RunFront {
   held(now?: number): boolean;
   /** A turn: a named idle bound counts from now. */
   used(now?: number): void;
+  /** An earlier claim of the run told its agent that a background command's end is told: until a client joins, such a
+   *  command holds the run from this front's opening, or its last turn. */
+  promised(): void;
+  /** Whether the hold is over for the idle bound alone: the run's clients would hold it still, and nothing of theirs has
+   *  run for that long (idle-pause.ts). */
+  idle(now?: number): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
   close(end?: SessionEnd): Promise<void>;
@@ -144,8 +150,11 @@ export interface RunFrontOptions {
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
   readonly backgroundMs?: number;
-  /** None by default: a caller (a test) that names one ends the hold that long after a turn, clients attached or not. */
+  /** The hold ends that long after a turn, clients attached or not, and reads `idle`. None: no bound. */
   readonly idleMs?: number;
+  /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
+   *  the first of them, and is idle, never over, when none comes. */
+  readonly woken?: boolean;
   /** A line the run's clients are told once, such as that its computer is the one kept for it: a `warning` on the thread
    *  of the first Codex client whose thread is answered once there are words (`words`, undefined while there are none or
    *  once told), then `told`. Claude Code's screen is told none. */
@@ -286,6 +295,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   const openedAt = Date.now();
   let joined = false;
   let leftAt = -Infinity;
+  let promised = false;
   let usedAt = openedAt;
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     // The session's token alone (the attach route's, put in place of the person's bearer), compared in constant time.
@@ -305,8 +315,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
 
   function join(ws: WebSocket, caller: AttachCaller | undefined): void {
     clients.add(ws);
+    // A client attaching is a use of the run: the idle bound counts from it.
     opts.onClients?.(true);
-    heard.set(ws, Date.now());
+    heard.set(ws, (usedAt = Date.now()));
     const alive = () => void heard.set(ws, Date.now());
     // A client has joined once it says something: a connection that opens and closes unheard (a CLI's readiness probe)
     // leaves a run started with no input its first client's wait (firstMs), not the grace past a client.
@@ -597,11 +608,21 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     throw error;
   }
   http.on("upgrade", onUpgrade);
+  const working = () => opts.alive?.() === true;
+  /** When the run was last a client's; in a claim that woke it, or took it over with a promise to keep, its last turn
+   *  until one joins. */
+  const awayFrom = () => ((opts.woken || promised) && !joined ? Math.max(openedAt, usedAt) : leftAt);
+  const present = (now: number) => clients.size > 0 || now - leftAt < graceMs || (working() && now - awayFrom() < (opts.backgroundMs ?? ATTACH_BACKGROUND_HOLD_MS));
+  /** No client has joined yet, and the wait for the first goes on. */
+  const waited = (now: number) => !joined && now - (opts.woken ? Math.max(openedAt, usedAt) : openedAt) < (opts.firstMs ?? 0);
   return {
     port: (http.address() as AddressInfo).port,
     token,
-    held: (now = Date.now()) => now - usedAt < idleMs && (clients.size > 0 || now - leftAt < graceMs || (now - leftAt < (opts.backgroundMs ?? ATTACH_BACKGROUND_HOLD_MS) && opts.alive?.() === true) || (!joined && now - openedAt < (opts.firstMs ?? 0))),
+    // A person's command still running holds the run whatever the time; a background command, past the idle bound too.
+    held: (now = Date.now()) => shells.size > 0 || ((working() || now - usedAt < idleMs) && (present(now) || waited(now))),
     used: (now = Date.now()) => void (usedAt = now),
+    promised: () => void (promised = true),
+    idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);

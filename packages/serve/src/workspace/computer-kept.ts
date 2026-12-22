@@ -61,10 +61,11 @@ export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
 /** What a run parked for: a tool's approval, an answer to its question (ask_person), a raise of its spend cap, its turn
  *  ended at a refusal of the cap's (paused there), its learned workflow's call's approval, or a fal job's output its turn
- *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on), or its runner's shutdown
+ *  finished before (runner/fal-delivery.ts: the run wakes to collect it, no person waited on), nothing to do while held
+ *  for its clients (idle-pause.ts), or its runner's shutdown
  *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; a
  *  computer only this runner reaches is never kept for it, computer-for-claim.ts park). */
-export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery" | "shutdown";
+export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery" | "idle" | "shutdown";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
@@ -78,6 +79,7 @@ const WAITING: Record<ParkCause, string> = {
   refusal: "Paused: the next step doesn't fit the spend cap. Waiting for you to raise it.",
   workflow: "Waiting for your approval of the workflow's step.",
   delivery: "Collecting fal output.",
+  idle: "Paused with nothing to do.",
   shutdown: "Moving to another runner.",
 };
 

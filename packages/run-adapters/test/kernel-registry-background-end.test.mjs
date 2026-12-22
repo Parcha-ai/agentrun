@@ -133,6 +133,21 @@ test("only an answer the model got counts as read, and only for the process it w
   assert.deepEqual((await lookBackground(hands, new Set())).map((one) => one.id), ["1"], "the new process's end is not the one read");
 });
 
+test("an end whose log reached its cap says so", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  await registry().invoke("bash_background", { command: "echo the last line kept" }, { hands });
+  await until(async () => (await hands.processes.list()).every((one) => !one.running), "the end");
+  assert.deepEqual((await lookBackground(hands, new Set())).map((one) => [one.tail, one.capped]), [["the last line kept\n", undefined]]);
+  const { read } = hands.processes;
+  hands.processes.read = async (...args) => ({ ...(await read.apply(hands.processes, args)), capped: true });
+  assert.deepEqual((await lookBackground(hands, new Set())).map((one) => [one.tail, one.capped]), [["the last line kept\n", true]]);
+  // Its size read, its end not: the cap is known all the same.
+  let reads = 0;
+  hands.processes.read = async (...args) => { if (reads++ > 0) throw new Error("the computer did not answer"); return { ...(await read.apply(hands.processes, args)), capped: true }; };
+  assert.deepEqual((await lookBackground(hands, new Set())).map((one) => [one.tail, one.capped]), [[undefined, true]]);
+});
+
 test("a log the computer does not give is said to be unread, never empty", async (t) => {
   const { hands } = localHands({ processes: true });
   t.after(() => hands.processes.reap());
@@ -179,6 +194,7 @@ test("an end that waits to be told holds the run for 30 s, never for good; a com
   assert.equal(backgroundWatched(hands, at + 31_000), false);
   assert.equal((await lookBackground(hands, new Set(), 0, at + 40_000)).length, 1, "still looked at: a raise lets it be told");
   await r.invoke("bash_background", { command: "sleep 30" }, { hands });
+  assert.equal(backgroundWatched(hands, at + 45_000), true, "a new start holds at once, before any look");
   await lookBackground(hands, new Set(), 0, at + 50_000);
   assert.equal(backgroundWatched(hands, at + 3_000_000), true);
 });

@@ -802,6 +802,7 @@ rl.on('close', () => {
     } catch {}
   }
   if (process.env.FAKE_CODEX_LINGER === '1') return setInterval(() => {}, 1 << 30);
-  // FAKE_CODEX_STOP_MS: its exit takes that long, on a busy machine; what is asked of it meanwhile gets no answer.
-  setTimeout(() => process.exit(0), Number(process.env.FAKE_CODEX_STOP_MS ?? 0));
+  // Any other figure: gone after that many milliseconds.
+  if (process.env.FAKE_CODEX_LINGER) return setTimeout(() => process.exit(0), Number(process.env.FAKE_CODEX_LINGER));
+  process.exit(0);
 });

@@ -7,7 +7,7 @@ import type { AttachCli, Claim } from "../store/store.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
 import { type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
-import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
+import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
 import type { HeldRedact } from "./redact.js";
 import { cutAhead } from "./run-cut-pool.js";
@@ -29,6 +29,8 @@ export interface RunFrontOpen {
   /** Whether a person's stop or cancel ended the run: its clients are told the run ended (RUN_ENDED), else that the
    *  session stopped and they may attach again (SESSION_GONE). */
   readonly endedByPerson: () => boolean;
+  /** Whether the run is parking idle: its clients are told it paused (RUN_PAUSED). */
+  readonly pausedIdle: () => boolean;
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
   readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
@@ -83,10 +85,11 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     front: opened,
     close: async () => {
       await (sealKey ? deps.store.agentAttaches.drop(claim, cli) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
-      // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. Any other close (a pass
+      // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. A run that paused idle says
+      // so (RUN_PAUSED), and they wait for a person before they attach again. Any other close (a pass
       // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may
       // attach again.
-      await opened.close(open.endedByPerson() ? RUN_ENDED : SESSION_GONE);
+      await opened.close(open.endedByPerson() ? RUN_ENDED : open.pausedIdle() ? RUN_PAUSED : SESSION_GONE);
     },
   };
 }

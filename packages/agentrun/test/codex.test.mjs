@@ -56,12 +56,13 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0 } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
   let status = runStatus;
   let pending;
+  let idlePaused = false;
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -111,14 +112,18 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}) }));
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status, ...(pending ? { pending } : {}), ...(idlePaused ? { state: "idle", idle_paused: true } : {}) }));
     seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket) => {
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin });
+    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, origin: req.headers.origin, ...(req.headers["agentrun-wake"] ? { wake: req.headers["agentrun-wake"] } : {}) });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     if (req.url !== "/v2/runs/run-7/attach/codex") return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    // `slowOncePaused`: every attach after the pause not up yet (404), as one no runner has room for.
+    if (slowOncePaused && idlePaused) return void ((seen.waking = (seen.waking ?? 0) + 1), socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+    // `refusedOncePaused`: every attach after the pause refused (403), as one whose access was taken away meanwhile.
+    if (refusedOncePaused && idlePaused) return socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
     // `refusedFrames`: a refusal written as an edge re-frames one (each string written apart, 30 ms between), the
     // connection kept open after it.
     if (refusedFrames) {
@@ -190,6 +195,16 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
       const reason = Buffer.from("the run ended");
       setTimeout(() => (seen.endFrames = (seen.endFrames ?? 0) + 1, socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason]))), runEndedAfterMs);
       return void socket.on("data", () => {});
+    }
+    // `pausedAfterMs`: the first TUI's session (the connection after the probe's) closed as a run pausing idle closes it
+    // (1000 "the run is paused"), its read saying so.
+    if (pausedAfterMs !== undefined && seen.sessions.length === 2) {
+      const reason = Buffer.from("the run is paused");
+      [status, idlePaused] = ["working", true];
+      // `pauseMissed`: the pause never said on it: the connection dropped ("dropped"), or left as it is ("silent").
+      if (pauseMissed) return void (pauseMissed === "dropped" && setTimeout(() => socket.destroy(), pausedAfterMs));
+      setTimeout(() => socket.end(Buffer.concat([Buffer.from([0x88, 2 + reason.length, 0x03, 0xe8]), reason])), pausedAfterMs);
+      return;
     }
     // `thread`: a session that answers the TUI's first request (id 0) with that thread, as Codex's app server does.
     if (thread === undefined) return socket.pipe(socket);
@@ -2313,4 +2328,120 @@ test("startingSignals: handed on, its handlers stay, taking no signal, till off(
   assert.equal(undone, 0);
   starting.off();
   assert.deepEqual(count(), before);
+});
+
+/** A codex that writes down each launch's arguments and dials `--remote`; the first stays as a TUI a person is using,
+ *  the next leaves. */
+const PAUSED_CODEX = `#!/usr/bin/env node
+import { connect } from "node:net";
+import { existsSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("codex-cli 0.172.0");
+  process.exit(0);
+}
+const launches = process.env.SAW + ".launches";
+const first = !existsSync(launches);
+writeFileSync(launches, JSON.stringify(args) + "\\n", { flag: "a" });
+if (!first) process.exit(0);
+const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
+const c = connect(sock, () => c.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n"));
+c.on("data", () => {});
+setTimeout(() => process.exit(0), 30_000);
+`;
+
+test("a run that pauses with nothing to do closes the TUI, says so, and Enter starts it again in the same terminal, asking the run to wake", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-paused");
+  const { seen, base } = await standIn(t, { pausedAfterMs: 1_500 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, PAUSED_CODEX);
+  chmodSync(codex, 0o755);
+  const saw = join(dir, "saw.json");
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex, "--", "--cd=/workspace/project", "Fix the page"], { cwd: dir, input: "\n" });
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /is paused after 10 minutes with nothing to do\. A message wakes it\./);
+  const launches = readFileSync(`${saw}.launches`, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(launches.length, 2);
+  assert.deepEqual(launches[1].slice(-3), ["--cd=/workspace/project", "resume", "--last"], "the conversation again, in its folder, the first prompt never resent");
+  assert.ok(seen.upgrades.filter((upgrade) => upgrade.wake === "1").length >= 2, "the start and the Enter each asked to wake it");
+});
+
+for (const [pauseMissed, how] of [["silent", "a read of the run says it"], ["dropped", "Codex gives up on the lost connection"]])
+  test(`a run that paused while its terminal was not connected to hear it is told as paused too: ${how}`, { timeout: 60_000 }, async (t) => {
+    const { dir, env } = scratch(`codex-pause-${pauseMissed}`);
+    const { base } = await standIn(t, { pausedAfterMs: 500, pauseMissed });
+    const codex = join(dir, "codex");
+    writeFileSync(codex, PAUSED_CODEX.replace('c.on("data", () => {});', 'c.on("data", () => {}); c.on("close", () => process.exit(1));'));
+    chmodSync(codex, 0o755);
+    const saw = join(dir, "saw.json");
+    const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => /is paused after 10 minutes with nothing to do\. A message wakes it\.\n  Press Enter/.test(job.err));
+    job.child.stdin.end("\n");
+    const [code] = await job.closed;
+    assert.equal(code, 0, job.err);
+    assert.equal(readFileSync(`${saw}.launches`, "utf8").trim().split("\n").length, 2, "Enter started the TUI again");
+  });
+
+test("a paused run whose Enter is refused says so and gives the shell back, its folder removed", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-paused-refused");
+  const { base } = await standIn(t, { pausedAfterMs: 500, refusedOncePaused: true });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, PAUSED_CODEX);
+  chmodSync(codex, 0o755);
+  const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+  await until(() => /Press Enter to wake it/.test(job.err));
+  job.child.stdin.end("\n");
+  const code = await Promise.race([job.closed.then(([exit]) => exit), new Promise((resolve) => setTimeout(resolve, 15_000, "still running").unref())]);
+  assert.equal(typeof code, "number", `the command ended: ${code}; ${job.err}`);
+  assert.notEqual(code, 0);
+  assert.match(job.err, /refused|403/);
+  assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
+});
+
+test("a signal at a paused run's prompt ends the command as that signal does: said how to attach again, but for a hung-up terminal", { timeout: 60_000 }, async (t) => {
+  await Promise.all(["SIGINT", "SIGTERM", "SIGHUP"].map(async (signal) => {
+    const { dir, env } = scratch(`codex-paused-${signal.toLowerCase()}`);
+    const { seen, base } = await standIn(t, { pausedAfterMs: 500 });
+    const codex = join(dir, "codex");
+    writeFileSync(codex, PAUSED_CODEX);
+    chmodSync(codex, 0o755);
+    const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+    await until(() => /Press Enter to wake it/.test(job.err));
+    // The prompt is written just before the wait's own handlers are in place.
+    await sleep(100);
+    job.child.kill(signal);
+    const [code] = await job.closed;
+    assert.equal(code, 128 + osConstants.signals[signal], job.err);
+    assert.equal(/stays paused; a message wakes it\. To attach again: agentrun codex --run run-7/.test(job.err), signal !== "SIGHUP", job.err);
+    assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
+    assert.equal(seen.cancels, undefined, "the run not cancelled");
+  }));
+});
+
+test("a Ctrl-C while a paused run wakes ends the command, its folder removed, the run left as it is", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-paused-stopped");
+  const { seen, base } = await standIn(t, { pausedAfterMs: 500, slowOncePaused: true });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, PAUSED_CODEX);
+  chmodSync(codex, 0o755);
+  const saw = join(dir, "saw.json");
+  const job = codexJob(t, { ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["--agent", "coder", "--base-url", base, "--codex", codex], dir);
+  await until(() => /Press Enter to wake it/.test(job.err));
+  job.child.stdin.write("\n");
+  await until(() => seen.waking > 0);
+  job.child.kill("SIGINT");
+  const [code] = await job.closed;
+  assert.equal(code, 130, job.err);
+  assert.match(job.err, /to attach again: agentrun codex --run run-7/);
+  assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun")).filter((name) => name.startsWith("codex-")), [], "its folder removed");
+  assert.equal(readFileSync(`${saw}.launches`, "utf8").trim().split("\n").length, 1, "Codex not started again");
+  assert.equal(seen.cancels, undefined, "the run not cancelled");
+});
+
+test("a woken run's Codex keeps the folder and the screen the first was given, and no prompt or setting", async () => {
+  const { wakeArgs } = await import("../lib/codex.mjs");
+  assert.deepEqual(wakeArgs(["--cd=/workspace/project", "--no-alt-screen", "Fix the page"]), ["--cd=/workspace/project", "--no-alt-screen", "resume", "--last"]);
+  assert.deepEqual(wakeArgs(["-C", "/workspace/a", "-m", "gpt-x", "resume", "01a2"]), ["-C", "/workspace/a", "resume", "--last"]);
+  assert.deepEqual(wakeArgs(["--", "--no-alt-screen"]), ["resume", "--last"]);
+  assert.deepEqual(wakeArgs([]), ["resume", "--last"]);
 });

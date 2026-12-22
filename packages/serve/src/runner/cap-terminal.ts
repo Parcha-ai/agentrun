@@ -12,13 +12,14 @@ type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null;
 
 /** `value` as a Codex terminal is sent it: an error (`error.message`) that is a cap's refusal in capSaid's words. Walks
- *  live messages and a resume's turns alike; the input is not changed. */
+ *  live messages and a resume's turns alike, never their items: a tool's own error is no refusal of the run's cap. The
+ *  input is not changed. */
 export function codexCapWords<T>(value: T): T {
   if (Array.isArray(value)) return value.map(codexCapWords) as T;
   if (!isObject(value)) return value;
   return Object.fromEntries(Object.entries(value).map(([key, one]) => {
     const said = key === "error" && isObject(one) ? capSaid(one.message) : undefined;
-    return [key, said === undefined ? codexCapWords(one) : { ...(one as Obj), message: said, ...("additionalDetails" in (one as Obj) ? { additionalDetails: null } : {}) }];
+    return [key, key === "item" || key === "items" ? one : said === undefined ? codexCapWords(one) : { ...(one as Obj), message: said, ...("additionalDetails" in (one as Obj) ? { additionalDetails: null } : {}) }];
   })) as T;
 }
 

@@ -82,6 +82,7 @@ import { workflowCallsIn } from "../../learning-cost.js";
 import { readProjectCheckpoints } from "./project-checkpoints.js";
 import { aadOf, sealedAt } from "../seal.js";
 import type { PauseRequest } from "../../run-pause-state.js";
+import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
 
 /** Registry writers UPDATE/DELETE this same row, so a prepared cutover and a credential/catalog edit serialize. */
 async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly McpGuard[] = []): Promise<void> {
@@ -268,6 +269,7 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
  *  under its claim and is released a few seconds later), with its wake_at passed, an untaken stop or cancel, or an untaken command
  *  that can answer it once its backoff (a failed resume's) has passed. A row marked `answers: false` (a trigger's
  *  follow-up message) answers no park: it waits, untaken, and its loop gets it after the person's answer wakes the run.
+ *  A run paused idle (idle-pause.ts) waits on no answer: any steer not taken or refused wakes it, a trigger's included.
  *  With `claimer` (a claim's runner), a parked run whose computer is pinned to another runner (keptElsewhere) is left
  *  out while only its wake or an answering command makes it claimable; without it (a count of what waits) it is in.
  *  An untaken stop or cancel row is its own branch, outside the pin: a person's stop never waits on a pin, and any
@@ -287,9 +289,9 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
     EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
     OR (((wake_at IS NOT NULL AND wake_at <= ${n.sql})
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
-        AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
+        AND (${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} OR (runs.summary = ? AND commands.kind = 'steer' AND commands.refused IS NULL)))))${pin ? `
       AND NOT ${pin.sql}` : ""}))))`,
-    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
+    params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, IDLE_PAUSED_WORDS, ...(pin?.params ?? [])],
   };
 };
 /** The run's latest claim handed it back for its runner's drain (its attempt's cut 'drain', at the epoch the release left
@@ -2222,21 +2224,25 @@ class SqliteStore implements Store, LeaseStore {
         const behind = listingBehind(n.sql);
         const listing = readableJson(d, "runs.listing"); // its title is a run's own text
         const item = (...path: string[]) => ["item", ...path];
-        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number }>(
+        // Paused with nothing to do, from the row alone (idle-pause.ts), so it is listed from the moment it parks, before
+        // any list builds its listing again. A message waiting for a runner has woken it.
+        const paused = `(runs.state = 'parked' AND runs.summary = ? AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.kind = 'steer'
+                AND commands.taken_at IS NULL AND commands.refused IS NULL))`;
+        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number; paused: number }>(
           `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
                   ${d.jsonNumber(listing, item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
-                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held
+                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held, CASE WHEN ${paused} THEN 1 ELSE 0 END AS paused
              FROM runs JOIN agents ON agents.id = runs.agent_id
             WHERE runs.state IN ('queued', 'running', 'parked') AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
               AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}
-              AND ${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
+              AND (${paused} OR (${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})))
             ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
-          ...behind.params(n.params), ...n.params, ...(workspace === undefined ? [] : [workspace]), ...behind.params(n.params), ...n.params, limit + 1, offset,
+          ...behind.params(n.params), ...n.params, IDLE_PAUSED_WORDS, ...(workspace === undefined ? [] : [workspace]), IDLE_PAUSED_WORDS, ...behind.params(n.params), ...n.params, limit + 1, offset,
         );
         // Postgres answers a JSON number as numeric, which its driver reads as text.
         const usd = (value: number | string | null) => (value === null ? null : Number(value));
         return {
-          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)) })),
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: Number(row.paused) ? "idle" : String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)), idlePaused: Boolean(Number(row.paused)) })),
           more: rows.length > limit,
         };
       },
@@ -2656,9 +2662,13 @@ class SqliteStore implements Store, LeaseStore {
         const [result] = await db.write([{ sql: `UPDATE runs SET wake_at = ${n.sql} WHERE id = ? AND state = 'parked' RETURNING id`, params: [...n.params, runId] }]);
         return (result?.rows.length ?? 0) > 0;
       },
-      claimable: async ({ limit, runner } = {}) => {
+      claimable: async ({ limit, runner, parkedStops } = {}) => {
         // The claimer's name, where it is a claimer's read (a runner's memory path): a run pinned to another runner is not its.
-        const claimable = claimableIn(d, clock(), runner);
+        const n = clock();
+        // `parkedStops`: only the parked runs no claim holds that have an untaken stop or cancel.
+        const claimable = parkedStops
+          ? { sql: `state = 'parked' AND (runner IS NULL OR claimed_until < ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))`, params: [...n.params] }
+          : claimableIn(d, n, runner);
         const bounded = typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0;
         const rows = await db.all<{ id: string }>(`SELECT id FROM runs WHERE ${claimable.sql} ORDER BY started_at, id${bounded ? " LIMIT ?" : ""}`, ...claimable.params, ...(bounded ? [limit] : []));
         return rows.map((row) => row.id);
@@ -4290,11 +4300,14 @@ class SqliteStore implements Store, LeaseStore {
           receipt = { ...turnRaise.key, answer: turnRaise.acknowledge(cut) };
         }
       }
+      // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
+      // which any message wakes.
+      const unparked = receipt && kind !== "raise" && questionMark === undefined;
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt && kind !== "raise" && questionMark === undefined ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
-        params: [kind, json(body), this.#now(), runId],
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${unparked ? " AND (state <> 'parked' OR summary = ?)" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        params: [kind, json(body), this.#now(), runId, ...(unparked ? [IDLE_PAUSED_WORDS] : [])],
         expect: { kind: "final", runId },
       });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).

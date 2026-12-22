@@ -1414,6 +1414,7 @@ __all__ = [
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
+    "RunWaiting",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -3959,6 +3960,7 @@ class _RunSummaryRequired(TypedDict):
 
 
 class RunSummary(_RunSummaryRequired, total=False):
+    idle_paused: Literal[True]
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4427,6 +4429,7 @@ class _RunListWorkingItemRequired(TypedDict):
 
 
 class RunListWorkingItem(_RunListWorkingItemRequired, total=False):
+    idle_paused: Literal[True]
     spend: RunListWorkingItemSpend
 
 
@@ -7910,6 +7913,8 @@ class Run(_RunRequired, total=False):
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
+    idle_paused: Literal[True]
+    waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
@@ -8125,6 +8130,9 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
 
 class RunToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
 class RunPaidCallsRefusedItem(TypedDict):

@@ -61,6 +61,15 @@ app-server.
 
 ## The host: serve and `agentrun codex` (step 2)
 
+- **Idle pause.** A held run with nothing to do for 10 minutes (no turn, no `!command` or background command running,
+  no message waiting) parks and releases its claim, terminal open or not (`idle-pause.ts`): it holds no runner's slot,
+  its computer is kept as for any park, and it still reads `working`/`idle`, with `idle_paused: true` and no
+  `claim`. A host that ends a run no runner holds must read `idle_paused` first. Its clients' sockets close (1000, "the run is
+  paused"). A message wakes it, and so does an attach that sends `AgentRun-Wake: 1`, which the CLI sends only for a
+  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A run
+  whose agent uses `checkout: pull_request` does not pause, since that checkout is fetched anew by each claim. Claude
+  Code's TUI is held and paused the same way ([claude-attach.md](claude-attach.md)).
+
 - **The front.** For a Codex-harness run, the runner makes the adapter with `attach` and opens a WebSocket front for
   the session (`runner/codex-run-front.ts`): a token of 32 random bytes, checked in constant time, handed over sealed
   under the run's claim (`store.agentAttaches`), as a pane's is. A runner that runs each run in a process of its own
