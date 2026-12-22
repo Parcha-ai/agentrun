@@ -31,7 +31,7 @@ import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
 import { firedInput, sampleFiredInput, takesEvent, triggerBodyIssues } from "./triggers.js";
-import { awaitedInputIssues, withEventToCome, workflowAwaitedEventIssues, workflowEventToCome } from "./routes/run-input.js";
+import { awaitedInputIssues, PACKAGE_EVENT_FIX, withEventToCome, workflowAwaitedEventIssues, workflowEventToCome } from "./routes/run-input.js";
 import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { MAX_FILES_PER_RUN, MESSAGE_FILE, pathProblem } from "./uploads.js";
@@ -1228,7 +1228,7 @@ export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json,
     const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now, () => budgetProviders(process.env));
     const input = isObject(trigger.target) ? trigger.target.input : undefined;
     const awaits = isObject(input) && input.event === undefined && isObject(trigger.source) && typeof trigger.source.kind === "string" && takesEvent(TRIGGER_ADAPTERS, trigger as never);
-    if (isObject(input) && !workflow) issues.push(...(awaits ? awaitedInputIssues(input, schema, "target.input") : inputIssues(input, schema, "target.input")));
+    if (isObject(input) && !workflow) issues.push(...(awaits ? awaitedInputIssues(input, schema, "target.input", PACKAGE_EVENT_FIX) : inputIssues(input, schema, "target.input")));
     return issues.map((issue) => ({ ...issue, field: `triggers.${i}.${issue.field}` }));
   });
 }

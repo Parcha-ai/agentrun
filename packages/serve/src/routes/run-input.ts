@@ -53,16 +53,23 @@ const eventToCome = (schema: Json): Json => ({ ...schema, properties: { ...(isOb
  *  input that must say something) counts it. */
 export const withEventToCome = (input: Json): Json => ({ ...input, [EVENT_INPUT]: {} });
 
-/** Why a run of `schema` can't be given an event, or undefined when it can: a closed object that names no such field. */
-function awaitedEventIssues(schema: Json | undefined): InputIssue[] | undefined {
+/** What a refusal for an event with nowhere to go tells its reader to do, where the agent's input schema can name an object. */
+const EVENT_FIX = `add an \`${EVENT_INPUT}\` object to the agent's input, or a text \`content\``;
+/** The same for an agentic template package: its `inputs` name no object field (templates.ts INPUT_TYPES), and a text
+ *  `content` is always taken (inputSchemaOf), so only the content is left to carry the event. */
+export const PACKAGE_EVENT_FIX = "give the trigger's input a text `content`, which carries the event: a package's `inputs` take no object field";
+
+/** Why a run of `schema` can't be given an event, or undefined when it can: a closed object that names no such field.
+ *  `fix`: what the refusal says to do. */
+function awaitedEventIssues(schema: Json | undefined, fix = EVENT_FIX): InputIssue[] | undefined {
   if (schema?.additionalProperties !== false || (isObject(schema.properties) && Object.hasOwn(schema.properties, EVENT_INPUT))) return undefined;
-  return [{ field: `input.${EVENT_INPUT}`, reason: "missing", message: `The input has no \`${EVENT_INPUT}\` field, so what this trigger receives has nowhere to go: add an \`${EVENT_INPUT}\` object to the agent's input, or a text \`content\`.` }];
+  return [{ field: `input.${EVENT_INPUT}`, reason: "missing", message: `The input has no \`${EVENT_INPUT}\` field, so what this trigger receives has nowhere to go: ${fix}.` }];
 }
 
 /** An agent's input whose event is still to come, against its schema: at a trigger's save and in a template's check
- *  (templates.ts, its fields under `at`) alike, so neither takes what the other refuses. */
-export const awaitedInputIssues = (input: Json, schema: Json, at = "input"): InputIssue[] =>
-  awaitedEventIssues(schema)?.map((issue) => ({ ...issue, field: issue.field.replace(/^input/, at) })) ?? inputIssues(withEventToCome(input), eventToCome(schema), at);
+ *  (templates.ts, its fields under `at`, its fix PACKAGE_EVENT_FIX) alike, so neither takes what the other refuses. */
+export const awaitedInputIssues = (input: Json, schema: Json, at = "input", fix = EVENT_FIX): InputIssue[] =>
+  awaitedEventIssues(schema, fix)?.map((issue) => ({ ...issue, field: issue.field.replace(/^input/, at) })) ?? inputIssues(withEventToCome(input), eventToCome(schema), at);
 
 /** As a template's check asks it (templates.ts): the workflow alone, with no saved revision. */
 export const workflowAwaitedEventIssues = (workflow: Json) => awaitedEventIssues(workflowInputSchema(workflow));

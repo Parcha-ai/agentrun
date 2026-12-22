@@ -492,6 +492,11 @@ test("a workflow whose step reads the event, and an agent whose only input is th
   assert.deepEqual(madeTriggerIssues(templated, 0, { type: "object", required: ["event"], properties: { event: ISSUE } }), []);
   const nowhere = madeTriggerIssues(templated, 0, { type: "object", additionalProperties: false, properties: { me: { type: "string" } } });
   assert.deepEqual(nowhere.map((issue) => issue.field), ["triggers.0.target.input.event"], "an event with no place in a closed input is refused before the template writes its agent");
+  // A package's `inputs` take no object field, so its refusal names the one fix it can make: a text content.
+  assert.match(nowhere[0].message, /give the trigger's input a text `content`/);
+  assert.doesNotMatch(nowhere[0].message, /an `event` object/, "a package cannot declare an object input, so the refusal never asks for one");
+  const fixed = madeTriggerIssues([{ ...templated[0], target: { ...templated[0].target, input: { me: "@sam", content: "An issue was added." } } }], 0, { type: "object", additionalProperties: false, properties: { me: { type: "string" } } });
+  assert.deepEqual(fixed, [], "the content the refusal asks for is taken");
 });
 
 test("a host its launch hook hands the firing to is given the event as an object too", async (t) => {
