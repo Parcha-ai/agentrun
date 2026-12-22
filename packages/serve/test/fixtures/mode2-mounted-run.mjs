@@ -22,6 +22,7 @@ const { computerForClaim, serverIdOf } = await import("../../dist/workspace/inde
 const { putSealedKey } = await import("../../dist/server-keys.js");
 const { bookedIn } = await import("../../dist/paid-calls.js");
 const { FakeArchilDisk } = await import("./archil-fake.mjs");
+const { Uploads, UPLOADS_DIR } = await import("../../dist/uploads.js");
 const { readBackOf } = await import("./archil-readback.mjs");
 const { fakeComputer } = await import("../workspace-fake-computer.mjs");
 const { realProcesses } = await import("../workspace-fake-processes.mjs");
@@ -46,23 +47,27 @@ const stubRoute = async () => ({ model: "faux-1", provider: { api: "anthropic-me
  *  local folder (`scratch`), so the attached Workspace's own writes (its .agentrun/tmp) go through the computer, as they
  *  do in a real one. `mounts` records where in the disk's calls each mount came (`at`) and where its release let the
  *  delegation go (`releasedAt`). `computer` is that fake, made by the caller, its every call recorded. */
-function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
+function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach, synced) {
   // What the provider reads back as mounted at /workspace: the Archil mount it was made with, under the claim's epoch.
   let mounted;
   let epoch;
+  // A synced folder's computers, each its own, so each reads back under the epoch it was made at.
+  const boxes = new Map();
   const provider = {
     id: "fake", version: "0", capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }), check: () => [],
     // E2B's descriptor says it prepares its image: the stand-in answers its template at once, as E2B's does.
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:test" }),
     list: async () => ({ ok: true, value: [] }),
     create: async (spec) => {
-      assert.equal(spec.mount?.kind, "archil", "the run's folder is mounted from its Archil disk");
+      assert.equal(spec.mount?.kind, synced ? "sync" : "archil", synced ? "the run's folder is synced into it" : "the run's folder is mounted from its Archil disk");
       mounted = readBackOf(spec.mount, epoch);
-      const letGo = disk.delegate(KEY);
+      // A synced folder takes no write delegation: the disk goes on taking writes.
+      const letGo = synced ? () => {} : disk.delegate(KEY);
       mounts.push({ at: disk.calls.length, letGo });
+      if (synced) boxes.set(`c${mounts.length}`, fakeComputer(scratch, { deep: true, readBack: { kind: "sync", epoch } }));
       return { ok: true, value: { id: `c${mounts.length}`, name: `c${mounts.length}` } };
     },
-    connect: async () => ({ ok: true, value: { client: computer.client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } }),
+    connect: async (ref) => ({ ok: true, value: { client: (boxes.get(ref?.id) ?? computer).client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } }),
     attach: async ({ id }, context) => {
       const found = { ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none", mount: mounted } } };
       return providerAttach ? providerAttach({ id }, context, found) : found;
@@ -80,7 +85,7 @@ function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
     epoch = launch.epoch;
     const whose = { server: await serverIdOf(store), startedAt: (await store.runs.get(launch.runId)).startedAt };
     return computerForClaim({ ...launch, ...whose }, store, {
-      ...given, kinds: KINDS, providers: { e2b: () => provider },
+      ...given, kinds: KINDS, providers: { e2b: () => provider, daytona: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       check: { readBackOf, epoch: launch.epoch },
     });
@@ -97,8 +102,10 @@ function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
  *  repo); `deps`: more of the claim's deps (githubWeb). `processes`: the computer's process calls run for real in its
  *  folder (realProcesses), as a sandbox's own exec runs them. `revision`: more of the revision's row (its monidPin); `env`:
  *  more of the runner's environment (a monid key). `providerAttach(ref, context, found)`: what the provider's read of a
- *  machine answers in place of `found` (a read that never answers). */
-export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, deps: more = {}, processes = false, revision = {}, env: moreEnv = {}, providerAttach }) {
+ *  machine answers in place of `found` (a read that never answers). `synced`: the computer takes no mount (Daytona's), so
+ *  the run's folder is synced into it and `mounts` records each computer made and its release. `uploads`: the run's
+ *  uploaded files, each name's text. */
+export async function mode2Run(t, { harness, disk, learns = false, mcp, computer = true, region = ARCHIL_SETTINGS.region, body = {}, launch: given = {}, deps: more = {}, processes = false, revision = {}, env: moreEnv = {}, providerAttach, synced = false, uploads }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mode2-skills-"));
   // The store's clock, `skewMs` ahead of the wall clock: a test moves it past a claim's lease.
   const time = { skewMs: 0 };
@@ -118,16 +125,28 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
   });
   await server.agents.create(
     { id: AGENT, name: "Agent" },
-    { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...(mcp?.grants ?? [])], skills: { "cite/SKILL.md": "0".repeat(64) }, ...(computer ? { computer: { kind: "sandbox", provider: "e2b" } } : {}), ...(harness ? { harness } : {}), ...(learns ? { learning: true } : {}), ...(mcp?.toolSettings ? { toolSettings: mcp.toolSettings } : {}), ...body }, skills: { "cite/SKILL.md": SKILL }, ...(mcp?.pin ? { mcpPin: mcp.pin } : {}), ...revision },
+    { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...(mcp?.grants ?? [])], skills: { "cite/SKILL.md": "0".repeat(64) }, ...(computer ? { computer: { kind: "sandbox", provider: synced ? "daytona" : "e2b" } } : {}), ...(harness ? { harness } : {}), ...(learns ? { learning: true } : {}), ...(mcp?.toolSettings ? { toolSettings: mcp.toolSettings } : {}), ...body }, skills: { "cite/SKILL.md": SKILL }, ...(mcp?.pin ? { mcpPin: mcp.pin } : {}), ...revision },
   );
   await mcp?.before?.(server);
   const learning = learns ? { seed: (await server.learning.seed(AGENT)).save.id, section: "" } : undefined;
   const launch = { input: { content: "Do the thing." }, title: "t", place: { mode: "runner" }, ...(harness ? { harness, model: { provider: "openai", modelId: "gpt-5" } } : { model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } }), ...(learning ? { learning } : {}), ...given };
+  // The run's uploaded files (`uploads`: name to text), held for it as its start holds them.
+  if (uploads) {
+    const held = new Uploads(join(dir, UPLOADS_DIR));
+    const ids = [];
+    for (const [path, text] of Object.entries(uploads)) {
+      const sent = await held.take(new URLSearchParams({ path }), "text/plain", (async function* () { yield Buffer.from(text); })());
+      ids.push((await sent.commit()).file.file_id);
+    }
+    await held.hold(RUN, ids);
+    launch.files = ids;
+  }
   await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   await saveArchilSettings(server, region === ARCHIL_SETTINGS.region ? ARCHIL_SETTINGS : { ...ARCHIL_SETTINGS, region, s3Url: regionS3Url(region) });
   await storeAgentDisk(server, AGENT, { diskId: ARCHIL_SETTINGS.diskId });
   await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await putSealedKey(server, SEAL_KEY, "E2B_API_KEY", "fake-test-key-e2b-0001");
+  if (synced) await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key-daytona-0001");
   await server.flush?.();
   const scratch = join(dir, "computer");
   mkdirSync(scratch);
@@ -139,7 +158,7 @@ export async function mode2Run(t, { harness, disk, learns = false, mcp, computer
     env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: stubRoute,
     makeArchilDisk: () => disk,
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
-    computerForClaim: sandboxOverArchil(disk, scratch, mounts, fake, providerAttach),
+    computerForClaim: sandboxOverArchil(disk, scratch, mounts, fake, providerAttach, synced),
     ...mcp?.deps,
     ...more,
   };

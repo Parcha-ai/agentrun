@@ -41,6 +41,7 @@ export const commandLine = (command: string, redact: (text: string) => string): 
 /** The log's end as shown: read with what is ahead of it, cut by `redact`, and only then shortened, to where the cut text
  *  parts from what is ahead cut alone: the end's own start, or the mark of a secret that runs across it. */
 function endOf({ before, tail }: BackgroundEnd, redact: (text: string) => string): string {
+  if (tail === undefined) return "(the box did not give the log just now: read it with bash_output)";
   const [whole, ahead] = [redact(before + tail), redact(before)];
   let same = 0;
   while (same < ahead.length && whole.charCodeAt(same) === ahead.charCodeAt(same)) same++;

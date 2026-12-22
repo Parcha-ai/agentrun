@@ -101,7 +101,18 @@ export default async (context, faux) => (writeFileSync(${JSON.stringify(ready)},
   const read = journalOf(data, runId).flatMap((entry) => entry.model ?? []).filter((message) => message.role === "toolResult")
     .map((message) => ({ error: message.isError === true, text: (message.content ?? []).map((part) => part.text ?? "").join("") }));
   const sentRuns = readFileSync(log, "utf8").split("\n").filter(Boolean).slice(saveCalls).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").map((call) => call.endpoint);
-  const filed = (await readdir(data, { recursive: true })).filter((path) => /evidence\/monid\/.+\.json$/.test(path));
+  // The run reads completed while its runner may still be clearing the claim's scratch: a folder that goes while the
+  // list is read makes the list start over.
+  let files;
+  for (let tries = 1; !files; tries++) {
+    try {
+      files = await readdir(data, { recursive: true });
+    } catch (error) {
+      if (error.code !== "ENOENT" || tries === 50) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  const filed = files.filter((path) => /evidence\/monid\/.+\.json$/.test(path));
   return { read, asked, sentRuns, filed, runId };
 }
 

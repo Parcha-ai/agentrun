@@ -325,6 +325,14 @@ test("the words mark the output as data, and a log that holds the closing mark c
   assert.ok(words.endsWith("--- end of output ---"));
 });
 
+test("an end whose log the box did not give says so and how to read it, not that there was no output", () => {
+  const end = { key: "1@10", id: "1", command: "make", how: "exited with code 2", ranMs: 1000, before: "", log: "background/1/output.log" };
+  const words = (tail) => backgroundWords([{ ...end, tail }], (text) => text);
+  assert.match(words(undefined), /did not give the log just now: read it with bash_output/);
+  assert.doesNotMatch(words(undefined), /no output/);
+  assert.match(words(""), /\(no output\)/);
+});
+
 test("with no terminal attached, a live command holds the run; its end is told as one turn, then the run ends", { timeout: 30_000 }, async (t) => {
   const box = computer();
   box.start("1", "bash suite.sh", "");

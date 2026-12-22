@@ -133,6 +133,20 @@ test("only an answer the model got counts as read, and only for the process it w
   assert.deepEqual((await lookBackground(hands, new Set())).map((one) => one.id), ["1"], "the new process's end is not the one read");
 });
 
+test("a log the computer does not give is said to be unread, never empty", async (t) => {
+  const { hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  await registry().invoke("bash_background", { command: "echo why it failed; exit 1" }, { hands });
+  await until(async () => (await hands.processes.list()).every((one) => !one.running), "the end");
+  const { read } = hands.processes;
+  // The first read asks for the log's size, the second for its end: either may fail.
+  for (const good of [0, 1]) {
+    let left = good;
+    hands.processes.read = async (...args) => { if (left-- > 0) return read.apply(hands.processes, args); throw new Error("the computer did not answer"); };
+    assert.deepEqual((await lookBackground(hands, new Set())).map((one) => one.tail), [undefined]);
+  }
+});
+
 test("a process started while a look is being made stays watched, though that look's list has none running", async (t) => {
   const { hands } = localHands({ processes: true });
   t.after(() => hands.processes.reap());

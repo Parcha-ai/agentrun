@@ -378,18 +378,21 @@ export function armBackground(hands: Hands): void {
 
 /** A background process that ended, as the box has it: its reader cuts secrets out before it shortens anything. `key` names
  *  it among all the run's: a box that lost the run's files gives its ids again. `tail` is the log's end, `before` what
- *  was read of the log ahead of it (`ahead`), so a secret that begins there is found whole. */
-export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string; readonly log: string };
+ *  was read of the log ahead of it (`ahead`), so a secret that begins there is found whole. No `tail`: the box did not give
+ *  the log, which is no empty one. */
+export type BackgroundEnd = { readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
 /** How much of a log's end an end carries. */
 const TAIL_BYTES = 2048;
 
 /** The end of a log, from a whole character and, when it is cut, a whole line; and up to `ahead` bytes before it. */
-async function tailOf(processes: Processes, info: ProcessInfo, ahead: number): Promise<{ before: string; tail: string }> {
-  const size = (await logSize(processes, info))?.size ?? 0;
+async function tailOf(processes: Processes, info: ProcessInfo, ahead: number): Promise<Pick<BackgroundEnd, "before" | "tail">> {
+  const size = (await logSize(processes, info))?.size;
+  if (size === 0) return { before: "", tail: "" };
+  if (size === undefined) return { before: "", tail: undefined };
   const at = Math.max(0, size - TAIL_BYTES - ahead);
-  const bytes = size === 0 ? undefined : (await processes.read(info.handle, { offset: at, maxBytes: TAIL_BYTES + ahead }).catch(() => undefined))?.data;
-  if (!bytes) return { before: "", tail: "" };
+  const bytes = (await processes.read(info.handle, { offset: at, maxBytes: TAIL_BYTES + ahead }).catch(() => undefined))?.data;
+  if (!bytes) return { before: "", tail: undefined };
   const long = size > TAIL_BYTES;
   let from = long ? size - TAIL_BYTES - at : 0;
   while (long && from < bytes.length && (bytes[from]! & 0xc0) === 0x80) from++;
