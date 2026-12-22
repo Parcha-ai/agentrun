@@ -309,8 +309,10 @@ for (const live of [false, true]) {
 }
 
 test("a child cannot name its price or model, and two concurrent calls share the last operator allowance", async t => {
-  const f = await fixture(t, { ceiling: String(hold / 1e6) });
-  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]));
+  // The first reply stays in flight until the other call is refused: once it settles, the refusal is a final one.
+  const f = await fixture(t, { ceiling: String(hold / 1e6), gateway: { hold: () => true } });
+  const answers = await f.start(({ decide, outcome }) => Promise.all([outcome(decide({ model: "jev-preview" })), outcome(decide()), outcome(decide())]),
+    undefined, { onCeiling: f.gw.release });
   assert.equal(answers[0].code, "invalid_request");
   assert.equal(f.gw.requests.length, 1);
   assert.equal(answers.filter(a => a === "ok").length, 1);
