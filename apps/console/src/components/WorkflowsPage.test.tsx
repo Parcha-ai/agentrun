@@ -687,16 +687,30 @@ describe("Workflows, a step's app tools", () => {
     expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "allow" } });
   });
 
-  it("changes nothing when a tool is switched away from what is saved and back", async () => {
-    for (const definition of [{ approvals: "never" }, { approvals: "never", tool_settings: { [SEND]: { permission: "allow" } } }, { tool_settings: { [SEND]: { permission: "ask" } } }]) {
-      const page = await mount({ v2: appServer(definition).v2, go: vi.fn(), workflow: "mailer" });
-      const allow = () => page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked");
-      const was = allow();
-      await page.click(/^Allow Send email to run without asking$/);
-      expect([allow() === was, page.button(/^Save revision$/)!.disabled], JSON.stringify(definition)).toEqual([false, false]);
-      await page.click(/^Allow Send email to run without asking$/);
-      expect([allow() === was, page.button(/^Save revision$/)!.disabled], JSON.stringify(definition)).toEqual([true, true]);
-    }
+  it.each([
+    ["never asks, with no setting", { approvals: "never" }],
+    ["never asks, with the tool allowed", { approvals: "never", tool_settings: { [SEND]: { permission: "allow" } } }],
+    ["asks, with the tool set to ask", { tool_settings: { [SEND]: { permission: "ask" } } }],
+  ])("changes nothing when a tool is switched away from what is saved and back: an agent that %s", async (_, definition) => {
+    const page = await mount({ v2: appServer(definition).v2, go: vi.fn(), workflow: "mailer" });
+    const now = () => [page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked"), page.button(/^Save revision$/)!.disabled];
+    const [was] = now();
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(now()).toEqual([was === "true" ? "false" : "true", false]);
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(now()).toEqual([was, true]);
+  });
+
+  it("shows a tool as not allowed where the agent refuses its whole server behind an ask, and allows it by its own name", async () => {
+    const held = { [SEND]: { permission: "ask" }, "mcp:mail/*": { permission: "deny" } };
+    const { v2, writes } = appServer({ approvals: "never", tool_settings: held });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    const allow = () => page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked");
+    expect(allow()).toBe("false");
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(allow()).toBe("true");
+    await page.click(/^Save revision$/);
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ ...held, [SEND]: { permission: "allow" } });
   });
 
   it("can't allow a tool the server refuses to every agent, and says so", async () => {
