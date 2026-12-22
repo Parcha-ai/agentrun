@@ -1210,8 +1210,9 @@ export interface Agents {
   /** Creates the agent, or renames it (name, description) when it exists. */
   put(agent: { id: string; name: string; description?: string | null }): Promise<void>;
   /** The agent row and its first revision, current, in one transaction: both or neither. `workspace`: the workspace a
-   *  scoped request made it in (workspace-scope.ts), written with it; absent, none. */
-  create(agent: { id: string; name: string; description?: string | null; workspace?: string }, firstRevision: NewRevision): Promise<void>;
+   *  scoped request made it in (workspace-scope.ts), written with it; absent, none. `receipt`: the request's key, kept
+   *  with the agent's id in the same transaction; one that already made an agent is refused (AlreadyCommitted). */
+  create(agent: { id: string; name: string; description?: string | null; workspace?: string }, firstRevision: NewRevision, receipt?: MutationKey): Promise<void>;
   get(id: string): Promise<AgentRow | undefined>;
   /** The agent an external reference ("<source>:<kind>:<id>") maps to (Runs.createInline), or undefined before its first
    *  run. */
@@ -1288,8 +1289,9 @@ export interface Triggers {
   all(): Promise<TriggerRow[]>;
   /** The trigger and, while it is enabled, its scope rows (`scopes`), in one transaction: a scope another enabled trigger
    *  holds is refused (StoreConstraint on trigger_scopes), nothing written; one made on for an archived agent too
-   *  (AgentArchived), and one made at all, off too, for an agent being deleted (AgentDeleting). */
-  create(trigger: NewTrigger, scopes?: readonly TriggerScope[]): Promise<TriggerRow>;
+   *  (AgentArchived), and one made at all, off too, for an agent being deleted (AgentDeleting). `receipt`: as
+   *  Agents.create's, with the trigger's id. */
+  create(trigger: NewTrigger, scopes?: readonly TriggerScope[], receipt?: MutationKey): Promise<TriggerRow>;
   /** The fields given changed, `updatedAt` set: undefined when there is no such trigger. With `scopes`, its scope rows
    *  rewritten in the same transaction (none while it is off); a patch that turns it off drops them. One that leaves it
    *  on for an archived agent, turned on or moved there, is refused (AgentArchived), nothing written; one that turns it

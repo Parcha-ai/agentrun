@@ -214,6 +214,7 @@ import { gradeRow } from "./runner/audit.js";
 import { readAudits, shadowRunId } from "./learn/audit.js";
 import { runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
+import type { MutationKey } from "./store/mutation-receipt.js";
 import { FINAL_STATES } from "./store/store.js";
 import { forgetRunCopies } from "./learn/promote.js";
 import { deleteLearning } from "./learn/delete.js";
@@ -2340,8 +2341,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     get: (id: string) => getAgent(store, id),
     // A scoped request (workspace-scope.ts) lists its workspace's agents alone, and stamps the ones it makes.
     list: (options: { archived?: boolean } = {}) => listAgents(store, { ...options, ...scopeOf() }),
-    create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage) =>
-      createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...scopeOf() }),
+    create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage, receipt?: MutationKey) =>
+      createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...(receipt ? { receipt } : {}), ...scopeOf() }),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
     setArchived: (kind: "agent" | "run", id: string, archived: boolean) => (kind === "agent" ? setAgentArchived(store, id, archived) : archiveRun(store, id, archived)),
     request: <T>(fn: () => T | Promise<T>): Promise<T> => Promise.resolve(fn()),
@@ -2907,7 +2908,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, keepSettled, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept } = createIdempotency({
+  const { keep, keepSettled, forgetKept, idempotent, keyedCreate, keyedMake, keyedMessage, maskCached, maskCachedGone, cachedMasked, cachedMaskedGone, storedTriggers, importKept } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
     // On Postgres the store keeps every server's answers (store/replay-records.ts); the file is still written, for a
     // rollback to a build that reads only the file. SQLite keeps the file alone.
@@ -2917,6 +2918,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     linkOrigin: (req) => linkOrigin(req),
     runOfOrigin: (origin) => agents.request(() => agents.store.runOfOrigin(origin)),
     readRun: (runId, req) => viewOverStore(store, runId, viewDepsFor(linkOrigin(req))),
+    receiptOf: (key) => store.mutationReceipt(key),
   });
   const host = options.host ?? DEFAULT_HOST;
   // Open setup (no code) only where no one else reaches the port: a loopback listener (boundLoopback: a name only when
@@ -3836,7 +3838,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  that names no place is given this server's box (place.ts defaultPlaceOf), stamped on its revision, when it names no
    *  tools (it gets bash) or a tool that needs a shell, and refused where Docker's box is not here and the runner has no
    *  shell (saveable); one whose tools need none, or that names a tool the box refuses (browser), keeps the runner. */
-  async function createAgentOf(body: Json, template?: TemplatePackage, { toolsUnnamed }: { toolsUnnamed?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
+  async function createAgentOf(body: Json, template?: TemplatePackage, { toolsUnnamed, receipt }: { toolsUnnamed?: boolean; receipt?: MutationKey } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
     let warnings: InputIssue[] = [];
     const definition = checkDefinitionBody(body, { harnesses });
     const named = Array.isArray(definition.definition.tools) ? definition.definition.tools : [];
@@ -3849,7 +3851,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const saved = await saveable(revision, null, { toolsUnnamed: toolsUnnamed ?? definition.definition.tools === undefined, workspace: workspaceNow() ?? null, asker: template ? "package" : "definition" });
       warnings = saved.warnings;
       return saved.stamp;
-    }, place.mode === "sandbox" && tools ? { place, tools } : undefined, template);
+    }, place.mode === "sandbox" && tools ? { place, tools } : undefined, template, receipt);
     return { entry, warnings };
   }
 
@@ -4126,8 +4128,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const agentWrites = agentWriteRoutes({
     store, triggers, revisionOf: agents.revision,
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook), embeddedBackend,
-    editing, needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
-    bodyOf, linkOrigin, agentExtra, idempotent, send,
+    editing, needAgent, agentWrite, reviseAgentOf, reconcileComputer, refuseHarness,
+    createAgentOf: (body, receipt) => createAgentOf(body, undefined, receipt ? { receipt } : {}),
+    bodyOf, linkOrigin, agentExtra, keyedMake, send,
     signIns,
     deleteAgentInTurn: (id) => deleteInTurn(id, async () => {
       const { agent } = await needAgent(id);
@@ -4197,7 +4200,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf,
   });
   const triggerApi = triggerRoutes({
-    triggers, agents: store.agents, embeddedBackend, bodyOf, send, idempotent, mayHoldSecrets, withSecretOf,
+    triggers, agents: store.agents, embeddedBackend, bodyOf, send, keyedMake, mayHoldSecrets, withSecretOf,
     apiOnly: () => options.apiOnly, hasLaunchHook: () => options.launchHook !== undefined,
     givenFor: (source) => adapters.find((a) => a.id === source.kind)?.givenSecret?.(source),
     push: {
