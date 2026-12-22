@@ -1258,6 +1258,9 @@ const inMapBody = (entries: Entry[], target: Entry): boolean => {
   }
 };
 
+/** Whether a path can read the state key `name`: a path splits at each `.`, so it never names a key that holds one. */
+const readable = (name: string): boolean => !name.includes(".");
+
 /** The names the node at `path` may read, each with what gives it, by the scope rules rename carries a key along: its
  *  workflow's input keys, a map body's `item` and `item_index`, and the keys (with their `<key>$answers` and
  *  `<key>$verify`) of each node whose write it runs after and sees. With `field`, the names that one field of the node
@@ -1271,7 +1274,7 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
   const child = field === "workflow" && target.node.node === "workflow";
   const out: NameInScope[] = [];
   const seen = new Set<string>();
-  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
+  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (readable(name) && !seen.has(key)) { seen.add(key); out.push({ name, from }); } };
   for (const key of inputKeys(before, entries, child ? target.path : target.scope)) add(key, "input");
   // A map's body, and its resultPath, read the item; so does a pick's or sift's describe, its own candidate. A verifier
   // reads the node's result as `submission` too.
@@ -1300,7 +1303,7 @@ export function outputNames(doc: WorkflowDocument): NameInScope[] {
   const entries = entriesOf(before);
   const out: NameInScope[] = [];
   const seen = new Set<string>();
-  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
+  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (readable(name) && !seen.has(key)) { seen.add(key); out.push({ name, from }); } };
   for (const key of inputKeys(before, entries, "")) add(key, "input");
   const terminalKeys = (node: Json): string[] => node.node === "report" || (node.node === "artifact" && (PROSE_ARTIFACT_TYPES as readonly unknown[]).includes(node.type)) ? ["report_markdown"] : node.node === "artifact" ? ["artifact"] : [];
   for (const writer of entries) {
