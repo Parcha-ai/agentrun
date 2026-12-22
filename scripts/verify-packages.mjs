@@ -197,6 +197,9 @@ const allowedEndpoints = {
     // Grok Build's recipe does the same.
     ['recipes/grok.json',
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Grok Build's installer runs the binary once to unpack its runtime, its proxy variables at the same closed port.
+    ['dist/grok-install.js',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so the unpack reaches no network
   ],
   agentrun: [
     // The native harnesses send explicitly configured telemetry only to their local Collector.
