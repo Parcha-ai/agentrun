@@ -4,8 +4,9 @@
 // commands.
 //
 // Out, a history of user, assistant and tool result messages, and pi's six live events, each built again from the fields
-// its type has, never the hub's object as it is; each message redacted whole on its own, and one the redactor leaves no
-// longer JSON in its shape, keeping only what places it. In, a turn (`prompt`, `steer`, `follow_up`, with an ack) of its
+// its type has, never the hub's event as it is; the message in a message_end or a history goes with every field it has,
+// redacted whole on its own, and one the redactor leaves no longer JSON in its shape,
+// keeping only what places it. In, a turn (`prompt`, `steer`, `follow_up`, with an ack) of its
 // text alone and no longer than the run's door takes, and `abort`; any other command reaches the hub as its name alone,
 // to be refused there in its words. The hub bounds neither a client's turns waiting at the door nor a frame's size: the
 // screen's code does (askedMax, frameMax), and a turn past the door's bound is refused here, before it waits there.

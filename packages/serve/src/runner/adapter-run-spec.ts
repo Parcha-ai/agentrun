@@ -1193,7 +1193,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
           deps,
           redact: (text) => cut(text),
           held: () => cut.heldValues?.() ?? [],
-          hold,
+          // Carried for the run, as a CLI run's front's token is (cli-run-spec.ts): the run's record is kept as the run
+          // wrote it, so a token the run prints is cut as the record is written.
+          hold: (values) => cut.carry(claim.runId, values),
           endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
           options: {
             screen: "pi",

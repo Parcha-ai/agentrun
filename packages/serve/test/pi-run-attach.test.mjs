@@ -19,7 +19,7 @@ import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
-import { putAgentAttach } from "../dist/agent-attach.js";
+import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
@@ -453,6 +453,35 @@ test("the value a run holds is cut from every frame a terminal is sent, live and
   await tui.close();
   await follow(api, id, ["completed"], { deadlineMs: 120_000 });
 });
+
+// The front's token is a secret of the run's: carried for the run as its front opens (adapter-run-spec.ts openRunFront's
+// hold; in a run's own process its runner's cut of what that process writes too, run-child-host.ts codexAttachPut), so the
+// run's record, which is kept as the run wrote it, is cut of it as it is written.
+for (const [where, more] of MODES) {
+  test(`${where}: a front's token a pi run prints is cut from its terminal's frames, its timeline and its result`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const { api, url, token, store } = await sandboxServe(t, more);
+    const id = await blankRun(api, store);
+    const front = (await readAgentAttach(store, Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64"), id, "pi"))?.token;
+    assert.match(front ?? "", /^[\w-]{43}$/, "the front's token, read from its hand-over");
+    const tui = await attachPi(t, url, token, id);
+    // The terminal's own turn first: a run started blank waits ATTACH_FIRST_MS for one, however its other turns come.
+    tui.send({ event: { type: "prompt", message: "Hello from the tui" }, ack: "a1" });
+    await until(() => events(tui, "agent_settled").length >= 1, "the terminal's turn's end", 120_000);
+    // The model answers the message's words back, the token among them.
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: `the front's token is ${front}` })).status, 202);
+    await until(() => events(tui, "agent_settled").length >= 2, "the turn's end, live", 120_000);
+    await tui.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    const said = "On the front's token is [redacted]: done.";
+    assert.ok(!JSON.stringify(tui.got).includes(front), "the terminal was sent the token");
+    assert.ok(answered(tui, said), JSON.stringify(transcript(tui)));
+    assert.ok(!JSON.stringify(rows).includes(front), "the run's timeline serves the token");
+    assert.equal(rows.findLast((row) => row.kind === "final_answer")?.text, said, "the run's answer on its timeline, the token cut");
+    const read = (await api("GET", `/runs/${id}`)).body;
+    assert.ok(!JSON.stringify(read).includes(front), "the run's read serves the token");
+    assert.equal(read.result?.final_answer, said, "the run's result, the token cut");
+  });
+}
 
 /** The processes this test's own process started, at any depth (a run's own process among them, and what that starts),
  *  each with the environment it started with, by pid: Linux's /proc. A process gone while it is read is left out. */
