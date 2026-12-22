@@ -43,6 +43,7 @@ export function propose(shop, t, source) {
 export const merge = (shop, t) => git(shop, "merge", "-q", "--no-ff", "-m", `Merge ticket ${t.id}: ${t.title}`, `ticket-${t.id}`);
 
 export const prompt = (t) => `Ticket ${t.id}: ${t.title}.
+${t.about}
 The code is inputs/shop/src/${t.file}.mjs and its check is inputs/shop/check/${t.file}.mjs.${t.ask ? ` ${t.ask}` : ""}
 Read both, fix the code in place, and run: node inputs/shop/check/${t.file}.mjs
 Do not edit the check. Before each step say in under eight words what you are doing. End with one short sentence.`;

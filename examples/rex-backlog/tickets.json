@@ -1,11 +1,11 @@
 [
-  { "id": "1", "agent": "claude", "file": "cart", "title": "Cart ignores quantity" },
-  { "id": "2", "agent": "codex", "file": "csv", "title": "CSV drops last order" },
-  { "id": "3", "agent": "pi", "file": "search", "title": "Search misses Café" },
-  { "id": "4", "agent": "claude", "file": "plans", "title": "Raise Pro to $12", "ask": "First use ask_person to ask exactly: Do current customers keep the $9 price? Then build what they decide; anyone who joins in 2027 or later pays $12." },
-  { "id": "5", "agent": "codex", "file": "limit", "title": "Rate limit crashes API" },
-  { "id": "6", "agent": "pi", "file": "mail", "title": "Newsletter sent twice" },
-  { "id": "7", "agent": "claude", "file": "dates", "title": "Invoices skip February" },
-  { "id": "8", "agent": "codex", "file": "slug", "title": "Broken product links" },
-  { "id": "9", "agent": "pi", "file": "money", "title": "Prices show $5.5" }
+  {"id": "1", "agent": "claude", "file": "cart", "title": "Cart ignores quantity", "about": "Three mugs in the cart are charged as one. The total adds each line's price and never looks at its quantity. A percentage discount is also taken off as if it were cents."},
+  {"id": "2", "agent": "codex", "file": "csv", "title": "CSV drops last order", "about": "Accounting says the last order of the day is always missing from the export. A customer with a comma in their name also shifts every column after it."},
+  {"id": "3", "agent": "pi", "file": "search", "title": "Search misses Café", "about": "Searching for \"cafe\" finds nothing, though we sell a Café blend. People leave out accents, capitals and the odd space, and search should not care."},
+  {"id": "4", "agent": "claude", "file": "plans", "title": "Raise Pro to $12", "about": "Pro goes from $9 to $12 for anyone who joins in 2027 or later. Nobody has written down what happens to the customers who already pay $9, so ask before you build it.", "ask": "First use ask_person to ask exactly: Do current customers keep the $9 price? Then build what they decide; anyone who joins in 2027 or later pays $12."},
+  {"id": "5", "agent": "codex", "file": "limit", "title": "Rate limit crashes API", "about": "One busy client brings the API down: over the limit, the limiter throws and the request crashes. It should answer 429 and say how long to wait."},
+  {"id": "6", "agent": "pi", "file": "mail", "title": "Newsletter sent twice", "about": "Some people got the newsletter twice because they signed up twice, once with a capital letter. Send one to each address."},
+  {"id": "7", "agent": "claude", "file": "dates", "title": "Invoices skip February", "about": "A subscription that started on January 31 was never billed for February. A month without that day should bill on its last one."},
+  {"id": "8", "agent": "codex", "file": "slug", "title": "Broken product links", "about": "Links to products with accents or symbols in their names lead to a 404. Make every name a clean, lowercase link."},
+  {"id": "9", "agent": "pi", "file": "money", "title": "Prices show $5.5", "about": "Prices show as $5.5 and $1234. They should read $5.50 and $1,234.00 everywhere."}
 ]

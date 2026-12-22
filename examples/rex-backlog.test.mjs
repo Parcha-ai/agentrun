@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check, merge, openShop, prompt, propose } from "./rex-backlog/backlog.mjs";
-import { Board, mcp, tools } from "./rex-backlog/board.mjs";
+import { Board, mcp, steps, tools } from "./rex-backlog/board.mjs";
 
 const at = new URL("./rex-backlog/", import.meta.url);
 const tickets = JSON.parse(readFileSync(new URL("tickets.json", at), "utf8"));
@@ -69,6 +69,7 @@ function world(t, fix = right) {
   const api = async (method, path, body) => {
     if (path.startsWith("/runs?")) return { runs: [...runs.values()].map((run) => ({ ...run })) };
     if (path.endsWith("/timeline")) return { rows: [{ kind: "text_block", text: "Reading the file" }] };
+    if (path.endsWith("/usage")) return { lines: [{ meter: "tokens", model: "gpt-6.2-astra" }] };
     const [, , id, action] = path.split("/");
     calls.push([method, path, body?.content]);
     if (action === "runs") {
@@ -133,6 +134,59 @@ test("what waited on the main agent before a pause is told to it again after", a
   assert.deepEqual(w.columns(), ["review", "blocked"]);
   assert.match(w.told.join(), /#8 .* is ready for review/);
   assert.match(w.told.join(), /#9 .* asks the person: Which one\?/);
+});
+
+test("a card shows its issue, its agent's last steps, and the model that answered", async (t) => {
+  const { board } = world(t);
+  board.start(["8"]);
+  await board.tick(); await board.tick();
+  const [card, idle] = board.view().cards;
+  assert.equal(card.model, "gpt-6.2-astra");
+  assert.deepEqual(card.feed, [{ kind: "say", text: "Reading the file" }]);
+  assert.equal(card.column, "working");
+  assert.equal(idle.run, undefined);
+});
+
+test("an agent's steps are what it said and ran, and one-line answers", () => {
+  assert.deepEqual(steps([
+    { kind: "user_message", text: "the ticket" },
+    { kind: "text_block", text: "Reading\nmore" },
+    { kind: "tool_use", tool_name: "bash", tool_input_preview: "cat inputs/shop/src/slug.mjs" },
+    { kind: "tool_result", tool_name: "bash", tool_result_preview: "line one\nline two" },
+    { kind: "tool_result", tool_name: "bash", tool_result_preview: "PASS\n" },
+    { kind: "tool_use", tool_name: "ask_person", summary: "asks" },
+    { kind: "final_answer", text: "Fixed." },
+  ]), [{ kind: "say", text: "Reading" }, { kind: "run", text: "cat src/slug.mjs" }, { kind: "out", text: "PASS" }, { kind: "say", text: "Fixed." }]);
+});
+
+test("the main agent hears what the person answers on a card", async (t) => {
+  const w = world(t);
+  w.board.start(["9"]);
+  await w.board.tick();
+  Object.assign(w.runs.get("run-9"), { status: "input_required", pending: { kind: "question", question: "Which one?", asked_at: "1" } });
+  await w.board.tick(); await w.board.tick();
+  await w.board.answer("9", "The first");
+  await w.board.tick();
+  assert.deepEqual(w.calls.filter(([, p]) => p === "/runs/run-9/messages").map((c) => c[2]), ["The first"]);
+  assert.match(w.told.join("\n"), /The person told #9 on its card: The first/);
+});
+
+test("a card whose fix is slow to arrive does not hold the others up", async (t) => {
+  const w = world(t);
+  w.board.start();
+  await w.board.tick();
+  let arrive;
+  w.board.fix = () => new Promise((r) => (arrive = r));
+  w.runs.get("run-8").status = "completed";
+  const slow = w.board.tick();
+  await new Promise((r) => setImmediate(r));
+  Object.assign(w.runs.get("run-9"), { status: "input_required", pending: { kind: "question", question: "Which one?", asked_at: "1" } });
+  await w.board.tick();
+  assert.deepEqual(w.columns(), ["working", "blocked"]);
+  assert.match(w.told.join(), /Which one\?/);
+  arrive(right);
+  await slow;
+  assert.deepEqual(w.columns(), ["review", "blocked"]);
 });
 
 test("a fix that keeps failing its check goes back twice, then the ticket is blocked", async (t) => {

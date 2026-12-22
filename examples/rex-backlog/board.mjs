@@ -21,7 +21,7 @@ export class Board {
   /** `api(method, path, body)` answers AgentRun's JSON; `fix(card)` reads the file its agent wrote; `tell(text)` is a message to the main agent. */
   constructor({ tickets, shop, batch, api, fix, tell, now = Date.now }) {
     Object.assign(this, { shop, batch, api, fix, tell, now, news: [], runs: new Map(), since: null });
-    this.cards = tickets.map((t) => ({ ...t, want: "backlog", stage: null, says: "", tries: 1, hold: 0 }));
+    this.cards = tickets.map((t) => ({ ...t, want: "backlog", stage: null, says: "", feed: [], steps: 0, tries: 1, hold: 0 }));
   }
 
   column(card) {
@@ -34,10 +34,12 @@ export class Board {
   }
 
   view() {
-    return { since: this.since, cards: this.cards.map((c) => {
+    return { since: this.since, lead: this.lead, cards: this.cards.map((c) => {
       const run = this.runs.get(c.run), column = this.column(c);
       const question = column === "blocked" ? run?.pending?.question : undefined;
-      return { id: c.id, title: c.title, agent: c.agent, column, run: c.run, over: run ? over(run) || ended(run) : false, question, said_at: c.said_at, says: column === "backlog" && c.run ? "paused" : question ? `? ${question}` : column === "blocked" && !c.stage ? run.status === "input_required" ? "stopped" : run.status : c.says };
+      const last = c.stage || !run ? c.settled : ended(run) ? Date.parse(run.ended_at) : this.now();
+      return { id: c.id, title: c.title, about: c.about, agent: c.agent, model: c.model, column, run: c.run, feed: c.feed, steps: c.steps, diff: c.diff,
+        usd: run?.cost?.usd, seconds: run && last ? Math.max(0, Math.round((last - Date.parse(run.created_at)) / 1000)) : undefined, over: run ? over(run) || ended(run) : false, question, said_at: c.said_at, says: column === "backlog" && c.run ? "paused" : question ? `? ${question}` : column === "blocked" && !c.stage ? run.status === "input_required" ? "stopped" : run.status : c.says };
     }) };
   }
 
@@ -73,6 +75,13 @@ export class Board {
     return `Sent to #${card.id}.`;
   }
 
+  /** What the person says on a card. The main agent hears of it, since it may be the answer it is waiting for. */
+  async answer(id, text) {
+    const said = await this.message(id, text);
+    this.news.push(`The person told ${said.slice("Sent to ".length, -1)} on its card: ${text}`);
+    return said;
+  }
+
   review(id) {
     const [card] = this.pick([id], []);
     if (this.column(card) !== "review") fail(`#${card.id} is not in review: it is ${this.column(card)}`);
@@ -84,6 +93,7 @@ export class Board {
     if (this.column(card) !== "review") fail(`#${card.id} is not in review: it is ${this.column(card)}`);
     merge(this.shop, card);
     Object.assign(card, { stage: "done", says: "merged", said_at: this.now() });
+    this.api("POST", `/runs/${card.run}/cancel`).catch(() => {}); // an open terminal would keep its sandbox
     if (this.cards.every((c) => ["done", "cancelled"].includes(this.column(c)))) this.news.push("Every ticket is done or cancelled.");
     return `#${card.id} merged.`;
   }
@@ -94,7 +104,12 @@ export class Board {
   async tick() {
     const { runs } = await this.api("GET", `/runs?limit=100&label=${encodeURIComponent(`board:${this.batch}`)}`);
     this.runs = new Map(runs.map((run) => [run.run_id, run]));
-    await Promise.all(this.cards.map((card) => this.bring(card).catch((error) => { card.trouble = error.message; })));
+    // One pass at a time for each card, so a slow one never holds the others up.
+    await Promise.all(this.cards.filter((card) => !card.moving).map(async (card) => {
+      card.moving = true;
+      await this.bring(card).catch((error) => { card.trouble = error.message; });
+      card.moving = false;
+    }));
     const news = this.news.splice(0);
     if (news.length && !(await this.tell(news.join("\n\n")).catch(() => false))) this.news.unshift(...news);
   }
@@ -136,22 +151,25 @@ export class Board {
     }
   }
 
-  /** The agent's own latest step, for its card. */
+  /** The agent's own latest steps and the model that answered, for its card. */
   async read(card) {
     const { rows } = await this.api("GET", `/runs/${card.run}/timeline`);
-    let says;
-    for (const row of rows) {
-      if (row.kind === "text_block" && row.text?.trim()) says = row.text.trim().split("\n")[0];
-      else if (row.kind === "tool_use" && row.tool_name === "bash" && row.summary) says = row.summary.replaceAll("`", "").replace(/^Ran /, "$ ").replaceAll("inputs/shop/", "").split("\n")[0];
-    }
+    const feed = steps(rows), says = feed.findLast((step) => step.kind !== "out")?.text;
+    Object.assign(card, { feed: feed.slice(-6), steps: feed.length });
     if (says && says !== card.says) Object.assign(card, { says, said_at: this.now() });
+    if (!card.metered) {
+      const model = (await this.api("GET", `/runs/${card.run}/usage`)).lines?.find((line) => line.meter === "tokens" && line.model)?.model;
+      if (model) for (const c of this.cards) if (c.agent === card.agent && (c === card || !c.model)) Object.assign(c, { model, metered: c === card });
+    }
   }
 
   async finish(card) {
     const result = propose(this.shop, card, await this.fix(card));
     Object.assign(card, { says: result.line, said_at: this.now() });
+    await this.read(card).catch(() => {});
+    card.says = result.line;
     if (result.ok) {
-      Object.assign(card, { stage: "review", diff: result.diff });
+      Object.assign(card, { stage: "review", diff: result.diff, settled: this.now() });
       this.ready(card);
     } else if (card.tries++ < TRIES) await this.message(card.id, `The check still fails: ${result.line}. Fix it.`);
     else {
@@ -159,6 +177,18 @@ export class Board {
       this.news.push(`#${card.id} ${card.title} (${card.agent}) is blocked: its fix failed the check ${TRIES} times (${result.line}).`);
     }
   }
+}
+
+/** What an agent said and ran, and what came back, one line each. */
+export function steps(rows) {
+  const line = (text) => (text ?? "").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ").trim().split("\n")[0].slice(0, 300);
+  return rows.flatMap((row) => {
+    const bash = row.tool_name === "bash";
+    const [kind, text] = row.kind === "text_block" || row.kind === "final_answer" ? ["say", row.text]
+      : row.kind === "tool_use" && bash ? ["run", (row.tool_input_preview || row.summary)?.replaceAll("inputs/shop/", "")]
+      : row.kind === "tool_result" && bash ? ["out", /\n./.test(row.tool_result_preview?.trim() ?? "") ? "" : row.tool_result_preview] : [];
+    return kind && line(text) ? [{ kind, text: line(text) }] : [];
+  });
 }
 
 const list = (cards) => cards.map((c) => `#${c.id}`).join(", ");
@@ -190,9 +220,12 @@ export async function mcp(board, { id, method, params }) {
   return { jsonrpc: "2.0", id, error: { code: -32601, message: `no such method: ${method}` } };
 }
 
+// An empty BACKLOG_CLAUDE_MODEL, and so on, leaves the choice to your AgentRun server.
+const { BACKLOG_CLAUDE_MODEL = "anthropic/claude-opus-5-6", BACKLOG_CODEX_MODEL = "openai/gpt-6.2-astra", BACKLOG_PI_MODEL = "anthropic/claude-sonnet-5-6" } = process.env;
+const MODELS = { claude: BACKLOG_CLAUDE_MODEL, codex: BACKLOG_CODEX_MODEL, pi: BACKLOG_PI_MODEL };
 export const agents = [
   ...[["claude", "claude-agent"], ["codex", "codex"], ["pi", "pi"]].map(([id, harness]) => ({
-    id: `backlog-${id}`, name: `Backlog ${id}`, harness, tools: ["bash", "ask_person"], place: { mode: "sandbox", box: "docker" },
+    id: `backlog-${id}`, name: `Backlog ${id}`, harness, ...(MODELS[id] && { model: MODELS[id] }), tools: ["bash", "ask_person"], place: { mode: "sandbox", box: "docker" },
     instructions: "You clear one small ticket at a time. Make the smallest fix that is right, and be quick.",
   })),
   { id: "backlog-lead", name: "Backlog lead", harness: "claude-agent", tools: ["mcp:backlog/*"], tool_settings: { "mcp:backlog/*": { permission: "allow" } }, place: { mode: "sandbox", box: "docker" },
@@ -221,7 +254,7 @@ async function main() {
   openShop(join(here, "shop"), shop);
   const upload = async (path) => (await (await call("POST", `/files?path=${encodeURIComponent(`shop/${path}`)}`, { raw: readFileSync(join(shop, path)) })).json()).file.file_id;
   const tickets = await Promise.all(JSON.parse(readFileSync(join(here, "tickets.json"), "utf8")).map(async (t) => ({
-    ...t, body: { input: { content: prompt(t) }, file_ids: await Promise.all([upload(`src/${t.file}.mjs`), upload(`check/${t.file}.mjs`)]) },
+    ...t, model: MODELS[t.agent]?.split("/").pop() || undefined, body: { input: { content: prompt(t) }, file_ids: await Promise.all([upload(`src/${t.file}.mjs`), upload(`check/${t.file}.mjs`)]) },
   })));
 
   // The main agent's run starts blank and waits for its terminal. A run that ended has lost its key, so it is handed again.
@@ -252,7 +285,7 @@ async function main() {
       let text = "";
       for await (const chunk of req) if ((text += chunk).length > 100_000) return send(413);
       const said = JSON.parse(text);
-      if (req.url === "/message") return send(200, { said: await board.message(said.ticket, said.text) });
+      if (req.url === "/message") return send(200, { said: await board.answer(said.ticket, said.text) });
       if (req.url === "/lead") return send(200, { run: await openLead() });
       if (req.url !== "/mcp") return send(404);
       return said.id === undefined ? send(202) : send(200, await mcp(board, said));
@@ -269,10 +302,22 @@ async function main() {
   writeFileSync(join(work, "header"), `Authorization: ${secret}\n`, { mode: 0o600 });
   writeFileSync(join(work, "board.json"), JSON.stringify({ url, node: process.execPath }));
   console.log(`The board is up with ${tickets.length} tickets. Ctrl+C stops it.`);
+  // Ctrl+C ends the runs too: each holds a sandbox.
+  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, async () => {
+    const live = [lead, ...board.cards.map((card) => card.stage !== "done" && card.run)].filter(Boolean);
+    await Promise.allSettled(live.map((run) => api("POST", `/runs/${run}/cancel`)));
+    process.exit(0);
+  });
+  const hear = async () => { // the main agent's last words, for when its terminal is put away
+    if (!lead) return;
+    const [run, { rows }] = await Promise.all([api("GET", `/runs/${lead}`), api("GET", `/runs/${lead}/timeline`)]);
+    board.lead = { busy: run.status === "working" && run.state !== "idle", says: rows.findLast((row) => ["text_block", "final_answer"].includes(row.kind) && row.text?.trim())?.text.trim().split("\n")[0] };
+  };
   for (;;) {
-    await board.tick().catch((error) => { console.error(error.message); });
+    const pass = Promise.all([board.tick(), hear()].map((work) => work.catch((error) => { console.error(error.message); })));
+    await Promise.race([pass, new Promise((r) => setTimeout(r, 800))]);
     for (const card of board.cards) if (card.trouble) { console.error(`#${card.id}: ${card.trouble}`); card.trouble = undefined; }
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 400));
   }
 }
 
