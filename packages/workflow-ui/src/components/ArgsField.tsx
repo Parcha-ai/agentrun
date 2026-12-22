@@ -125,11 +125,18 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
   const words = useLabels();
   const [typing, setTyping] = React.useState<ReadonlyMap<string, typeof TYPED | typeof AS_JSON>>(new Map());
   const typed = (name: string, as?: typeof TYPED | typeof AS_JSON) => setTyping((all) => new Map([...all].filter(([at]) => at !== name).concat(as ? [[name, as]] : [])));
+  // What was typed and refused, by its argument, until it is written, dropped or read as what is chosen for it next.
+  const refused = React.useRef(new Map<string, string>());
+  // A field for another tool's arguments takes its own place: what was refused here is not said of that one.
+  const clear = React.useRef(onError);
+  clear.current = onError;
+  React.useEffect(() => () => clear.current(), []);
   const names = complete("").map(({ name, from }) => ({ value: `{${name}}`, label: name, description: from }));
   const listed = new Set(names.map((option) => option.value));
   const set = (name: string, next: unknown) => {
     const { [name]: _, ...rest } = value ?? {};
     const args = next === undefined ? rest : { ...(value ?? {}), [name]: next };
+    refused.current.delete(name);
     onError();
     onValue(Object.keys(args).length ? args : undefined);
   };
@@ -156,7 +163,11 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
                   ...(both ? [{ value: AS_JSON, label: words.json, description: kinds.length ? format(words.typedAs, { type: allTypes(arg).filter((kind) => kind !== "string").join(` ${words.or} `) }) : words.jsonHelp }] : [])]}
                 onChange={(next) => {
                   const as = next === TYPED || next === AS_JSON ? next : undefined;
+                  const left = refused.current.get(name);
                   typed(name, as);
+                  // What was typed and refused as JSON is written as the text it now is.
+                  const read = left !== undefined && as === TYPED ? readArg(called, arg, left, false, words) : undefined;
+                  if (read?.ok) return set(name, read.value);
                   // The choice says what the value there is, where it can be read as that.
                   const json = as === AS_JSON && typeof current === "string" ? jsonOf(current) : undefined;
                   if (json && takes(arg, json.value) && !numberProblem(called, arg, json.value, words)) set(name, json.value);
@@ -172,11 +183,11 @@ export function ArgsField({ schema, value, complete, onValue, onError }: {
                 placeholder={!asJson && kinds.includes("string") ? words.argText : kinds.includes("array") ? '["…"]' : (kinds.length ? kinds : allTypes(arg)).join(` ${words.or} `)}
                 onCommit={(text) => {
                   const read = readArg(called, arg, text, asJson, words);
-                  if (!read.ok) { onError(read.message); return false; }
+                  if (!read.ok) { refused.current.set(name, text); onError(read.message); return false; }
                   typed(name);
                   set(name, read.value);
                   return true;
-                }} onRevert={() => onError()} />
+                }} onRevert={() => { refused.current.delete(name); onError(); }} />
             )}
           </div>
         );

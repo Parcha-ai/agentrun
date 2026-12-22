@@ -17,6 +17,9 @@ const listed = (servers: Servers, name: string): McpTool | undefined => {
 const fallbackOf = (name: string, settings: ToolSettings, servers: Servers): Permission =>
   settings[`mcp:${grantOf(name)?.server}/*`]?.permission ?? listed(servers, name)?.permission ?? "ask";
 
+/** Whether a tool under `permission` runs without asking, for an agent of these `approvals`. */
+const runs = (permission: Permission, approvals?: string): boolean => permission === "allow" || (permission === "ask" && approvals === "never");
+
 /** The MCP tools a workflow's steps name, each as the access panel lists it: by its title, and whether it runs without
  *  asking under `settings` (the agent's, as the form has them) and `approvals`. The server's deny holds over both. */
 export function appToolsOf(workflow: unknown, servers: Servers, settings: ToolSettings, approvals?: string): AppTool[] {
@@ -26,16 +29,23 @@ export function appToolsOf(workflow: unknown, servers: Servers, settings: ToolSe
     const refused = tool?.permission === "deny" ? SERVER_DENY : Array.isArray(servers) && !tool ? "No saved MCP server lists this tool: add it in Settings, MCP servers." : undefined;
     return {
       name, ...(tool?.title ? { title: tool.title } : {}), writes: !!tool?.effect && tool.effect !== "read",
-      allowed: permission === "allow" || (permission === "ask" && approvals === "never"), ...(refused ? { refused } : {}),
+      allowed: runs(permission, approvals), ...(refused ? { refused } : {}),
     };
   });
 }
 
 /** `settings` with `name` let to run without asking, or made to ask again; one equal to what applies anyway is no setting.
- *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. One let to run is always the
- *  agent's own allow, never that ask left to run: an ask with a refusal of the tool's whole server behind it does not. */
-export const allowAppTool = (settings: ToolSettings, name: string, allowed: boolean, servers: Servers, approvals?: string): ToolSettings =>
-  withPermission(settings, name, allowed ? "allow" : approvals === "never" ? "deny" : "ask", fallbackOf(name, settings, servers));
+ *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. A tool put back to what `saved`,
+ *  the agent's settings as last saved, makes of it takes its setting there again, or none: off and on is no change. Any
+ *  other let to run is the agent's own allow, never an ask left to run: one with a refusal of the tool's whole server
+ *  behind it does not. */
+export function allowAppTool(settings: ToolSettings, name: string, allowed: boolean, servers: Servers, saved: ToolSettings, approvals?: string): ToolSettings {
+  const was = saved[name]?.permission;
+  if (runs(was ?? fallbackOf(name, saved, servers), approvals) !== allowed) {
+    return withPermission(settings, name, allowed ? "allow" : approvals === "never" ? "deny" : "ask", fallbackOf(name, settings, servers));
+  }
+  return was ? { ...settings, [name]: { ...settings[name], permission: was } } : withPermission(settings, name, undefined, "ask");
+}
 
 /** The server's check of a workflow, asked with the agent's own tool settings and approvals, so it warns only of a tool
  *  this agent does not allow. */

@@ -764,6 +764,35 @@ describe("NodeForm, choices from the server", () => {
       expect([(await values("to")).includes("#"), (await values("note")).includes("#")]).toEqual([true, false]);
     });
   });
+  it("keeps what was refused as JSON when it is chosen as text, and starts another tool's arguments afresh", async () => {
+    const EITHER = { type: "object", properties: { to: { anyOf: [{ type: "string" }, { type: "array" }] } } };
+    const TEXT = { type: "object", properties: { to: { type: "string" } } };
+    const tools = [{ ...capabilities.tools!.find((tool) => tool.name === "pdf_pages")!, input_schema: EITHER }, { ...capabilities.tools!.find((tool) => tool.name === "web_fetch")!, input_schema: TEXT }];
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: { ...capabilities, tools } } });
+    const refuse = async () => {
+      await pick(picker(fieldOf(host, "args"), "to argument")!, "#");
+      await type(labelled(host, "to argument, JSON") as HTMLInputElement, '["a", ');
+      await enter(labelled(host, "to argument, JSON")!);
+      expect(errorOf(host, "args")).toBe("to takes a JSON array.");
+    };
+    await refuse();
+    await pick(picker(fieldOf(host, "args"), "to argument")!, "*");
+    expect((labelled(host, "to argument, typed") as HTMLInputElement).value).toBe('["a", ');
+    expect(errorOf(host, "args")).toBeFalsy();
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ to: '["a", ' });
+    await pick(picker(fieldOf(host, "args"), "to argument")!, "");
+    await refuse();
+    await pick(picker(fieldOf(host, "tool"), "Tool")!, "web_fetch");
+    expect(errorOf(host, "args")).toBeFalsy();
+    expect(labelled(host, "to argument, JSON")).toBeNull();
+    await pick(picker(fieldOf(host, "args"), "to argument")!, "*");
+    await type(labelled(host, "to argument, typed") as HTMLInputElement, "alice");
+    await enter(labelled(host, "to argument, typed")!);
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ to: "alice" });
+  });
   it("draws an argument whose schema gives no type or bound a form can read, as one that takes anything", async () => {
     const ODD_IN = { type: "object", properties: { free: { type: null, minimum: null }, mixed: { type: [null, "integer"] }, either: { anyOf: [{ type: null }, { type: "array" }] } } };
     const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: ODD_IN } : tool) };

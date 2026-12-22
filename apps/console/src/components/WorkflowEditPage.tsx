@@ -127,7 +127,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
           : problem && !issues && (problem.kind === "conflict"
           ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Reload</Button>}>Not saved: {problem.message} Another save landed first. Reload to edit the current revision; your edits here are dropped.</Banner>
           : <Banner tone="error" role="alert">Not saved: {problem.message}</Banner>)}
-        <AppToolAccess tools={appTools} disabled={saving} onAllow={(name, allowed) => { setToolSettings((now) => allowAppTool(now, name, allowed, servers, agent.definition.approvals)); setSaved(null); }} />
+        <AppToolAccess tools={appTools} disabled={saving} onAllow={(name, allowed) => { setToolSettings((now) => allowAppTool(now, name, allowed, servers, agent.definition.tool_settings ?? {}, agent.definition.approvals)); setSaved(null); }} />
         <div className="min-w-0">
           <WorkflowEditor text={text} onText={onText} base={agent.definition.workflow} baseLabel={`revision ${agent.revisions}, the saved one`}
             serverIssues={issues} validate={validate} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />

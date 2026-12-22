@@ -687,6 +687,18 @@ describe("Workflows, a step's app tools", () => {
     expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "allow" } });
   });
 
+  it("changes nothing when a tool is switched away from what is saved and back", async () => {
+    for (const definition of [{ approvals: "never" }, { approvals: "never", tool_settings: { [SEND]: { permission: "allow" } } }, { tool_settings: { [SEND]: { permission: "ask" } } }]) {
+      const page = await mount({ v2: appServer(definition).v2, go: vi.fn(), workflow: "mailer" });
+      const allow = () => page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked");
+      const was = allow();
+      await page.click(/^Allow Send email to run without asking$/);
+      expect([allow() === was, page.button(/^Save revision$/)!.disabled], JSON.stringify(definition)).toEqual([false, false]);
+      await page.click(/^Allow Send email to run without asking$/);
+      expect([allow() === was, page.button(/^Save revision$/)!.disabled], JSON.stringify(definition)).toEqual([true, true]);
+    }
+  });
+
   it("can't allow a tool the server refuses to every agent, and says so", async () => {
     const wipes = { ...sends, root: { ...sends.root, steps: [WF.root.steps[0], { ...sends.root.steps[1], tool: "mcp:mail/WIPE" }] } };
     const page = await mount({ v2: appServer({ workflow: wipes, tool_settings: { "mcp:mail/WIPE": { permission: "allow" } } }).v2, go: vi.fn(), workflow: "mailer" });

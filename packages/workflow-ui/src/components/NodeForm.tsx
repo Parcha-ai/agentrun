@@ -303,7 +303,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                               onValue={(next) => write(field, next && Object.keys(next).length ? next : undefined)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : args
-                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => placeholderCompletions(doc, path, field.name, prefix, true, words)}
+                            ? <ArgsField key={String(node.tool)} schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => placeholderCompletions(doc, path, field.name, prefix, true, words)}
                               onValue={(next) => write(field, next)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                             : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
