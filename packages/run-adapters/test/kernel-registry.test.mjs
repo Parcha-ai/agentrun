@@ -170,7 +170,7 @@ test("the background tools run on the computer's processes: start, read, write s
   t.after(() => hands.processes.reap());
   const call = (name, args) => registry().invoke(name, args, { hands });
   const started = await call("bash_background", { command: "echo hello; read line; echo got $line" });
-  assert.match(started.text, /^Started background process 1 \(process group \d+\)\. You are told when it ends, so there is no need to poll\. Its output goes to background\/1\/output\.log in work\/: read it with bash_output \{"id": "1"\}, write its stdin with bash_input, end it with bash_signal\.$/);
+  assert.match(started.text, /^Started background process 1 \(process group \d+\)\. Its output goes to background\/1\/output\.log in work\/: read it with bash_output \{"id": "1"\}, write its stdin with bash_input, end it with bash_signal\.$/);
   assert.equal(started.details.id, "1");
   await until(async () => (await call("bash_output", { id: "1" })).text.includes("hello"), "the first line");
   const sent = await call("bash_input", { id: "1", text: "there\n" });

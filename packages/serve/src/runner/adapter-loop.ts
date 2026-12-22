@@ -27,7 +27,7 @@ import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, 
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
-import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundIn, backgroundRequest, backgroundWords } from "./loop/background-ended.js";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundRequest, backgroundWords, commandLine } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -3550,9 +3550,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           let shown: string | undefined;
           // The terminal's list of background commands: each look's alive set, redacted, sent when it changed (the first look of a pass always sends).
           const showTasks = (): void => {
-            const tasks = backgroundAlive(hands).map((one) => ({ task_id: one.id, description: deps.redact(one.command) }));
-            const text = JSON.stringify(tasks);
+            const alive = backgroundAlive(hands);
+            const text = JSON.stringify(alive);
             if (text === shown) return;
+            const tasks = alive.map((one) => ({ task_id: one.id, description: commandLine(one.command, deps.redact) }));
             // Kept as sent only once a front took it: one not open yet is sent the same list at the next look.
             if (spec.attached?.tasks?.(tasks) !== false) shown = text;
           };
@@ -3560,7 +3561,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (looking) return;
             looking = true;
             try {
-              const ends = await lookBackground(hands, toldNow);
+              const ends = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
               showTasks();
               if (!ends?.length || (await wrapUp()) !== undefined) return;
               const keys = ends.map((end) => end.key);
@@ -3574,7 +3575,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const look = setInterval(() => void tick(), spec.backgroundLookMs ?? BACKGROUND_LOOK_MS);
           look.unref();
           // A start or a signal through the tools is looked at now; a run found with a start in its record, at once.
-          const unsubscribe = onBackgroundChange(hands, () => void tick());
+          // The start's answer says the end is told only while the run would stay open for it.
+          const unsubscribe = onBackgroundChange(hands, () => void tick(), () => spec.attached?.held() === true);
           void tick();
           stopLooking = () => (clearInterval(look), unsubscribe());
         }
