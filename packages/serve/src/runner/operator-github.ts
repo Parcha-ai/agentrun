@@ -9,8 +9,9 @@
 //     $GH_TOKEN, so `git push` and `git fetch` over https work with nothing written anywhere;
 //   - GIT_AUTHOR_NAME/EMAIL and GIT_COMMITTER_NAME/EMAIL naming the GitHub App the token belongs to (`<slug>[bot]` at
 //     its users.noreply.github.com address), each only where the command's environment does not set it already. The App
-//     is asked of GitHub with the claim's first token (GraphQL `viewer`), once; where GitHub does not say within
-//     IDENTITY_MS, or names no bot, a command gets none of these.
+//     is asked of GitHub with the claim's first token (GraphQL `viewer`); where GitHub does not say within IDENTITY_MS,
+//     or names no bot, it is asked once more at once. A second failure hands that token on with none of these, logs one
+//     line, and is not kept: the claim's next token asks again. A named App is kept for the claim.
 // Nothing is written to a file, argv, the image's env, the run's folder, $HOME, /tmp, a repository's config or a remote
 // URL: the token lives in the command's environment while it runs, and a kept or persistent computer keeps nothing of it.
 //
@@ -121,8 +122,8 @@ export interface OperatorGithubTokens {
 
 /** A claim's operator tokens over `ask`. `hold`: each new token, before any command is handed it (the redactor's carry).
  *  `revoke`: each token at the release (none: a run's own process, whose runner revokes them).
- *  `identify`: the App a token belongs to, asked once, with the first token handed on (none: a run's own process, whose
- *  runner's tokens carry it). */
+ *  `identify`: the App a token belongs to, asked before the token is handed on, once more at once when it names none; a
+ *  named App is kept, a failure is not (none: a run's own process, whose runner's tokens carry it). */
 export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void; readonly revoke?: (token: string) => Promise<void>; readonly identify?: (token: string) => Promise<OperatorIdentity | undefined>; readonly now?: () => number }): OperatorGithubTokens {
   const now = options.now ?? Date.now;
   const handed = new Set<string>();
@@ -130,7 +131,16 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
   let quietUntil = 0;
   let asking: Promise<OperatorToken | undefined> | undefined;
   let released = false;
-  let identified: Promise<OperatorIdentity | undefined> | undefined;
+  let identity: OperatorIdentity | undefined;
+  // The App is kept once named. A failure is not: it is tried once more here, and again with the next token.
+  const identified = async (token: string): Promise<OperatorIdentity | undefined> => {
+    if (identity || !options.identify) return identity;
+    const once = () => options.identify!(token).catch(() => undefined);
+    identity = await once();
+    if (!identity && !released) identity = await once();
+    if (!identity && !released) console.warn("[runner] GitHub did not name the App of the operator's token (asked twice): its commands get no git identity until the next token");
+    return identity;
+  };
   const lasts = (one: OperatorToken | undefined): one is OperatorToken => one !== undefined && one.expiresAt - now() >= RENEW_UNDER_MS;
   const ask = async (): Promise<OperatorToken | undefined> => {
     const got = await options.ask().catch(() => undefined);
@@ -141,9 +151,8 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
       // Landed after the release began: the release, which waits on this ask, revokes it with the rest.
       if (released) return undefined;
       if (lasts(got)) {
-        if (options.identify) identified ??= options.identify(got.token).catch(() => undefined);
-        const identity = await identified;
-        return (held = identity ? { ...got, identity } : got);
+        const app = await identified(got.token);
+        return (held = app ? { ...got, identity: app } : got);
       }
     }
     quietUntil = now() + UNAVAILABLE_MS;

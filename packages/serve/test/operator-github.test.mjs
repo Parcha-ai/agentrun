@@ -6,7 +6,7 @@
 // opt-in and none under a bash policy.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -418,17 +418,46 @@ test("githubCommandEnv: the App's identity as git's author and committer, each o
   assert.deepEqual(identityVars(githubCommandEnv(own, TOKEN, APP)), { ...own, GIT_COMMITTER_NAME: APP.name, GIT_COMMITTER_EMAIL: APP.email });
 });
 
-test("the App is asked once for a claim's many commands and renewed tokens, and a failed ask sets no identity and is not repeated", async () => {
-  for (const [name, identify, want] of [["named", async () => APP, ALL_VARS], ["not named", async () => undefined, {}], ["a throw", async () => { throw new Error("no"); }, {}]]) {
+test("the App is asked once for a claim's many commands and renewed tokens, and one failed ask is tried again at once", async (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const fails = [["answers at once", []], ["not named once", [async () => undefined]], ["a throw once", [async () => { throw new Error("no"); }]]];
+  for (const [name, first] of fails) {
     let asks = 0;
-    const run = tokensOver([{ token: `${TOKEN}-one`, expiresAt: 1_000_000 + 60 * MINUTE }, { token: `${TOKEN}-two`, expiresAt: 1_000_000 + 180 * MINUTE }], { identify: (token) => (asks++, identify(token)) });
-    for (const env of await Promise.all([1, 2, 3].map(() => run.tokens.commandEnv({})))) assert.deepEqual(identityVars(env), want, name);
+    const wanted = first.length + 1;
+    const run = tokensOver([{ token: `${TOKEN}-one`, expiresAt: 1_000_000 + 60 * MINUTE }, { token: `${TOKEN}-two`, expiresAt: 1_000_000 + 180 * MINUTE }], { identify: async () => (asks++, first.length ? first.shift()() : APP) });
+    for (const env of await Promise.all([1, 2, 3].map(() => run.tokens.commandEnv({})))) assert.deepEqual(identityVars(env), ALL_VARS, name);
     run.move(45 * MINUTE);
     const renewed = await run.tokens.commandEnv({});
     assert.equal(renewed.GH_TOKEN, `${TOKEN}-two`);
-    assert.deepEqual(identityVars(renewed), want, `${name}: renewed`);
-    assert.equal(asks, 1, `${name}: asked once`);
+    assert.deepEqual(identityVars(renewed), ALL_VARS, `${name}: renewed`);
+    assert.equal(asks, wanted, `${name}: the named App is kept`);
   }
+  assert.equal(warn.mock.callCount(), 0);
+});
+
+test("two failed asks: the command runs with its token and no identity, one line is logged without the token, and the next token asks again", async (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  let asks = 0;
+  const run = tokensOver([{ token: `${TOKEN}-one`, expiresAt: 1_000_000 + 60 * MINUTE }, { token: `${TOKEN}-two`, expiresAt: 1_000_000 + 180 * MINUTE }], { identify: async () => (++asks <= 2 ? undefined : APP) });
+  for (const env of await Promise.all([1, 2, 3].map(() => run.tokens.commandEnv({})))) {
+    assert.equal(env.GH_TOKEN, `${TOKEN}-one`);
+    assert.deepEqual(identityVars(env), {});
+  }
+  assert.deepEqual(identityVars(await run.tokens.commandEnv({})), {}, "the held token stays as it was handed");
+  assert.equal(asks, 2);
+  assert.equal(warn.mock.callCount(), 1);
+  const line = warn.mock.calls[0].arguments.join(" ");
+  assert.match(line, /did not name the App/);
+  assert.ok(!line.includes(TOKEN), line);
+  run.move(45 * MINUTE);
+  const renewed = await run.tokens.commandEnv({});
+  assert.equal(renewed.GH_TOKEN, `${TOKEN}-two`);
+  assert.deepEqual(identityVars(renewed), ALL_VARS);
+  assert.equal(asks, 3);
+  assert.equal(warn.mock.callCount(), 1);
+});
+
+test("a run's own process asks GitHub nothing: its runner's token carries the App", async () => {
   // A run's own process asks nothing: its runner's token carries the App.
   const child = tokensOver([{ token: TOKEN, expiresAt: 1_000_000 + 60 * MINUTE, identity: APP }]);
   assert.deepEqual(identityVars(await child.tokens.commandEnv({})), ALL_VARS);
@@ -467,7 +496,7 @@ async function claimTokens(t, graphql = answerWith(200, VIEWER)) {
   await writeLearningJudge(server.settings, { judged: false, relay: true });
   t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
   const tokens = runOperatorGithub({ store: server, sealKey: Buffer.alloc(32, 1), data: dir, githubApi: api.url }, { runId: "run_1", agentId: "builder", labels: {} }, () => {});
-  return { tokens, api };
+  return { tokens, api, hook };
 }
 
 test("a regular run's shell (bash and exec, Codex's and Claude's alike) commits and amends as the App, over the repository's and the command line's names", async (t) => {
@@ -489,10 +518,11 @@ test("with the App not named, a command still gets its token and no identity", a
   assert.equal(env.GH_TOKEN, TOKEN);
   assert.deepEqual(identityVars(env), {});
   await tokens.commandEnv({ PATH: "/bin" });
-  assert.equal(api.got.length, 1);
+  assert.equal(api.got.length, 2, "asked twice for the one token, not again for its next command");
 });
 
-test("a Claude Code terminal's commands (the tool bridge) commit and amend as the App", async (t) => {
+test("a Claude Code terminal's commands (the tool bridge) commit and amend as the App; its start writes includeCoAuthoredBy false and asks for no token", async (t) => {
+  const { claudeHomeFiles } = await import("../dist/runner/claude-attach.js");
   const { startPaneBridge } = await import("../dist/runner/pane-bridge.js");
   const { runInBox } = await import("../dist/runner/pane-sh.js");
   const { sharedBox } = await import("../dist/runner/codex-attach.js");
@@ -502,14 +532,19 @@ test("a Claude Code terminal's commands (the tool bridge) commit and amend as th
   const clock = activityClock();
   const computer = realProcesses(fakeComputer(root), root);
   const box = sharedBox(async () => ({ client: computer.client, release: async () => undefined }), 60_000, clock);
-  const { tokens } = await claimTokens(t);
+  const { tokens, api, hook } = await claimTokens(t);
   const bridge = await startPaneBridge({ box, dir: scratch("pane-bridge-id-private-"), clock, github: { commandEnv: tokens.commandEnv, shown: () => tokens.shown() } });
   t.after(async () => (await bridge.close(), await box.drop("the test's end")));
+  const home = scratch("pane-bridge-id-home-");
+  await claudeHomeFiles(home, root, []);
+  assert.equal(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).includeCoAuthoredBy, false);
+  assert.deepEqual([hook.got.length, api.got.length], [0, 0], "no token and no App asked before a command");
   const out = [];
   const code = await runInBox(`cd ${root} && ${COMMITS}`, bridge.env, (data) => out.push(data), () => undefined, new AbortController().signal);
   const text = Buffer.concat(out).toString("utf8");
   assert.equal(code, 0, text);
   assertCommits(text);
+  assert.ok(hook.got.length >= 1, "the commands asked for the token");
 });
 
 test("a Codex terminal's commands (the exec-server relay and a person's !command) commit and amend as the App", async (t) => {
