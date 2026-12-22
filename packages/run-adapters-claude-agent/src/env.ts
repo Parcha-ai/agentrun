@@ -77,6 +77,12 @@ export interface DurableEnvOptions {
    */
   mcpOutputTokens?: number;
   /**
+   * The model's context window, in tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`): with it the CLI compacts before the
+   * window is full. Without it, on a 200K model, the pinned CLI waits for the API's "prompt is too long", which never
+   * comes where a turn's results are held to what the window has left.
+   */
+  contextWindow?: number;
+  /**
    * The app's own variables (`sandbox({ env })`, checked there and again at
    * spawn): added under everything above, so none can replace the model
    * port, its key, the paths or the durability flags.
@@ -170,6 +176,7 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   if (options.toolDescriptionMax !== undefined && options.toolDescriptionMax > MCP_DESCRIPTION_CUT) env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = String(options.toolDescriptionMax);
   if (options.streamIdleMs !== undefined) env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(Math.max(1, Math.floor(options.streamIdleMs)));
   if (options.mcpOutputTokens !== undefined) env.MAX_MCP_OUTPUT_TOKENS = String(Math.max(1, Math.floor(options.mcpOutputTokens)));
+  if (options.contextWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(options.contextWindow)));
   if (options.bashTimeoutMs !== undefined) {
     const max = Math.max(1_000, Math.floor(options.bashTimeoutMs));
     env.BASH_MAX_TIMEOUT_MS = String(max);

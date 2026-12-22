@@ -283,23 +283,30 @@ export interface ModelPortOptions {
   rateOf?: RateOf;
   /** The provider a deployment that served a request bills as (its runner.turn's `servedHost`), whose rate it counts at
    *  in place of the one its runner.request names (chargersOf). */
-  servedBy?: (host: string) => string | undefined;
+  servedBy?: ServedBy;
 }
+
+/** The provider a deployment that served a request bills as, by its host (a runner.turn's `servedHost`): undefined for a
+ *  host it does not name. `admitted` is the provider the request's admission named (its runner.request's `charged_by`):
+ *  a host's servedBy may keep it whatever served the request (runCap keeps one it absorbs: the host pays for that
+ *  request, as it was admitted, though a fallback served it). */
+export type ServedBy = (host: string, admitted?: string) => string | undefined;
 
 /** Who charged each turn of a session, by its runner.request's `charged_by` (numbered as sessionSpendOf numbers them),
  *  but a turn whose runner.turn names the deployment that served it (`servedHost`, a host `servedBy` knows): that
  *  deployment's provider. */
-export function chargersOf(records: readonly SessionRecord[], servedBy: ((host: string) => string | undefined) | undefined): Map<number, string> {
+export function chargersOf(records: readonly SessionRecord[], servedBy: ServedBy | undefined): Map<number, string> {
   const out = new Map<number, string>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
     const data = (r.data ?? {}) as { turn?: unknown; charged_by?: unknown };
     if (typeof data.charged_by === "string" && data.charged_by !== "") out.set(typeof data.turn === "number" ? data.turn : i + 1, data.charged_by);
   });
   if (servedBy) {
+    const admitted = new Map(out);
     for (const r of records) {
       if (r.kind !== RUNNER_RECORDS.turn) continue;
       const data = (r.data ?? {}) as { turn?: unknown; servedHost?: unknown };
-      const by = typeof data.turn === "number" && typeof data.servedHost === "string" ? servedBy(data.servedHost) : undefined;
+      const by = typeof data.turn === "number" && typeof data.servedHost === "string" ? servedBy(data.servedHost, admitted.get(data.turn)) : undefined;
       if (by !== undefined) out.set(data.turn as number, by);
     }
   }
@@ -337,7 +344,7 @@ export function metersOf(records: readonly SessionRecord[], numbered?: Map<Sessi
  *  (chargersOf's: its `charged_by`, or the provider `servedBy` names for the deployment that served it), and a turn no
  *  provider is named for at `rateOf(undefined)`. Never written and never reported: what is booked stays its provider's
  *  dollars, and only the cap's readers (ratedSessions) read these. */
-export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, servedBy?: (host: string) => string | undefined): SessionRecord[] {
+export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, servedBy?: ServedBy): SessionRecord[] {
   records = reportedTurns(records);
   const chargers = chargersOf(records, servedBy);
   const numbered = new Map<SessionRecord, number>();
@@ -969,7 +976,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       else if (again.counted !== (figure ?? undefined)) spentUsd = again.counted === undefined ? null : spent(spentUsd === null ? null : spentUsd - again.counted, figure ?? undefined);
       // The cap's reading, the same way: at the rate of its provider, the one the deployment that served it bills as when
       // its end names one.
-      const servedAs = rateOf && usage.servedHost !== undefined ? options.servedBy?.(usage.servedHost) : undefined;
+      const servedAs = rateOf && usage.servedHost !== undefined ? options.servedBy?.(usage.servedHost, chargers.get(turn)) : undefined;
       if (servedAs !== undefined) chargers.set(turn, servedAs);
       // Without a serving deployment, keep the full routed hold. The journal bound cannot prove the primary rate.
       const reservationUsd = ended?.end === "lost" && !servedAs ? null : figure ?? null;

@@ -14,7 +14,7 @@
 //     permission request for a tool of the agent's own through the host's gate, both journaled.
 // ACP's own report of a tool call (its status, its content) is never trusted: what ran is what the bridge recorded.
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, mkdirSync, openSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
@@ -22,7 +22,7 @@ import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, withdrawnSince } fro
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
-import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
+import { announceCall, announcedField, announcesAt, CallIds, declaresProperty, joinsByOne, mcpServerName, MCP_SERVER, namedPerStart, nameCall, namesTooLong, NATIVE_EFFECT_KINDS, otherServer, ourTool, ownToolRefused, permissionCallId, toolNotGranted, toolsLeftOut, ungrantedTool, type AcpAnnounces } from "./calls.js";
 import { ACP_CODES } from "./facts.js";
 import { allowFileText, homePath, OWN_EFFECTS, type AcpRecipe } from "./recipe.js";
 import { restoreState, STATE_STREAM, StateMirror, type StateRecord } from "./state.js";
@@ -31,7 +31,61 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, keptIn, launchSeen, ownProcesses, strayOf, watchedLook } from "./host/own-processes.js";
+import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
+
+/** Notes a call's kind (`kind`, when an update names one). A kind with effects (NATIVE_EFFECT_KINDS, OWN_EFFECTS) stays:
+ *  an update to "execute" and then one to "read" leaves the call read as "execute", for the tripwire on a completed call
+ *  of the agent's own. Every kind with effects the call was ever given is kept in `effects`, for the toolCallId tie: an
+ *  update to "execute" and then one to "edit" leaves both. */
+function noteKind(kinds: Map<string, string>, effects: Map<string, Set<string>>, id: string, kind: unknown): void {
+  if (typeof kind !== "string") return;
+  const hasEffects = (k: string | undefined) => k !== undefined && (NATIVE_EFFECT_KINDS.has(k) || OWN_EFFECTS.has(k));
+  if (hasEffects(kind)) effects.set(id, new Set([...(effects.get(id) ?? []), kind]));
+  if (hasEffects(kinds.get(id)) && !hasEffects(kind)) return;
+  kinds.set(id, kind);
+}
+
+/** Why a sealed work directory (quirks.workMarker) is not as the start laid it, or undefined when it is: `root` and its
+ *  `marker` real directories (no link), this user's (`uid`), mode 0555, the marker empty and nothing else in `root`. */
+export function sealedWorkChanged(root: string, marker: string, uid: number | undefined = process.geteuid?.()): string | undefined {
+  const look = (path: string, what: string): string | undefined => {
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return `${what} is gone`;
+    }
+    if (!st.isDirectory()) return `${what} is not a directory`;
+    if (uid !== undefined && st.uid !== uid) return `${what} is another user's`;
+    if ((st.mode & 0o777) !== 0o555) return `${what} is mode ${(st.mode & 0o777).toString(8)}, not 555`;
+    return undefined;
+  };
+  const why = look(root, "the work directory") ?? look(join(root, marker), `its ${marker}`);
+  if (why !== undefined) return why;
+  const held = readdirSync(root).filter((name) => name !== marker);
+  if (held.length) return `the work directory holds ${held.slice(0, 5).map((name) => JSON.stringify(name.slice(0, 80))).join(", ")}${held.length > 5 ? ` and ${held.length - 5} more` : ""} beside its ${marker}`;
+  if (readdirSync(join(root, marker)).length) return `its ${marker} is not empty`;
+  return undefined;
+}
+
+/** Makes each real directory of this user's under `dir` (`dir` too) the owner's to change again (0700), never through a
+ *  link: a sealed work directory (quirks.workMarker) left read-only, with whatever was put in it, can then be removed. */
+function ownersAgain(dir: string, uid: number | undefined = process.geteuid?.()): void {
+  let st;
+  try {
+    st = lstatSync(dir);
+  } catch {
+    return;
+  }
+  if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) return;
+  try {
+    if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+    for (const name of readdirSync(dir)) ownersAgain(join(dir, name), uid);
+  } catch {
+    // Left as it is: its removal then says why.
+  }
+}
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
@@ -122,6 +176,17 @@ export const NOTE_RESULT_CHARS = 2_000;
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
 /** How often, under ownTools "refused", the processes the agent started are read (own-processes.ts). */
 export const OWN_WATCH_MS = 100;
+/** How long after an end that did not find everything ended it is taken again, doubled each time up to the most. */
+const OWN_END_FIRST_MS = 10;
+const OWN_END_MOST_MS = 1_000;
+/** How long an end that could not read all below the agent (no file left to open) keeps it stopped and looks again before it
+ *  kills what it read: within EXIT_WAIT_MS, so the drive's end still waits for the kill. */
+const OWN_HOLD_MS = 2_000;
+/** The ends held now (OWN_HOLD_MS), each made at once when this process exits: nothing is left stopped behind it. */
+const heldEnds = new Set<() => void>();
+const endHeld = () => {
+  for (const end of [...heldEnds]) end();
+};
 /** How many looks (OWN_WATCH_MS apart) the agent's own process is looked for once it answered initialize. */
 const OWN_FIND_TRIES = 10;
 
@@ -149,9 +214,9 @@ export interface AcpHarnessOptions {
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
-  /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables), closed with it.
-   *  `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
+  /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
+   *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
+  proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. */
   beforeStart?: (command: string) => Promise<void>;
@@ -162,6 +227,8 @@ export interface AcpHarnessOptions {
    *  recipe's announces.tool and the tool of ours it named), on a recipe that declares announces, and again when a later
    *  update names a call announced with no name. Ids and names only. */
   debug?: boolean;
+  /** The recipe's helpers, their programs resolved when the adapter was made (resolveHelpers). Absent: resolved here. */
+  helpers?: readonly ResolvedHelper[];
 }
 
 /** What the adapter holds of the drive in flight, to stop its turn. */
@@ -225,6 +292,11 @@ interface Runtime {
   ownWay?: ReadonlySet<number>;
   ownLook?: () => void;
   ownFind?: () => void;
+  /** The last look below the launch and the end of all it finds (endBelow): every process below it, and every group
+   *  one was seen in, the launch's own among them. On a trip, a stop, an abort and the agent's exit. */
+  ownEnd?: () => boolean;
+  /** Settled once ownEnd has read that nothing it saw below the launch still runs. */
+  ownEnded?: Promise<void>;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -232,8 +304,13 @@ interface Runtime {
   mirror: StateMirror;
   /** Its private HOME was removed with its process (recipe.credentials): nothing is mirrored from it any more. */
   wiped: boolean;
-  /** The kind each call of the agent's own was announced with (its tool_call), for a later update that names none. */
+  /** The kind each call of the agent's own was announced with (its tool_call), for a later update that names none. A
+   *  kind with effects stays once given (noteKind): a later update never makes the call read as one with none. */
   kinds: Map<string, string>;
+  /** Every kind with effects each call was given, by its tool_call or any update since (noteKind): the toolCallId tie's. */
+  effects: Map<string, Set<string>>;
+  /** The work directory sealed at this start and its marker (quirks.workMarker): checked again before each prompt. */
+  sealed?: { readonly root: string; readonly marker: string };
   loading: boolean;
   current?: Current;
   dispose(): Promise<void>;
@@ -355,6 +432,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   const names = new Set(listed.map((tool) => tool.name));
   /** For each tool, the recipe's announces.extras its own input schema declares: kept in its arguments (announceCall). */
   const declared = new Map(listed.map((tool) => [tool.name, new Set((recipe.announces?.extras ?? []).filter((name) => declaresProperty(tool.inputSchema, name)))]));
+  const helpers = options.helpers ?? resolveHelpers(recipe.helpers ?? [], log);
   let runtime: Runtime | undefined;
 
   /** The recipe's refusal `text` (the agent's stderr, an error it answered) says, as `<code>: <words>`; undefined when it
@@ -412,19 +490,34 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   /** Under ownTools "refused", why the agent ran something of its own (ACP_CODES.ownToolRan), once it has: the run ends,
    *  and this harness starts no agent again. */
   let tripped: string | undefined;
-  /** The agent ran something of its own under ownTools "refused": the turn fails in `words`, the agent's process group
-   *  ends, and the run is halted. Said once; a second sighting changes nothing. */
+  /** The agent ran something of its own under ownTools "refused", or the watch could not see what it ran: the turn fails
+   *  in `words`, everything below the launch ends with every group one was seen in (rt.ownEnd, run by the agent's kill
+   *  before it kills, and again for an agent that has exited), and the run is halted. Said once; a second sighting
+   *  changes nothing. */
   const trip = (rt: Runtime, words: string, fields: Record<string, unknown>) => {
     if (tripped) return;
     tripped = `${ACP_CODES.ownToolRan}: ${words}; the run ends here and the agent is not started again`;
-    log("acp: the agent ran something of its own though its own tools are refused; its process group is ended", fields);
+    log("acp: the own-process watch ends the run, its own tools being refused; everything below the agent is ended", { reason: words, ...fields });
     const turn = rt.current?.turn;
     if (turn) {
       turn.limitHit = tripped;
       turn.stop.abort();
     }
     rt.agent?.kill();
+    rt.ownEnd?.();
     rt.current?.ctx.halt?.(new Error(tripped));
+  };
+
+  /** The sealed work directory (quirks.workMarker) changed since the start laid it, `why`: the run ends as a trip does
+   *  (ACP_CODES.workChanged), its agent's process group with it, and no agent is started again. Said once. */
+  const workChanged = (rt: Runtime, why: string): string => {
+    if (!tripped) {
+      tripped = `${ACP_CODES.workChanged}: ${recipe.label ?? recipe.id}'s work directory changed since its start laid it (${why}); the run ends here and the agent is not started again`;
+      log("acp: the agent's sealed work directory changed; its process group is ended", { why });
+      rt.agent?.kill();
+      rt.current?.ctx.halt?.(new Error(tripped));
+    }
+    return tripped;
   };
 
   /** The open turn's limit of tool calls, counted from the records: past it, the turn is cancelled with a named reason. */
@@ -477,9 +570,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (!cur) return;
         if (cur.turn) cur.turn.final = cur.turn.kept = "";
         countCall(rt, cur, update.toolCallId);
-        if (typeof update.kind === "string") rt.kinds.set(update.toolCallId, update.kind);
+        noteKind(rt.kinds, rt.effects, update.toolCallId, update.kind);
         // Kept for the MCP call it may be, named by the recipe's announces field, never by its title (announceCall).
-        announceCall(rt.calls, update, rt.announces, names, declared);
+        announceCall(rt.calls, update, rt.announces, names, declared, recipe.quirks?.permissionTie === "toolCallId" ? recipe.quirks.tieKinds : undefined);
         noteServer(rt, update);
         logAnnounced(rt, update);
         return;
@@ -491,7 +584,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         nameCall(rt.calls, update, rt.announces, names, declared);
         noteServer(rt, update);
         if (held && !rt.calls.held(update.toolCallId)) logAnnounced(rt, update);
-        if (typeof update.kind === "string") rt.kinds.set(update.toolCallId, update.kind);
+        noteKind(rt.kinds, rt.effects, update.toolCallId, update.kind);
         // A call of the agent's own with effects that it says completed, under ownTools "refused": it ran though every
         // request was refused (or it never asked). One of ours (announced as ours) is the bridge's to run.
         const kind = rt.kinds.get(update.toolCallId);
@@ -611,17 +704,30 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const turn = cur?.turn;
     if (!cur || !turn || turn.stop.signal.aborted) return turn?.limitHit ? choose("reject_once") : cancelled;
     if (turn.limitHit) return choose("reject_once");
-    // Our own tool, on a recipe that declares the title tie (quirks.permissionTie: Cursor's and Antigravity's): the gate
-    // is the bridge's, asked at the MCP call itself, so the request is allowed once, never always. Cursor needs it: its
-    // allowlist with allow: [] (which keeps it from writing files unasked) asks for every MCP call, ours included, and
-    // agy asks for every MCP call. The
-    // title is the agent's text, so the tie takes both: a request whose kind has no effects of its own and whose title
-    // names our tool, for a call the recipe's announces field named as that same tool under the request's own id (a
-    // title never sets that: CallIds.announced comes from the field alone). Without the
-    // quirk (Goose, which asks nothing for our tools: its allowFile) every request is the host gate's, journaled.
+    // Our own tool, on a recipe that declares a tie (quirks.permissionTie: Cursor's and Antigravity's by title, Muse's by
+    // toolCallId): the gate is the bridge's, asked at the MCP call itself, so the request is allowed once, never always.
+    // Cursor needs it: its allowlist with allow: [] (which keeps it from writing files unasked) asks for every MCP call,
+    // ours included, and agy and Muse ask for every MCP call. The title is the agent's text, so the title tie takes both:
+    // a request whose kind has no effects of its own and whose title names our tool, for a call the recipe's announces
+    // field named as that same tool under the request's own id (a title never sets that: CallIds.announced comes from
+    // the field alone). Without the quirk (Goose, which asks nothing for our tools: its allowFile) every request is the
+    // host gate's, journaled.
     if (recipe.quirks?.permissionTie === "title") {
       const mine = ourTool(request.toolCall as { title?: string | null; name?: string | null; kind?: string | null }, names, rt.server);
       if (mine && rt.calls.announced(request.toolCall.toolCallId) === mine) return choose("allow_once");
+    }
+    // The toolCallId tie (Muse's request names its call by its id alone): the call the recipe's field announced as one of
+    // our tools, in our server of this start, under that id, of no kind with effects, neither in the request nor in any
+    // update since, but the one the recipe gives that tool (quirks.tieKinds: Muse names our `write` "edit" by its name).
+    if (recipe.quirks?.permissionTie === "toolCallId") {
+      const id = request.toolCall.toolCallId;
+      const tool = rt.calls.announced(id);
+      const tieKinds = recipe.quirks.tieKinds;
+      const own = tool !== undefined && tieKinds !== undefined && Object.hasOwn(tieKinds, tool) ? tieKinds[tool] : undefined;
+      // A request's kind with effects is kept too, so a later request for the call that names none is refused as well.
+      const effects = new Set(rt.effects.get(id));
+      if (typeof request.toolCall.kind === "string" && NATIVE_EFFECT_KINDS.has(request.toolCall.kind)) rt.effects.set(id, effects.add(request.toolCall.kind));
+      if (tool !== undefined && [...effects].every((kind) => kind === own)) return choose("allow_once");
     }
     // A tool of our server the agent is not given (ungrantedTool): no grant to ask a person for, so it is refused at
     // once, before anything is journaled (a resume has nothing to ask again), and the run is told which tool.
@@ -773,11 +879,24 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     // Everything the agent kept goes: what it starts with is the session's records, never an earlier process's files
     // (under work "fresh", its work directory too).
+    // A work directory a start sealed (quirks.workMarker) is made the owner's again first, whatever was put in it.
+    if (fresh) ownersAgain(root);
     for (const dir of fresh ? [home, tmp, root] : [home, tmp]) {
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    // The recipe's marker (quirks.workMarker), in a work directory emptied above: where a walk up for project files stops.
+    // Both are then read-only (0555), and checked again before each session/new, session/load and session/prompt
+    // (sealedWorkChanged): an agent that reads a trusted workspace's project (Muse 1.5.1's .mcp.json servers, AGENTS.md,
+    // skills) is not given a session or a prompt over one put there after this start emptied it. The check does not hold
+    // against a process of the same user that writes between it and the agent's read.
+    const marker = fresh ? recipe.quirks?.workMarker : undefined;
+    if (marker) {
+      mkdirSync(join(root, marker), { mode: 0o700 });
+      chmodSync(join(root, marker), 0o555);
+      chmodSync(root, 0o555);
+    }
     const records = (await journal.read<StateRecord>(STATE_STREAM)).map((r) => r.data);
     restoreState(home, records);
     // Our server's name (server-name.ts): under a per-start name and a recipe that lists the configs its agent reads
@@ -809,14 +928,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     // The recipe's allowFile (Goose's permission file): the tools this start lists, in the agent's own form, and nothing
     // else, so the agent runs them unasked and our gate asks at the MCP call.
     const allowed = recipe.allowFile ? { [recipe.allowFile.path]: allowFileText(recipe.allowFile.form, listed.map((tool) => tool.name), serverName) } : {};
-    for (const [path, text] of [...Object.entries(recipe.files ?? {}), ...Object.entries(allowed)]) {
-      const clean = homePath(path);
-      if (!clean) throw new Error(`acp: the file ${JSON.stringify(path)} must be inside the private HOME`);
-      const file = join(home, clean);
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, text, { mode: 0o600 });
-      own.add(clean.split("\\").join("/"));
-    }
+    /** Writes `files` into HOME, each ours (never mirrored): the recipe's, its allowFile, and what its proxy names. */
+    const writeHome = (files: Readonly<Record<string, string>>) => {
+      for (const [path, text] of Object.entries(files)) {
+        const clean = homePath(path);
+        if (!clean) throw new Error(`acp: the file ${JSON.stringify(path)} must be inside the private HOME`);
+        const file = join(home, clean);
+        mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+        writeFileSync(file, text, { mode: 0o600 });
+        own.add(clean.split("\\").join("/"));
+      }
+    };
+    writeHome({ ...(recipe.files ?? {}), ...allowed });
     // The credentials the recipe names are never written: each path is an empty folder the agent cannot write a file at,
     // so an agent that tolerates a failed save (Cursor 2026.11.13 says so on stderr and runs on the key in its env) holds
     // its credential in memory alone, and a hard kill leaves none on disk. Nor are they mirrored, whatever their names and
@@ -831,9 +954,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     const key = randomBytes(32).toString("base64url");
-    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
+    const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), kinds: new Map(), effects: new Map(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
-    let proxy: { env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void } | undefined;
+    let proxy: Awaited<ReturnType<NonNullable<AcpHarnessOptions["proxy"]>>> | undefined;
     let agent: AgentProcess | undefined;
     let disposed: Promise<void> | undefined;
     /** Close the proxy this start holds, once: whoever comes first (the drive's end, or a start the stop overtook). */
@@ -843,10 +966,20 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       await open?.close().catch(() => {});
     };
     rt.mcp = mcp;
+    if (marker) rt.sealed = { root, marker };
+    /** Before the agent is given a session (session/new, session/load): the sealed work directory as this start laid it,
+     *  or the run ends (workChanged) and the start with it. */
+    const stillSealed = () => {
+      const why = rt.sealed && sealedWorkChanged(rt.sealed.root, rt.sealed.marker);
+      if (why !== undefined) throw new Error(workChanged(rt, why));
+    };
     rt.dispose = () =>
       (disposed ??= (async () => {
         stopped.abort(new Error("the agent's drive ended"));
-        if (agent) await Promise.race([agent.exited, sleep(EXIT_WAIT_MS)]);
+        if (agent) await Promise.race([Promise.all([agent.exited, rt.ownEnded]), sleep(EXIT_WAIT_MS)]);
+        // The sealed work directory is the owner's again once the agent is gone: the host can remove it, and the next
+        // start empties it.
+        if (rt.sealed) ownersAgain(rt.sealed.root);
         await mcp.close().catch(() => {});
         await closeProxy();
         // A recipe that names a credential the agent derives from its key (Cursor's auth.json): its HOME and tmp go with
@@ -874,6 +1007,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           await closeProxy();
           throw signal.reason ?? new Error("acp: the drive ended while the proxy started");
         }
+        // What the agent reads the proxy's address from where no variable names it (Muse's settings.json).
+        writeHome(proxy.files ?? {});
       }
       agent = startAgent({
         command: recipe.command,
@@ -897,6 +1032,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         keys: Object.values(keyEnv),
         ...(hushed ? { stderr: "none" as const } : {}),
         signal,
+        beforeKill: () => rt.ownEnd?.(),
         onUpdate: (notification) => onUpdate(rt, notification),
         onPermission: (request, connection) => onPermission(rt, request, connection),
       });
@@ -909,11 +1045,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (runs !== undefined) proxy.admit(runs);
       }
       // Under ownTools "refused", the processes the agent starts are read every OWN_WATCH_MS: any but our MCP bridge (the
-      // one process it is meant to start, for a recipe on MCP over stdio) means something of its own ran.
+      // one process it is meant to start, for a recipe on MCP over stdio) and the recipe's helpers means something of its
+      // own ran.
       if (recipe.ownTools === "refused" && agent.pid !== undefined) {
         if (!childrenListed()) log("acp: this host's /proc does not list a process's children, so the agent's own processes are not watched; its own tools are still refused");
         else {
           const pid = agent.pid;
+          // Kept apart from `proxy`, which its close clears while the last looks are still taken.
+          const given = proxy?.env ?? {};
           const node = realpathSync(process.execPath);
           // Over http the agent is given no bridge to start, so nothing it starts is let be, whatever its arguments say.
           const stdio = recipe.declares.mcp === "stdio";
@@ -923,24 +1062,97 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           // or the start is refused (below).
           const own = [recipe.command, ...(recipe.args ?? [])];
           const layers = agent.layers;
-          const look = () => {
-            const below = ownProcesses(pid);
+          // The groups processes below the launch were seen in, each with its members (a helper that calls setsid leaves
+          // the agent's), and the sessions made below it: a trip or a stop ends them. The launch's own group and session
+          // among them, for an agent that ends first and leaves a helper in it.
+          const { start: rootStart, seen } = launchSeen(pid);
+          // Run by a timer: a throw from any read in it (EMFILE, ENFILE) trips this run (watchedLook), never the runner.
+          const look = watchedLook(() => {
+            // From the launch down, and from each process seen before whose parent has ended, which no walk from it reaches.
+            const below = ownProcesses(pid, { strict: true, also: keptIn(seen) });
+            groupsSeen(below, seen);
             // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
             // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
             // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
             const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
             if (!way) return;
-            const stray = strayOf(below, way, bridge);
+            // The agent is the last on its way (agentWay); its helpers are matched below it, from it down.
+            const helped = helpersAmong(below, way, [...way].at(-1)!, helpers, home, undefined, seen.origins, given);
+            const stray = strayOf(below, way, (p) => bridge(p) || helped.has(p.pid));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
-          };
+          }, recipe.label ?? recipe.id, (words, fields) => trip(rt, words, fields), said);
           rt.ownLook = look;
           rt.ownFind = () => {
             rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
           };
+          // One file kept open for the last look, which reads one at a time: a process with no file left to open can then
+          // still read what to end.
+          let spare: number | undefined;
+          try {
+            spare = openSync("/dev/null", "r");
+          } catch {
+            // None left already: the last look is taken again until it can read.
+          }
+          let settle = () => {};
+          rt.ownEnded = new Promise((resolve) => (settle = resolve));
+          let again: ReturnType<typeof setTimeout> | undefined;
+          let wait = OWN_END_FIRST_MS;
+          let failed = false;
+          // An end that missed a read for want of a file kills nothing yet (endBelow's hold): killing a helper would leave
+          // the child it could not read to no later look. All it reached stays stopped until a look reads it whole, or
+          // OWN_HOLD_MS has passed or this process exits; then what was read is killed.
+          const stopped = new Map<number, number>();
+          let holdBy: number | undefined;
+          const endAgain = () => void (heldEnds.has(endNow) && agent!.alive() ? agent!.kill() : rt.ownEnd?.());
+          const endNow = () => {
+            holdBy = 0;
+            endAgain();
+          };
+          // Taken again until a read shows that nothing seen below the launch still runs: a read that failed (EMFILE,
+          // ENFILE) says nothing ended, and a killed process ends a moment after its signal. A read or a signal that fails
+          // part way still leaves nothing stopped (endBelow); it is said once, never thrown into a trip or an abort.
+          rt.ownEnd = () => {
+            if (spare !== undefined) {
+              try {
+                closeSync(spare);
+              } catch {
+                // Closed already.
+              }
+              spare = undefined;
+            }
+            let ended: boolean | "held" = false;
+            try {
+              ended = endBelow(pid, rootStart, seen, { stopped, hold: holdBy === undefined || performance.now() < holdBy });
+            } catch (error) {
+              if (!failed) log("acp: the last look below the agent failed part way; each process it stopped was killed, and it is taken again", { error: said(error) });
+              failed = true;
+            }
+            clearTimeout(again);
+            const held = ended === "held";
+            if (held) {
+              holdBy ??= performance.now() + OWN_HOLD_MS;
+              if (heldEnds.size === 0) process.once("exit", endHeld);
+              heldEnds.add(endNow);
+            } else if (heldEnds.delete(endNow) && heldEnds.size === 0) process.off("exit", endHeld);
+            if (ended === true) {
+              settle();
+              return false;
+            }
+            again = setTimeout(endAgain, wait);
+            // Held, it keeps this process up: what is stopped is still to be ended.
+            if (!held) again.unref();
+            wait = Math.min(wait * 2, OWN_END_MOST_MS);
+            return held;
+          };
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();
-          const stop = () => clearInterval(watch);
+          // The agent's end, or the drive's: what it started goes with it, in whatever group (an abort's kill ran the
+          // last look already, before it killed).
+          const stop = () => {
+            clearInterval(watch);
+            rt.ownEnd?.();
+          };
           signal.addEventListener("abort", stop, { once: true });
           void agent.exited.then(stop, stop);
         }
@@ -1011,6 +1223,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
       if (recipe.declares.load && last && !restart) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
+        stillSealed();
         rt.loading = true;
         try {
           opening = await ask("session/load", () => live.connection.agent.request("session/load", { sessionId: last, cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
@@ -1039,6 +1252,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         }
       }
       if (rt.fresh) {
+        stillSealed();
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
@@ -1184,6 +1398,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const pastLimit = new Promise<"past limit">((resolve) =>
         turn.stop.signal.addEventListener("abort", () => void (turn.limitHit && (limitTimer = setTimeout(() => resolve("past limit"), LIMIT_STOP_MS))), { once: true }),
       );
+      // The sealed work directory as its start laid it, before each prompt too: Muse 1.5.1 reads a trusted workspace's
+      // skills again at each one.
+      const unsealed = agent.sealed && !tripped ? sealedWorkChanged(agent.sealed.root, agent.sealed.marker) : undefined;
+      if (unsealed !== undefined) workChanged(agent, unsealed);
       const refusedBeforePrompt = tripped;
       try {
         if (!refusedBeforePrompt) {

@@ -23,7 +23,7 @@ import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
 import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, submissionsByUuid } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
 import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
@@ -216,6 +216,8 @@ export interface ClaudeAgentAdapterOptions {
 /** A session of an adapter made with `attach`: a client joins its conversation, its turns going through `door`. */
 export interface ClaudeAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
+  /** The run's background commands alive now: each list replaces the last for every client (attach.ts background). */
+  background(tasks: readonly { task_id: string; description: string }[]): void;
 }
 
 /** How long the CLI waits on a silent stream from a model on the host's own machine (an Ollama model): the longest the
@@ -490,7 +492,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const calls = new CallsInFlight();
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
-      const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
+      const contextWindow = spec.contextWindow ?? options.contextWindow;
+      const budget = windowBudget(contextWindow, spec.system);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
@@ -568,6 +571,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // route holds its thinking to redact it whole): the host has the CLI wait longer on it (streamIdleMs), never
         // dropping the stream at 5 minutes to ask again without one. Any other route keeps the CLI's own limit.
         ...(options.streamIdleMs ? { streamIdleMs: options.streamIdleMs } : {}),
+        ...(contextWindow ? { contextWindow } : {}),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
         ...(spec.systemEachClaim ? { systemSnapshot: false } : {}),
         ...(provider ? { credential: async () => provider.credential(), gatewayUrl: provider.origin } : { login: { at: login!, models: io.models } }),
@@ -744,12 +748,16 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       if (io.signal.aborted) await closeHost();
       return {
         get state() { return session.state; },
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
-          // A session with clients keeps the host's id: a client's turn is shown to it under its own id (attach.ts).
-          const id = hub && sent?.id && CLIENT_ID.test(sent.id) && !drive.state().submissions.some((one) => one.id === sent.id) ? sent.id : randomUUID();
+          // A session with clients keeps the host's id: a client's turn is shown to it under its own id, and the runner's says
+          // the text is no person's (attach.ts). One placed before is new, the runner's still told as its.
+          const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
+          const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+          const placed = kept !== undefined && drive.state().submissions.some((one) => one.id === kept);
+          const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
           await drive.submit({ id, kind: "prompt", text });
           // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
           kick();

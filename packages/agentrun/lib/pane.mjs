@@ -9,13 +9,18 @@ import { connect as tcp } from "node:net";
 import { connect as tls } from "node:tls";
 import { basename, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fundsLine, printable } from "./follow.mjs";
+import { capPause, fundsLine, printable } from "./follow.mjs";
 import { refusalExit } from "./login.mjs";
 import { consoleOf } from "./target.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 export const REFUSED = 2;
 export const ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** How long a run stays held for a background command still running after its last terminal left (serve's
+ *  ATTACH_BACKGROUND_HOLD_MS), in minutes. */
+export const BACKGROUND_HOLD_MINUTES = 60;
+/** The line both tools say when they leave a run open: a command still running in the background goes on, then stops. */
+export const backgroundLine = (runId, values) => `A command still running in the background goes on for up to ${BACKGROUND_HOLD_MINUTES} minutes, then stops. To stop it now: agentrun runs stop ${runId}${targetFlags(values)}`;
 /** An agent's id as the server takes one: a copy of packages/serve/src/validate.ts's ID (a letter or digit, then up to
  *  127 letters, digits, dots, underscores and dashes). Run ids keep ID. */
 export const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -32,6 +37,50 @@ export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
  *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
  *  its session is gone with it. */
 export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
+/** The server's close of a session whose run paused with nothing to do: a person's Enter or turn, or a message to the
+ *  run, wakes it. */
+export const RUN_PAUSED = { code: 1000, reason: "the run is paused" };
+export const PAUSED_WORDS = "paused after 10 minutes with nothing to do. A message wakes it.";
+/** Whether run `answer` (GET /runs/{id}), paused before, is paused no more: a message woke it, or it ended. */
+export const wokenOf = (answer) => answer?.status !== undefined && answer.idle_paused !== true;
+/** How often a paused run is read while its terminal waits for a person. */
+export const PAUSED_POLL_MS = 10_000;
+
+/** Waits, with no TUI on the terminal, on a paused run: `{ wake: true }` at Enter or once a read (`read()`, its answer)
+ *  finds it woken, `{ over }` with its end's status, `{ left }` at a signal. */
+export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_MS }) {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer;
+    const finish = (how) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stdin.off("data", typed);
+      stdin.pause();
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.off(signal, gone);
+      resolve(how);
+    };
+    const typed = (chunk) => String(chunk).includes("\n") && finish({ wake: true });
+    const gone = (signal) => finish({ left: typeof signal === "string" ? signal : true });
+    stdin.on("data", typed);
+    stdin.resume();
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, gone);
+    const look = async () => {
+      const answer = await read();
+      const over = endOf(answer);
+      if (over) return finish({ over });
+      if (wokenOf(answer)) return finish({ wake: true });
+      if (!done) timer = setTimeout(look, pollMs);
+    };
+    timer = setTimeout(look, pollMs);
+  });
+}
+/** How to go on with run `runId`, ended as `over` (endOf): a line, empty for an end no message opens again. */
+export const goOn = (over, runId, flags) => (over === "completed" || over === "stopped" ? `\n  To continue it: agentrun runs message ${runId} --content TEXT${flags}, then attach again` : "");
+/** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
+ *  to do `then`; else undefined. */
+export const atCap = (run, runId, flags, then = "attach again") => (run?.pending?.kind === "budget" ? `is paused at its cap. To go on: ${capPause(runId, run.pending).command}${flags}, then ${then}` : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -182,7 +231,7 @@ export async function checkPaneAgent({ cli, target, io, say, agent, harness = "c
   return read.answer;
 }
 
-/** The agent `repo` is, for the CLI `name`: the first made of those bound to it on `harness`, whichever CLI made it,
+/** The agent `repo` is, for the CLI `name`, `{ id, model }` (`model` its definition's, if any): the first made of those bound to it on `harness`, whichever CLI made it,
  *  else one made now. Agents bound to it on other harnesses alone refuse the start, in words, before any run: a run of
  *  one runs its own harness, which the CLI's client never attaches to. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
  *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
@@ -211,7 +260,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
       // Bound with no checkout: its runs start with no copy of the repository in their workspace.
       if (bound.definition?.checkout === undefined) io.stderr.write(`${say}: agent ${printable(bound.agent_id)} has no checkout, so its run starts with no copy of ${repo}; set "checkout": "repository" in its definition to have each run check it out\n`);
       io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
-      return bound.agent_id;
+      return { id: bound.agent_id, model: bound.definition?.model };
     }
     for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
     const id = agentIdOf(repo, taken);
@@ -234,7 +283,7 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
     }
     if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${made.refused.code}: ${made.refused.message} Name one with --agent AGENT_ID.`);
     io.stderr.write(`agentrun ${name}: made agent ${id} for ${repo}\n`);
-    return id;
+    return { id, model: definition.model };
   }
   throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
 }
@@ -321,8 +370,8 @@ async function broughtToToday({ cli, target, io, say, agents, listed, before, in
  *  short name the server reads), under the server's gateway: so the run about to start, and each after it, is on it. One
  *  line says the model changed, or that it did not and why, with the model the run is on; the start goes on in each case.
  *  An agent saved since it was read (another terminal's start at the same moment) is read again, once, and refused as at
- *  the first read when it no longer suits the TUI (paneAgentRefusal): no run starts on it. Returns the revision it saved,
- *  for the run to start on; undefined when it saved none. */
+ *  the first read when it no longer suits the TUI (paneAgentRefusal): no run starts on it. Returns the `model` the run is
+ *  on, when known, and the `revision` it saved, for the run to start on, when it saved one. */
 async function onOwnModel({ cli, target, io, say, label, harness, capabilities, agent, read, model }) {
   const gateway = capabilities.models?.route_prefix;
   const asked = model.includes("/") || typeof gateway !== "string" ? model : `${gateway}/${model}`;
@@ -341,12 +390,14 @@ async function onOwnModel({ cli, target, io, say, label, harness, capabilities, 
   // A short name the server reads as the model the agent is on already: nothing changed, nothing said.
   if (saved) {
     if (saved.definition?.model !== was) io.stderr.write(`${say}: agent ${agent} is now on ${printable(String(saved.definition?.model ?? asked))}, your ${label} model\n`);
-    return saved === read ? undefined : saved.revision;
+    return { model: saved.definition?.model, ...(saved === read ? {} : { revision: saved.revision }) };
   }
   const standard = Array.isArray(capabilities.harnesses) ? capabilities.harnesses.find((one) => one?.id === harness)?.default_model : undefined;
-  const on = `so this run is on ${printable(String(was ?? standard ?? "the server's default"))}`;
+  const kept = was ?? standard;
+  const on = `so this run is on ${printable(String(kept ?? "the server's default"))}`;
   const unknown = refused?.status === 422 && JSON.stringify(refused).includes("definition.model");
   io.stderr.write(`${say}: your ${label} model, ${printable(model)}, ${unknown ? `is not offered here, ${on}` : `was not set on agent ${agent}, ${on}: ${printable(not)}`}\n`);
+  return { model: kept };
 }
 
 /** The wait before a create another terminal is making under the same key (409 idempotency_in_progress) is sent again,
@@ -594,8 +645,9 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
   return { runId, existing: made.answer?.existing === true };
 }
 
-/** A new run of pane CLI `name`'s agent on `harness` (`label` names the agent made for it): `{ runId, made, agent }`, `made`
- *  false for a run the server answered with as existing (one joined, not this command's). The agent: --agent; else the one
+/** A new run of pane CLI `name`'s agent on `harness` (`label` names the agent made for it): `{ runId, made, agent, model }`,
+ *  `made` false for a run the server answered with as existing (one joined, not this command's), `model` the one a run of
+ *  this command's was started on, when known. The agent: --agent; else the one
  *  bound to this checkout's GitHub repo (repoAgent); else `variable`, else the agent named `name`. On AgentRun cloud, which
  *  binds no repo and scopes ids to the workspace: `variable`, else the caller's own (ownAgent). Every agent but the repo's
  *  (which repoAgent checked from the list it read) is read before any run, the caller's own on AgentRun cloud too, and
@@ -610,20 +662,22 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
   const hosted = values.agent === undefined && (repo || !env[variable]) ? await hostedCapabilities({ cli, target, io }) : undefined;
-  const agent = values.agent ?? (hosted ? env[variable] || (await ownAgent({ cli, target, io, name, harness, label, capabilities: hosted, flags: targetFlags(values) })) : repo ? await repoAgent({ cli, target, io, repo, name, harness, fallback }) : fallback);
+  const bound = repo && !hosted ? await repoAgent({ cli, target, io, repo, name, harness, fallback }) : undefined;
+  const agent = values.agent ?? bound?.id ?? (hosted ? env[variable] || (await ownAgent({ cli, target, io, name, harness, label, capabilities: hosted, flags: targetFlags(values) })) : fallback);
   if (!AGENT_ID.test(agent)) throw cli.fail(REFUSED, `${variable} ${agent}: not an id.`);
   // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
   const missing = values.agent === undefined && !repo && !hosted ? noAgentHint(name, variable) : undefined;
-  const repoChecked = values.agent === undefined && !hosted && Boolean(repo);
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
+  let on;
   const bodyOf = async () => {
-    const read = repoChecked ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
-    const revision = model && hosted && !env[variable] ? await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model }) : undefined;
-    return { input: { content: values.task ?? "" }, ...(repoChecked ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(revision !== undefined ? { revision } : {}) };
+    const read = bound ? undefined : await checkPaneAgent({ cli, target, io, say, agent, harness, missing });
+    const own = model && hosted && !env[variable] ? await onOwnModel({ cli, target, io, say, label, harness, capabilities: hosted, agent, read, model }) : undefined;
+    on = (own ?? bound ?? read?.definition)?.model;
+    return { input: { content: values.task ?? "" }, ...(bound ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(own?.revision !== undefined ? { revision: own.revision } : {}) };
   };
   const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf });
   io.stderr.write(`${say}: run ${started.runId}\n`);
-  return { runId: started.runId, made: !started.existing, agent };
+  return { runId: started.runId, made: !started.existing, agent, ...(typeof on === "string" && !started.existing ? { model: on } : {}) };
 }
 
 /** What `say` (a pane command) tells a person who gave --max-cost-usd `asked` to a run already started (--run, or the
@@ -686,8 +740,8 @@ export async function cancelUnattached({ cli, target, io, say, runId, ownMessage
     const read = await within("GET", run);
     if (read.late) return unconfirmed(late);
     if (!read.answer) return unconfirmed(read.refused?.message ?? "its state could not be read");
-    // Ended already: nothing to cancel, and nothing more to say.
-    if (endOf(read.answer)) return;
+    // Ended already: nothing to cancel, and nothing more to say. Nor for one that waits at its cap: paneUp said how to go on.
+    if (endOf(read.answer) || read.answer.pending?.kind === "budget") return;
     // Its person's messages, page by page: more than its own is work another client gave it.
     let messages = 0;
     let after = 0;
@@ -796,7 +850,7 @@ export function attachRefusal(status, message) {
  *  for none (unreachable, or `signal` aborted). A refusal (`refusal(status)`: 401 and 403) is read on for its words
  *  (`message`, refusalMessage): its body, until it ends, REFUSAL_MAX or REFUSAL_READ_MS. `keep`: a 101's socket is kept
  *  open and handed back once its head is whole, `{ status, socket, rest }`, `rest` the bytes that came after the head. */
-export function probe(base, path, token, signal, { refusal = (status) => status === 401 || status === 403, keep = false } = {}) {
+export function probe(base, path, token, signal, { refusal = (status) => status === 401 || status === 403, keep = false, wake = false } = {}) {
   return new Promise((resolve) => {
     const { socket, ready } = dial(base);
     let settled = false;
@@ -828,7 +882,7 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
     const closed = () => (refused ? words() : done(0));
     socket.once("close", closed);
     socket.once(ready, () => {
-      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", ...(wake ? ["AgentRun-Wake: 1"] : []), "", ""].join("\r\n"));
     });
     let head = "";
     /** A refusal's status once its head is in (401, 403); 0 before. */
@@ -867,14 +921,16 @@ export const attachPath = (target, runId, cli) => `${new URL(target.base).pathna
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
  *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. */
-export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
+export async function paneUp({ cli, target, io, runId, path, name, label, flags = "", say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended, refused, refusal = (status) => status === 401 || status === 403 }) {
   const base = new URL(target.base);
   const until = Date.now() + READY_MS;
   let said = "";
+  let waiting = "";
   let readAt = 0;
   for (;;) {
     if (signal?.aborted) return;
-    const { status, message } = await probe(base, path, target.token, signal, { refusal });
+    // The command is a person's own action: a run paused with nothing to do wakes for it.
+    const { status, message } = await probe(base, path, target.token, signal, { refusal, wake: true });
     if (signal?.aborted) return;
     if (status === 101) return;
     // Refused (`refusal`: 401 and 403 unless the command says more), the person is told so in the server's words, never
@@ -908,13 +964,16 @@ export async function paneUp({ cli, target, io, runId, path, name, label, say = 
     // 503: a server still starting (its store opening), waited for like a session not yet up.
     if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
     const run = read.answer ?? {};
+    if (typeof run.waiting?.message === "string" && run.waiting.message !== waiting) say((waiting = printable(run.waiting.message)));
     const over = endOf(run);
     if (over) {
       if (ended) return ended(over);
       // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
       const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
-      throw cli.fail(1, `Run ${runId} ended (${over}) before its ${label} came up${why}`);
+      throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${why}${goOn(over, runId, flags)}`);
     }
+    const waits = atCap(run, runId, flags);
+    if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);
     const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
     if (phase && phase !== said) say((said = phase));
     await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
