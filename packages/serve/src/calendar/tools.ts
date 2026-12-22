@@ -72,51 +72,57 @@ function calendarTool(host: ToolHost): ToolRegistration {
       },
     } as unknown as TSchema,
     replay: "safe",
-    execute: async (args, _api, context) => {
+    execute: async (args, api, context) => {
       // A run's own process holds no seal key: its runner opens the calendar for a run its revision grants it (held.ts).
       const atRunner = host.sealKey ? undefined : held();
       if (!host.store || (!host.sealKey && !atRunner)) return forModel(`${CALENDAR_EVENTS}: the calendar is read on the runner, which this run is not on.`, { isError: true });
-      const saved = host.sealKey ? await openCalendar(host.store, host.sealKey) : await atRunner!.calendar();
-      if (!saved) return forModel(`${CALENDAR_EVENTS}: ${NO_CALENDAR}`, { isError: true });
-      // The saved address, and once read every address it was redirected to: each cut from the answer and the calendar's texts.
-      let secret: string[] = [saved.url];
-      const clean = (text: string) => {
-        const cut = scrubAddress(text, secret);
-        return host.redact(cut);
-      };
-      const failed = (words: string) => forModel(clean(calendarError(`${CALENDAR_EVENTS}: ${words}`)), { isError: true });
-      const given = (isObject(args) ? args : {}) as { from?: unknown; to?: unknown };
-      const now = (host.now ?? new Date()).getTime();
-      const { CalendarError, readCalendar } = await import("./fetch.js");
-      const { eventsIn, isoIn, RepeatsError, serverZone, windowOf, WindowError, zoneNamed } = await import("./parse.js");
-      // Each text of the calendar's has the address cut out before it is cut short (parse.ts cut), and the answer again.
-      const scrub = (text: string) => scrubAddress(text, secret);
-      try {
-        // The window read first in the zone the save found, so a window refused is refused before any request.
-        windowOf(given, saved.time_zone ?? serverZone(), now);
-        // As the runner reaches an MCP server (runner/mcp-run.ts): the owner's private hosts, loopback on a local install,
-        // never at the ports of the server beside the runner (its own addresses, as calendar/routes.ts reads with them).
-        const { privateOAuthHosts } = await import("../mcp-private-hosts.js");
-        const reach = { ...(host.calendarLoopback ? { loopback: true } : {}), own: host.serverOwn ?? [], allowed: await privateOAuthHosts(host.store) };
-        const calendar = await readCalendar(saved.url, reach, undefined, context?.abortSignal);
-        secret = [saved.url, ...calendar.followed];
-        const window = windowOf(given, calendar.zone, now);
-        let found: ReturnType<typeof eventsIn>;
-        try {
-          found = eventsIn(calendar, window, { scrub });
-        } catch (error) {
-          if (error instanceof RepeatsError) return failed(error.message);
-          throw new CalendarError(`the calendar's events couldn't be read (${String((error as Error)?.message ?? error).slice(0, 200)})`);
-        }
-        const zone = zoneNamed(calendar.zone);
-        const text = calendarText({ calendar: scrub(calendar.name ?? saved.name ?? "Calendar"), time_zone: calendar.zone, from: isoIn(window.start, zone), to: isoIn(window.end, zone), events: found.events, truncated: found.truncated });
-        return forModel(clean(text));
-      } catch (error) {
-        if (error instanceof CalendarError || error instanceof WindowError) return failed(error.message);
-        throw error;
-      }
+      const given = isObject(args) ? args : {};
+      if (atRunner) return atRunner.calendarEvents(given, api?.callId, context?.abortSignal);
+      return calendarEvents(host, given, context?.abortSignal);
     },
   }) as unknown as ToolRegistration;
+}
+
+/** Read and format a single window where the store and seal key live. */
+export async function calendarEvents(host: Pick<ToolHost, "store" | "sealKey" | "now" | "calendarLoopback" | "serverOwn" | "redact">, args: Record<string, unknown>, signal?: AbortSignal) {
+  const saved = await openCalendar(host.store!, host.sealKey!);
+  if (!saved) return forModel(`${CALENDAR_EVENTS}: ${NO_CALENDAR}`, { isError: true });
+  // The saved address, and once read every address it was redirected to: each cut from the answer and the calendar's texts.
+  let secret: string[] = [saved.url];
+  const clean = (text: string) => {
+    const cut = scrubAddress(text, secret);
+    return host.redact(cut);
+  };
+  const failed = (words: string) => forModel(clean(calendarError(`${CALENDAR_EVENTS}: ${words}`)), { isError: true });
+  const now = (host.now ?? new Date()).getTime();
+  const { CalendarError, readCalendar } = await import("./fetch.js");
+  const { eventsIn, isoIn, RepeatsError, serverZone, windowOf, WindowError, zoneNamed } = await import("./parse.js");
+  // Each text of the calendar's has the address cut out before it is cut short (parse.ts cut), and the answer again.
+  const scrub = (text: string) => scrubAddress(text, secret);
+  try {
+    // The window read first in the zone the save found, so a window refused is refused before any request.
+    windowOf(args, saved.time_zone ?? serverZone(), now);
+    // As the runner reaches an MCP server (runner/mcp-run.ts): the owner's private hosts, loopback on a local install,
+    // never at the ports of the server beside the runner (its own addresses, as calendar/routes.ts reads with them).
+    const { privateOAuthHosts } = await import("../mcp-private-hosts.js");
+    const reach = { ...(host.calendarLoopback ? { loopback: true } : {}), own: host.serverOwn ?? [], allowed: await privateOAuthHosts(host.store!) };
+    const calendar = await readCalendar(saved.url, reach, undefined, signal);
+    secret = [saved.url, ...calendar.followed];
+    const window = windowOf(args, calendar.zone, now);
+    let found: ReturnType<typeof eventsIn>;
+    try {
+      found = eventsIn(calendar, window, { scrub });
+    } catch (error) {
+      if (error instanceof RepeatsError) return failed(error.message);
+      throw new CalendarError(`the calendar's events couldn't be read (${String((error as Error)?.message ?? error).slice(0, 200)})`);
+    }
+    const zone = zoneNamed(calendar.zone);
+    const text = calendarText({ calendar: scrub(calendar.name ?? saved.name ?? "Calendar"), time_zone: calendar.zone, from: isoIn(window.start, zone), to: isoIn(window.end, zone), events: found.events, truncated: found.truncated });
+    return forModel(clean(text));
+  } catch (error) {
+    if (error instanceof CalendarError || error instanceof WindowError) return failed(error.message);
+    throw error;
+  }
 }
 
 /** The tool's registration over `host`, as the host's bound tests list it (emailRegistrations' twin). */
