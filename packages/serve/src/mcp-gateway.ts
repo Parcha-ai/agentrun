@@ -357,8 +357,8 @@ type WholeText = { text: string; sent: string; withheld: () => boolean };
  *  structured content; a failed call's is its own words. Its `other` blocks (an image, a file) are no part of a value, so
  *  an answer that has some and no JSON is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. Each is
  *  read as the server sent it (`sent`) as well as cut by the run's redactor: its length is the longer of the two, and one
- *  the redactor withheld a part of (`withheld`: more than a value or a secret cut where it stands) is refused too, never
- *  handed on as what is left. */
+ *  the redactor withheld a part of (`withheld`: more than a value or a secret cut where it stands), or whose JSON it cut
+ *  into no JSON (a held value of digits, in a number), is refused too, never handed on as what is left. */
 function wholeAnswer(server: string, tool: string, { text, sent, withheld, other }: WholeText & { other: number }, structured: (() => WholeText) | undefined, isError: boolean): McpCallResult {
   const given = structured !== undefined && !isError && !isJson(text) ? structured() : { text, sent, withheld };
   const value = given.text;
@@ -367,7 +367,7 @@ function wholeAnswer(server: string, tool: string, { text, sent, withheld, other
   if (!isError) {
     const chars = Math.max(given.sent.length, value.length);
     if (chars > MCP_WHOLE_MAX) return tooLong(chars);
-    if (value.includes(REDACTED) && given.withheld()) return said(`${name} ran, and the run withheld its answer from the step: it holds a value the run keeps secret, or encoded data too long to check for one. Ask it for fewer fields, without the encoded data.`, true);
+    if (value.includes(REDACTED) && (given.withheld() || (isJson(given.sent) && !isJson(value)))) return said(`${name} ran, and the run withheld its answer from the step: it holds a value the run keeps secret, or encoded data too long to check for one. Ask it for fewer fields, without the encoded data.`, true);
   }
   if (other > 0 && !isError && !isJson(value)) return said(`${name} ran, and its answer is not JSON and holds ${other} block${other === 1 ? " that is" : "s that are"} not text, which a workflow's step can't read: call a tool that answers in text or JSON.`, true);
   if (value.length <= MCP_WHOLE_MAX) return said(value, isError);

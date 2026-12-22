@@ -484,6 +484,7 @@ test("a workflow step is given no answer the run's redactor cut into, and an ans
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const HELD = `not-a-secret-${"held-value-0123456789"}`;
+  const DIGITS = "482910573846";
   // A mail as a mail API answers it, its attachment base64url: one run the redactor can't read through.
   const blob = Buffer.from("%PDF-1.7 invoice line ".repeat(6_000)).toString("base64url");
   const mail = { id: "m1", subject: "Invoice", attachment: { filename: "invoice.pdf", data: blob } };
@@ -496,18 +497,22 @@ test("a workflow step is given no answer the run's redactor cut into, and an ans
     words: `Invoice from Acme.\n${blob}\nPlease pay by Friday.`,
     a_field: JSON.stringify({ id: "m1", body: `See the attachment. ${blob} Thanks.` }),
     held_words: `The key is ${HELD}, for Friday.`,
+    // A held value of digits alone, cut out of a JSON number: what is left is no JSON.
+    a_number: `{"id":"m1","code":${DIGITS}}`,
+    digits_in_words: JSON.stringify({ note: `the code is ${DIGITS}` }),
   };
   for (const [name, text] of Object.entries(answers)) fake.tools[name] = { description: name, input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text }] }) };
   // The mail as an embedded file: the gateway names the file above its text, so it is not JSON as a step is given it.
   fake.tools.embedded = { description: "embedded", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "resource", resource: { uri: "mail://m1", mimeType: "application/json", text: answers.laid_out } }] }) };
   // Words that are no JSON, beside the structured answer a step takes in their place.
   fake.tools.structured = { description: "structured", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: "1 mail." }], structuredContent: { id: "m1", body: `See the attachment. ${blob} Thanks.` } }) };
+  fake.tools.structured_number = { description: "structured number", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: "1 mail." }], structuredContent: { id: "m1", code: Number(DIGITS) } }) };
   const { heldRedactor } = await import("../dist/runner/redact.js");
   const redact = heldRedactor(keepText);
-  redact.hold([HELD]);
+  redact.hold([HELD, DIGITS]);
   const gateway = mcpGateway({ redact, pin: { fake: { url: fake.url, tools: Object.keys(fake.tools).map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir() });
   const call = (tool, whole = true) => gateway.call("fake", tool, {}, { signal: signal(), whole });
-  for (const tool of ["compact", "laid_out", "words", "a_field", "embedded", "structured"]) {
+  for (const tool of ["compact", "laid_out", "words", "a_field", "embedded", "structured", "a_number", "structured_number"]) {
     const said = await call(tool);
     assert.equal(said.isError, true, `${tool}: ${textOf(said).slice(0, 200)}`);
     assert.match(textOf(said), new RegExp(`^mcp:fake/${tool} ran, and the run withheld its answer from the step`));
@@ -521,6 +526,8 @@ test("a workflow step is given no answer the run's redactor cut into, and an ans
   assert.deepEqual(JSON.parse(textOf(held)), { note: "the key is [redacted]" });
   const words = await call("held_words");
   assert.deepEqual([words.isError, textOf(words)], [undefined, "The key is [redacted], for Friday."]);
+  const digits = await call("digits_in_words");
+  assert.deepEqual([digits.isError, JSON.parse(textOf(digits))], [undefined, { note: "the code is [redacted]" }]);
 });
 
 test("a token refreshed while a call is out is scrubbed too: its request carries the new one, and a server that echoes it never shows it in the answer, the error or the run's files", async (t) => {
