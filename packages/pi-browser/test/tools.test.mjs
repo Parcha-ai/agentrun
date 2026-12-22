@@ -27,7 +27,7 @@ const START = "https://example.test/start";
 const ARTICLE = { url: START, title: "Filing", text: "Menu Home Acme Corp file number 7741234 Footer", html: "<html><body><nav>Menu Home</nav><article><h1>Acme Corp</h1><p>File number <b>7741234</b></p></article><footer>Footer</footer></body></html>" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch, onObserver, snapshotSignal } = {}) {
+async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch, onObserver, executeSnapshot } = {}) {
   const filed = [];
   const browser = createBrowserExtension({
     provider: () => (typeof provider === "function" ? provider() : provider ?? backend.provider), driver: driver ?? fakeDriver(backend),
@@ -53,10 +53,10 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
   const models = createModels();
   models.setProvider(model.provider);
   const registry = createRegistry();
-  registry.install(!snapshotSignal ? browser.extension : {
+  registry.install(!executeSnapshot ? browser.extension : {
     ...browser.extension,
     tools: browser.extension.tools.map(tool => tool.name !== "snapshot" ? tool : {
-      ...tool, execute: (args, api, context) => tool.execute(args, api, withAbortSignal(snapshotSignal, context)),
+      ...tool, execute: (args, api, context) => executeSnapshot(signal => tool.execute(args, api, signal ? withAbortSignal(signal, context) : context)),
     }),
   });
   const harness = await Harness.open(new MemoryStorage(), { models, registry }, ctx);
@@ -678,7 +678,7 @@ test("allow cancels a snapshot during the observer handshake and the next read a
   };
   let afterAbort;
   const { texts, browser } = await session(t, [["snapshot"], ["browser_read"]], {
-    backend, policy: { actions: "allow" }, snapshotSignal: controller.signal,
+    backend, policy: { actions: "allow" }, executeSnapshot: run => run(controller.signal),
     sends: { holds: true }, openSendWatch, onObserver: row => notices.push(row.code),
     provider: { ...provider, attach: async (ref, signal) => {
       const target = await provider.attach(ref, signal);
@@ -919,6 +919,88 @@ for (const mode of ["reuse", "reconnect", "decline", "reconnect-decline", "cance
       assert.equal(result.same, true);
       assert.match(result.page, /Acme Corp/);
     }
+  });
+}
+
+for (const mode of ["ordinary", "pre-aborted", "bounded", "cancelled relaunch", "relaunch", "fixed", "invalid", "policy", "replay"]) {
+  test(`a call queued behind child interception respects its context and session (${mode})`, { timeout: 10000 }, async (t) => {
+    const enabling = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    const queued = Promise.withResolvers();
+    const { backend, provider, wire } = await interceptedBrowser(t, m => {
+      if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
+      enabling.resolve(m.id);
+      return true;
+    });
+    if (mode === "fixed") provider.caps = { ...provider.caps, fixedSession: true };
+    const controller = new AbortController();
+    const cancel = ["ordinary", "pre-aborted", "bounded", "cancelled relaunch"].includes(mode);
+    const driver = async target => {
+      const page = await fakeDriver(backend)(target);
+      if (backend.tally().attaches === 2) waiting.resolve();
+      return page;
+    };
+    let second, returnedFirst, firstResult, answer, replayed, started = false;
+    const snapshot = async (args, port, call) => {
+      if (started) {
+        const country = mode === "policy" ? "GB" : mode === "invalid" ? "invalid" : null;
+        const readPort = mode === "bounded" ? { ...port, session: () => port.session(new AbortController().signal) } : port;
+        const action = cancel && mode !== "cancelled relaunch"
+          ? pageTools().snapshot(args, readPort, call)
+          : custodyTools.browser_relaunch(country ? { geolocation: { country } } : {}, port);
+        queued.resolve();
+        return action;
+      }
+      started = true;
+      if (mode === "replay") await port.relaunch({});
+      const { effects } = await port.session();
+      wire.send({ method: "Target.attachedToTarget", params: {
+        sessionId: "S2", targetInfo: { targetId: "T2", type: "iframe", url: START }, waitingForDebugger: false,
+      } });
+      const id = await enabling.promise;
+      await port.dropped();
+      const first = port.session().then(s => s.driver.page()).catch(error => error.failure?.code ?? error.name);
+      await waiting.promise;
+      if (mode === "pre-aborted") controller.abort();
+      const next = second();
+      await Promise.race([queued.promise, next]);
+      // A second invocation of the same relaunch queues after it and finds its memo.
+      const replay = mode === "relaunch" ? custodyTools.browser_relaunch({}, port) : null;
+      if (cancel) controller.abort();
+      if (cancel || mode === "relaunch") {
+        let timer;
+        try {
+          returnedFirst = await Promise.race([
+            next.then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      } else await effects.flush();
+      if (mode !== "relaunch" || !returnedFirst) wire.send({ id, result: {} });
+      firstResult = await first;
+      answer = await next;
+      replayed = await replay;
+      return { content: [{ type: "text", text: "done" }] };
+    };
+    const { texts, sessions } = await session(t, [["snapshot"], ["browser_read"]], {
+      backend, provider, driver, policy: { actions: "ask" }, tools: { snapshot }, settle: true,
+      // Run the second caller under its own context while the first still holds the serializer.
+      executeSnapshot: run => { second = () => run(controller.signal); return run(); },
+    });
+    if (cancel || mode === "relaunch") assert.equal(returnedFirst, true, "the call must finish before the child replies");
+    const result = failure(answer.output[0].text);
+    if (cancel) assert.equal(result.code, "aborted");
+    else if (["invalid", "policy", "fixed"].includes(mode)) assert.equal(result.code, "refused");
+    else assert.equal(result.ok, true);
+    if (mode === "relaunch") {
+      assert.equal(firstResult, "session_replaced");
+      assert.equal(failure(replayed.content[0].text).session, result.session);
+    } else assert.equal(firstResult.title, ARTICLE.title);
+    assert.equal(backend.dispatched.some(row => row.op === "snapshot"), false);
+    assert.equal(backend.tally().releases, mode === "relaunch" ? 1 : 0);
+    assert.equal(backend.tally().creates, mode === "relaunch" ? 2 : 1);
+    assert.equal(sessions.sessions.at(-1).state, "live");
+    assert.match(texts[1], /Acme Corp/);
   });
 }
 

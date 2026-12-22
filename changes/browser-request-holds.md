@@ -6,7 +6,7 @@ Browser approvals apply only while the request is held. Standalone observers can
 
 Cancelling an observer connection also stops a pending WebSocket handshake. Under `allow`, browsing can continue after an observer outage. Cancelling a call or exceeding its reconnect deadline during setup discards the new driver and send watch.
 
-When a child frame joins, concurrent calls wait for interception setup without interrupting an existing approval. Releasing or closing the browser ends these waits without waiting for a frame to reply.
+When a child frame joins, concurrent calls wait for interception setup without interrupting an existing approval. Cancelled calls leave the queue immediately. Releasing, closing or replacing the browser ends obsolete waits without waiting for a frame to reply. A refused relaunch leaves other calls alone.
 
 If interception becomes unavailable or the browser changes hands between actions, the batch reports how many actions ran. An action that opened another tab still reports the tab change.
 

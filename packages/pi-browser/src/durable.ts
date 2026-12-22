@@ -191,6 +191,7 @@ type Owned = { cid: ConversationId; provider: BrowserProvider; ref: LeaseRef };
  *  for a record already billed in full. */
 type Bill = (tx: Tx, conversationId: ConversationId, record: SessionRecord, at: string, final: boolean, call?: { callId: string }) => Promise<ToolUsage | null>;
 type Readers<D extends PageDriver> = { options: BrowserExtensionOptions<D>; redact: Redact; Config: ConversationDocToken<BrowserConfig> };
+type PendingAttachment = { release: AbortController; relaunch: boolean };
 type Custody<D extends PageDriver> = Readers<D> & {
   name: string;
   Sessions: ConversationDocToken<SessionsState>;
@@ -202,7 +203,7 @@ type Custody<D extends PageDriver> = Readers<D> & {
   fences: Map<string, FenceMark>;
   serial: KeyedSerializer;
   /** Session acquisitions already queued or waiting for interception, by serializer key. */
-  attaching: Map<string, Set<AbortController>>;
+  attaching: Map<string, Set<PendingAttachment>>;
   idle: IdleTracker<ConversationId>;
   /** The poll of each session an idle release kept for a person (#1098), by tag: stopped when the session is released. */
   leaving: Map<string, () => void>;
@@ -330,7 +331,7 @@ const noHold = browserFailure("browser_unavailable", "The browser's request obse
 
 /** Interrupt only acquisition, never a decision already recording or the provider's create/commit. */
 function interruptSetup<D extends PageDriver>(c: Custody<D>, key: string): void {
-  for (const pending of c.attaching.get(key) ?? []) pending.abort(new BrowserFailureError(SESSION_REPLACED));
+  for (const { release } of c.attaching.get(key) ?? []) release.abort(new BrowserFailureError(SESSION_REPLACED));
 }
 
 const setupSignal = (scope: Scope, signal = scope.signal) => scope.released ? AbortSignal.any([signal, scope.released]) : signal;
@@ -442,13 +443,18 @@ async function settleCreating<D extends PageDriver>(c: Custody<D>, scope: Scope,
   try { await c.store.bindByTag(provider, rowOf(scope.cid, record), scope.commit, scope.signal); } catch (error) { throw failure(error, scope, c.redact); }
 }
 
+function checkedSpec(config: BrowserConfig, provider: BrowserProvider, tag: string, overrides: Overrides) {
+  const spec = sessionSpec(config, tag, overrides);
+  const unsupported = profileRefusal(spec, provider.caps) ?? navigationRefusal(spec, provider);
+  if (unsupported) throw new BrowserFailureError(unsupported);
+  return spec;
+}
+
 async function create<D extends PageDriver>(c: Custody<D>, scope: Scope, overrides: Overrides, presetTag?: string): Promise<{ record: SessionRecord; driver: D }> {
   const config = await scopeConfig(c, scope);
   const provider = await c.options.provider({ conversationId: scope.cid, plane: scope.plane, config });
   const tag = presetTag ?? leaseTag("ar", config.run, scope.cid, (await stateOf(c, scope)).sessions.length + 1);
-  const spec = sessionSpec(config, tag, overrides);
-  const unsupported = profileRefusal(spec, provider.caps) ?? navigationRefusal(spec, provider);
-  if (unsupported) throw new BrowserFailureError(unsupported);
+  const spec = checkedSpec(config, provider, tag, overrides);
   const plan = await planRestore(c.vault, config.vault, provider, spec);
   const record = newSessionRecord({ plane: scope.plane, tag, provider: provider.name, spec, at: now(), honours: provider.caps.settings });
   const row = rowOf(scope.cid, record);
@@ -565,13 +571,30 @@ async function captureSession<D extends PageDriver>(c: Custody<D>, tag: string, 
 
 const editState = <D extends PageDriver>(c: Custody<D>, scope: Scope, edit: (state: SessionsState) => void) =>
   scope.commit(async (tx) => edit(await tx.doc(c.Sessions, scope.cid)));
+
+/** A read-only check while queued. Only a new launch can make the current interception wait obsolete.
+ *  The serialized turn still owns the authoritative checks, memo, release and create. */
+async function replacesWaitingSession<D extends PageDriver>(c: Custody<D>, scope: Scope, api: ToolExecutionApi, slot: string, overrides: Overrides): Promise<boolean> {
+  const config = await scopeConfig(c, scope);
+  if (!needsHold(config.policy.actions) || relaunchRefusal(config.policy, overrides)) return false;
+  const provider = await c.options.provider({ conversationId: scope.cid, plane: scope.plane, config });
+  if (provider.caps.fixedSession) return false;
+  const launched = await api.memo<string>(slot, scope.context);
+  const state = await stateOf(c, scope);
+  const old = currentRecord(state, scope.plane);
+  if (old?.state !== "live" || c.held.observer(old.tag)?.holding || state.sessions.some(r => r.tag === launched)) return false;
+  checkedSpec(config, provider, launched ?? leaseTag("ar", config.run, scope.cid, state.sessions.length + 1), overrides);
+  return true;
+}
+
 async function relaunchOn<D extends PageDriver>(c: Custody<D>, scope: Scope, api: ToolExecutionApi, slot: string, overrides: Overrides): Promise<AttachedSession<D>> {
   const config = await scopeConfig(c, scope);
   const refusal = relaunchRefusal(config.policy, overrides);
   if (refusal) throw new BrowserFailureError(refusal);
   await refuseHeld(c, scope, currentRecord(await stateOf(c, scope), scope.plane));
   // A session the host assigned is the only one: refused before anything is released.
-  if ((await scopeProvider(c, scope)).caps.fixedSession) throw new BrowserFailureError(FIXED_SESSION_RELAUNCH);
+  const provider = await scopeProvider(c, scope);
+  if (provider.caps.fixedSession) throw new BrowserFailureError(FIXED_SESSION_RELAUNCH);
   // The relaunch's session is chosen in a memo before its create commits: a rerun runs on it or says
   // session_replaced, never a second launch; a memo with no record yet is an uncommitted create and goes ahead.
   const find = async (tag: string | undefined) => (await stateOf(c, scope)).sessions.find((r) => r.tag === tag);
@@ -586,7 +609,11 @@ async function relaunchOn<D extends PageDriver>(c: Custody<D>, scope: Scope, api
   const state = await stateOf(c, scope);
   const tag = launched ?? await api.memo(slot, leaseTag("ar", config.run, scope.cid, state.sessions.length + 1), scope.context);
   const old = currentRecord(state, scope.plane);
-  if (old && open(old) && old.tag !== tag) await releaseRecord(c, scope, old, "relaunch");
+  scope.signal.throwIfAborted();
+  if (old && open(old) && old.tag !== tag) {
+    checkedSpec(config, provider, tag, overrides);
+    await releaseRecord(c, scope, old, "relaunch");
+  }
   const made = await create(c, scope, overrides, tag);
   return attached(c, scope, made.record, made.driver, null);
 }
@@ -601,26 +628,39 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
   } };
   const key = `${scope.cid}:${scope.plane}`;
   // Register before queuing so release can interrupt the current wait and every read ahead of it.
-  const attach = (work: (scope: Scope) => Promise<AttachedSession<D>>, signal?: AbortSignal) => {
-    if (signal?.aborted) return Promise.reject(new QueuedReconnectAbort());
-    const pending = c.attaching.get(key) ?? new Set<AbortController>();
+  const attach = (work: (scope: Scope) => Promise<AttachedSession<D>>, { bound, replacement }: { bound?: AbortSignal; replacement?: Overrides }) => {
+    const signal = bound ? AbortSignal.any([scope.signal, bound]) : scope.signal;
+    const aborted = () => bound?.aborted ? new QueuedReconnectAbort() : scope.signal.reason;
+    if (signal.aborted) return Promise.reject(aborted());
+    const pending = c.attaching.get(key) ?? new Set<PendingAttachment>();
     const release = new AbortController();
-    pending.add(release);
+    const entry = { release, relaunch: !!replacement };
+    // Reserve our turn before awaiting validation. Only earlier reads can be superseded here.
+    // Another relaunch owns its own memo and must get its turn, even on a concurrent replay.
+    const ahead = replacement ? [...pending].filter(item => !item.relaunch) : [];
+    const prepare = async (overrides: Overrides) => {
+      const replaces = await replacesWaitingSession(c, scope, api, memo("relaunch"), overrides).catch(() => false);
+      if (!replaces || signal.aborted || release.signal.aborted) return;
+      for (const earlier of ahead) earlier.release.abort(new BrowserFailureError(SESSION_REPLACED));
+    };
+    const ready = replacement && ahead.length ? prepare(replacement) : undefined;
+    pending.add(entry);
     c.attaching.set(key, pending);
     // Only the wait for a turn is interruptible here. Once started, the attach owns its cleanup.
     let cancel: () => void;
-    const cancelled = signal && new Promise<never>((_, reject) => {
-      cancel = () => reject(new QueuedReconnectAbort());
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = () => reject(aborted());
       signal.addEventListener("abort", cancel, { once: true });
     });
-    const turn = c.serial.run(key, () => {
-      signal?.removeEventListener("abort", cancel);
-      signal?.throwIfAborted();
+    const turn = c.serial.run(key, async () => {
+      if (ready) await ready;
+      signal.removeEventListener("abort", cancel);
+      signal.throwIfAborted();
       release.signal.throwIfAborted();
       return work({ ...scope, released: release.signal });
     });
-    return (cancelled ? Promise.race([turn, cancelled]) : turn).finally(() => {
-      pending.delete(release);
+    return Promise.race([turn, cancelled]).finally(() => {
+      pending.delete(entry);
       if (!pending.size) c.attaching.delete(key);
     });
   };
@@ -641,8 +681,8 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       const { record, driver, note } = await acquire(c, scope, signal);
       await api.memo(memo("ran"), record.tag, context);
       return attached(c, scope, record, driver, note);
-    }, signal),
-    relaunch: (overrides) => attach(scope => relaunchOn(c, scope, api, memo("relaunch"), overrides)),
+    }, { bound: signal }),
+    relaunch: (overrides) => attach(scope => relaunchOn(c, scope, api, memo("relaunch"), overrides), { replacement: overrides }),
     // A held session is still the attached one (a person's): the live view's gate checks a release against it.
     current: async () => { const record = currentRecord(await stateOf(c, scope), scope.plane); return record && (open(record) || record.state === "held") ? record.tag : null; },
     release: () => releaseTurn(c, key, "tool", async () => {
