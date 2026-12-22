@@ -175,6 +175,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
         // The runner's ledger written before the run's end reads its late stop (its runner's flush, bounded there).
         ledgerSettled: () => channel.call("runner", "ledgerSettled", []),
+        clientsAttached: (attached) => channel.post("runner", "clients", [attached]),
         live: (reader) => void (read = reader),
         // Its first model request, told to its runner's claim reserve (run-child-host.ts starting).
         modelAsked: () => channel.post("runner", "asked", []),

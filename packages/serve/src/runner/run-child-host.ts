@@ -80,6 +80,7 @@ import { scratchHold } from "../store/scratch-hold.js";
 import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
+import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
@@ -1720,7 +1721,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const noExec = noExecRegionOf(made);
       const workspace = await runWorkspace();
       const say = typeof ask.say === "function" ? ask.say : undefined;
-      const computeLedgers = heldComputeLedgers(ask.compute, ledger);
+      // An ask that only ends the kept computer (kept-folder.ts) hands no ledger of the run's: given the runner's alone,
+      // computerForClaim would book the time an earlier claim left owed there, past the run's own ledger and its cap. It
+      // stays owed, and the claim's real ask, right after, books it.
+      const computeLedgers = typeof ask.turnedOff === "string" && ask.compute === undefined ? undefined : heldComputeLedgers(ask.compute, ledger);
       const at = stepNow();
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
@@ -1731,7 +1735,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
           // on the run's ledger in its process beside it (heldComputeLedgers).
-          compute: { ...computeLedgers, env: deps.env ?? {} },
+          ...(computeLedgers ? { compute: { ...computeLedgers, env: deps.env ?? {} } } : {}),
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
@@ -1869,8 +1873,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
-      // A computer held with no agent has none: nothing is written in its Workspace.
-      const copied = agentless ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
+      // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
+      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
@@ -2319,6 +2324,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
+  /** Whether a client is attached to the front of the run's process (a TUI's session), as that process last said. */
+  let attached = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -2803,6 +2810,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
                 // it a second margin.
                 return void (await endWaits.settled());
+              case "clients":
+                return void (attached = args[0] === true);
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
@@ -3041,6 +3050,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    heldForClients(): boolean {
+      return attached;
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once
