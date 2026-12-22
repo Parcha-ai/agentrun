@@ -46,6 +46,11 @@ export class BrowserFailureError extends Error {
   constructor(readonly failure: BrowserFailure) { super(failure.message); }
 }
 
+/** The reconnect never got a turn, so it tells us nothing about the browser's health. */
+export class QueuedReconnectAbort extends DOMException {
+  constructor() { super("The reconnect was cancelled while queued.", "AbortError"); }
+}
+
 /** A refusal, thrown: nothing was tried, and the same call would be refused again. */
 export const refusedError = (message: string): BrowserFailureError => new BrowserFailureError(browserFailure("refused", message));
 

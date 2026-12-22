@@ -5,7 +5,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { TSchema } from "typebox";
 import { browserSection, browserToolsFor, listedFor } from "./core/contract.js";
-import { BrowserFailureError, closeDriver, DRIVER_ACK_BEFORE_KILL_MS, settledWithin, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
+import { BrowserFailureError, QueuedReconnectAbort, closeDriver, DRIVER_ACK_BEFORE_KILL_MS, settledWithin, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
 import { forModel } from "./durable/result.js";
 import type { Decisions } from "./core/decisions.js";
 import type { EvidenceSink } from "./core/evidence.js";
@@ -601,15 +601,25 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
   } };
   const key = `${scope.cid}:${scope.plane}`;
   // Register before queuing so release can interrupt the current wait and every read ahead of it.
-  const attach = (work: (scope: Scope) => Promise<AttachedSession<D>>) => {
+  const attach = (work: (scope: Scope) => Promise<AttachedSession<D>>, signal?: AbortSignal) => {
+    if (signal?.aborted) return Promise.reject(new QueuedReconnectAbort());
     const pending = c.attaching.get(key) ?? new Set<AbortController>();
     const release = new AbortController();
     pending.add(release);
     c.attaching.set(key, pending);
-    return c.serial.run(key, () => {
+    // Only the wait for a turn is interruptible here. Once started, the attach owns its cleanup.
+    let cancel: () => void;
+    const cancelled = signal && new Promise<never>((_, reject) => {
+      cancel = () => reject(new QueuedReconnectAbort());
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    const turn = c.serial.run(key, () => {
+      signal?.removeEventListener("abort", cancel);
+      signal?.throwIfAborted();
       release.signal.throwIfAborted();
       return work({ ...scope, released: release.signal });
-    }).finally(() => {
+    });
+    return (cancelled ? Promise.race([turn, cancelled]) : turn).finally(() => {
       pending.delete(release);
       if (!pending.size) c.attaching.delete(key);
     });
@@ -620,8 +630,6 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
   const unrecorded = new Set<string>();
   const port: CustodyPort<D> = {
     session: (signal) => attach(async scope => {
-      // A reconnect can spend its whole budget queued behind another acquisition.
-      signal?.throwIfAborted();
       const ran = await api.memo<string>(memo("ran"), context);
       if (ran !== undefined) {
         const record = (await stateOf(c, scope)).sessions.find((r) => r.tag === ran);
@@ -633,7 +641,7 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       const { record, driver, note } = await acquire(c, scope, signal);
       await api.memo(memo("ran"), record.tag, context);
       return attached(c, scope, record, driver, note);
-    }),
+    }, signal),
     relaunch: (overrides) => attach(scope => relaunchOn(c, scope, api, memo("relaunch"), overrides)),
     // A held session is still the attached one (a person's): the live view's gate checks a release against it.
     current: async () => { const record = currentRecord(await stateOf(c, scope), scope.plane); return record && (open(record) || record.state === "held") ? record.tag : null; },

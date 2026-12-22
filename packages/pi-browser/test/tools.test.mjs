@@ -786,6 +786,7 @@ for (const mode of ["expired", "cancelled", "in budget"]) {
   test(`a reconnect queued behind a child frame respects the read deadline (${mode})`, { timeout: 10000 }, async (t) => {
     const enabling = Promise.withResolvers();
     const reattaching = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
     const { backend, provider, wire } = await interceptedBrowser(t, m => {
       if (m.method !== "Fetch.enable" || m.sessionId !== "S2") return false;
       enabling.resolve(m.id);
@@ -798,9 +799,10 @@ for (const mode of ["expired", "cancelled", "in budget"]) {
     };
     const controller = new AbortController();
     const read = pageTools({ reconnect: { budgetMs: mode === "expired" ? 100 : 5000, tryMs: 50, backoffMs: [] } }).snapshot;
-    let parallel, child, page, acquired = false;
+    let parallel, child, page, returnedFirst, acquired = false;
+    const finish = () => wire.send({ id: child, result: {} });
     const snapshot = async (args, port, call) => {
-      const out = await read(args, {
+      const reading = read(args, {
         ...port,
         dropped: async () => {
           await port.dropped();
@@ -815,15 +817,26 @@ for (const mode of ["expired", "cancelled", "in budget"]) {
         session: async signal => {
           if (!signal) return port.session();
           const pending = port.session(signal);
-          const finish = () => wire.send({ id: child, result: {} });
           if (mode === "in budget") finish();
-          else signal.addEventListener("abort", finish, { once: true });
+          else signal.addEventListener("abort", () => stopped.resolve(), { once: true });
           if (mode === "cancelled") controller.abort();
           const ready = await pending;
           acquired = true;
           return ready;
         },
       }, { ...call, signal: controller.signal });
+      if (mode !== "in budget") {
+        await stopped.promise;
+        // Keep the other acquisition blocked until the read returns. The timer only frees a stuck test.
+        let timer;
+        try {
+          returnedFirst = await Promise.race([
+            reading.then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+          ]);
+        } finally { clearTimeout(timer); finish(); }
+      }
+      const out = await reading;
       page = await parallel;
       return out;
     };
@@ -836,10 +849,14 @@ for (const mode of ["expired", "cancelled", "in budget"]) {
     assert.equal(backend.dispatched.filter(row => row.op === "snapshot").length, mode === "in budget" ? 1 : 0);
     if (mode === "in budget") assert.match(texts[0], /Acme Corp/);
     else {
+      assert.equal(returnedFirst, true, "the read must return before the child replies");
       assert.equal(seen[0].isError, true, texts[0]);
       const result = failure(texts[0]);
       assert.equal(result.code, mode === "expired" ? "browser_unavailable" : "aborted");
-      if (mode === "expired") assert.equal(result.retryable, true);
+      if (mode === "expired") {
+        assert.equal(result.retryable, true);
+        assert.doesNotMatch(result.message, /reconnected|restored|released/i);
+      }
     }
     assert.match(texts[1], /Acme Corp/);
     assert.equal(sessions.sessions.length, 1);
