@@ -252,8 +252,9 @@ provider spec.
 - **Lifetime:** the janitor's, by its label. Cube's only timer is an idle window that inbound traffic re-sets, and a
   create's or connect's `timeout: -1` switches it off ([lifecycle](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/lifecycle.md)),
   as every timer that ends a quiet machine must be ([create](PROVIDERS.md#the-eleven-members)). With no other timer, a
-  VM whose server is gone stays until the janitor or a person deletes it. Cube's `unknown` state (booting, an unread node,
-  or an exited main process) reads as starting, so the janitor still ends it. Cube keeps no label change: no extend.
+  VM whose server is gone stays until the janitor or a person deletes it. Cube's `unknown` state (creating, an unread
+  node, or an exited main process) reads as starting while the deadline is ahead and as stopped once it has passed, so
+  list() keeps it, never as ready, and the janitor's sweep ends it. Cube keeps no label change: no extend.
 - **Image:** the published box image registered as a template by the operator, with envd injected
   (`cubemastercli tpl create-from-image --image <box image> --expose-port 49983 --probe 49983 --probe-path /health
   --enable-inject-envd`, which writes `/usr/local/bin/envd`;

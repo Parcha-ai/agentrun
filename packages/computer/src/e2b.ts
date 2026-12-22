@@ -235,15 +235,30 @@ function createdEnd({ metadata, startedAt }: { metadata: Record<string, string>;
 /** The earliest end a moved timer gives E2B: a second past create's end and its rounding, so deadlineOf reads it as moved. */
 const clearOf = (created: number) => created + END_SLACK_MS + 1_000;
 
+/** Clock skew a deadline may carry past now + maxLifetimeMs before the janitor counts it unreadable (its SKEW_MS). */
+const SKEW_MS = 60_000;
+
+/** Whether a machine's deadline is ahead and readable, as the janitor's sweep reads one: a later one it would end. */
+function dueAhead(labels: Record<string, string>, maxLifetimeMs: number): boolean {
+	const time = deadlineOf({ labels })?.getTime() ?? Number.NaN;
+	const now = Date.now();
+	return !Number.isNaN(time) && time > now && time <= now + maxLifetimeMs + SKEW_MS;
+}
+
 /**
  * A sandbox as the adapter reads a machine, from getInfo or the listing alike: E2B's state (a paused one is stopped), its
  * start, its end. E2B keeps no metadata change, so once an extend moved its timer clear of create's end (extend), the
  * deadline label reads that end, up to the most the computer may live: a restarted provider reads the extend all the same.
- * A compatible cloud's (janitor) has no end of the vendor's: its timer is off. Its "unknown" (Cube's: still booting, or a
- * node it can't read for now, as well as a main process that exited) reads as starting, never gone: a machine read gone
- * is one the janitor no longer ends, and nothing else would.
+ * A compatible cloud's (`janitorMs`, its maxLifetimeMs: the janitor ends its machines) has no end of the vendor's: its
+ * timer is off. Its "unknown" (Cube's: still creating, or a node it can't read for now, as well as a main process that
+ * exited) is never gone, since a machine read gone is one the janitor no longer ends, and nothing else would. While its
+ * deadline is ahead it is starting, so create waits on a machine still booting. Once the sweep would end it (its
+ * deadline passed, or missing or unreadable, as the janitor reads one) it is stopped: provider.list() keeps only running
+ * and stopped machines, and the sweep deletes from that list, so the machine stays where the sweep finds it, and
+ * stopped is never ready.
  */
-function machineOf(info: SandboxInfo, janitor = false): Machine {
+function machineOf(info: SandboxInfo, janitorMs?: number): Machine {
+	const janitor = janitorMs !== undefined;
 	const labels = { ...(info.metadata ?? {}) };
 	const end = janitor ? undefined : dateOf(info.endAt);
 	const created = janitor ? undefined : createdEnd({ metadata: labels, startedAt: info.startedAt });
@@ -255,7 +270,8 @@ function machineOf(info: SandboxInfo, janitor = false): Machine {
 	const started = dateOf(info.startedAt);
 	// The SDK types E2B's two states; a compatible cloud's answer may carry others, read as they are.
 	const vendorState: string = info.state;
-	const state = vendorState === "running" ? "running" : vendorState === "paused" ? "stopped" : janitor && vendorState === "unknown" ? "starting" : "gone";
+	const unknown = janitor && dueAhead(labels, janitorMs) ? "starting" : "stopped";
+	const state = vendorState === "running" ? "running" : vendorState === "paused" ? "stopped" : janitor && vendorState === "unknown" ? unknown : "gone";
 	// What E2B says the sandbox was given (SandboxInfo's cpuCount and memoryMB), where it says it; E2B's answer has no disk.
 	const [cpus, memoryMb] = [positive(info.cpuCount), positive(info.memoryMB)];
 	const resources = { ...(cpus === undefined ? {} : { cpus }), ...(memoryMb === undefined ? {} : { memoryMb }) };
@@ -300,11 +316,14 @@ export class E2BHost implements MachineHost {
 	readonly #sandboxes = new Map<string, Sandbox>();
 	/** A compatible cloud's: the janitor ends its machines, and its timer is off (E2BCompatible). */
 	readonly #janitor: boolean;
+	/** The most a compatible cloud's computer may live, when #janitor: what its deadline is read against (machineOf). */
+	readonly #janitorMs: number | undefined;
 
 	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch, TemplateSdk?: E2BTemplateClass, compatible?: E2BCompatible) {
 		this.#Sandbox = Sandbox as SdkSandboxClass;
 		if (compatible) this.descriptor = compatible.descriptor;
 		this.#janitor = compatible !== undefined;
+		this.#janitorMs = compatible?.maxLifetimeMs;
 		const templates = TemplateSdk as Partial<Pick<SdkTemplate, "build" | "exists">> | undefined;
 		// A caller's image from a spec, where the SDK's Template builds one: exec alone, as a dial machine's start is the box
 		// template's agentrun-dial. E2B's alone: a compatible cloud builds its templates its own way.
@@ -529,7 +548,7 @@ export class E2BHost implements MachineHost {
 
 	/** getInfo; a sandbox E2B does not have (SandboxNotFoundError, index.mjs:5431) is not_found, which the adapter reads as none. */
 	async get(id: string, ctx: HostCall): Promise<Machine | undefined> {
-		return machineOf(await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal)), this.#janitor);
+		return machineOf(await this.#Sandbox.getInfo(id, this.#api(ctx.timeoutMs, ctx.signal)), this.#janitorMs);
 	}
 
 	/**
@@ -547,7 +566,7 @@ export class E2BHost implements MachineHost {
 			if (!Array.isArray(items)) throw new Error("Sandbox.list: a page that is not a list of sandboxes");
 			for (const sb of items) if (typeof sb?.sandboxId === "string") found.set(sb.sandboxId, sb);
 		}
-		return [...found.values()].map((info) => machineOf(info, this.#janitor));
+		return [...found.values()].map((info) => machineOf(info, this.#janitorMs));
 	}
 
 	/** Sandbox.kill, never signalled: a kill that cleans up after an abort must outlive it. */

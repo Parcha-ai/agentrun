@@ -182,23 +182,50 @@ test("a reconnect takes Cube's timer off again and reads no end: connect with ti
 	await assert.rejects(bare.host.port("sbx-1", 8080, { timeoutMs: 2_000 }), /Cube Sandbox gave sbx-1 no traffic token, so its ports would be public/);
 });
 
-test("get and list read Cube's states: running, paused as stopped, unknown (booting, or a node unread for now) as starting so the janitor still ends it; never an end of Cube's", async () => {
+test("get and list read Cube's states: running, paused as stopped, unknown (creating, or a node unread for now) as starting while its deadline is ahead and stopped once the sweep would end it, never gone; never an end of Cube's", async () => {
 	const startedAt = new Date("2026-12-20T10:00:00Z");
-	const info = (sandboxId, state) => ({ sandboxId, templateId: TEMPLATE, metadata: { [COMPUTER]: "1" }, startedAt, endAt: new Date("2026-12-20T10:05:00Z"), state, cpuCount: 2, memoryMB: 2048 });
-	const states = { "sbx-run": "running", "sbx-paused": "paused", "sbx-unknown": "unknown", "sbx-odd": "terminated" };
+	const ahead = new Date(Date.now() + 60 * 60_000).toISOString();
+	const deadlines = { "sbx-booting": ahead, "sbx-unknown": "2026-12-20T11:00:00.000Z", "sbx-unread": "soon", "sbx-far": new Date(Date.now() + 40 * 86_400_000).toISOString() };
+	const info = (sandboxId, state) => ({ sandboxId, templateId: TEMPLATE, metadata: { [COMPUTER]: "1", ...(deadlines[sandboxId] ? { "agentrun.computer.deadline": deadlines[sandboxId] } : {}) }, startedAt, endAt: new Date("2026-12-20T10:05:00Z"), state, cpuCount: 2, memoryMB: 2048 });
+	const states = { "sbx-run": "running", "sbx-paused": "paused", "sbx-booting": "unknown", "sbx-unknown": "unknown", "sbx-unread": "unknown", "sbx-far": "unknown", "sbx-none": "unknown", "sbx-odd": "terminated" };
+	const want = { "sbx-run": "running", "sbx-paused": "stopped", "sbx-booting": "starting", "sbx-unknown": "stopped", "sbx-unread": "stopped", "sbx-far": "stopped", "sbx-none": "stopped", "sbx-odd": "gone" };
 	const { provider } = setup({}, {
 		"Sandbox.getInfo": (id) => info(id, states[id]),
 		list: () => Object.entries(states).map(([id, state]) => info(id, state)),
 	});
 	const read = Object.fromEntries(await Promise.all(Object.keys(states).map(async (id) => [id, await provider.host.get(id, { timeoutMs: 1_000 })])));
-	assert.deepEqual(Object.fromEntries(Object.entries(read).map(([id, machine]) => [id, machine.state])), { "sbx-run": "running", "sbx-paused": "stopped", "sbx-unknown": "starting", "sbx-odd": "gone" });
+	assert.deepEqual(Object.fromEntries(Object.entries(read).map(([id, machine]) => [id, machine.state])), want);
 	for (const machine of Object.values(read)) {
 		assert.equal(machine.endsAt, undefined, "the timer is off: Cube's endAt is no end");
 		assert.deepEqual(machine.createdAt, startedAt);
 		assert.deepEqual(machine.resources, { cpus: 2, memoryMb: 2048 });
 	}
 	const listed = await provider.host.list({ [COMPUTER]: "1" }, { timeoutMs: 1_000 });
-	assert.deepEqual(listed.map(({ id, state }) => [id, state]), [["sbx-run", "running"], ["sbx-paused", "stopped"], ["sbx-unknown", "starting"], ["sbx-odd", "gone"]]);
+	assert.deepEqual(Object.fromEntries(listed.map(({ id, state }) => [id, state])), want);
+});
+
+test("a sandbox Cube reads unknown past its deadline stays in provider.list(), as stopped and never ready, and sweep() deletes it", async () => {
+	const { sweep } = await import("../dist/janitor.js");
+	const deadline = new Date("2026-12-20T11:00:00Z");
+	const labels = { [COMPUTER]: "1", "agentrun.computer.name": "computer-0123456789ab", "agentrun.computer.deadline": deadline.toISOString() };
+	const info = { sandboxId: "sbx-unknown", templateId: TEMPLATE, metadata: labels, startedAt: new Date("2026-12-20T10:00:00Z"), state: "unknown" };
+	let killed = false;
+	const gone = () => { throw Object.assign(new Error("sandbox not found"), { name: "SandboxNotFoundError" }); };
+	const { provider, rec } = setup({}, {
+		list: () => (killed ? [] : [info]),
+		"Sandbox.getInfo": () => (killed ? gone() : info),
+		"Sandbox.kill": () => (killed = true),
+	});
+	const listed = await provider.list({});
+	assert.equal(listed.ok, true, JSON.stringify(listed));
+	assert.deepEqual(listed.value.map(({ ref, state }) => [ref.id, ref.name, state]), [["sbx-unknown", "computer-0123456789ab", "stopped"]], "listed, and not running: nothing treats it as ready");
+	const kept = await sweep(provider, { now: new Date(deadline.getTime() - 1) });
+	assert.equal(kept.ok, true, JSON.stringify(kept));
+	assert.deepEqual(kept.value.deleted, [], "before its deadline it is kept");
+	const swept = await sweep(provider, { now: deadline });
+	assert.equal(swept.ok, true, JSON.stringify(swept));
+	assert.deepEqual(swept.value.deleted, ["computer-0123456789ab"]);
+	assert.ok(rec.calls.some(([name, id]) => name === "Sandbox.kill" && id === "sbx-unknown"), "the sandbox itself was killed");
 });
 
 test("check() refuses an image that is not a template's id or name, in Cube's words, with no call", () => {

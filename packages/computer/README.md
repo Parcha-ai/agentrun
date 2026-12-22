@@ -4061,8 +4061,10 @@ Three things differ from E2B, each from [Cube's docs](https://github.com/Tencent
   and a bridge sits silent for minutes, so every create and connect passes `timeoutMs: -1000`, which the SDK sends as
   `timeout: -1`, Cube's never. The janitor ends each computer at its deadline label (`lifetime: "janitor"`, at most 30
   days, a day by default). A computer whose server is gone stays until a janitor's sweep or a person deletes it.
-  Cube's `unknown` state (still booting, a node it can't read for now, or a main process that exited) reads as
-  `starting`, never `gone`, so the janitor still ends it.
+  Cube's `unknown` state (still creating, a node it can't read for now, or a main process that exited) is never `gone`:
+  it reads as `starting` while the computer's deadline is ahead, so create waits on one still booting, and as `stopped`
+  once the deadline has passed (or is missing or unreadable), so `list()` keeps showing it, never as ready, and the
+  janitor's sweep deletes it.
 - **The deadline can't move.** Cube keeps no label change: no `extend`.
 - **The image is the operator's template.** Cube builds templates from an image reference with its own CLI, not E2B's
   build API, and its template aliases answer in another shape, so there is no image build and no bake. Register the box
