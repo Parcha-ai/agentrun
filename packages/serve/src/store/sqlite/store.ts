@@ -98,6 +98,16 @@ async function checkMcpGuards(tx: SqliteExecutor, d: Dialect, guards: readonly M
   }
 }
 
+/** A runner ledger row's `mismatches` as read, or null when it is not a list of records: that run's row is unread. */
+function mismatchList(text: string): RunBookings["mismatches"] {
+  try {
+    const list: unknown = JSON.parse(text);
+    return Array.isArray(list) && list.every((one) => typeof one === "object" && one !== null) ? (list as NonNullable<RunBookings["mismatches"]>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Source authorization and admission share one transaction. Keep the settings locks before any agent/trigger/run
  * lock, in stable key order, so revocation either commits first and refuses admission or follows its completed write. */
 async function checkSettingsGuards(tx: SqliteExecutor, guards: readonly SettingsGuard[] = [], message = "The source grant changed before the write committed.", alsoLock: readonly string[] = []): Promise<void> {
@@ -2266,7 +2276,7 @@ class SqliteStore implements Store, LeaseStore {
         if (ledgers.size > 0) {
           try {
             const rows = await db.all<{ key: string; mismatches: string | null }>(`SELECT key, ${d.jsonText("value", ["mismatches"])} AS mismatches FROM settings WHERE key IN (${Array(ledgers.size).fill("?").join(", ")})`, ...ledgers.keys());
-            for (const row of rows) if (row.mismatches !== null) out.get(ledgers.get(row.key)!)!.mismatches = JSON.parse(row.mismatches);
+            for (const row of rows) if (row.mismatches !== null) out.get(ledgers.get(row.key)!)!.mismatches = mismatchList(row.mismatches);
           } catch {
             for (const id of ledgers.values()) out.get(id)!.mismatches = null;
           }

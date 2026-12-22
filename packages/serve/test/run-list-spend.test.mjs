@@ -309,6 +309,25 @@ test("a runner ledger row that cannot be read marks the paid tools incomplete", 
   assert.deepEqual((await spendOf(api, "one")).tools, { incomplete: true, lines });
 });
 
+test("a bad runner ledger row leaves only its own run incomplete", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await server(t);
+  const bad = { object: {}, text: "not a list", holed: [null] };
+  for (const [i, id] of ["good", ...Object.keys(bad)].entries()) {
+    const run = await working(store, id, i + 1);
+    await run.book(async (paid) => {
+      await paid.admit({ id: "a", name: "web_search", tool: "web_search", chargedBy: "parallel", holdUsd: 5, basis: "the test's" });
+      await paid.settle("a", 2, { awaitingCharge: { key: "a", ceilingUsd: 2, limitUsd: 2, unitLimit: 100 } });
+    });
+  }
+  const key = receiptDigest("a");
+  await store.settings.put("runner-ledger.good", { mismatches: [{ intended: key, observed: key, usd: 0.5 }] });
+  for (const [id, mismatches] of Object.entries(bad)) await store.settings.put(`runner-ledger.${id}`, { mismatches });
+  await listingSettled();
+  const at = (usd, incomplete) => ({ incomplete, lines: [{ turn: 1, charged_by: "parallel", usd }] });
+  assert.deepEqual((await spendOf(api, "good")).tools, at("0.5", false));
+  for (const id of Object.keys(bad)) assert.deepEqual((await spendOf(api, id)).tools, at("2", true), id);
+});
+
 test("an operator-paid decision leaves out the calls of its claim alone", { timeout: 120_000 }, async (t) => {
   const { api, store, listingSettled } = await server(t);
   const run = await working(store, "one");
