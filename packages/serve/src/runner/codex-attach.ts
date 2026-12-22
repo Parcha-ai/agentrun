@@ -31,7 +31,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { startUpstream } from "./codex-upstream.js";
 import { IMAGE_ENV_FILE, type CallOptions, type ComputerClient } from "@parcha/agentrun-computer";
 import type { codexPolicy as CodexPolicy } from "@parcha/agentrun-harness-codex";
-import { excludedName, SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
+import { excludedName, RAN_UNLISTED, SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
 import { ProxyRefusal, type ModelProxyHooks, type ProviderPolicy, type ProxyRequestContext } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
@@ -489,9 +489,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
 /** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
 const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
 
-/** Codex 0.172's features that would run, install or reach something where app-server runs (the runner), each off in the
+/** Codex's features (0.179) that would run, install or reach something where app-server runs (the runner), each off in the
  *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
-export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
+export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies", "external_agent_memory_import"];
 
 /** The variable app-server reads the model proxy's key from (the provider's `env_key`). */
 export const PANE_MODEL_KEY_ENV = "AGENTRUN_SESSION_MODEL_KEY";
@@ -615,6 +615,8 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     // stays the proxy's, which sets each request's model to it.
     `model = ${toml(bareModel(opts.model))}`,
     ...(opts.effort ? [`model_reasoning_effort = ${toml(opts.effort)}`] : []),
+    // Codex's catalog would turn this model's thinking summaries off, which its panes had before the catalog listed it.
+    ...(RAN_UNLISTED.has(bareModel(opts.model)) ? ['model_reasoning_summary = "auto"'] : []),
     'model_provider = "agentrun"',
     // The box is the sandbox: Codex's own would only fight it, and no command runs here.
     'approval_policy = "never"',

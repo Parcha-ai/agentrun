@@ -32,6 +32,15 @@ test("Codex's bundled catalog without apply_patch: that one field null on every 
   for (const text of ['', 'usage: codex …', '{}', '{"models":[]}', '{"models":[{"display_name":"x"}]}', '[1]']) assert.equal(withoutApplyPatch(text), undefined, text);
 });
 
+test("a model people ran before Codex's catalog listed it keeps what it ran with (the provider's effort and verbosity, summaries on): no other model's defaults change", () => {
+  const defaults = { default_reasoning_level: 'low', default_verbosity: 'low', default_reasoning_summary: 'none' };
+  const out = JSON.parse(withoutApplyPatch(JSON.stringify({ models: [entry('gpt-6.3-astra', defaults), entry('gpt-6.2-astra', defaults)] })));
+  assert.deepEqual(out.models, [
+    entry('gpt-6.3-astra', { ...defaults, apply_patch_tool_type: null, default_reasoning_level: null, default_verbosity: null, default_reasoning_summary: 'auto' }),
+    entry('gpt-6.2-astra', { ...defaults, apply_patch_tool_type: null }),
+  ]);
+});
+
 /** A spawn whose Codex prints `stdout` and exits `code`: each start it was asked for. */
 function codex(stdout, code = 0) {
   const spawned = [];
