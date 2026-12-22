@@ -294,3 +294,13 @@ test("a live operator hold makes only its own MCP refusal retryable", async () =
   assert.equal(waiting.retryable, true);
   assert.equal(waiting.text, unavailable);
 });
+
+test("only an MCP result names its source to the page guard, on each window", async () => {
+  for (const [surface, source] of [["mcp", "tool_result"], ["web", undefined]]) {
+    const sources = [];
+    await guardResult({ ...ask, surface, text: "a".repeat(16001) }, {
+      mode: "gate", check: allow, decider: { async guard(_url, _status, _text, ctx) { sources.push(ctx.source); return { wall: null, injection: 0.1 }; } },
+    });
+    assert.deepEqual(sources, [source, source], surface);
+  }
+});

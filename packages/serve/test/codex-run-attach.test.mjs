@@ -13,7 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
-import { agent, call, client, cookieOf, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
@@ -1754,5 +1754,37 @@ for (const late of [false, true]) {
     const inThread = again.resumed.result.thread.turns.flatMap((turn) => turn.items).filter((item) => item.type === "userMessage").map((item) => item.content.map((part) => part.text).join(""));
     assert.equal(inThread.filter((text) => text.includes("no room words")).length, 1, JSON.stringify(inThread));
     assert.ok((await read(api, id)).cost.usd < 5);
+  });
+}
+
+// A run's own process tells its runner whether a client is attached, and only that: a runner's close hands such a run back
+// at once, and drains one with no client as any other.
+for (const [name, client, drainMs] of [
+  ["a client attached: handed back at once", "attached", 60_000],
+  ["no client yet: drained", "none", 3_000],
+  ["its client left before the close: drained", "left", 3_000],
+]) {
+  test(`a runner closing on a codex run in its own process, ${name}`, { timeout: 180_000 }, async (t) => {
+    const { api, url, token, store, data, own, serverFacts } = await codexServe(t, { runner: false });
+    const events = [];
+    const close = await startInProcessRunner(data, { faux: undefined, mcpOwn: own, serverFacts, childRuns: {}, runnerTiming: { drainMs }, onEvent: (event) => void events.push(event) });
+    let closed = false;
+    t.after(() => (closed ? undefined : close()));
+    const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+    if (client !== "none") {
+      const tui = await attachWhenUp(t, url, token, id);
+      assert.ok((await tui.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
+      assert.ok((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+      if (client === "left") await tui.close();
+    }
+    // The process's word of its clients crosses its channel apart from the client's own frames.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    closed = true;
+    await close();
+    const drained = events.filter((event) => event.type === "drained");
+    assert.equal(drained.length, client === "attached" ? 0 : 1, JSON.stringify(events.map((event) => event.type)));
   });
 }

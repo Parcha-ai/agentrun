@@ -21,6 +21,7 @@ import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { AttachCli, Claim, Store } from "./store/store.js";
 
 import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachHarnessOf } from "./attach-clis.js";
+import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
 
 
@@ -72,8 +73,11 @@ export async function harnessAttach(store: Pick<Store, "runs" | "agents">, runId
   if (wanted === undefined) return false;
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown } | undefined;
   if (!body || typeof body !== "object" || body.pane !== undefined) return false;
-  const run = typeof body.harness === "string" ? undefined : await store.runs.get(runId);
-  const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody(((await store.agents.revision(run.revisionId))?.body ?? {}) as { harness?: string }) : undefined;
+  if (typeof body.harness === "string" && body.harness !== wanted) return false;
+  const run = await store.runs.get(runId);
+  const revision = run ? await store.agents.revision(run.revisionId) : undefined;
+  if (nativeOf(revision?.body)) return false;
+  const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody((revision?.body ?? {}) as { harness?: string }) : undefined;
   return harness === wanted;
 }
 

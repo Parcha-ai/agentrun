@@ -493,6 +493,8 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   await t.test("nothing reached a model request or the client, and nothing ran on the runner", async () => {
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     assert.ok(requests.length >= 7, `the model was asked (${requests.length})`);
+    // Nothing the pane's Codex sends tells the model to add a trailer of the tool's own to a commit.
+    assert.doesNotMatch(requests.join("\n"), /co-authored-by/i);
     for (const [i, body] of requests.entries()) {
       assert.ok(!body.includes(FILE_MARK) && !body.includes(ENV_MARK), `model request ${i + 1} holds a runner marker`);
       assert.ok(!body.includes("AGENTRUN_SESSION_MODEL_KEY="), `model request ${i + 1} holds app-server's own environment`);

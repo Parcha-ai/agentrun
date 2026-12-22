@@ -6,6 +6,7 @@ import { createTurnMessages } from "../dist/runner/loop/turn-messages.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { stores, queue, until, STEADY_LEASE, commandRow } from "./runner-support.mjs";
 import { claudeAgentSpec, closeOpenSessions } from "./conformance-claude-agent.mjs";
+import { closeOpenSessions as closeCodexSessions, codexSpec } from "./conformance-codex.mjs";
 import { suiteTools } from "../dist/runner/conformance/harness.js";
 import { quiet } from "../dist/runner/loop.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
@@ -261,3 +262,64 @@ async function steerPlacedCrash(t, client) {
 }
 test("the next runner places the untaken steer again and records one receipt", { timeout: 60_000 }, (t) => steerPlacedCrash(t));
 test("the next runner places a client's untaken steer again under the client's id and records one receipt", { timeout: 60_000 }, (t) => steerPlacedCrash(t, randomUUID()));
+
+// Codex, its runner lost once the adapter said the model took the steer and before the host's record of it: the next
+// claim's steer() places nothing again and Codex is owed nothing, so only the recovery can say it taken. Unsaid, the row
+// stays untaken and the run reads as owing that message for good.
+for (const [name, client] of [["", undefined], [" under the client's id", randomUUID()]]) {
+  test(`codex: the next runner records a steer its last one lost as it was taken${name}, once, and takes its row`, { timeout: 120_000 }, async (t) => {
+    const { server, runners, clock } = await stores({ runners: 2 });
+    const { tools, slowStarted, letSlowGo } = suiteTools();
+    const script = [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }];
+    const text = "check the totals";
+    const request = "agentrun:command:1";
+    const placedAs = client ?? request;
+    const receipts = [];
+    const requests = [];
+    const lost = Promise.withResolvers();
+    function start(store, runner, losing) {
+      const spec = codexSpec({ script, tools, hooks: quiet }, { requests });
+      const createLoop = createAdapterLoop(async (...args) => {
+        const pass = await spec(...args);
+        if (client) pass.attached = { held: () => false, used: () => undefined };
+        const open = pass.adapter.open;
+        pass.adapter.open = (options, io) => open(options, { ...io, onEvent: (event) => {
+          if (event.type === "message_taken" && event.ids.includes(placedAs)) {
+            if (losing) {
+              a.kill();
+              lost.resolve();
+              return;
+            }
+            receipts.push(runner);
+          }
+          return io.onEvent(event);
+        } });
+        return pass;
+      });
+      return startRunner({ store, name: runner, createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    }
+    await queue(server, "run");
+    const a = start(runners[0], "runner-a", true);
+    let b;
+    t.after(async () => { a.kill(); letSlowGo(); await a.close(); await b?.close(); await closeCodexSessions(); });
+    await slowStarted;
+    const row = await sendCommand(server, "run", { kind: "steer", body: { text, ...(client ? { message_id: client } : {}) } });
+    // Codex is sent a steer once the call in flight is in, so the call is let go once the steer has reached the session.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    letSlowGo();
+    await lost.promise;
+    assert.equal((await commandRow(server, "run", row.id)).takenAt, null);
+    clock.skewMs += 2 * STEADY_LEASE.leaseMs;
+    b = start(runners[1], "runner-b", false);
+    const run = () => server.runs.get("run");
+    await until(async () => (await run()).state === "ended", "the replacement ended the run", 60_000);
+    const { epoch, state } = await run();
+    const journal = server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state });
+    const { entries } = await journalRecords(journal, BACKGROUND_CONTEXT);
+    assert.deepEqual(receipts, ["runner-b"]);
+    const messages = entries.filter((e) => e.kind === "agentrun.message").map((e) => e.data).filter((m) => m.text === text && m.role !== "model");
+    assert.deepEqual(messages.map((m) => [m.role, m.requestId]), [["steer", request]], "on the record once");
+    const taken = await commandRow(server, "run", row.id);
+    assert.ok(taken.takenAt !== null && taken.refused === null, "its row is taken");
+  });
+}

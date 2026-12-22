@@ -638,7 +638,8 @@ test("hosted Jev: ranking uses only the selected account across key changes and 
     const env = layJevRunKey({
       ...hosted(gw, route), [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY, AGENTRUN_SERVE_FAUX_PARALLEL: FAUX_PARALLEL,
       AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB, TYPESAFE_API_KEY: TYPESAFE_KEY, PARALLEL_API_KEY: PARALLEL_KEY,
-      [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }),
+      // The page check of the results is the operator's on either route, so it is off where only ranking is read.
+      [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }), AGENTRUN_PAGE_GUARD: "off",
     }, { origin: gw.url, key: () => key });
     if (route === "operator_gateway") await bindRanking(t, env);
     for (key of [undefined, RUN_KEY, "next-run-key"]) {

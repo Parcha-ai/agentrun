@@ -23,7 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -32,7 +32,8 @@ import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, ty
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
-import { absorbedProviders } from "../prices.js";
+import { claimAbsorbed } from "../absorbed.js";
+import { absorbedOffKey, capAbsorbs } from "../prices.js";
 import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
@@ -53,7 +54,7 @@ import { foldCapRaiseState } from "./cap-raise-state.js";
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), and a person's own command's
  *  row (USER_SHELL), which is no turn: read past when a claim asks whether the run's root ends on its end (a fresh
  *  reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL]);
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN]);
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
  *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
@@ -392,7 +393,7 @@ export interface AdapterRunSpec {
   /** The run's model key holder (claim-secrets.ts claimModelKey), which its model routes read at each request: a command
    *  row opens it from the run's launch again before the command reaches the session, so a message's key (a replacement,
    *  or a run's first) is the one its next request carries. Absent: no gateway here, and the routes read the server's keys. */
-  readonly modelKey?: { fresh(): Promise<void> };
+  readonly modelKey?: { fresh(): Promise<void>; everHeld(): boolean };
   /** The JSON Schema the run's final answer's last json block meets (its revision's definition.output_schema). An answer
    *  that misses it is asked again once, in the same session under the same cap (the output contract's retry); absent:
    *  the run's answer is never checked here. */
@@ -439,6 +440,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   workflow: "a person's approval of a tool call",
   delivery: "a fal job's output",
   idle: "a message",
+  shutdown: "another runner's claim",
 };
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
@@ -503,6 +505,11 @@ export type AdapterRun = PiRun & {
   /** LoopDeps.claimLost: the spec's holds leave the run's computer for this runner's next claim of the run when it says
    *  the claim was lost (spec-holds.ts). Absent where no loop gave one: a lost claim's computer goes as before. */
   readonly claimLost?: () => boolean;
+  /** Whether the loop's first stop was its runner's shutdown: the release then keeps the run's computer for the next claim
+   *  (loop/release.ts), so its mount keeps the claim's credential when the claim's signal aborts. */
+  readonly shutDown?: () => boolean;
+  /** LoopDeps.clientsAttached: told by the run's front as clients attach and leave. */
+  readonly clientsAttached?: (attached: boolean) => void;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
@@ -832,6 +839,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get settled(): Promise<LoopEnd> | undefined { return loopStop.snapshot.settled; },
     get specNow() { return specNow; },
     get parked() { return parkedNow; },
+    // Read at the release, once the stop control below is made.
+    get shutDown() { return stopControl.loopStop.snapshot.reason?.kind === "shutdown"; },
     clearParked() { parkedNow = undefined; },
     get hostReleased() { return hostReleased; },
   });
@@ -892,6 +901,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let channelNow: ChannelPass | undefined;
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** The providers this run's cap absorbs: the server's (AGENTRUN_ABSORBED_PROVIDERS) less every name the claim's own MCP
+   *  servers book their priced steps under (mcp-gateway.ts: a step's charged_by is its server's saved name), so an
+   *  owner's server saved under an absorbed provider's name never leaves the cap: the set the server's room and prefixes
+   *  leave out (absorbed.ts platformAbsorbed). Once the claim has held a model key of the run's own, only the providers that
+   *  never bill that key stay in it (prices.ts absorbedOffKey): the server still leaves the others out, so the cap alone
+   *  counts them, once. Before the spec says whether it holds one, as if it did. */
+  // The claim's MCP as the loop bound it (mcp.current, below), never the spec read again: reading spec.mcp binds it.
+  const ownKey = (): boolean => (specNow === undefined ? true : specNow.modelKey?.everHeld() ?? false);
+  const runAbsorbed = (): ReadonlySet<string> => {
+    const absorbed = claimAbsorbed(process.env, mcp.current);
+    return ownKey() ? absorbedOffKey(absorbed, process.env) : absorbed;
+  };
   const reports = new EndReports(deps.signal);
   /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
   let runnerNow: string | undefined;
@@ -1314,8 +1335,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** A woken run's paused words are off its row. */
   let resumed = false;
   /** `markHold`: told once, at the first look that finds the run held (a client that attached after the turn's end read
-   *  none): the hold's row (HELD_FOR_CLIENTS) written then. */
-  const holdForClients = async (closed: Promise<unknown>, markHold?: () => void): Promise<boolean> => {
+   *  none): the hold's row (HELD_FOR_CLIENTS) written then. `turnOver`: false for the hold before a client's first
+   *  message, which follows no turn (no HOLD_TURN). */
+  const holdForClients = async (closed: Promise<unknown>, markHold?: () => void, turnOver = true): Promise<boolean> => {
     const attached = specNow?.attached;
     holdIdle = false;
     if (!attached) return false;
@@ -1327,6 +1349,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     holding = true;
     let ended: boolean;
     const waiting = () => afterTurn.length === 0 && steeredIn.length === 0 && !loopStop.snapshot.reason && !deps.signal.aborted && !gate?.sealed;
+    // The hold's start, once a client really holds the run after a turn (never before a client's first message): written on
+    // the root (HOLD_TURN) so the run's view can serve that turn's answer while the run stays open for its client. Bookkeeping:
+    // a write that fails costs only that early answer, never the run.
+    let told: Promise<unknown> | undefined;
+    const tell = (): void => {
+      if (told || !turnOver || !harness || !root) return;
+      const [journal, rootOf] = [harness, root];
+      told = journal.commit((tx) => tx.appendEntry(rootOf.id, { kind: HOLD_TURN, data: { at: now() } as unknown as JsonValue }), context).catch(() => undefined);
+    };
     try {
       // Under `holding`: a message placed while this commits is the next turn's.
       if (attached.woken && !resumed && harness && gate && !gate.sealed) {
@@ -1344,6 +1375,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             markHold();
             markHold = undefined;
           }
+          if (go) tell();
           return go;
         }, [stopping, shut]);
         if (ended || !waiting() || !attached.idle?.()) break;
@@ -1361,6 +1393,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
     } finally {
       holding = false;
+      await told;
     }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
   };
@@ -1657,7 +1690,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // raise, and it is refused in the pause's words (beforeRequest). It leaves at the run's stop too, unsent.
           // Its allowances are the run's now too: a raise's (raisedAllowances), else the spec's (its launch's).
           const launched = config.allowances;
-          const absorbed = absorbedProviders(process.env);
+          const absorbs = capAbsorbs(claimAbsorbed(process.env, mcp.current), process.env, ownKey);
           // Its model key the run's now too: one a raise's host grew (raisedKeyUsd), else the spec's, and none while the run
           // holds no key of its own (the spec's reads undefined). A host that grows the key with a raise (a ceiling above
           // the cap) has a request the key cannot hold park the run for that raise.
@@ -1680,7 +1713,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (leastCapUsd !== undefined && claimPhase.reflecting) return false;
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE && (leastCapUsd === undefined || leastCapUsd <= ceiling + CAP_TOLERANCE);
           };
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs }));
         };
         const flushed = { flush: () => deps.flush() };
         const decisionsBefore = await sessions.read(DECISION_SESSION);
@@ -1704,7 +1737,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  admission never holds it. 0 with none absorbed, and where a figure is unknown (the note then counts it, never
          *  less). */
         const absorbedIn = (records: readonly SessionRecord[]): number => {
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           if (absorbed.size === 0) return 0;
           const config = specNow?.runCap;
           const read = config?.rateOf ? ratedRecords(records, config.rateOf, config.servedBy) : records;
@@ -1729,7 +1762,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  note leaves them out of what the run holds, as the tools' gate leaves them out (wrapUpTaken reads each session
          *  withoutAbsorbed) and the cap's admission never counts them. */
         const absorbedOpen = { decisions: new Map<string, { usd: number; stays: boolean }>(), paid: new Map<string, { usd: number; stays: boolean }>() };
-        const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
+        const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && runAbsorbed().has(provider);
         /** A step's hold as the run's cap reads it: times the rate of the provider that charges for it on a run with rates
          *  (the kernel's capRate of its turn, which a step's `chargedBy` names), else itself. */
         const capHoldOf = (heldUsd: number, provider: string | undefined, meter: import("../turn-rates.js").Meter): number => {
@@ -1846,7 +1879,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
+        const runOf: AdapterRun = { harness, falDelivery, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2018,7 +2051,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await capSessions.beside();
           if (beside === null) return undefined;
           let others = beside;
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) {
             if (key === spec.session.key) continue;
             const read = sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed));
@@ -2207,7 +2240,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await capSessions.beside();
           if (beside === null) return null;
           let rest = beside;
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) {
             // The decisions' and paid calls' spend is their ledgers', added beside this as it stands, what an absorbed
             // provider charged there taken out at once (absorbedIn): never here too, read at the last admission.
@@ -2530,7 +2563,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await capSessions.beside();
           const reads: WrapUpRead[] = [];
           // A step a provider the server absorbs charged is left out, spent or in flight, as the cap's admission leaves it.
-          const absorbed = absorbedProviders(process.env);
+          const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
           const reachUsd = capReachOf(capUsd, ceilingNow())!;
@@ -3557,7 +3590,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
          *  ATTACH_FIRST_MS for the first to come), sent as the run's first turn; "lapsed" when none came. */
         async function firstClientTurn(theGate: Gate): Promise<TurnEnd | "lapsed"> {
-          if (!(await holdForClients(harness!.closed))) return "lapsed";
+          if (!(await holdForClients(harness!.closed, undefined, false))) return "lapsed";
           firstFromClient = false;
           return sendAfterTurn(theGate, afterTurn.shift()!);
         }
@@ -4381,8 +4414,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  the run's end. A commit that fails (the fence's refusal: a lost claim, whose run a later claim may hold already)
    *  keeps nothing either: the computer goes as at the run's end, and its row with it. */
   async function keepAtPark(on: Harness, cause: ParkCause): Promise<void> {
-    const summary = specNow?.keptWords?.();
-    if (!summary) return;
+    const kept = specNow?.keptWords?.();
+    if (!kept) return;
+    // An idle pause waits on no one's decision.
+    const summary = cause === "idle" ? kept.replace(/ while you decide\.$/, ".") : kept;
     const keep = specNow?.keep;
     if (keep && !(await keep().catch(() => false))) return;
     parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now() } as unknown as JsonValue }), context).then(() => cause, () => undefined);

@@ -448,12 +448,15 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // lapses or comes back, as a run read would tell. Only while queued, the one status that hides it: the pages of a run
     // that shows add no change at its claim's release, which a page reader (the console, follow) would read as nothing new.
     const held = status === "queued" ? (view.claim ? ":held" : ":unheld") : "";
+    // A working run that holds its turn's answer for an attached client (store-view.ts turnHeld) starts to hold after the last
+    // row, so that is a change too: its status and state read the same before and after.
+    const answered = status === "working" && view.result != null ? ":answered" : "";
     // The log is taken after the last await, so it is synced, paged and bounded in one go: one taken before a read let
     // go meanwhile (bound, for another run) would page a log no later read finds.
     const log = logOf(key);
     // The run's rows as they stand now, then its status and what it waits on: a change to any is one more change the page carries.
     apply(log);
-    log.setState(`${status}:${state}${held}${waiting.key ? `:${waiting.key}` : ""}`);
+    log.setState(`${status}:${state}${held}${answered}${waiting.key ? `:${waiting.key}` : ""}`);
     const page = log.page(after, limit);
     bound(key);
     // The run's whole Cost object, as GET /runs/{id} serves it (store-view costOfView): the page and the run read send the

@@ -718,6 +718,7 @@
         "DefinitionInput.max_cost_usd",
         "DefinitionInput.input_schema",
         "DefinitionInput.output_schema",
+        "Run.result",
         "RunResult.output",
         "DefinitionInput.instructions",
         "DefinitionInput.workflow",
@@ -62548,7 +62549,7 @@
             "items": {
               "$ref": "#/components/schemas/InputIssue"
             },
-            "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE for a capped run on a model with no price), as a 422 names each field."
+            "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE or AGENT_MODEL_PRICES for a capped run on a model with no price), as a 422 names each field."
           },
           "checks": {
             "type": "array",
@@ -63849,7 +63850,7 @@
                   "boolean",
                   "null"
                 ],
-                "description": "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.",
+                "description": "Whether that model has a price here, which a run's `max_cost_usd` needs: false for a gateway model (`source` `gateway`) with no `AGENT_MODEL_PRICE` or `AGENT_MODEL_PRICES` entry that pi-ai's catalog does not list in any form, whose answers' cost is unknown; a run with `max_cost_usd` on it is refused (409 agent_not_runnable, on `definition.model`), and one without runs with its cost unknown, never $0. Null while `ready` is false: no model, nothing to price.",
                 "x-agentrun-serve": "pricing/1"
               }
             }
@@ -69680,7 +69681,7 @@
               "reported",
               "unpriced"
             ],
-            "description": "How `usd` was reached. `charge`: what the account pays (hosted). On this server, by how the run's model requests were priced: `reported` when every request priced had its provider's or gateway's own figure (LiteLLM's `x-litellm-response-cost` header, OpenRouter's usage `cost`); `estimate` when any was priced from a price table (the model catalog, AGENT_MODEL_PRICE, a cut request counted at its hold; a native, SDK or imported run's figure, its harness's own); `unpriced` when no request was priced (none sent, refused at $0, or none with a known figure). A run's paid tool calls and decisions are charged at their own figures and do not change it. A streamed answer through LiteLLM states no cost in its headers, so such a run reads `estimate`.",
+            "description": "How `usd` was reached. `charge`: what the account pays (hosted). On this server, by how the run's model requests were priced: `reported` when every request priced had its provider's or gateway's own figure (LiteLLM's `x-litellm-response-cost` header, OpenRouter's usage `cost`); `estimate` when any was priced from a price table (the model catalog, AGENT_MODEL_PRICE, AGENT_MODEL_PRICES, a cut request counted at its hold; a native, SDK or imported run's figure, its harness's own); `unpriced` when no request was priced (none sent, refused at $0, or none with a known figure). A run's paid tool calls and decisions are charged at their own figures and do not change it. A streamed answer through LiteLLM states no cost in its headers, so such a run reads `estimate`.",
             "x-agentrun-serve": "costbasis/1"
           },
           "charge_state": {
@@ -70165,7 +70166,8 @@
                 "type": "null"
               }
             ],
-            "description": "Set when `completed`."
+            "description": "Set when `completed`.",
+            "x-agentrun-serve-note": "Also set on a run that is `working` and `idle` while a terminal attached to it keeps it open between turns, once a turn has ended: `output` is null and `final_answer` is that turn's answer, as a completed run's is. It is null again once the next turn starts, and when no runner holds the run. `agentrun runs wait` returns on it."
           },
           "error": {
             "oneOf": [

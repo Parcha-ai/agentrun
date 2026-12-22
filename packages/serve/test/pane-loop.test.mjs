@@ -1504,10 +1504,20 @@ test("a pane in a workspace started with github operator: its repository is clon
   const authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
   const site = await gitHttp(t, gh, { authorization });
   const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token, expires_at: new Date(Date.now() + 3600_000).toISOString() })));
+  const apiSeen = [];
+  const github = createServer((req, res) => {
+    apiSeen.push(`${req.method} ${req.url}`);
+    if (req.url === "/graphql") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { viewer: { login: "agentrun-faux[bot]", databaseId: 4242 } } }));
+    res.writeHead(204).end();
+  });
+  await new Promise((resolve) => github.listen(0, "127.0.0.1", resolve));
+  t.after(() => (github.closeAllConnections(), github.close()));
+  const api = `http://127.0.0.1:${github.address().port}`;
   const { server, entries, logged, dir } = await paneRun(t, {
     workspace: "team:acme",
     launched: { repo: "acme/private", github: "operator" },
-    hosted: { githubWeb: site.url },
+    // The operator's token is checked against a GitHub of the test's own (the App's name, the token's revoke).
+    hosted: { githubWeb: site.url, githubApi: api },
     setup: async (stored, data) => {
       await writeLearningJudge(stored.settings, { judged: false, relay: true });
       t.after(besideLearningJudge(data, { url: hook.url, secret: mintSecret() }));
@@ -1529,6 +1539,8 @@ test("a pane in a workspace started with github operator: its repository is clon
   assert.ok(!kept.includes(token) && !kept.includes(authorization.slice("Basic ".length)), "nothing of the token is written into the workspace's repository");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  await until(async () => apiSeen.includes("DELETE /installation/token"), `the token is revoked at the test's GitHub: ${apiSeen.join(", ")}`);
+  assert.ok(apiSeen.includes("POST /graphql"), "and its App was asked there");
 });
 
 // A pane run started with its own 1Password token (onepassword/run-token.ts): the claim carries it into the run's

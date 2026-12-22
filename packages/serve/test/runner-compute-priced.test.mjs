@@ -475,8 +475,9 @@ test("a checkout that throws after the capture at the run's end skips the end's 
 
 test("a shutdown that lands during the run's end, its checkout throwing: no end follows, and the claim's release settles what the end left owed, the capture's time booked once", { timeout: 120_000 }, async (t) => {
   // The runner closes while the end is at its checkout, and the checkout then throws. The stop seals the loop, so no
-  // failed end is written after it, and the run is left to the next runner. The settle the end skipped is the release's:
-  // the session is already let go there, so the release books the time owed rather than drop it.
+  // failed end is written after it, and the run is left to the next runner, its desktop kept for that claim (a shutdown
+  // keeps it as a park does). The settle the end skipped is the release's: the session is already let go there, so the
+  // release books the time owed rather than drop it.
   let checkouts = 0;
   let closing;
   const endCheckout = async ({ close }) => {
@@ -494,9 +495,9 @@ test("a shutdown that lands during the run's end, its checkout throwing: no end 
   const { row, interval } = await captureRun(t, { captureMs: 20_000, endCheckout, rested });
   assert.equal(checkouts, 1, "the end reached the checkout once, and no second end followed");
   assert.deepEqual([row.state, row.runner], ["running", null], `the run is left to the next runner: ${JSON.stringify(row)}`);
+  assert.deepEqual([interval.kept, interval.endedAt], [true, null], "the desktop kept for the next claim, not ended");
   assert.ok(interval.bookedMs >= 20_000, `the capture's 20000 ms booked by the release's settle: ${interval.bookedMs} ms`);
-  assert.ok(interval.bookedMs <= interval.endedAt - interval.startedAt + 1_000, `booked once: ${interval.bookedMs} ms over a life of ${interval.endedAt - interval.startedAt} ms`);
-  assert.ok(interval.endedAt - interval.startedAt - interval.bookedMs < 1_000, `no capture time unheld: life ${interval.endedAt - interval.startedAt} ms, booked ${interval.bookedMs} ms`);
+  assert.ok(interval.bookedMs <= 21_000, `booked once: ${interval.bookedMs} ms`);
 });
 
 test("a capture at the run's end that ignores its abort holds the end no longer than its time and a margin: the end goes on with the project uncertain", { timeout: 120_000 }, async (t) => {

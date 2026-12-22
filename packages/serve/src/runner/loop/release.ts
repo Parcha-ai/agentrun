@@ -30,6 +30,9 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
     };
   } | undefined;
   readonly parked: ParkCause | undefined;
+  /** The loop's first stop was its runner's shutdown: the run goes to another runner's claim, and its release keeps the
+   *  computer for it as a park does (ParkCause "shutdown"). */
+  readonly shutDown?: boolean;
   clearParked(): void;
   readonly hostReleased: boolean;
 }) {
@@ -43,7 +46,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
     // Take both fields before calling out. A reentrant close must not
     // release twice or pass this park cause to the next binding.
     const release = releaseNow;
-    const parked = live.parked;
+    const parked = live.parked ?? (live.shutDown ? "shutdown" : undefined);
     releaseNow = undefined;
     live.clearParked();
     return release?.(parked ? { parked } : {}).catch((error: unknown) => console.warn(`[runner] its run's release failed: ${said(error)}`));

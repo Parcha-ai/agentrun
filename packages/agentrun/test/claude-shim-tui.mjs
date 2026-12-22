@@ -4,7 +4,7 @@
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered. Prints one JSON line: each capture of the pane, the frames
-// the front got, and the shim's request log.
+// the front got, the shim's request log, and why the shim said it was over, if it did.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
@@ -17,6 +17,15 @@ execFileSync("ip", ["link", "set", "lo", "up"]);
 const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const history = fixture("history.jsonl");
 const live = fixture("live.jsonl");
+// Before the recorded last words, a file edit as the run's box tool takes it: the recorded bash call and result, renamed.
+history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
+  const message = structuredClone(recorded);
+  message.uuid = randomUUID();
+  const [block] = message.message.content;
+  if (block.type === "tool_use") Object.assign(block, { id: "toolu_edit1", name: "mcp__hands__edit", input: { path: "/workspace/a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] } }), (message.message.id = "msg_edit1");
+  else Object.assign(block, { tool_use_id: "toolu_edit1" });
+  return message;
+}));
 const got = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -101,6 +110,8 @@ const attach = () =>
 
 const log = [];
 const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line) });
+let closed;
+shim.closed.then((how) => (closed = how));
 const launch = claudeLaunch(shim);
 // The TUI under tmux, its env in a script: tmux would hand it the server's env, not this one.
 const script = join(dir, "tui.sh");
@@ -146,8 +157,9 @@ const runsIn = () => readdirSync("/proc").some((pid) => {
   }
 });
 for (const end = Date.now() + 10_000; runsIn() && Date.now() < end; ) await sleep(100);
+const closedThen = closed;
 shim.close();
 launch.cleanup();
 front.close();
-process.stdout.write(`${JSON.stringify({ failed, caps, got, log })}\n`);
+process.stdout.write(`${JSON.stringify({ failed, caps, got, log, closed: closedThen })}\n`);
 process.exit(0);

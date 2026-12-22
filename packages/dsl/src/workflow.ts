@@ -1371,16 +1371,17 @@ function checkDocument(
           const p = node.poll;
           if (!isRecord(p)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): poll must be an object`);
           else {
-            const resultShape = node.via === "shell" ? shapeFromSchema(SHELL_RESULT_SCHEMA) : node.out && (Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined) ? shapeFromSchema(workflow.schemas[node.out] as Record<string, unknown>) : undefined;
+            const resultSchema = node.via === "shell" ? SHELL_RESULT_SCHEMA : node.out && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined;
+            const listed = isRecord(resultSchema) && isRecord(resultSchema.properties) ? Object.keys(resultSchema.properties).join(", ") : undefined;
             for (const [name, pred] of [["until", p.until], ["fail_when", p.fail_when]] as const) {
               if (pred === undefined) { if (name === "until") fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): poll.until is required`); continue; }
               if (!checkPredicate(pred, label, path, `poll.${name}`, "poll")) continue;
               const read = negated(pred) as { predicate?: string; path?: string; pages?: unknown };
               const predPath = read.path;
-              if (resultShape && typeof resultShape === "object" && predPath && resultPathMissing(resultShape, predPath)) fail("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): poll.${name} path "${predPath}" is not in the declared result shape (${Object.keys(resultShape as object).join(", ")}); the poll could never settle`);
+              if (listed !== undefined && predPath && resultPathMissing(resultSchema, predPath)) fail("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): poll.${name} path "${predPath}" is not in the declared result shape (${listed}); the poll could never settle`);
               // quote_missing also reads its pages from the result: one outside it misses every quote, poll after poll.
-              if (resultShape && typeof resultShape === "object" && read.predicate === "quote_missing" && Array.isArray(read.pages)) for (const page of read.pages) {
-                if (typeof page === "string" && page && resultPathMissing(resultShape, page)) fail("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): poll.${name} pages "${page}" is not in the declared result shape (${Object.keys(resultShape as object).join(", ")}); every quote would miss and the poll could never settle`);
+              if (listed !== undefined && read.predicate === "quote_missing" && Array.isArray(read.pages)) for (const page of read.pages) {
+                if (typeof page === "string" && page && resultPathMissing(resultSchema, page)) fail("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): poll.${name} pages "${page}" is not in the declared result shape (${listed}); every quote would miss and the poll could never settle`);
               }
             }
             if (!(Number.isFinite(p.interval_s) && p.interval_s >= 0.1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): poll.interval_s must be a finite number of at least 0.1 seconds`);

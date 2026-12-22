@@ -249,6 +249,9 @@ test("the CLI's every built-in, the web, a sub-agent and another MCP server are 
   t.diagnostic(`blocks: ${[...types].sort().join(', ')}`);
   t.diagnostic(`requests: ${forwarded.length}, main-model: ${main}, sdk ${CLAUDE_AGENT_SDK_VERSION}`);
   assert.ok(forwarded.length >= plan.length, 'every model request came through the proxy, with the provider key');
+  // Nothing the CLI sends tells the model to add a trailer of the tool's own to a commit.
+  assert.equal(asked.settings.includeCoAuthoredBy, false);
+  for (const r of forwarded) assert.doesNotMatch(JSON.stringify(r.body), /co-authored-by/i);
 });
 
 // With webSearch on, one tool of the CLI's runs: WebSearch, which asks the provider for its web search in a request of its

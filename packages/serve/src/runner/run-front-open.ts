@@ -27,8 +27,8 @@ export interface RunFrontOpen {
   readonly endedByPerson: () => boolean;
   /** Whether the run is parking idle: its clients are told it paused (RUN_PAUSED). */
   readonly pausedIdle: () => boolean;
-  /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs">;
+  /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "notice">;
   readonly log: (line: string) => void;
 }
 

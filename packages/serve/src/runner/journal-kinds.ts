@@ -16,6 +16,12 @@ import type { FailureCause } from "./failure-cause.js";
  *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
 export const PANE_TURN = "agentrun.pane.turn";
 
+/** A CLI run's turn is over and the run holds for a client attached to its session (adapter-loop.ts holdForClients): written
+ *  once as the hold starts, on the root, never for a run no client holds, and never before a client's first message. The run's
+ *  view serves the turn's answer as its result while no turn started and no end came since (store-view.ts). Data only
+ *  (`{at}`): neither a call nor a message, so readers pass over it. */
+export const HOLD_TURN = "agentrun.turn.held";
+
 /** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
  *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
  *  is told these, never the disk's files again, so nothing written there after its start reaches it. */

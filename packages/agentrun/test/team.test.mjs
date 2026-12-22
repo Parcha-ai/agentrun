@@ -14,7 +14,7 @@ import { cli, scratch } from "./support.mjs";
 const SCHEMA = { type: "object", required: ["company"], properties: { company: { type: "string" }, depth: { type: "string", enum: ["quick", "deep"] } }, additionalProperties: false };
 
 /** The fake: agents `mapper` (SCHEMA), `plain` (no input_schema) and `reducer`; every request kept. */
-async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0, keepHeld = true } = {}) {
+async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0, keepHeld = true, heldTurn = false } = {}) {
   // control.heldByOther may be turned on mid-test: the balance held by a run outside any batch from then on.
   const control = { heldByOther };
   const rated = new Set();
@@ -89,7 +89,7 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       const before = [...runs.values()].filter((run) => run.labels?.team === start.labels?.team && run.labels?.["team-line"] === start.labels?.["team-line"] && run.labels?.["team-input"] === start.labels?.["team-input"]).length;
       const fails = text.includes("FAIL") && before < (text.includes("FAIL2") ? 2 : 1);
       const ended = fails ? "failed" : "completed";
-      const run = { run_id: id, agent_id: agentId, created_at: new Date(Date.now() + runs.size).toISOString(), labels: start.labels, status: workMs ? "working" : ended, input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
+      const run = { run_id: id, agent_id: agentId, created_at: new Date(Date.now() + runs.size).toISOString(), labels: start.labels, status: workMs ? "working" : ended, ...(heldTurn ? { state: "idle" } : {}), input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
       if (!workMs) run.endedAt = Date.now();
       if (!workMs) run.ended_at = new Date(run.endedAt).toISOString();
       runs.set(id, run);
@@ -107,7 +107,7 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       // Long-polled: held until the run ends or the wait asked for passes.
       const until = Date.now() + Number(url.searchParams.get("wait_ms") ?? 0);
       while (run.status === "working" && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
-      return send(200, { rows: [], drop: [], next_after: 1, has_more: false, final: run.status !== "working", status: run.status, poll_after_ms: 50 });
+      return send(200, { rows: [], drop: [], next_after: 1, has_more: false, final: run.status !== "working", status: run.status, state: run.state, poll_after_ms: 50 });
     }
     if (req.method === "GET" && (m = path.match(/^\/runs\/([^/]+)$/))) {
       const run = runs.get(decodeURIComponent(m[1]));
@@ -366,6 +366,16 @@ test("the plan's run rate: a start refused with a wait is sent again under the s
   assert.match(out.err, /^Line 1: rate_limited: You've reached your free plan's limit of 5 runs per 10 minutes\. Sending the start again in 2 s with the same key, as the server asks\.$/m);
   assert.match(out.err, /^reducer: rate_limited: /m);
   assert.deepEqual(seen.starts.map((s) => s.agent), ["mapper", "reducer"], "one run each");
+});
+
+test("a map run and a reducer run a terminal holds open after a turn are waited for to their own end", { timeout: 60_000 }, async (t) => {
+  // Working and idle with the turn's answer as its result (heldTurn) until each run ends.
+  const { seen, runs, agentrun, inputs } = await fake(t, { workMs: 600, heldTurn: true });
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" })]), "--reduce", "reducer", "--batch", "b19", "--wait"]);
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.starts.map((s) => s.agent), ["mapper", "reducer"]);
+  assert.deepEqual([...runs.values()].map((run) => run.status), ["completed", "completed"]);
+  assert.equal(JSON.parse(out.out).status, "completed", "the reducer's run is printed as it ended");
 });
 
 test("collect hands on only a line's own failure: a started run whose wait's reads were refused stops the batch", { timeout: 60_000 }, async (t) => {

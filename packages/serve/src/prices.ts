@@ -8,6 +8,7 @@
 //   - `unpriced`: none, a setting that can't be read, or a provider whose create never says a computer's size: its time
 //     runs outside the cap, as the meters say.
 import { PROVIDERS } from "@parcha/agentrun-computer";
+import { JEV_CHARGERS } from "./absorbed.js";
 import { BROWSER_PRICE_ENV, BROWSER_PRICES, browserPrice, priceEnvOf } from "./browser-cost.js";
 import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computeListRate, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
 import { FAL_TOOL } from "./fal-gateway-models.js";
@@ -107,6 +108,27 @@ export const TOOL_PROVIDERS: readonly string[] = [FAL_TOOL, MONID_PROVIDER];
  *  modelKeyUsdOf): those that charge for computer and browser time (timeProviders), and `monid`, whose calls go out on
  *  the server's monid key. fal's jobs go out on the model key (fal-gateway.ts `onModelKey`), so its allowance is in it. */
 export const offKeyProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => new Set([...timeProviders(env), MONID_PROVIDER]);
+
+/** The web tools' engines (agentrun-web fees.ts), each asked on the server's own key or a host's relay. */
+const WEB_ENGINES: readonly string[] = ["parallel", "exa", "firecrawl"];
+
+/** What stays of `absorbed` (absorbed.ts platformAbsorbed) on a run that holds its own model key: only the providers whose
+ *  charges never reach that key (offKeyProviders, the web tools' engines), and Jev's, whose payer platformAbsorbed already
+ *  settled. Any other name (a model's provider, whatever a gateway id calls it, or `fal` through the gateway) may be billed
+ *  on that key, whose owner pays, so it counts against the run's cap. */
+export const absorbedOffKey = (absorbed: ReadonlySet<string>, env: NodeJS.ProcessEnv): ReadonlySet<string> => {
+  if (absorbed.size === 0) return absorbed;
+  const off = new Set([...offKeyProviders(env), ...WEB_ENGINES, ...JEV_CHARGERS]);
+  for (const onKey of [...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS, FAL_TOOL]) off.delete(onKey);
+  return new Set([...absorbed].filter((provider) => off.has(provider)));
+};
+
+/** A run cap's `absorbs` over `absorbed`, less what may bill the run's own model key (absorbedOffKey) while `ownKey()`,
+ *  asked at each step: a message can hand the run its first key after the cap is built. */
+export function capAbsorbs(absorbed: ReadonlySet<string>, env: NodeJS.ProcessEnv, ownKey: () => boolean): (provider: string) => boolean {
+  const keyed = absorbedOffKey(absorbed, env);
+  return (provider) => (ownKey() ? keyed : absorbed).has(provider);
+}
 
 /** The providers a run's allowance may name (run-limits.ts KnownProviders): each computer and browser provider GET
  *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), each provider a

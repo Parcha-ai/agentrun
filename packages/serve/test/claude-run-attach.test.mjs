@@ -485,6 +485,61 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
     assert.ok(JSON.stringify(rows).includes("check the dates too"), "the steer on the timeline");
   });
+
+  // Esc in an attached TUI (its interrupt request) ends the turn alone. The run reads between turns (working, idle), never
+  // input_required, which a host reads as a run waiting for input it cannot give and cancels. The TUI stays attached, and
+  // its next message continues the same conversation.
+  test(`${where}: the TUI's Esc mid-turn ends the turn alone: the run reads between turns, never input_required, and the next message continues it; an Esc while idle changes nothing`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("go on after the Esc") ? { text: "Claude went on." } : { hold: held, then: { text: "too late" } }) });
+    t.after(() => (release(), fake.close()));
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    const state = async () => { const { status, state, pending } = (await api("GET", `/runs/${id}`)).body; return JSON.stringify([status, state, pending ?? null]); };
+    const reads = async (ms) => {
+      const seen = new Set();
+      for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) seen.add(await state());
+      return [...seen];
+    };
+    const idle = JSON.stringify(["working", "idle", null]);
+    const esc = async (request_id) => {
+      tui.send({ event: { type: "control_request", request_id, request: { subtype: "interrupt" } } });
+      await until(() => tui.got.some((f) => f.message?.response?.request_id === request_id), `${request_id} answered`, 60_000);
+      return tui.got.find((f) => f.message?.response?.request_id === request_id).message.response;
+    };
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
+    await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    await until(async () => (await api("GET", `/runs/${id}`)).body.state === "working", "the run reads working", 60_000);
+    assert.equal((await esc("esc-1")).subtype, "success");
+    await until(() => results(tui) >= 1, "the TUI hears its turn end", 60_000);
+    // Until the loop has the turn's end it reads working; then between turns, never waiting on a person.
+    const early = await reads(1_000);
+    assert.ok(early.every((read) => !read.includes("input_required")), early.join(" "));
+    await until(async () => (await state()) === idle, "the run between turns", 60_000);
+    assert.deepEqual(await reads(3_000), [idle], "held between turns, never waiting on a person");
+    const requests = fake.messages().length;
+    assert.equal((await esc("esc-2")).subtype, "success");
+    assert.deepEqual(await reads(1_500), [idle], "an Esc while idle changes nothing");
+    assert.deepEqual([fake.messages().length, results(tui)], [requests, 1], "no request and no turn for it");
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "go on after the Esc" } }, ack: "a2" });
+    await until(() => said(tui, "assistant", "Claude went on.") && results(tui) >= 2, "the next message's turn ends", 120_000);
+    await until(() => tui.got.some((f) => f.ack === "a2"), "the next message acknowledged");
+    assert.equal(tui.got.find((f) => f.ack === "a2").error, undefined);
+    assert.equal(fake.messages().length, requests + 1, "one request for the next turn, none sent twice");
+    assert.ok(JSON.stringify(fake.messages().at(-1).messages).includes("start working"), "the same conversation");
+    assert.ok(!said(tui, "assistant", "too late"), "nothing of the stopped turn after its Esc");
+    await until(async () => (await state()) === idle, "the run between turns after its next turn", 60_000);
+    assert.ok(JSON.stringify((await api("GET", `/runs/${id}/timeline`)).body.rows).includes("go on after the Esc"), "on the run's own timeline");
+    await tui.close();
+  });
 }
 
 // A person's `!command` is a Codex run's alone (cli-run-spec.ts: the shell and its row are offered where the run has a

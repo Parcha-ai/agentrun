@@ -7,7 +7,7 @@ import { Harness } from "@earendil-works/pi-durable";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
-import { KINDS } from "../dist/runner/journal-kinds.js";
+import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
@@ -504,4 +504,107 @@ test("a client that attaches after an interrupted turn's end was read still gets
   const end = entries.findLastIndex((entry) => entry.kind === KINDS.turnEnd);
   const held = entries.findIndex((entry) => entry.kind === "agentrun.phase" && entry.data?.summary === HELD_FOR_CLIENTS);
   assert.ok(end >= 0 && held > end, `the hold's row after the turn's end: ${JSON.stringify(entries.map((entry) => entry.kind))}`);
+});
+
+/** A run whose session answers each send "Answer N.", with `attached` as the client's side (none: no client); returns its
+ *  loop, the sends and a reader of the root's kinds in order once the run is over. */
+async function holdRun(t, clientOf) {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "owner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const sends = [];
+  const adapter = {
+    id: "held-cli", check: () => [],
+    async open(_spec, io) {
+      return {
+        state: "new",
+        async send(text) {
+          sends.push(text);
+          io.onEvent({ type: "text", delta: `Answer ${sends.length}.` });
+          io.onEvent({ type: "turn_end", status: "completed" });
+        },
+        async turnEnd() { return { status: "completed" }; },
+        async interrupt() {}, async close() {},
+      };
+    },
+  };
+  const loop = createAdapterLoop(() => ({
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    runCap: { capUsd: () => undefined, modelOf() {} },
+    ...(clientOf ? { attached: clientOf(sends) } : {}),
+    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+  }), { now: () => T0 })({
+    journal: () => journal, signal: new AbortController().signal, delivered: Promise.resolve(),
+    flush: () => store.flush(), redact: heldRedactor((text) => text),
+  });
+  t.mock.method(console, "warn", () => {});
+  const kinds = async () => {
+    const row = await store.runs.get("run-1");
+    const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+    return entries.filter((entry) => entry.kind === HOLD_TURN || entry.kind === KINDS.turnStart || entry.kind === KINDS.turnEnd).map((entry) => entry.kind);
+  };
+  return { claim, loop, sends, kinds, store };
+}
+
+test("a turn that ends with a client holding the run writes one hold entry, after the turn's end; a second turn writes a second", { timeout: 30_000 }, async (t) => {
+  const state = { first: Promise.withResolvers(), second: Promise.withResolvers(), release: false };
+  // Holds after the first turn until a message comes, and after the second until released.
+  const { claim, loop, sends, kinds, store } = await holdRun(t, (sends) => ({ used: () => {}, held: () => (sends.length === 1 ? (state.first.resolve(), true) : sends.length === 2 ? (state.second.resolve(), !state.release) : false) }));
+  const ended = loop.start(claim);
+  await state.first.promise;
+  await loop.command(await store.command("run-1", { kind: "steer", body: { text: "again", answers: false } }));
+  await state.second.promise;
+  state.release = true;
+  await ended;
+  assert.equal(sends.length, 2, JSON.stringify(sends));
+  assert.deepEqual(await kinds(), [KINDS.turnStart, KINDS.turnEnd, HOLD_TURN, KINDS.turnStart, KINDS.turnEnd, HOLD_TURN]);
+});
+
+test("a turn with no client attached writes no hold entry, and nor does a client that is gone at the turn's end", { timeout: 30_000 }, async (t) => {
+  for (const clientOf of [undefined, () => ({ used: () => {}, held: () => false })]) {
+    const { claim, loop, kinds } = await holdRun(t, clientOf);
+    await loop.start(claim);
+    assert.deepEqual((await kinds()).filter((kind) => kind === HOLD_TURN), []);
+  }
+});
+
+test("a run's hold entry is passed over where a reopen reads the root's last step: the run's end stays the last", async () => {
+  const { lastRootStep } = await import("../dist/runner/adapter-loop.js");
+  assert.equal(lastRootStep([{ kind: KINDS.end }, { kind: HOLD_TURN }]).kind, KINDS.end);
+});
+
+test("a hold entry whose write fails costs only that entry: the run goes on and takes the client's next message", { timeout: 30_000 }, async (t) => {
+  const open = Harness.open;
+  let refused = 0;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    const commit = harness.commit.bind(harness);
+    t.mock.method(harness, "commit", async (fn, ...rest) => {
+      // A probe transaction says whether this commit writes the hold entry, without writing anything.
+      let hold = false;
+      await fn({ appendEntry: async (_id, entry) => void (hold ||= entry.kind === HOLD_TURN) }).catch(() => undefined);
+      if (hold && ++refused === 1) throw new Error("the write failed");
+      return commit(fn, ...rest);
+    });
+    return harness;
+  });
+  const state = { first: Promise.withResolvers(), second: Promise.withResolvers(), release: false };
+  const { claim, loop, sends, kinds, store } = await holdRun(t, (sends) => ({ used: () => {}, held: () => (sends.length === 1 ? (state.first.resolve(), true) : sends.length === 2 ? (state.second.resolve(), !state.release) : false) }));
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const ended = loop.start(claim);
+  await state.first.promise;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await loop.command(await store.command("run-1", { kind: "steer", body: { text: "again", answers: false } }));
+  await state.second.promise;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  state.release = true;
+  await ended;
+  assert.equal(refused >= 2, true, "the second turn's hold wrote its entry");
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(await kinds(), [KINDS.turnStart, KINDS.turnEnd, KINDS.turnStart, KINDS.turnEnd, HOLD_TURN], "the first turn's entry was lost, the second's written");
 });

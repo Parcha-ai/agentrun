@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { attachRoute, harnessAttach, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, codexPaneSetup, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { stopSignalled } from "../dist/runner/run-death.js";
@@ -790,3 +790,24 @@ test("a person's command is quoted as Codex 0.172's app-server quotes one (each 
   ];
   for (const [command, codex] of seen) assert.equal(quoted(command), codex, command);
 });
+
+for (const [cli, harness, runtime, state, expected] of [
+  ["codex", "codex", "codex", "running", false],
+  ["claude", "claude-agent", "claude-code", "running", false],
+  ["codex", "codex", undefined, "ended", true],
+]) {
+  test(`terminal eligibility: ${state} ${runtime ? "native" : "managed"} ${cli} run`, async () => {
+    const native = runtime && {
+      runtime, project: process.cwd(), selector: { kind: "project" }, machine_id: "test", connected: true,
+      fingerprint: "test", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true },
+    };
+    const store = {
+      runs: {
+        launch: async () => ({ body: cli === "codex" ? { harness } : {} }),
+        get: async () => ({ revisionId: "rev", state }),
+      },
+      agents: { revision: async () => ({ body: { harness, native } }) },
+    };
+    assert.equal(await harnessAttach(store, "run", cli), expected);
+  });
+}
