@@ -3,6 +3,8 @@
 
 /** The API-only profile (api-only.ts). */
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
+/** Several servers on one Postgres store (shared-store.ts). */
+export const SHARED_STORE_ENV = "AGENTRUN_SHARED_STORE";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */
@@ -54,6 +56,7 @@ const SWITCHES = {
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
   [API_ONLY_ENV]: ["serve the run API only", "the whole server"],
+  [SHARED_STORE_ENV]: ["serve beside the other servers of its Postgres store that set it", "the one server of its store"],
   [RUN_KEYS_ENV]: ["each run brings the tool keys this server does not hold"],
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],
   [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],

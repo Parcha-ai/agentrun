@@ -4538,10 +4538,16 @@ pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linu
 ```
 
 `build:daemon` builds the daemon with Go 1.26.11 or newer when Go is on PATH, and records the daemon source it came from in
-`dist/computerd.json`. Without Go, it takes both binaries from this version's package on npm, but only when that
-package's `computerd.json` names the same daemon source as the checkout (`scripts/daemon-source.mjs`); otherwise it
-stops and says to install Go. Each release carries the record, so a checkout of a released version needs no Go until
-its daemon changes.
+`dist/computerd.json`. Without Go, it takes both binaries from npm, but only when the package's `computerd.json` names
+the same daemon version and source as the checkout and the files have the recorded sha256 (`scripts/daemon-source.mjs`);
+otherwise it stops and says to install Go. Each release carries the record, so a checkout of a released version needs no
+Go until its daemon changes.
+
+The daemon has a version of its own, `src/daemon-version.ts`, which its hello reports. The file also records the source
+and the sha256 of both binaries. Releases that leave it alone ship the same bytes, so a server and a runner on different
+releases accept each other's daemon. A change to the daemon's source, its Go version or its build raises the version, above
+every earlier one, and records the new values, which `build:daemon` prints; `node scripts/check-daemon-version.mjs --base
+origin/main` checks it, as CI does.
 
 ## Tests
 

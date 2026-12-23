@@ -6,7 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
+import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, HOST_PHASE, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
@@ -20,6 +20,9 @@ import { mediaRunError } from "./runner/media-failure.js";
 import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT, RELEASE_MARGIN_MS } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
+import { webRankingOf } from "./tool-plane.js";
+import { modelPayerOf } from "./model-access-move.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
 import { forgetKeptAnswers } from "./kept-answers.js";
@@ -57,6 +60,7 @@ import {
   withApprovalRows,
   windDownOf,
   paidCallsRefusedOf,
+  folderSyncFailedOf,
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
@@ -69,7 +73,7 @@ import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -367,6 +371,8 @@ interface StoreRun {
   readonly windDown: ReturnType<typeof windDownOf>;
   /** The paid calls it went on without, on a run no raise will come to (run-view.ts paidCallsRefusedOf). */
   readonly paidCallsRefused: ReturnType<typeof paidCallsRefusedOf>;
+  /** The newest final copy of its folder that did not land (run-view.ts folderSyncFailedOf), or undefined. */
+  readonly folderSyncFailed: ReturnType<typeof folderSyncFailedOf>;
   /** The newest accepted pause control and the pause the workflow runner has applied, read in one snapshot. */
   readonly pause: PauseState;
   /** The browser hand-over the run's agent waits on (the newest ask still waiting), or undefined. Also the `browserAsk`
@@ -389,6 +395,8 @@ interface StoreRun {
   readonly failureCause?: FailureCause;
   readonly mediaFailure?: EndData["mediaFailure"];
   readonly cutTokens?: number;
+  /** Where the plan of a run on its host's model login stands, as its newest turn that said kept it (planLimitNowOf). */
+  readonly planLimit?: PlanLimit;
   /** An ended agentic run's structured answer against its revision's output schema (definition.output_schema), read off
    *  its final answer as the journal keeps it, whole and uncut (answer-json.ts structuredAnswer), or why it has none (a
    *  run with no final answer among them: result.output_error): undefined when the agent has no schema or the run has not
@@ -764,6 +772,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const reflectTurns = reflectRanges(records.submissions ?? [], records.entries);
   const windDown = windDownOf(records.entries, capUsd, (id) => inReflect(reflectTurns, id));
   const paidCallsRefused = paidCallsRefusedOf(records.entries, (id) => inReflect(reflectTurns, id));
+  const folderSyncFailed = folderSyncFailedOf(records.entries);
   const budgetPause = activePauseOf(records.entries);
   const pause = pauseState(withPauseRequest ? await store.pauseRequest(runId) : "none", appliedPause(runRow, records.entries), terminal);
   // The browser hand-over the agent waits on (E2c's reader over the run's hand-over entries and hand-back commands), read
@@ -833,6 +842,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
   const cutTokens = stop ? servedEnd?.outputTokens : undefined;
+  const planLimit = launch?.modelAccess ? planLimitNowOf(records.entries) : undefined;
   // What its decisions booked (their own session, never on the usage row, which counts its model requests and paid tools).
   const booked = bookedSpend(records.entries as never, "decisions");
   const decisions = booked.requests ? booked : undefined;
@@ -869,7 +879,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
   const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1408,9 +1418,11 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // person's approval (approvalOf, its arguments shown through the run's redactor), else a run parked at its cap (the budget
   // card), else its agent waiting on a person in its browser (browserPending), else the question its turn ended on (pendingOf).
   // A turn a person stopped reads kind stopped (stoppedTurn, which the run.needs_input webhook reads through this field):
-  // it holds none of the run's words, so a withheld run says it too.
+  // it holds none of the run's words, so a withheld run says it too. One the run's model login stopped says why beside it
+  // (loginStopOf), its code alone on a withheld run.
   const redactor = redactorOf(values);
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
+  const loginStop = stoppedTurn(view, { status, state }) ? loginStopOf(run, runRow.summary, unshown || !runRow.summary ? undefined : shownWords(runRow.summary)) : {};
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped", ...loginStop } : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
@@ -1455,7 +1467,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...(launch?.pane ? { pane: launch.pane } : {}),
     created_at: iso(runRow.startedAt),
     updated_at: iso(run.updatedAtMs),
-    ...(settled && status === "completed" && runRow.endedAt !== null ? { completed_turn: `${runRow.epoch}.${runRow.endedAt}` } : {}),
+    ...(((settled && status === "completed") || loginStop.reason !== undefined) && runRow.endedAt !== null ? { completed_turn: `${runRow.epoch}.${runRow.endedAt}` } : {}),
     ended_at: endedAtMs === null ? null : iso(endedAtMs),
     result,
     error,
@@ -1466,6 +1478,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...budgetStopOf(status, run.windDown),
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
+    // The newest final copy of its folder that did not land (foldersync/1): its status and result stay the run's own.
+    ...(run.folderSyncFailed ? { folder_sync_failed: run.folderSyncFailed } : {}),
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason
     // cut as the run's other words are, and fixed words for a withheld run (refusedmessages/1).
     ...(run.refusedMessages ? { refused_messages: refusedMessagesOf(run.refusedMessages, withheld ? () => REFUSED_WITHHELD : shownWords) } : {}),
@@ -1490,6 +1504,12 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
     // Its own denies, as its start gave them (RunCreate tool_settings); absent for none.
     ...(launch?.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
+    // That Jev ranks nothing for its web tools, and why, where its model login says so; absent for any other run.
+    ...(webRankingOf(launch) ? { web_ranking: webRankingOf(launch) } : {}),
+    // Which payer its turns ran on, where its start put it on its host's model login; absent for any other run.
+    ...(modelPayerOf(launch) ? { model_payer: modelPayerOf(launch) } : {}),
+    // Where the plan its host's model login is on stands; absent until a turn's end said.
+    ...(run.planLimit ? { plan_limit: planLimitBody(run.planLimit) } : {}),
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
     // absent when it did not.
     ...(launch?.raises ? { raises: launch.raises } : {}),
@@ -1713,7 +1733,9 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   // What is archived of it: its agent (whose archive holds its runs too, so it is said first: unarchiving the run alone would
   // not open it), else the run's own archive time.
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
-  return { ...momentOf(run.view, factsOf(run), run.live), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
+  const moment = momentOf(run.view, factsOf(run), run.live);
+  const loginStopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run))) && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
+  return { ...moment, ...(loginStopped ? { loginStopped } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }
 
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries

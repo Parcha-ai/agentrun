@@ -97,7 +97,7 @@ import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redac
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
-import { endedOnModelLogin } from "../model-access.js";
+import { endedOnModelLogin, modelLoginStop } from "../model-access.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
@@ -358,8 +358,9 @@ export interface AdapterRunSpec {
   readonly keptWords?: () => string | undefined;
   /** The park's keep written before the loop says it (computer-for-claim.ts ClaimComputer.keepRow), only once
    *  `keptWords` read at the park say it keeps: true when the park will keep the computer, so `keptWords` are said only
-   *  then. Absent: they are said as the park begins. */
-  readonly keep?: (deadline?: number) => Promise<boolean>;
+   *  then. Absent: they are said as the park begins. It says on the run, through `harness`, a copy of the folder that did
+   *  not land and so keeps nothing (final-sync.ts keepOf). */
+  readonly keep?: (deadline: number | undefined, harness: Harness) => Promise<boolean>;
   /** The run waits on no one (an audit's shadow run, runner/audit.ts AUDIT_PARKED): where it would park (an approval, a
    *  raise of its cap, a person's answer) it ends failed at once in these words, saying what it would wait on, every call
    *  still waiting withdrawn in the end's commit (parkClaim). Absent: it parks. */
@@ -425,6 +426,10 @@ export interface HostLifecycle {
   readonly onConversation: readonly ((tx: Tx, conversationId: number) => void | Promise<void>)[];
   readonly beforeResume: readonly ((harness: Harness) => void | Promise<void>)[];
   readonly beforeRelease: readonly ((harness: Harness) => void | Promise<void>)[];
+  /** Run before a job's end is kept for the run's look-back (keepJobEnd), after which every reader serves the run as
+   *  ended while the look-back still runs: a computer's folder copied (runner/final-sync.ts registerComputerRelease).
+   *  Never run for a run with no look-back, whose beforeRelease comes before its end is written. */
+  readonly beforeJobEnd?: readonly ((harness: Harness) => void | Promise<void>)[];
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
@@ -460,20 +465,22 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
 export function hostLifecycle(): HostLifecycle & {
-  register: { onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void; settle(hook: SettleHook): void };
+  register: { onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; beforeJobEnd(copy: NonNullable<HostLifecycle["beforeJobEnd"]>[number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void; settle(hook: SettleHook): void };
 } {
   const onConversation: HostLifecycle["onConversation"][number][] = [];
   const beforeResume: HostLifecycle["beforeResume"][number][] = [];
   const beforeRelease: HostLifecycle["beforeRelease"][number][] = [];
+  const beforeJobEnd: NonNullable<HostLifecycle["beforeJobEnd"]>[number][] = [];
   const personWait: NonNullable<HostLifecycle["personWait"]>[number][] = [];
   const releaseCut: NonNullable<HostLifecycle["releaseCut"]>[number][] = [];
   const settle: SettleHook[] = [];
   return {
-    onConversation, beforeResume, beforeRelease, releaseCut, personWait, settle,
+    onConversation, beforeResume, beforeRelease, beforeJobEnd, releaseCut, personWait, settle,
     register: {
       onConversation: (write) => void onConversation.push(write),
       beforeResume: (settle) => void beforeResume.push(settle),
       beforeRelease: (stop) => void beforeRelease.push(stop),
+      beforeJobEnd: (copy) => void beforeJobEnd.push(copy),
       releaseCut: (book) => void releaseCut.push(book),
       personWait: (hold) => void personWait.push(hold),
       // A computer's settle runs among the beforeRelease hooks, where it was registered (after its final sync, before
@@ -3935,6 +3942,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // with no answer (the status reader's contract: an interrupted newest turn is input_required, turns.ts). So
             // does an attached pi run's turn its session's stop cut with no client left to hold for, as a Codex run's does.
             data = { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" };
+          } else if (outcome.status !== "completed" && spec.record === "loop" && modelLoginStop(outcome.error?.trim())) {
+            // Its host's model login reached a limit of its plan, or needs its person to sign in again: the turn is over, the
+            // run is not. It stands as at a person's stop, its summary the code that says why, and a message goes on with it.
+            // The error row says the same in the timeline.
+            const said = outcome.error!.trim();
+            turnFailedLine(spec.adapter.id, said, "the run waits for a message");
+            data = { state: "stopped", outcome: "stopped", summary: cutWhole(said, TURN_ERROR_MAX) };
+            failedWith = deps.redact(said);
           } else if (outcome.status !== "completed") {
             // A turn that ended on its harness's own error (a CLI's: a codex run whose MCP door could not be reached) fails
             // the run in those words, bounded; serve redacts a run's summary as it serves it, as every summary. With none,
@@ -4161,7 +4176,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (wakeAt !== undefined) {
             await releaseHost(harness);
             await drainParkAdmissions(bookingPass);
-            const keeping = await keepsThroughDelivery(falDelivery.deadline);
+            const keeping = await keepsThroughDelivery(harness, falDelivery.deadline);
             const summary = "Collecting fal output";
             // The release sets parked and wakeAt together. A crash before release leaves a reclaimable run.
             const parked = gate.expect(writesEntry(HOST_PHASE), { run: { summary } });
@@ -4181,6 +4196,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // takes the run past its cap is the learning's (askEndOfRun reads overCap after each of its turns), never the run's.
         // That end is kept before the step's first ask, so a claim that finds its turn open ends the run on it (jobEndKept).
         // Kept with its time: from then on every reader serves it, and the run's end is written at it (writeEnd `keptAt`).
+        // The folder is copied before that, so a reader told the run ended is told too of a copy that failed. A stop taken
+        // during the copy ends the run stopped, as during the waits above.
+        if (!lookingBack && !feedbackNow && spec.endOfRun) {
+          for (const copy of spec.lifecycle?.beforeJobEnd ?? [])
+            await Promise.resolve(copy(harness)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
+          const cut = loopStop.snapshot.reason as StopReason | undefined;
+          if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
+          if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
+        }
         if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root.id, context, { step: spec.endOfRun, data, failedWith, now, deps });
         // A cut answer (OUTPUT_LIMIT) ends the run on an answer it did not finish: its learning reads it failed, as every
         // route does, so it compiles nothing and counts toward no compile (learn/compile.ts completedRun).
@@ -4587,7 +4611,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // An idle pause waits on no one's decision.
     const summary = cause === "idle" ? kept.replace(/ while you decide\.$/, ".") : kept;
     const keep = specNow?.keep;
-    if (keep && !(await keep().catch(() => false))) return;
+    if (keep && !(await keep(undefined, on).catch(() => false))) return;
     parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now() } as unknown as JsonValue }), context).then(() => cause, () => undefined);
   }
 
@@ -4599,12 +4623,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  "Collecting fal output" stands, every wake. The kept time between claims is metered as FAL_KEPT_GAPS says. Kept no
    *  later than the delivery's `deadline` (its first pending answer's wait): a re-park near the end never keeps it past
    *  that, whenever the last wake comes, or if it never does. */
-  async function keepsThroughDelivery(deadline: number | undefined): Promise<boolean> {
+  async function keepsThroughDelivery(on: Harness, deadline: number | undefined): Promise<boolean> {
     if (!keepsAtPark()) return false;
     const keep = specNow?.keep;
     // The deadline as it stands, on this host's clock (FalDelivery's `now`): what is left of it is reckoned where the row
     // is written, after its own awaits (computer-for-claim.ts keepRow), never a span taken here and added there later.
-    return !keep || (await keep(deadline).catch(() => false));
+    return !keep || (await keep(deadline, on).catch(() => false));
   }
 
   /** Whether a park keeps the run's computer (`keptWords`), for FalDelivery.finish's `lastEnds`. */

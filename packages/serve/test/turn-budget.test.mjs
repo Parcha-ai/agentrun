@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createIdempotency } from "../dist/idempotency.js";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 import { message } from "../dist/runs-over-store.js";
@@ -43,12 +45,12 @@ const receipt = {
   answer: { status: 202, body: { message_id: "m", mode: "follow_up" } },
 };
 
-async function launch(store, features = {}) {
+async function launch(store, features = {}, extra = {}) {
   await agentWithRevision(store);
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
     body: {
       input: { content: "Start." }, title: "First", place: { mode: "runner" },
-      host_scope: scope, turn_id: "one", max_cost_usd: 8, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features },
+      host_scope: scope, turn_id: "one", max_cost_usd: 8, turn_rates: { "*": 1 }, features: { turn_budget_v1: true, ...features }, ...extra,
     },
   });
   return store.claim(id, "runner", { leaseMs: 30_000 });
@@ -197,6 +199,30 @@ test("a certified follow-up advances one baseline and replays after new usage", 
   assert.equal((await send({ ...body, content: "Other." })).status, 409);
   assert.equal((await send(body, { "idempotency-key": "late" })).status, 409);
   assert.equal((await store.commands(id, 0)).length, 1);
+});
+
+for (const [who, end, status] of [
+  ["its model login stopped", { state: "stopped", outcome: "stopped", summary: "model_login_plan_limit: a limit of the plan is reached." }, 202],
+  ["a person stopped", { state: "stopped", outcome: "stopped", summary: "Stopped" }, 409],
+  ["that failed", { state: "failed", outcome: null, summary: "model_login_forbidden: refused." }, 409],
+]) test(`a certified follow-up on a turn ${who} answers ${status}`, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  const claim = await launch(store, {}, { model_access: { kind: "host_login", provider: "claude", connection_id: "conn", generation: 1 } });
+  const journal = store.journal(claim);
+  const user = { id: await journal.mintId(), conversationId: 1, kind: "pi.user", model: [{ role: "user", content: "Start.", timestamp: Date.now() }] };
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: user }], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, end);
+  const { epoch, endedAt } = await store.runs.get(id);
+  await evidence(store, id, 23);
+  const view = (await api("GET", "/runs/" + id)).body;
+  const named = who.startsWith("its model login");
+  assert.equal(view.completed_turn, named ? epoch + "." + endedAt : undefined);
+  assert.equal(view.pending?.reason, named ? "model_login_plan_limit" : undefined);
+  const sent = await api("POST", "/runs/" + id + "/messages", { ...input, follow_up_after: epoch + "." + endedAt }, request.headers);
+  assert.equal(sent.status, status, JSON.stringify(sent.body));
+  if (status !== 202) return;
+  assert.notEqual(sent.body.turn_budget.turn_id, "one");
+  assert.equal(sent.body.turn_budget.baseline_sequence, 23);
 });
 
 test("a fault in the receipt rolls back the cut, command and reopen", async (t) => {

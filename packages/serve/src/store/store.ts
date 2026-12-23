@@ -517,6 +517,8 @@ export type LaunchSealed = Uint8Array | ((current: Uint8Array | null) => Uint8Ar
 export interface LaunchSealedWrite {
   readonly launchSealed?: LaunchSealed;
 }
+/** A run's launch body as the message that opens the run again leaves it (runs.reopen), from the body it has and the end it opens. */
+export type Relaunch = (body: unknown, end: { readonly epoch: number; readonly endedAt: number; readonly now: number }) => unknown;
 export interface TurnReopen {
   readonly expectedTurnId: string;
   readonly acknowledge: (cut: import("./usage-snapshots.js").PinnedUsageCut) => CommandReceipt["answer"];
@@ -1646,8 +1648,10 @@ export interface Runs {
    *  trigger's update and store.triggers.message keep); a firing that is gone, or neither due nor taken by its launch
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
    *  again never opens the run twice. Its
-   *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+   *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
+   *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
+   *  writes nothing. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -1959,11 +1963,13 @@ export interface Settings {
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
-  /** A mark for the rows of each group of `watched` keys, and for the sealed keys and the trigger settings whole, in one
-   *  read of no value: a mark differs once a row of its group was added, replaced or removed (settings-follow.ts). It is
+  /** A mark for the rows of each group of `watched` keys, and for each MarkedTable whole, in one read of no value: a mark differs once a row of its group was added, replaced or removed (settings-follow.ts). It is
    *  made of the rows' count and times, so two writes of one row in one millisecond read as one. */
-  marks<Group extends string>(watched: Readonly<Record<Group, SettingGroup>>): Promise<Record<Group | "sealed_keys" | "trigger_settings", string>>;
+  marks<Group extends string>(watched: Readonly<Record<Group, SettingGroup>>): Promise<Record<Group | MarkedTable, string>>;
 }
+
+/** The tables beside the settings that `Settings.marks` answers a mark for. */
+export type MarkedTable = "sealed_keys" | "trigger_settings" | "imported_templates";
 
 /** Settings watched together: these keys, or every key under this prefix. */
 export type SettingGroup = { readonly keys: readonly string[] } | { readonly prefix: string };
@@ -2641,9 +2647,10 @@ export interface Store {
    *  store. The server reads the store itself when it is absent. */
   readonly readiness?: Pick<Store, "agents" | "runners">;
   /** A server's handover of the store to the server that replaces it (handoff.ts): `markDraining` says, on the owner
-   *  lock's session, that this server drains, and `standbyWaiting` whether a server waits to take the store over. On a
+   *  lock's session, that this server drains, `markServing` that it answers callers (to the servers it shares the store
+   *  with), and `standbyWaiting` whether a server waits to take the store over, or serves it beside this one. On a
    *  Postgres store opened as the server; absent on SQLite, whose one file a second server never opens beside the first. */
-  readonly handoff?: { markDraining(): Promise<void>; standbyWaiting(): Promise<boolean> };
+  readonly handoff?: { markServing(): Promise<void>; markDraining(): Promise<void>; standbyWaiting(): Promise<boolean> };
   /** Calls `hint` when the store may have changed under another process's write, so a reader of schemaState reads again
    *  at once rather than at its next timer (runner/main.ts watchFloor). A hint only, which may come for any write, its own
    *  too: SQLite's, from its file. None on Postgres, whose runner reads at each renewal. Answers the unsubscribe. */

@@ -12,6 +12,7 @@ import { nameOf as mcpNameOf } from "../mcp-probe.js";
 import type { ComposioDropped, McpServersOverStore, SaveGuard } from "../mcp-servers-store.js";
 import type { McpCredentialMark, Store } from "../store/index.js";
 import { isObject, type Json } from "../validate.js";
+import type { StoreTurn } from "../store-turn.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 interface McpWriteDeps {
@@ -28,11 +29,13 @@ interface McpWriteDeps {
   scopedOffApiOnlyOrigins(name: unknown): Promise<boolean>;
   refreshMcpMeta(): Promise<void>;
   bodyOf(req: IncomingMessage): Promise<Json>;
+  /** A turn on the store (store-turn.ts). */
+  readonly onStore: StoreTurn;
 }
 
 export function mcpWriteRoutes({
   mcpServers, composioTriggers, mcp, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
-  apiOnly, control, scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf,
+  apiOnly, control, scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, onStore,
 }: McpWriteDeps) {
   /** What a save refused while Composio triggers use the server says to do once they are gone (composio-triggers.ts inUse). */
   const SAVE_AFTER_TRIGGERS = "then save the server again";
@@ -44,9 +47,11 @@ export function mcpWriteRoutes({
   // The Composio preset's saves, the saves of the servers it made, and the MCP servers' deletes, one at a time, Composio's
   // calls included: a delete never removes there an auth config or account that a save still at Composio reuses (it would
   // find no record of it yet), and a save never reuses one a delete is removing. A failure of one never stops the next.
+  // Those of every server on the store: each takes the one turn there too (onStore).
   let composioLast: Promise<unknown> = Promise.resolve();
   const inComposioTurn = <T>(work: () => Promise<T>): Promise<T> => {
-    const turn = composioLast.then(work, work);
+    const next = () => onStore("composio", work);
+    const turn = composioLast.then(next, next);
     composioLast = turn.catch(() => undefined);
     return turn;
   };

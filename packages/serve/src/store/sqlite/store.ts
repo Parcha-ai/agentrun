@@ -36,7 +36,7 @@ import {
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
-  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingGroup, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
+  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type MarkedTable, type SettingGroup, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
@@ -73,9 +73,9 @@ import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteVa
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
-import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
-import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
+import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
@@ -2614,7 +2614,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing, feedbackEpoch, turn } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, endedAt, epoch, receipt, firing, feedbackEpoch, turn } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2647,7 +2647,7 @@ class SqliteStore implements Store, LeaseStore {
           }
           let acknowledgement;
           if (turn && epoch !== undefined && endedAt !== undefined) {
-            if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended' AND epoch = ? AND ended_at = ? AND purged_at IS NULL", runId, epoch, endedAt)) {
+            if (!await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${followableTurn} AND epoch = ? AND ended_at = ? AND purged_at IS NULL`, runId, epoch, endedAt)) {
               throw new TurnConflict();
             }
             const advanced = await consumeUsageEndCut(tx, {
@@ -2656,8 +2656,10 @@ class SqliteStore implements Store, LeaseStore {
             const cut = await readUsageCut(tx, runId, advanced.sequence);
             acknowledgement = turn.acknowledge(cut);
           }
+          const end = relaunch && await tx.get<{ epoch: number; ended_at: number | null }>("SELECT epoch, ended_at FROM runs WHERE id = ?", runId);
           const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
+          if (relaunch && end) await rewriteLaunch(tx, runId, (launch) => relaunch(launch, { epoch: Number(end.epoch), endedAt: Number(end.ended_at), now: now() }));
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           const written = now();
@@ -3335,10 +3337,11 @@ class SqliteStore implements Store, LeaseStore {
           const { clause, params } = "prefix" in group ? settingsPrefix(group.prefix) : { clause: `key IN (${group.keys.map(() => "?").join(", ")})`, params: [...group.keys] };
           return { name, sql: `SELECT ${mark} FROM settings WHERE ${clause}`, params };
         });
-        const parts = [...groups, ...["sealed_keys", "trigger_settings"].map((table) => ({ name: table, sql: `SELECT ${mark} FROM ${table}`, params: [] as string[] }))];
+        const tables = [{ name: "sealed_keys", of: mark }, { name: "trigger_settings", of: mark }, { name: "imported_templates", of: mark.replace("updated_at", "imported_at") }];
+        const parts = [...groups, ...tables.map(({ name, of }) => ({ name, sql: `SELECT ${of} FROM ${name}`, params: [] as string[] }))];
         // Each part's place in the list names it: a bound name would need a type on Postgres.
         const rows = await db.all<{ part: number | string; mark: string }>(parts.map(({ sql }, place) => sql.replace("SELECT ", `SELECT ${place} AS part, `)).join(" UNION ALL "), ...parts.flatMap(({ params }) => params));
-        return Object.fromEntries(rows.map((row) => [parts[Number(row.part)]!.name, row.mark])) as Record<keyof typeof watched | "sealed_keys" | "trigger_settings", string>;
+        return Object.fromEntries(rows.map((row) => [parts[Number(row.part)]!.name, row.mark])) as Record<keyof typeof watched | MarkedTable, string>;
       },
     };
 

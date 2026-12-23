@@ -8,6 +8,7 @@
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
 import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import type { FailureCause } from "./failure-cause.js";
 
@@ -364,7 +365,14 @@ export interface TurnRecordData {
    *  them. Absent otherwise. */
   readonly outputTokens?: number;
   readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
+  /** Where the plan the turn's model requests ran on stands, when its adapter's turn_end said (a run on its host's model
+   *  login): what the run's read serves as `plan_limit`. */
+  readonly planLimit?: PlanLimit;
 }
+
+/** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */
+export const planLimitNowOf = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): PlanLimit | undefined =>
+  (entries.findLast((entry) => entry.kind === KINDS.turnEnd && (entry.data as TurnRecordData | undefined)?.planLimit !== undefined)?.data as TurnRecordData | undefined)?.planLimit;
 
 export interface MessageData {
   readonly role: MessageRole;

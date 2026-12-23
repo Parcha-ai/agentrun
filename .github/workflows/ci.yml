@@ -281,6 +281,12 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: node scripts/changes.mjs --check --base "$BASE_SHA"
+      # Two releases whose daemon is one version ship one file, which a server and a runner of either accept.
+      - name: The daemon's version moves with its source
+        if: matrix.shard == 'checks'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: node scripts/check-daemon-version.mjs --base "$BASE_SHA"
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - name: Install poppler, Ghostscript and ffmpeg
         # agentrun-serve's pdf_pages draws pages with poppler, and its tests make their PDFs with Ghostscript and a wide

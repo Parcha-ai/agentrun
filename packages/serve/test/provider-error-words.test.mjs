@@ -16,6 +16,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey, serverIdOf } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { errorOfRow } from "../dist/run-failure.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
@@ -50,6 +51,8 @@ const SENTENCE = {
   daemon: (_p, kind) => `this server has no computerd build for it (the daemon every ${kind} computer runs); the server log says how to build or reinstall it, then try again.`,
   // This server's own parts on two releases, never the provider's doing, and no retry finds a match until they're on one.
   release: (_p, kind) => `this server's parts are on different AgentRun releases (usually an update still rolling out), so the daemon every ${kind} computer runs didn't match and nothing started. Starting the run again won't help until they're on one release.`,
+  // The computer was made and was only slow: no refusal, no error of the provider's, and its run takes no other message.
+  unready: (_p, kind) => `the ${kind} did not get ready in time. Try again.`,
 };
 
 /** One row per class, each told by its structure alone (the computer package's code), and an unknown one: a code that
@@ -62,6 +65,7 @@ const ROWS = [
   { name: "other (the vendor's own failure)", cls: "other", error: (lead) => ({ code: "vendor", vendor: "docker", message: RAW(lead) }) },
   { name: "this server's computerd build missing", cls: "daemon", error: (lead) => ({ code: "no_daemon", message: RAW(lead) }) },
   { name: "a daemon whose sha256 is not this release's", cls: "release", error: (lead) => ({ code: "daemon_mismatch", message: RAW(lead) }) },
+  { name: "a computer not ready in time", cls: "unready", error: (lead) => ({ code: "not_ready", message: RAW(lead) }) },
   { name: "unknown", cls: "other", error: (lead) => ({ code: "invalid", message: RAW(lead) }) },
 ];
 
@@ -199,8 +203,11 @@ for (const [n, row] of ROWS.entries()) {
       return;
     }
     // Every start failure begins with its code, as capacity's does: the run reads computer_unavailable, reason unreached
-    // for a provider not reached, start_refused for any other.
+    // for a provider not reached or a computer not ready in time (retryable), start_refused for any other.
     assert.ok(error.message.startsWith("computer_unavailable: Docker could not start a sandbox computer: "), error.message);
+    const retryable = row.cls === "down" || row.cls === "unready";
+    const served = errorOfRow(error.message);
+    assert.deepEqual([served.code, served.retryable, served.details.reason], ["computer_unavailable", retryable, retryable ? "unreached" : "start_refused"]);
     sayOnly(error.message, row.cls, "Docker", "sandbox", "the run's failure words");
     loggedOnce(record.lines, lead, "run-1", "claim", row.cls, "the claim");
   });

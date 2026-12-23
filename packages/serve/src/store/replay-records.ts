@@ -28,14 +28,17 @@ export interface ReplayAnswer {
   readonly headers: Readonly<Record<string, string>>;
 }
 
-/** What a key's slot holds: its first request at work (pending, under its owner's lease), or that request's answer. */
+/** What a key's slot holds: its first request at work (pending, under its owner's lease), or that request's answer.
+ *  `first`: when the first of the requests that took the slot for this same body started, each after the last one's server
+ *  went down; absent on the first of them. */
 export type ReplayRecord =
-  | { readonly state: "pending"; readonly path: string; readonly fingerprint: string; readonly owner: string; readonly started: number }
+  | { readonly state: "pending"; readonly path: string; readonly fingerprint: string; readonly owner: string; readonly started: number; readonly first?: number }
   | { readonly state: "answered"; readonly path: string; readonly fingerprint: string; readonly answer: ReplayAnswer; readonly names: readonly string[]; readonly at: number };
 
-/** A take's outcome: the slot is this request's to work under (`owner`, from `started`), or another request's record. */
+/** A take's outcome: the slot is this request's to work under (`owner`, from `started`; `first`, when the first request
+ *  that may have done part of the work started), or another request's record. */
 export type ReplayTake =
-  | { readonly taken: true; readonly owner: string; readonly started: number }
+  | { readonly taken: true; readonly owner: string; readonly started: number; readonly first: number }
   | { readonly taken: false; readonly record: ReplayRecord };
 
 /** How long an answer replays (from its request's start) and how long a pending row outlives its owner's last renewal. */
@@ -115,10 +118,13 @@ export function replayRecords(db: StoreConnection, now: () => number) {
         const record = row && parse(row);
         if (row && live(record, Number(row.at), at, window)) return { taken: false as const, record };
         const owner = randomUUID();
-        const response = JSON.stringify({ state: "pending", path: ask.path, fingerprint: ask.fingerprint, owner, started: at });
+        // Taken from a server that went down at the same work: when that began goes on, so what it made is found again.
+        const before = record?.state === "pending" && record.fingerprint === ask.fingerprint ? record.first ?? record.started : at;
+        const first = at - before <= window.ttlMs ? before : at;
+        const response = JSON.stringify({ state: "pending", path: ask.path, fingerprint: ask.fingerprint, owner, started: at, ...(first === at ? {} : { first }) });
         if (row) await tx.run("UPDATE idempotency SET response = ?, at = ? WHERE scope = ? AND key = ?", response, at, REPLAY_SCOPE, slot);
         else await tx.run("INSERT INTO idempotency (scope, key, response, at) VALUES (?, ?, ?, ?)", REPLAY_SCOPE, slot, response, at);
-        return { taken: true as const, owner, started: at };
+        return { taken: true as const, owner, started: at, first };
       });
     },
 

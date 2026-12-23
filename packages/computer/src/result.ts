@@ -24,6 +24,9 @@ export type ComputerErrorCode =
 	// The daemon a machine fetched is not the one this release expects (its sha256 differs): the server that serves it runs
 	// another release than this one, as mid-rollout. Never the vendor's doing, and no machine started again finds a match.
 	| "daemon_mismatch"
+	// The machine runs, but a part of it a run needs did not answer within its bound (an Archil folder's helper asked to
+	// sync). Neither the vendor's refusal nor its failure: a new machine usually answers.
+	| "not_ready"
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 

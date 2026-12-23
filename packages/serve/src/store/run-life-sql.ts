@@ -1,3 +1,4 @@
+import { MODEL_LOGIN_STOPS } from "../model-access.js";
 import { PERSON_STOP } from "./run-life.js";
 
 /** SQL projections of a person's stop. Each caller keeps its own joins and outer filters.
@@ -36,6 +37,10 @@ export const idleStoppedTurn = `${stoppedTurn} AND imported_from IS NULL AND pur
 export const reopenableRun = (harness: string): string => `(state = 'ended' OR (${stoppedTurn})) AND imported_from IS NULL AND purged_at IS NULL
   AND ${agenticRevision}
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${harness} = 'learning')`;
+
+/** A turn a follow-up may name (follow_up_after): one that completed, or one the run's model login stopped, whose end's
+ *  summary starts with the login's code. Never a person's stop. */
+export const followableTurn = `(state = 'ended' OR (${stoppedTurn} AND (${MODEL_LOGIN_STOPS.map((code) => `substr(summary, 1, ${code.length + 2}) = '${code}: '`).join(" OR ")})))`;
 
 /** A missing outcome settles as cancelled. A missing revision alone leaves the
  *  status to the listing builder, like a local agentic turn stopped by a person. */

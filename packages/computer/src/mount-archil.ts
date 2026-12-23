@@ -689,12 +689,12 @@ export function recordedFolder(labels: Record<string, string> | undefined, recor
 	return { mount: recorded.mount, ...epoch, expected: readBackOf(recorded.mount.kind === "sync" ? recorded.mount : { ...recorded.mount, token: "" }, epoch.epoch) };
 }
 
-/** A mount read-back in words. */
-export function mountWords(mount: MountReadBack): string {
+/** A mount read-back in words; `hold`, given, says an Archil mount's hold in place of whether it is exclusive. */
+export function mountWords(mount: MountReadBack, hold?: string): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
-	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
+	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${hold ?? (mount.exclusive ? "exclusive" : "not exclusive")}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
 }
 
 /** Whether two read-backs of a mount are the same mount. */
@@ -724,11 +724,13 @@ export function mountDrift(expected: MountReadBack, read: MountReadBack | undefi
  * What a computer holds at /workspace, read back through its computerd, under `epoch`, the computer's label, each call
  * bounded by timeoutMs and the signal: its mount table first. For a recorded synced folder, nothing may be mounted
  * there, and /workspace must be a directory (never a link) of the computer's user, the owner of its home (WORK); else
- * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive).
+ * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive). A sync
+ * with no answer within the bound says nothing of the hold, so it is never read as one: it fails, code not_ready, unless
+ * the mount table alone already shows another mount than the one expected, which is read back as it is.
  */
 export async function readMount(
 	client: ComputerClient,
-	{ mount, epoch }: Pick<RecordedFolder, "mount" | "epoch">,
+	{ mount, epoch, expected }: RecordedFolder,
 	{ name, timeoutMs, signal }: { name: string; timeoutMs: number; signal?: AbortSignal },
 ): Promise<Result<MountReadBack | undefined>> {
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
@@ -752,7 +754,13 @@ export async function readMount(
 	}
 	const synced = await client.call("mount.sync", {}, { signal: bounded() });
 	if (signal?.aborted) return fail("aborted", `the sync in ${name} was aborted`);
-	return ok(archilReadBack({ mounts, epoch, served: synced.ok && synced.value.exitCode === 0, ...(mount === undefined ? {} : { recorded: mount }) }));
+	// Only the client itself says it did not hold the folder: no answer leaves the rest of the mount to be compared.
+	const unanswered = !synced.ok && (synced.error.code === "aborted" || synced.error.code === "timeout");
+	const read = archilReadBack({ mounts, epoch, served: unanswered || (synced.ok && synced.value.exitCode === 0), ...(mount === undefined ? {} : { recorded: mount }) });
+	if (!unanswered) return ok(read);
+	if (mountDrift(expected, read).length === 0) return fail("not_ready", `the folder's helper in ${name} did not answer a sync within ${timeoutMs / 1000}s`);
+	// Another mount is told as it is, its hold as not read: nothing answered for it.
+	return ok(read === undefined ? undefined : { other: mountWords(read, "whether exclusive not answered") });
 }
 
 /** The claim epoch of labels check() has held to it (archilRefusals): a caller's mistake otherwise, so it throws. */

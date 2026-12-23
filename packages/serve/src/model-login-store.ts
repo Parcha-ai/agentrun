@@ -36,6 +36,7 @@ import { CONNECTION_ID } from "./model-access.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { workspaceNow } from "./workspace-scope.js";
 import { isWorkspaceError, type Workspace } from "./workspace/index.js";
+import type { StoreTurn } from "./store-turn.js";
 import { MODEL_LOGINS_FOLDER } from "./workspace/workspace-disk.js";
 
 /** The largest sealed login a write takes (`limits.sealed_model_login_max_bytes`): a sealed credential file is a few KiB. */
@@ -52,6 +53,9 @@ export interface ModelLoginStoreDeps {
   readonly archil: Pick<ArchilRoutes, "workspaceDiskFiles">;
   /** The server's own token, sent for no person (server.ts byHost). */
   byHost(req: IncomingMessage): boolean;
+  /** A connection's turn on the store (store-turn.ts), so a write's If-Match is checked and written with no other
+   *  server's write between. */
+  readonly onStore: StoreTurn;
 }
 
 const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
@@ -61,11 +65,12 @@ const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(byt
 const names = (given: string, version: string | undefined): boolean =>
   version !== undefined && given.split(",").some((tag) => tag.trim() === "*" || tag.trim() === `"${version}"`);
 
-export function modelLoginStore({ archil, byHost }: ModelLoginStoreDeps) {
+export function modelLoginStore({ archil, byHost, onStore }: ModelLoginStoreDeps) {
   /** The last write or delete of each connection in flight here: the next starts after it, whatever it did. */
   const turns = new Map<string, Promise<unknown>>();
   async function inTurn<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const turn = (turns.get(key) ?? Promise.resolve()).then(work, work);
+    const next = () => onStore(createHash("sha256").update(key).digest("hex"), work);
+    const turn = (turns.get(key) ?? Promise.resolve()).then(next, next);
     turns.set(key, turn);
     try {
       return await turn;
