@@ -335,8 +335,8 @@ test("a lowering entry drops the older raise's ceiling and key figure, and an ea
   assert.equal(keyNowOf([...entries, { kind: KINDS.raise, data: { capUsd: 7, takes: [3], keyUsd: 7 } }]), 7);
   const live = (version) => ({ live: async () => [{ runner: "r", incarnation: "i", version }] });
   const { refuseLowerCapWhileEarlierRunner } = await import("../dist/runner/presence.js");
-  await assert.rejects(refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1199")), { code: "unavailable" });
-  await refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1300"));
+  await assert.rejects(refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1399")), { code: "unavailable" });
+  await refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1400"));
 });
 
 test("a message that lands while the run is ending takes over the fence with the turn it opens", { timeout: 200_000 }, async (t) => {
@@ -488,9 +488,9 @@ test("a message names the stop it answers: after a 503 and another caller's turn
   const headers = { "idempotency-key": "answers-stop-1" };
   const body = { max_cost_usd: 4, after_message_id: null };
   const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 0 };
-  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1234" });
+  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1399" });
   assert.equal((await at.send(runId, body, headers)).status, 503);
-  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1235" });
+  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1400" });
   at.state.refusal = SPENT;
   const other = await at.send(runId, {});
   assert.equal(other.status, 202, JSON.stringify(other.body));

@@ -282,9 +282,9 @@ export function knowsExpectMode(version: string | null, server: string = RUNNER_
 export type BesideRunner = Pick<RunnerRow, "runner" | "incarnation">;
 
 /** The first release whose runner journals the lower cap a message carries (lowercap/1): one before it would run the
- *  turn under the old cap. Set past the newest release as the change was written (v0.1.0-beta.1215), with room for those
+ *  turn under the old cap. Set past the newest release as the change was written (v0.1.0-beta.1227), with room for those
  *  tagged before it lands, by RUN_TOOL_DENIES_FLOOR's rule. */
-export const LOWER_CAP_FLOOR = "0.1.0-beta.1235";
+export const LOWER_CAP_FLOOR = "0.1.0-beta.1400";
 
 /** Refuses a message sent with `max_cost_usd` while a runner that does not know it is there, by
  *  refuseExpectModeWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
@@ -335,7 +335,7 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
 
 /** The first release whose runner reads a start's `on_model_key_spent: "wait"`: one before it fails the run on the
  *  refusal. By LOWER_CAP_FLOOR's rule. */
-export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1235";
+export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1400";
 
 /** Refuses a start that asks to wait on a spent key while a runner that would fail it instead is there, by
  *  refuseRunToolDeniesWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
