@@ -203,6 +203,26 @@ test("only the requested end reopens and its ledger survives the follow-up", asy
   });
 });
 
+test("a reopen's relaunch writes the launch body with the message, told the end it opens; one that throws, or an end that is not there, writes nothing", async (t) => {
+  const { store, read, clock } = await fixture(t);
+  const never = () => assert.fail("a run that is not final has no launch to rewrite");
+  await assert.rejects(store.runs.reopen(runId, message, { relaunch: never }), RunFinal);
+  const claim = await store.claim(runId, "runner", lease);
+  await store.runs.update(claim, { state: "ended", summary: "Done." });
+  const { epoch, endedAt } = await store.runs.get(runId);
+  const before = await read();
+  await assert.rejects(store.runs.reopen(runId, message, { launchSealed: Uint8Array.of(9), relaunch: () => { throw new Error("no move"); } }), /no move/);
+  assert.deepEqual(await read(), before);
+  clock.now += 1000;
+  const told = [];
+  await store.runs.reopen(runId, message, { launchSealed: Uint8Array.of(9), relaunch: (body, end) => (told.push(body, end), { moved: true }) });
+  assert.deepEqual(told, [{}, { epoch, endedAt, now: told[1].now }]);
+  assert.ok(told[1].now > endedAt);
+  const launch = await store.runs.launch(runId);
+  assert.deepEqual([launch.body, [...launch.sealed]], [{ moved: true }, [9]]);
+  assert.equal((await store.commands(runId, 0)).length, 1);
+});
+
 test("unclaimed failure writes one ledger row, refuses the steer and erases launch secrets once", async (t) => {
   const { store, clock, read } = await fixture(t);
   await store.command(runId, message);
