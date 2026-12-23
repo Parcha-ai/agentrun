@@ -1,7 +1,8 @@
-// Where the daemon binaries come from without Go (scripts/daemon-source.mjs): this version's package on npm, only when its
-// record names this checkout's daemon source. The registry is a stub npm here; no network.
+// Where the daemon binaries come from without Go (scripts/daemon-source.mjs): a published package on npm, only when its
+// record names this checkout's daemon version and source, and its files are the recorded bytes. The registry is a stub npm here; no network.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,9 @@ import test from "node:test";
 import { adoptPublished, fetchPublished, RECORD, sourceDigest, writeRecord } from "../scripts/daemon-source.mjs";
 
 const VERSION = "9.9.9-test";
+/** The release the daemon is taken from, which need not be the daemon's own version. */
+const PUBLISHED = "9.10.0-test";
+const SHA256 = Object.fromEntries(["amd64", "arm64"].map((arch) => [arch, createHash("sha256").update(`ELF ${arch} ${VERSION}`).digest("hex")]));
 
 function scratch(t) {
 	const dir = mkdtempSync(join(tmpdir(), "daemon-source-"));
@@ -48,12 +52,12 @@ test("the source digest is every file Go builds from, by path and content; tests
 	assert.notEqual(sourceDigest(daemon), edited, "a new file, even empty, is another digest");
 });
 
-test("adoptPublished copies both binaries, executable by everyone, with the record, when the package was built from this source", (t) => {
+test("adoptPublished copies both binaries, executable by everyone, with the record, when the package holds this daemon, whatever release it is", (t) => {
 	const dir = scratch(t);
 	const source = sourceDigest(daemonTree(join(dir, "daemon")));
 	const packageDir = publishedPackage(join(dir, "npm"), { version: VERSION, source });
 	const dist = join(dir, "dist");
-	adoptPublished({ packageDir, version: VERSION, source, dist });
+	adoptPublished({ packageDir, published: PUBLISHED, version: VERSION, source, sha256: SHA256, dist });
 	for (const arch of ["amd64", "arm64"]) {
 		const out = join(dist, `computerd-linux-${arch}`);
 		assert.equal(readFileSync(out, "utf8"), `ELF ${arch} ${VERSION}`);
@@ -62,18 +66,20 @@ test("adoptPublished copies both binaries, executable by everyone, with the reco
 	assert.deepEqual(JSON.parse(readFileSync(join(dist, RECORD), "utf8")), { version: VERSION, source });
 });
 
-test("adoptPublished refuses, in words that say to install Go, a package of other source, another version, or no record, and copies nothing", (t) => {
+test("adoptPublished refuses, in words that say to install Go, a package of other source, another daemon version, no record, or other bytes, and copies nothing", (t) => {
 	const dir = scratch(t);
 	const source = sourceDigest(daemonTree(join(dir, "daemon")));
 	const cases = [
-		[{ version: VERSION, source: `sha256:${"0".repeat(64)}` }, /the daemon source in this checkout \(sha256:[0-9a-f]+\) is not what @parcha\/agentrun-computer@9\.9\.9-test on npm was built from/],
-		[{ version: "9.9.8", source }, /records version 9\.9\.8/],
+		[{ version: VERSION, source: `sha256:${"0".repeat(64)}` }, /the daemon source in this checkout \(sha256:[0-9a-f]+\) is not what @parcha\/agentrun-computer@9\.10\.0-test on npm was built from/],
+		[{ version: "9.9.8", source }, /agentrun-computer@9\.10\.0-test on npm holds daemon version 9\.9\.8, not 9\.9\.9-test/],
 		[undefined, /carries no computerd\.json, so which daemon source it was built from is unknown/],
+		// The second file alone differs: the first is not copied either.
+		[{ version: VERSION, source }, /dist\/computerd-linux-arm64 of @parcha\/agentrun-computer@9\.10\.0-test on npm has sha256 [0-9a-f]{64}, not f{64}/, { ...SHA256, arm64: "f".repeat(64) }],
 	];
-	for (const [index, [record, words]] of cases.entries()) {
+	for (const [index, [record, words, sha256 = SHA256]] of cases.entries()) {
 		const packageDir = publishedPackage(join(dir, `npm-${index}`), record);
 		const dist = join(dir, `dist-${index}`);
-		assert.throws(() => adoptPublished({ packageDir, version: VERSION, source, dist }), (error) => words.test(error.message) && /install Go 1\.26\.11 or newer/.test(error.message));
+		assert.throws(() => adoptPublished({ packageDir, published: PUBLISHED, version: VERSION, source, sha256, dist }), (error) => words.test(error.message) && /install Go 1\.26\.11 or newer/.test(error.message));
 		assert.equal(existsSync(join(dist, "computerd-linux-amd64")), false, "nothing copied");
 	}
 });

@@ -7,7 +7,7 @@
 // claims, as a vendor's account does; the clock is the test's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -3686,6 +3686,23 @@ async function keptByEarlier(t, { row = {}, reports = OLDER, protocol, cause = "
 test("a park's row records the daemon version the server put in the box, and the methods it calls", async t => {
   const { kept } = await pausingBox(t);
   assert.deepEqual([kept.daemon, kept.methods], [VERSION, KEPT_METHODS]);
+});
+
+// Releases with one daemon version keep each other's boxes: the row holds what the box says, never the release's own version.
+test("a box kept by one release is taken back by another with the same daemon, each way, with its programs, and the row names the daemon's version", async t => {
+  const release = JSON.parse(readFileSync(new URL("../../computer/package.json", import.meta.url), "utf8")).version;
+  assert.notEqual(VERSION, release, "the daemon's version is not this release's");
+  // Kept here: the row is what an earlier release with this daemon, whose own version was the daemon's, holds a box to.
+  const { account, deps, claim, kept, machine } = await keptByEarlier(t, { reports: VERSION, row: { daemon: VERSION } });
+  assert.equal(kept.daemon, VERSION, "the row this release writes is the one the earlier release wrote");
+  const programs = machine.init;
+  const next = await claim(5);
+  assert.equal(next.replaced, undefined);
+  assert.equal(machine.init, programs, "its programs were never started again");
+  assert.equal(await next.park("shutdown"), true);
+  assert.equal((await readKept(deps.store.settings, "run-1")).daemon, VERSION, "and a later release reads the same version");
+  await claim(7);
+  assert.deepEqual([account.named("create").length, account.named("delete")], [1, []]);
 });
 
 test("a kept box an earlier version made is taken back, the same box with its programs, and its next park records the same version", async t => {

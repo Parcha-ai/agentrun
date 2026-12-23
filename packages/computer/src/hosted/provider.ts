@@ -15,6 +15,7 @@ import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
+import { DAEMON_VERSION } from "../daemon-version.js";
 import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
@@ -537,7 +538,7 @@ const undialed = ({ problem, lacks }: { problem: string; lacks: "relay" | "publi
 /** The shared adapter's provider: a ComputerProvider whose vendor is host. */
 export class HostedProvider implements ComputerProvider {
 	readonly id: string;
-	readonly version = VERSION;
+	readonly version = DAEMON_VERSION;
 	/** The vendor's machines, for the live sweep (conformance/sweep.ts); nothing else reaches past the provider to them. */
 	readonly host: MachineHost;
 	readonly extend?: Extend;
@@ -2243,7 +2244,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** What the daemon must report: the user given (uid:gid), or, with none, any one user that is not root. */
-	#daemonExpected(user?: string, version = VERSION): DaemonExpected {
+	#daemonExpected(user?: string, version: string = DAEMON_VERSION): DaemonExpected {
 		const { kind, groups } = this.capabilities();
 		const [uid, gid] = user === undefined ? [] : user.split(":");
 		return { version, ...(uid === undefined || gid === undefined ? {} : { uid, gid }), arch: this.host.facts.arch, kind, groups };
@@ -2709,7 +2710,7 @@ export class HostedProvider implements ComputerProvider {
 		return daemonWatch(this, ref, handlers, options);
 	}
 
-	async connect(ref: ComputerRef, { daemonVersion = VERSION }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
+	async connect(ref: ComputerRef, { daemonVersion = DAEMON_VERSION }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		// The computer's first connect after its create here takes create's own connection, its daemon checked there (#kept):

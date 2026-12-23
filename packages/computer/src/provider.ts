@@ -654,6 +654,10 @@ export interface ComputerProvider {
 	/** A read-only observation, never a reservation. */
 	available?(context: AvailabilityContext): Promise<AvailabilityRow[]>;
 	readonly id: string;
+	/**
+	 * The version its computers' hello must report: the daemon's (daemon-version.ts) where they run computerd, else this
+	 * package's. A kept computer's record holds it (ConnectContext.daemonVersion).
+	 */
 	readonly version: string;
 	capabilities(): ComputerCapabilities;
 	check(spec: ComputerSpec): Refusal[];
