@@ -33,8 +33,8 @@ import {
   waitForSubmissions,
 } from './host/process.js';
 import { durableEnv, nativeModelId } from './env.js';
-import { type ClaudeAgentLogin, type ClaudeLoginToken, LOGIN_TOKEN_REFUSED, loginBooking, loginByToken, loginEnv } from './login.js';
-import type { ModelPort } from '@parcha/agentrun-kernel';
+import { type ClaudeAgentLogin, type ClaudeLoginToken, LOGIN_TOKEN_REFUSED, loginBooking, loginByToken, loginEnv, planLimitSaid, planRefusalOf } from './login.js';
+import type { ModelPort, PlanLimit } from '@parcha/agentrun-kernel';
 import { uuidFrom } from './ids.js';
 import { MessageQueue } from './inbox.js';
 import { sandboxSpawn } from './spawn.js';
@@ -1058,8 +1058,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const nextTurnEnd = async (): Promise<TurnEnd> => {
           // The CLI's own words for a refused token, kept from the clients until its result says whether the turn goes on.
           let refusal: Record<string, unknown> | undefined;
-          // The words the turn ends in when the token that replaced a refused one was refused too.
+          // The words the turn ends in when the token that replaced a refused one was refused too, or the plan refused it.
           let refusedWords: string | undefined;
+          // What the provider last said of the plan in this turn, and the CLI's class of the refusal it ended on.
+          let planLimit: PlanLimit | undefined;
+          let refusedAs: unknown;
           for (;;) {
             let r: IteratorResult<unknown>;
             try {
@@ -1100,6 +1103,23 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               options.attach?.message(m as Record<string, unknown>);
             }
             booking?.observe(m);
+            if (byToken?.planRefused) {
+              const said = planLimitSaid(m);
+              if (said) {
+                planLimit = said.limit;
+                ctx.live({ type: 'plan_limit', limit: said.limit });
+                // Never a wait for the limit to reset: the turn ends as at the refusal, and the session can go on later.
+                if (said.waits) {
+                  const refused = byToken.planRefused({ why: 'plan_limit', limit: said.limit });
+                  ctx.halt?.(refused);
+                  throw ctx.signal.reason ?? refused;
+                }
+              }
+              if (m.type === 'assistant') refusedAs = m.error;
+              const { api_error_status: status, is_error: failed } = m as { api_error_status?: unknown; is_error?: unknown };
+              const refusal = m.type === 'result' && failed === true ? planRefusalOf(status, planLimit, refusedAs) : undefined;
+              if (refusal) refusedWords = byToken.planRefused(refusal).message;
+            }
             const end = transcript.observe(m);
             // A turn on a login ends once its responses are booked.
             if (end) {

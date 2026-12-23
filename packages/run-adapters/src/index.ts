@@ -13,6 +13,6 @@ export { CONTENT_FILTERED, HOST_CALL_STOP_MS, HOST_RESULT_MAX_CHARS, hostedTool,
 export { bookRequest, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "./booking.js";
 export type { Booked, Ended, InputRead, Priced } from "./booking.js";
 export type {
-  AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare,
+  AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare, PlanLimit,
   NodeRequest, OwnCalls, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus,
 } from "./types.js";

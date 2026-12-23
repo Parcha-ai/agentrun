@@ -17,7 +17,7 @@
 // native journals cut of it) before the CLI is handed it, never the runner's, which would keep it past the run. The
 // release (the spec's) drops it; the process ends with its claim. The runner never renews: a refusal is one new ask, and
 // the new token refused before the model answered on it ends the turn.
-import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
+import type { ClaudeLoginToken, ClaudePlanRefusal } from "@parcha/agentrun-harness-claude";
 import { MIN_SECRET } from "../redact/secrets.js";
 import { holdSecret } from "../secrets.js";
 import { MODEL_LOGIN_FAILURES, type ModelAccess } from "../model-access.js";
@@ -46,6 +46,14 @@ export class HostModelLoginRefused extends ClaimRefused {
     this.code = code;
     this.host = host;
   }
+}
+
+/** The provider's refusal of a request on the login, its plan or model the reason, in this run's words. */
+function planRefused(refusal: ClaudePlanRefusal): HostModelLoginRefused {
+  if (refusal.why === "forbidden") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.forbidden, "the model's provider refused its request (HTTP 403): the login may not make it, or its plan does not include the model; the answer does not say which");
+  if (refusal.why === "model_unavailable") return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.modelUnavailable, "the model's provider has no such model for it (HTTP 404)");
+  const { limit, resetsAt } = refusal.limit;
+  return new HostModelLoginRefused(MODEL_LOGIN_FAILURES.planLimit, `a limit of its plan is reached${limit === undefined ? "" : ` (${limit})`}${resetsAt === undefined ? "" : `, which resets at ${new Date(resetsAt).toISOString()}`}`);
 }
 
 /** What the process knows of its own claim, which every answer must be bound to. */
@@ -134,6 +142,7 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
       if (held?.token === sent) held = undefined;
     },
     refusedAgain: () => new HostModelLoginRefused(MODEL_LOGIN_FAILURES.tokenRefused, "the model's provider refused the new token its host gave after a refusal, too"),
+    planRefused,
     release: () => {
       released = true;
       held = undefined;
