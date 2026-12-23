@@ -51,6 +51,24 @@ test("one turn with one call of our tool: Muse asks by the call's id, the tie al
   assert.equal(booked.length, 2, 'each step booked');
 });
 
+test('a result past what Muse hands its model reaches it cut to fit, our own note at its end, never as a preview that names a file', async (t) => {
+  for (const [character, count] of [['x', 200_000], ['é', 50_000], ['"', 50_000]]) {
+    const origin = await fakeResponses();
+    t.after(() => origin.close());
+    const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, replay: 'never', call: async () => ({ text: character.repeat(count) }) };
+    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.001, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
+    const { session } = await openSession(t, undefined, { adapter, tools: [echo], gate: async () => 'allow' });
+    await session.send('CALL_ECHO now');
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'completed', end.error);
+    const said = JSON.stringify(origin.responses().at(-1).body.input.filter((item) => item.type === 'function_call_output').at(-1).output);
+    t.diagnostic(`${character}: ${Buffer.byteLength(said)} bytes, ends ${said.slice(-160)}`);
+    assert.doesNotMatch(said, /Preview \(first|tool-results/, said.slice(0, 200));
+    assert.match(said, /\[kept \d+ of \d+ characters: the result was cut[^\]]*\]/, said.slice(-300));
+    assert.ok(said.includes(JSON.stringify(character.repeat(1_000)).slice(1, -1)), 'the result itself reaches the model');
+  }
+});
+
 /** A step that calls the offered tool named `name` with `args` on "CALL_<name>", else the default script's. */
 const calling = (name, args) => (body) => {
   const prompt = JSON.stringify(body.input?.filter((item) => item.role === 'user').at(-1) ?? '');
