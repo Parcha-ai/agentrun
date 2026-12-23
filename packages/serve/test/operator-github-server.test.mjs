@@ -177,6 +177,33 @@ for (const [name, childRuns] of [["in the runner's process", undefined], ["in a 
   });
 }
 
+test("the operator's token leaves the other runs' kept listings as they were built, so the next list builds none of them again", { timeout: 180_000 }, async (t) => {
+  const { api, store, minted } = await split(t);
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
+  const run = async (command, more = {}) => {
+    const started = await whenFree(() => api("POST", "/agents/builder/runs", { input: { content: `Email calls: ${JSON.stringify([["bash", { command }]])}` }, ...more }));
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
+    return started.body.run_id;
+  };
+  const list = async () => (await api("GET", "/runs")).body.runs.map((item) => item.run_id);
+  const keptOf = async (id) => (await store.runs.listings([id]))[0];
+  const plain = await run("echo hi");
+  // Its run may still write as it is released: listed until a list leaves its listing current.
+  const before = await until(async () => {
+    await list();
+    const kept = await keptOf(plain);
+    return kept.listing && !kept.behind && kept;
+  }, 15_000, "the first run's listing never settled");
+  assert.equal(minted.length, 0);
+  const operator = await run("echo hi", { github: "operator" });
+  assert.equal(minted.length, 1, "the second run was given a token");
+  assert.deepEqual((await list()).sort(), [plain, operator].sort());
+  const after = await keptOf(plain);
+  assert.equal(after.listing.cut, before.listing.cut, "the token is no part of what the first run's listing was cut of");
+  assert.deepEqual([after.listMark, after.behind], [before.listMark, false], "and it was not built again");
+});
+
 test("Mode 2: a run started without the field asks nothing and its command gets no token", { timeout: 180_000 }, async (t) => {
   const { api, hook } = await split(t);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
