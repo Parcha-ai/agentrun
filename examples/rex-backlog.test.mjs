@@ -246,6 +246,21 @@ test("an approved fix is merged once it has passed with the latest main, or goes
   assert.equal(w.card("1").by, "You");
 });
 
+test("an approved fix is not merged while everybody is paused", async () => {
+  const w = world("Cart");
+  await w.board.start();
+  await w.handIn("1");
+  w.clone.catchUp = async () => "sha-1-and-main";
+  await w.board.approve("1", "You");
+  await w.board.pause();
+  w.github.set(101, { sha: "sha-1-and-main" });
+  await w.tick();
+  assert.equal(w.github.pulls.get(101).state, "open");
+  await w.board.start();
+  await w.tick();
+  assert.equal(w.github.pulls.get(101).state, "merged");
+});
+
 test("two fixes approved together are merged one at a time, the second with the first in it", async () => {
   const w = world("Cart", "Export");
   await w.board.start();
@@ -639,14 +654,17 @@ test("a server's address is taken with or without its /v2", () => {
   }
 });
 
-test("Pi's pane shows what it does as it goes", POSIX, async (t) => {
+test("Pi's pane shows what it does as it goes, and the run that replaces a failed one", POSIX, async (t) => {
   const work = mkdtempSync(join(tmpdir(), "rex-backlog-"));
   const card = { id: "1", title: "Cart", agent: "pi", run: "run-1", who: { name: "Crumb" } };
-  const rows = [{ id: "a", kind: "text_block", text: "The total is wrong" }, { id: "b", kind: "text_block", text: "I w" }];
+  const says = (id, text) => ({ id, kind: "text_block", text });
+  const rows = [says("a", "The total is wrong"), says("b", "I w"), { id: "u", kind: "usage", summary: "Cost so far" }];
   const answers = {
     "/board": { cards: [card] },
     "/v2/runs/run-1": { status: "working", state: "running" },
     "/v2/runs/run-1/timeline": { rows, has_more: false },
+    "/v2/runs/run-2": { status: "working", state: "running" },
+    "/v2/runs/run-2/timeline": { rows: [{ id: "a", kind: "tool_use", summary: "Another go" }], has_more: false },
   };
   const server = createServer((request, response) => {
     response.end(JSON.stringify(answers[request.url.split("?")[0]]));
@@ -665,9 +683,10 @@ test("Pi's pane shows what it does as it goes", POSIX, async (t) => {
   let shown = "";
   for await (const text of pane.stdout) {
     shown += text;
-    if (shown.includes("The total is wrong")) break;
+    if (shown.includes("The total is wrong")) card.run = "run-2";
+    if (shown.includes("Another go")) break;
   }
-  assert.match(shown, /The total is wrong/);
+  assert.match(shown, /The total is wrong[^]*Another go/);
   assert.doesNotMatch(shown, /I w/, "a sentence is shown once it is whole");
 });
 
@@ -855,7 +874,7 @@ test("seeding fills an empty repository, starts the shop over, and leaves any ot
   const { home, calls } = fakeGitHub(t, {
     "repo view": "", "label create": "", "issue create": "filed", "issue close": "", "pr close": "",
     "issue list": [{ number: 3 }],
-    "pr list": [{ number: 70, headRefName: "crumb2/issue-10-b1" }, { number: 71, headRefName: "mine" }],
+    "pr list": [{ number: 70, headRefName: "crumb2/issue-10-0a1b2c3d" }, { number: 71, headRefName: "mine/issue-10-by-hand" }],
   });
   const remote = (name) => join(home, `you/${name}.git`);
   for (const name of ["shop", "other"]) execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote(name)]);

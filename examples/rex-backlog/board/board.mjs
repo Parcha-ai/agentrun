@@ -340,8 +340,8 @@ export class Board {
         }
       }),
     );
-    // One at a time, since each merge moves main for the next.
-    for (const card of this.cards.filter(({ approved }) => approved)) {
+    // One at a time, since each merge moves main for the next. None while everybody is paused.
+    for (const card of this.cards.filter(({ approved }) => approved && !this.paused)) {
       if (card.pr.sha !== card.sha || card.pr.verdict !== "pass") continue;
       const { by, comment } = card.approved;
       card.approved = undefined;

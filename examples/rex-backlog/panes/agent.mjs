@@ -81,7 +81,7 @@ for (;;) {
   } else if (questionOf(run)) {
     await sleep(500); // the board has yet to hear of it
   } else if (card.agent === "pi" || run.status === "completed" || isDead(run)) {
-    await printTranscript(card.run);
+    await printTranscript(card.run, async () => (await readCard()).run === card.run);
   } else {
     const code = await attach(card.agent, card.run);
     if (code !== 0) await sleep(1000); // the run ended just before, or has no terminal yet: look again

@@ -3,8 +3,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isBusy, questionOf } from "../board/agentrun.mjs";
 import { agentrun, plain } from "./client.mjs";
 
-/** Prints a run, and goes on as a message opens it again. Returns when it asks the person something. */
-export async function printTranscript(run) {
+/** Prints a run as it goes, until it asks the person something or its ticket gets another run. */
+export async function printTranscript(run, isCurrent) {
   const printed = new Map(); // a row may grow, and then it is printed again
   process.stdout.on("resize", () => {
     printed.clear();
@@ -13,15 +13,16 @@ export async function printTranscript(run) {
   for (;;) {
     const now = await agentrun.run(run);
     const rows = await agentrun.rows(run);
-    if (isBusy(now)) rows.pop(); // it is still being written
+    const last = rows.findLast(format);
     for (const row of rows) {
+      if (row === last && row.kind === "text_block" && isBusy(now)) continue; // it is still being written
       const said = row.text ?? row.summary;
       if (printed.get(row.id) === said) continue;
       printed.set(row.id, said);
       const text = format(row);
       if (text) console.log(`${text}\n`);
     }
-    if (questionOf(now)) return;
+    if (questionOf(now) || !(await isCurrent())) return;
     await sleep(1000);
   }
 }
