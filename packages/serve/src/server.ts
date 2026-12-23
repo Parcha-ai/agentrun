@@ -60,6 +60,7 @@ import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import type { Revision } from "./agent-rows.js";
 import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
@@ -124,7 +125,7 @@ import { egressOpenHere, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.j
 import { dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
-import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
+import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { CALLER, CALLER_HEADER, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
@@ -233,7 +234,7 @@ import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, RENEWAL_DRAIN_MS, stopRenewals, withPlan } from "./chatgpt-plan.js";
-import { modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
+import { GATEWAY_SETTING, modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
 import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, claudeLoginOf, claudeLoginRouteOff, claudeLoginServed, claudeLoginSwitchedOff, claudeLoginSetting, claudeLoginView, type ClaudeLoginDeps, dropRefusedLogin, envAtPlace, LOGIN_HARNESS, loginOf, loginOnRunnerOnly, loopback, signOutClaudeLogin, startLoginHere, turnOffClaudeLogin, turnOnClaudeLogin, withClaudeLogin, signInHereOff, type PublicUrlFrom } from "./claude-login.js";
 import { claudeLoginRefresh } from "./claude-login-refresh.js";
 import { loginRoutes } from "./routes/login.js";
@@ -249,9 +250,9 @@ import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
 import { runLearningEnd } from "./store-reads/learning.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
-import { toolKeysOverStore } from "./tool-keys-store.js";
+import { TOOL_KEY_CHECKS_KEY, toolKeysOverStore } from "./tool-keys-store.js";
 import { keyRoutes } from "./routes/keys.js";
-import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
+import { HARNESS_KEY_BINDS, HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
 import { mcpWriteRoutes } from "./routes/mcp-writes.js";
@@ -304,7 +305,8 @@ import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
-import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, TOOL_SETTINGS_KEY, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { followSettings, type SettingsFollower } from "./settings-follow.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
@@ -339,7 +341,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -1460,6 +1462,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  or gone leaves every run's kept listing current (store-view.ts listingDigest). */
   const passingSecrets = () => secretStores?.passingValues() ?? [];
   let triggerSettings: Map<string, SealedSettingsOverStore> = new Map();
+  // Reads again what another server on the store saved (settings-follow.ts), once this one serves; stopped before the
+  // store it reads closes, by the close and by a start that fails.
+  let follower: SettingsFollower | undefined;
+  stops.unshift(async () => follower?.stop());
   const base = { ...withoutFaux(process.env), [DATA_ENV]: data, ...(options.faux ? { [FAUX_ENV]: resolve(options.faux) } : {}), ...(options.harnessTable ? { [HARNESS_TABLE_ENV]: resolve(options.harnessTable) } : {}), ...harnessModulesEnv(options.harnessModules ?? [], data), ...harnessRecipesEnv(options.harnessRecipes ?? [], data, { signIn: options.harnessSignIn === true }) , ...(ollamaHost ? { OLLAMA_HOST: ollamaHost } : {}) };
   // A refused OLLAMA_HOST lists nothing (ollama-provider.ts baseOf): said once, at the start, in the base rule's words,
   // which never hold the value (a user or password in it stays unsaid).
@@ -2027,6 +2033,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Archil's box for a read that failed.
   const offersRead = async (localOffers?: readonly BoxOffer[]): Promise<BoxOffer[]> =>
     placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await (localOffers ? loadArchilSettings(store, env) : loadArchilSettings(store, env).catch(() => undefined))), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}), ...(localOffers ? { localOffers } : {}) });
+  // The saved keys and Archil's settings the boxes are read from, by when each was saved: read before the boxes, so a
+  // change that lands meanwhile shows as one (followedKeys).
+  const boxKeysNow = async () => JSON.stringify([(await store.sealedKeys.all()).map((row) => [row.name, row.updatedAt]), await store.settings.get(ARCHIL_SETTINGS_KEY)]);
+  let boxKeys = await boxKeysNow();
   let found = await offersRead();
   // Docker answers here: the local box (on this machine's container engine) is available.
   const docker = found.some((offer) => LOCAL_BOXES.includes(offer.id) && offer.available);
@@ -2365,7 +2375,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     close: () => store.close(),
   };
   const sayTrigger = (fields: Record<string, string | number>) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`));
-  ({ secrets: secretStores, settings: triggerSettings } = await openServerSecretsOverStore(store, data, env, adapters, sayTrigger));
+  let reloadSecrets: () => Promise<void>;
+  ({ secrets: secretStores, settings: triggerSettings, reload: reloadSecrets } = await openServerSecretsOverStore(store, data, env, adapters, sayTrigger));
   secretStores.add("server", () => tokens.map((entry) => entry.token));
   // The model gateway's key saved in the console (model-gateway.ts): cut from everything shown, as every saved key is.
   secretStores.add("model-gateway", () => (savedGateway?.key ? [savedGateway.key] : []));
@@ -5462,6 +5473,47 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // listens: a start that fails sends no check, and the start never waits on one. Capabilities are made again as each
   // answers (a refused one leaves its tools unavailable); close() aborts one still waiting. It never rejects.
   void toolKeys.checkServer(startFetch, stopping.signal, () => recompose()).catch(() => undefined);
+  // What a change of the keys still owes, kept until it is done: a look that fails part way finds the keys read already.
+  let keysOwing = false;
+  let harnessOwing = false;
+  /** The saved keys as another server on the store left them, each change taken as a save here is. */
+  const followedKeys = async () => {
+    if (await toolKeys.reload()) keysOwing = true;
+    if (await harnessKeys.reload()) harnessOwing = true;
+    if (!isDeepStrictEqual(await readSavedGateway(store, seal.key), savedGateway)) keysOwing = true;
+    if (keysOwing) {
+      await gatewayChanged();
+      keysOwing = false;
+    }
+    if (harnessOwing) {
+      await lister.keysChanged();
+      await probe("harness-key");
+      harnessOwing = false;
+    }
+    await heldEmailPassword();
+    await heldCalendar();
+    const now = await boxKeysNow();
+    if (now === boxKeys) return;
+    await boxesAgain();
+    boxKeys = now;
+  };
+  follower = followSettings({
+    marks: async () => {
+      const { sealed_keys, trigger_settings, beside, ...rest } = await store.settings.marks({
+        tool_settings: { keys: [TOOL_SETTINGS_KEY] },
+        api_keys: { prefix: API_KEY_SETTING },
+        beside: { keys: [TOOL_KEY_CHECKS_KEY, HARNESS_KEY_BINDS, GATEWAY_SETTING, ARCHIL_SETTINGS_KEY] },
+      });
+      return { ...rest, trigger_settings, keys: `${sealed_keys} ${beside}` };
+    },
+    parts: {
+      tool_settings: async () => { if (await settings.reload()) recompose(); },
+      api_keys: () => apiKeys.reload(),
+      trigger_settings: reloadSecrets,
+      keys: followedKeys,
+    },
+    say: (fields) => (log ? log(logLine("settings", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("settings", fields)}\n`)),
+  });
   // Only a server that started takes up the import its owner asked for, or counts for setup's offer: one that failed to
   // listen hands back no close to stop them.
   if (offersImport && setup.hasReceipt()) void setup.importAtSetup();
@@ -5560,6 +5612,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The ends' follower stops before the webhooks it feeds and the store it reads.
     await feed.stop();
     await usageFeed?.stop();
+    await follower?.stop();
     await webhooks.close();
     await slack.close();
     // An upgraded socket is no connection closeAllConnections ends, and server.close waits for it.
