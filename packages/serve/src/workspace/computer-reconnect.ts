@@ -57,6 +57,9 @@ export type Line = {
   answeredAt(): number;
   /** How many connections it is past its first: a call that began on an earlier one was cut with it. */
   turn(): number;
+  /** From here a computer that dials in is reached on its checked connection alone (ComputerConnection.stay): after a
+   *  redial no call of any caller's is sent until reconnect has read the machine as the same one. */
+  stay(): void;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
   /** One try to connect again. Nothing is replaced once `signal` has aborted: a connection that comes late is closed. */
@@ -91,6 +94,9 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
     },
     answeredAt: () => heard,
     turn: () => turns,
+    stay() {
+      current.stay?.();
+    },
     readAs(read) {
       mount = JSON.stringify(read);
     },
@@ -98,13 +104,21 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       const connected = await provider.connect(ref);
       if (!connected.ok) return triedOf(connected.error);
       const fresh = connected.value;
+      // Before its checks: what they read is of the machine on this socket, never of one that dialed in since.
+      fresh.stay?.();
       const leave = async (tried: Tried): Promise<Tried> => {
         await fresh.close().catch(() => undefined);
         return tried;
       };
       const late: Tried = { is: "again", error: { code: "aborted", message: "the wait for the computer ended" } };
       if (closed || signal.aborted) return leave(late);
-      const [attached, restarted] = await Promise.all([provider.attach({ id: ref.id }, { signal }), startedSince(fresh.client, now() - heard, signal).catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } }))]);
+      let answered = heard;
+      const [attached, restarted] = await Promise.all([
+        provider.attach({ id: ref.id }, { signal }),
+        startedSince(fresh.client, now() - heard, signal)
+          .catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } }))
+          .finally(() => (answered = now())),
+      ]);
       // The provider's word comes first: a machine it no longer has answers nothing inside.
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
@@ -114,7 +128,8 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       const old = current;
       current = fresh;
       turns += 1;
-      heard = now();
+      // When it answered, not when the slower of the two was done: a restart in between is found by the next check.
+      heard = answered;
       void old.close().catch(() => undefined);
       return { is: "back" };
     },

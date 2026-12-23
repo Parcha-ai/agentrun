@@ -635,6 +635,23 @@ test("a dial desktop's connection goes on once its machine has dialed back: a ca
 	made(await provider.release(ref, "delete"));
 });
 
+test("a dial machine's connection told to stay: two calls at once after a redial are both never sent, though the first still waits for the vendor's read, and a new connection reaches the machine", async () => {
+	const { fake, provider, hub } = setup({ starts: ["dials", "dials"] });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	assert.equal(typeof connection.stay, "function", "kept by every wrapper around the hub's connection");
+	connection.stay();
+	fake.sockets.get(ref.id).close(1001, "the server goes");
+	await fake.host.redial(ref.id);
+	for (let n = 0; n < 100 && !hub.online(ref.name); n++) await new Promise((resolve) => setTimeout(resolve, 5));
+	const both = await Promise.all([connection.client.call("ping", {}), connection.client.call("ping", {})]);
+	assert.deepEqual(both.map((one) => [one.error?.code, one.error?.goneReason]), [["gone", "not_connected"], ["gone", "not_connected"]]);
+	const fresh = made(await provider.connect(ref));
+	fresh.stay();
+	assert.equal((await fresh.client.call("ping", {})).ok, true);
+	made(await provider.release(ref, "delete"));
+});
+
 const LINUX_HELLO = { protocol: mintedComputer("computer-5f3a9c1e7b2d", { kind: "linux", os: "linux", arch: "amd64" }).hello.protocol, version: "0.1.0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 const MINTED_WORDS = (kind) => new RegExp(`^computer-5f3a9c1e7b2d was made a linux ${kind} on amd64 and says .*: its token is that machine's alone$`);
 

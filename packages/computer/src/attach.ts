@@ -474,14 +474,15 @@ export class AttachHub {
 		// Every caller's calls go over the computer's live socket, looked up per call: a drop fails the calls in flight
 		// with gone. A new socket is a new session whose refs, states and handles are its own, and an old one could name
 		// something else there: the first call after a redial is refused gone, saying so, and the calls after it go over
-		// the new socket.
+		// the new socket; with stay, none does, one made before stay over a later socket included.
 		let using = live;
+		let stays = false;
 		const shared: ComputerClient = {
 			call: (method, params, options) => {
 				if (stop.signal.aborted) return Promise.resolve(fail("gone", "this connection to the computer was closed: connect again"));
 				const now = this.#live.get(id);
 				if (now === undefined) return Promise.resolve(notSent("the computer is not attached now: it dials back on its own, so try again shortly"));
-				if (now !== using) {
+				if (now !== (stays ? live : using)) {
 					using = now;
 					return Promise.resolve(notSent("the computer dialed back since the last call: its refs, states and handles from before are void, so observe again (this call did not run)"));
 				}
@@ -489,7 +490,7 @@ export class AttachHub {
 			},
 			close: end,
 		};
-		return { client: shared, hello: live.hello, close: async () => end() };
+		return { client: shared, hello: live.hello, close: async () => end(), stay: () => void (stays = true) };
 	}
 
 	/** Closes every connection given out for the computer. */

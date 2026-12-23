@@ -1307,6 +1307,9 @@ const withImage = (spec: ComputerSpec, image: string | undefined): ComputerSpec 
  *  runs commands, by which it shows that it did not start again. */
 const waitedFor = (kind: string, computer: { readonly groups?: readonly string[] | undefined }): kind is "sandbox" | "desktop" => kind === "sandbox" || (kind === "desktop" && computer.groups?.includes("exec") === true);
 
+/** How often one call may find that its machine dialed in again before it was sent, each time checked anew first. */
+const MAX_REFUSED = 5;
+
 /** What a sandbox the claim made needs to be started again once its provider lost it (lostAware). */
 type Renewal = {
   readonly provider: ComputerProvider;
@@ -1575,8 +1578,12 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const signs = new WeakMap<ProviderComputer, { readonly at: number; readonly heard: number; readonly answer: Promise<Result<unknown> | undefined> }>();
   /** Those that still answered when the claim let them go: their time runs up to their delete. */
   const letGoAlive = new WeakSet<ProviderComputer>();
-  const time = (held: ProviderComputer): void => renewal.timed(held, () => silentFor(held));
-  if (first) time(first);
+  /** `held` is the claim's current one: its time runs, and it is reached on its checked connection alone. */
+  const take = (held: ProviderComputer): void => {
+    held.line.stay();
+    renewal.timed(held, () => silentFor(held));
+  };
+  if (first) take(first);
   /** `held`'s own client, for a synced folder's sync, which stays on the machine it holds and starts nothing: a loss it
    *  finds while `held` is the current one marks it lost as any call's does (lose), so the run's next call starts the new
    *  one before it runs. A dead connection is waited for before a call of its own is sent, never while one was in flight:
@@ -1587,6 +1594,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       // A claim stopped before this began is ending: its last copy waits all the same, inside its own bound.
       const signals = [options?.signal, renewal.signal?.aborted ? undefined : renewal.signal];
+      // One still being set up is not the claim's current one yet (take): it is held to its connection from here.
+      held.line.stay();
       for (let tries = 0; ; tries += 1) {
         if (unproven.has(held)) return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
         const waiting = cutOf(held);
@@ -1625,7 +1634,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       return state.spent!;
     }
     record({ type: "started", computer: fresh });
-    time(fresh);
+    take(fresh);
     if (state.released) {
       await fresh.release().catch(() => undefined);
       return { code: "refused", message: NO_COMPUTER_YET };
@@ -1653,7 +1662,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       return { code: "gone", message: `the computer ${gone.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
     }
     record({ type: "replaced", computer: fresh });
-    time(fresh);
+    take(fresh);
     if (state.released) {
       await fresh.release().catch(() => undefined);
       return why;
@@ -1670,7 +1679,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   let hopped = false;
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
-      for (let tries = 0; ; tries += 1) {
+      // How often this call was refused as never sent: its machine dialed in again each time.
+      let refused = 0;
+      for (;;) {
         if (state.spent) return { ok: false, error: state.spent };
         if (state.current === undefined) {
           const failed = await firstMade();
@@ -1717,9 +1728,15 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const going = held.line.turn() === turn ? recover(held, answered.error) : undefined;
         // Never sent: it waits with the rest, and is sent once the connection is back.
-        if (answered.error.goneReason === "not_connected" && renewal.may() && tries < 2) continue;
+        const unsent = answered.error.goneReason === "not_connected";
+        if (unsent && renewal.may() && refused < MAX_REFUSED) {
+          refused += 1;
+          continue;
+        }
         // Back already on a connection made since: this call was cut with the one before.
-        return { ok: false, error: going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError(held) };
+        const said = going ? await cutAnswer(held, going, answered.error, options?.signal) : cutError(held);
+        // One never sent did not run, whatever became of the connection: it never says that it may have.
+        return { ok: false, error: unsent && !state.spent && !lost.has(held) ? { code: "gone", goneReason: "not_connected", message: waitingWords(held.ref.name) } : said };
       }
     },
     close() {
@@ -1760,7 +1777,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     lost: () => state.current !== undefined && lost.has(state.current),
     cut: () => state.current !== undefined && cutOf(state.current) !== undefined,
     // A desktop's live view, which is the one machine's for the whole claim.
-    ...(!renewal.replaces && first?.watch ? { watch: first.watch } : {}),
+    ...(!renewal.replaces && first?.watch ? { watch: ((handlers, options) => first.watch!(handlers, { ...options, stay: true })) satisfies WatchOf } : {}),
     get line() {
       return state.current?.line as ProviderComputer["line"];
     },
