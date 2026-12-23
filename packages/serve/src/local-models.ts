@@ -74,6 +74,13 @@ const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, c
 const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE = { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15 };
 const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 
+/** Fireworks' serverless price of Muse Spark Open, USD per million tokens: $1.25 input, $0.15 cached input, $4.25 output
+ *  (https://docs.fireworks.ai/serverless/pricing, read 2026-12-23). Fireworks charges no cache write, but its Messages
+ *  route reports the uncached prompt as one, so a write is the input price, as for Qwen4 Max (FIREWORKS_QWEN4_MAX_PRICE):
+ *  at pi-ai's $0 a run's uncached prompt would be booked at nothing. */
+const FIREWORKS_MUSE_SPARK_OPEN_PRICE = { input: 1.25, output: 4.25, cacheRead: 0.15, cacheWrite: 1.25 };
+const FIREWORKS_MUSE_SPARK_OPEN = "accounts/fireworks/models/muse-spark-open";
+
 /** How a gateway model takes its tools, by its id on the gateway: particle-1 (any prefix) as text, every other natively.
  *  A native particle-1 call's field whose schema states no shape (an object with no properties, fal's run_model `input`)
  *  arrived empty in most calls; as text the call is the model's own words, which serve's DSML reader
@@ -141,6 +148,11 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "google", id: "gemini-2.5-pro", cost: GEMINI_FLASH_PRICE },
   // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE.
   { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE },
+  // Muse Spark Open on Fireworks: see FIREWORKS_MUSE_SPARK_OPEN_PRICE.
+  { provider: "fireworks", id: FIREWORKS_MUSE_SPARK_OPEN, cost: FIREWORKS_MUSE_SPARK_OPEN_PRICE },
+  // Muse Glimmer 1.5 on OpenRouter: pi-ai's price, with the most output every provider serving it there takes. pi-ai lists
+  // 943,718, none of theirs (https://openrouter.ai/api/v1/models/meta/muse-glimmer-1.5/endpoints, read 2026-12-23).
+  { provider: "openrouter", id: "meta/muse-glimmer-1.5", cost: { input: 0.3, output: 1.2, cacheRead: 0.04, cacheWrite: 0 }, maxTokens: 65_536 },
   // DeepSeek V4.1 Flash 1214 on Fireworks: see FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE.
   { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE },
   ...PI_1_8_0_PRICES,
@@ -161,6 +173,7 @@ export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly i
   { provider: "fireworks", id: "inkling-2-small", of: "accounts/fireworks/models/inkling-2-small" },
   // DeepSeek V4.1 Flash 1214, under the id a gateway gives it.
   { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
+  { provider: "fireworks", id: "muse-spark-open", of: FIREWORKS_MUSE_SPARK_OPEN },
 ];
 
 /** Entries pi-ai 1.8.0 listed and 1.11.0 does not, for models a model gateway still serves: listed in the catalog a
@@ -185,10 +198,15 @@ export const GATEWAY_KEPT: readonly { readonly provider: string; readonly id: st
  *
  *  Kimi K2.7 Code: the least entry under its bare id is a token plan's 16,384, that plan's own limit. Moonshot lists
  *  262,144 and Fireworks states no output limit below its context (https://fireworks.ai/models/fireworks/kimi-k2p7-code,
- *  read 2026-12-21), so it keeps 32,000. */
+ *  read 2026-12-21), so it keeps 32,000.
+ *
+ *  Muse Spark Open and Muse Glimmer 1.5: no entry is under either bare id, so each would be cut at 32,000. Fireworks lists
+ *  131,072 for Spark Open, and every provider serving Glimmer 1.5 on OpenRouter at least 65,536 (read 2026-12-23). */
 export const GATEWAY_OUTPUTS: readonly { readonly id: RegExp; readonly maxTokens: number }[] = [
   { id: /^qwen-?3[.-]8-27b$/i, maxTokens: 16_384 },
   { id: /^kimi-k2[.p-]7-code$/i, maxTokens: 32_000 },
+  { id: /^muse-spark-open$/i, maxTokens: 131_072 },
+  { id: /^muse-glimmer-1[.-]5$/i, maxTokens: 65_536 },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
