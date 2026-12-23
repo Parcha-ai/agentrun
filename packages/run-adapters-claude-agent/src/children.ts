@@ -42,7 +42,7 @@ interface ChildRecord {
   callId?: string;
   title?: string;
   /** It ended with an answer the CLI hands on as a message of its own, not as its call's result. */
-  owed?: true;
+  unread?: true;
   /** The main conversation was told that it was cut, or that its answer never came. */
   told?: true;
 }
@@ -88,7 +88,7 @@ export class Children<T> {
       if (record.working) this.say(record.id);
       if (record.told) continue;
       if (record.working) this.cut.push(record.id);
-      else if (record.owed && record.parent === undefined && !deps.store.notified(record.run)) this.unheard.push(record.id);
+      else if (record.unread && record.parent === undefined && !deps.store.notified(record.run)) this.unheard.push(record.id);
     }
   }
 
@@ -114,9 +114,16 @@ export class Children<T> {
     return id === undefined ? undefined : this.talk(id);
   }
 
-  /** The sub-agent `id`, once the CLI said it started. */
-  private async talk(id: string): Promise<T> {
-    if (!this.known.has(id)) {
+  /** Before a request of the sub-agent `id` goes to the model: its start is in the log, so a stop or a restart from here
+   *  on names it to the main conversation. */
+  async recorded(id: string): Promise<void> {
+    await this.talk(id, true);
+    await this.deps.journal.flush();
+  }
+
+  /** The sub-agent `id`, once the CLI said it started: `working`, for the work it does now. */
+  private async talk(id: string, working = false): Promise<T> {
+    if (working ? this.known.get(id)?.state !== 'running' : !this.known.has(id)) {
       await new Promise<void>((resolve) => {
         const waiters = this.waiting.get(id) ?? new Set();
         this.waiting.set(id, waiters.add(resolve));
@@ -124,7 +131,7 @@ export class Children<T> {
       });
     }
     const child = this.known.get(id);
-    if (!child) throw new Error('The harness did not say it started the sub-agent the call is from');
+    if (!child) throw new Error('The harness did not say it started the sub-agent this is from');
     return child.talk;
   }
 
@@ -186,7 +193,7 @@ export class Children<T> {
     let child = this.known.get(id);
     // Sent more work, it keeps who started it, by which call, and as what.
     if (!child) this.known.set(id, (child = { record: { id, run: '', working: true, ...(parent ? { parent } : {}), ...(callId ? { callId } : {}), ...(str(m.description) ? { title: str(m.description)! } : {}) }, talk: this.deps.open(id), state: 'running', background: false, ...(asked?.effort ? { effort: asked.effort } : {}) }));
-    const { owed: _owed, told: _told, ...kept } = child.record;
+    const { unread: _unread, told: _told, ...kept } = child.record;
     child.record = kept;
     child.state = 'running';
     // One its caller waits for answers as its call's result.
@@ -201,7 +208,7 @@ export class Children<T> {
     if (child.state !== 'running') return;
     child.state = 'idle';
     // A stopped one has no answer.
-    this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { owed: true as const } : {}) });
+    this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { unread: true as const } : {}) });
     this.say(id);
   }
 
@@ -212,7 +219,7 @@ export class Children<T> {
    */
   async goesOn(): Promise<boolean> {
     const until = Date.now() + WAKE_MS;
-    const owed = [...this.known.values()].filter(({ state, record }) => state === 'idle' && record.owed && !record.told && !this.unheard.includes(record.id) && !this.deps.store.notified(record.run));
+    const owed = [...this.known.values()].filter(({ state, record }) => state === 'idle' && record.unread && !record.told && !this.unheard.includes(record.id) && !this.deps.store.notified(record.run));
     for (;;) {
       if ([...this.known.values()].some((child) => child.state === 'running')) return true;
       if (owed.length === 0 || this.deps.ctx.signal.aborted || Date.now() >= until) return false;
@@ -237,7 +244,7 @@ export class Children<T> {
   told(): void {
     for (const id of [...this.cut.splice(0), ...this.unheard.splice(0)]) {
       const child = this.known.get(id)!;
-      if (child.state !== 'running' && !child.record.told && (child.record.working || child.record.owed)) this.keep(child, { told: true });
+      if (child.state !== 'running' && !child.record.told && (child.record.working || child.record.unread)) this.keep(child, { told: true });
     }
   }
 

@@ -585,6 +585,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
       // its stream (loginBooking), which also reports each answer to the turn budget, as a model proxy does.
       const login = options.login;
       const booking = login ? loginBooking(login.models, model, (error) => ctx.halt?.(error), options.resultBudget?.turn) : undefined;
+      let childRecorded: ((id: string) => Promise<void>) | undefined;
       const handler = login ? undefined : gatewayHandler({
         routes: CLAUDE_ROUTES,
         models: { model, ...(smallModel ? { smallModel } : {}) },
@@ -594,6 +595,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         target: options.gatewayUrl ?? gatewayUrl(),
         // A refused key fails the turn at the provider's first 401, in the words the CLI would end on after its retries.
         onKeyRefused: (detail) => ctx.halt?.(new Error(`Failed to authenticate. API Error: 401${detail ? ` ${detail}` : ''}`)),
+        childRecorded: async (id) => childRecorded?.(id),
         // Without the app's own log, the handler's default: a refused model call is a warning in the Function's logs, not silence.
         ...(options.log ? { log: (message: string, fields?: Record<string, unknown>) => log(`claude-agent gateway: ${message}`, fields) } : {}),
       });
@@ -693,6 +695,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const main = talkOf();
         const { bridge, gated } = main;
         const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs }) : undefined;
+        childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
         const bridged = (name: string) => name.startsWith(`mcp__${MCP_SERVER}__`);

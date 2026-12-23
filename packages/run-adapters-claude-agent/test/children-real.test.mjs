@@ -34,9 +34,11 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
   w.open = async (signal = new AbortController().signal, as = gate) => {
     const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents } : {}) });
+    const writer = await w.store.open('s1');
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
-      writer: await w.store.open('s1'), signal,
-      models: { beforeRequest: async (request) => { w.asked.push(request.conversation); return { turn: 0 }; }, afterRequest: async () => {} },
+      // Its log takes a while: what a request waits for is there when it leaves, however slow.
+      writer: { ...writer, append: async (records) => { await new Promise((r) => setTimeout(r, w.slow ?? 0)); return writer.append(records); } }, signal,
+      models: { beforeRequest: async ({ conversation: id }) => { w.asked.push(id); if (id && !JSON.stringify(await w.store.read('s1')).includes(`"id":"${id}","run":`)) w.early = id; return { turn: 0 }; }, afterRequest: async () => {} },
       onEvent: (event) => w.events.push(event),
       gate: async (one) => { w.gated.push(one); return as(one); },
     });
@@ -186,6 +188,7 @@ test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, 
     if (who === MAIN || w.stopped) return { text: 'main rests' };
     return new Promise(() => {});
   });
+  w.slow = 200;
   const a = await w.open();
   await a.send('go');
   await until(() => w.bodies.filter((one) => one.who !== MAIN).length === 2);
@@ -196,6 +199,7 @@ test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, 
   await new Promise((r) => setTimeout(r, 1_000));
   assert.equal(w.bodies.length, spent, 'nothing is asked after the stop');
   assert.deepEqual(w.gated, []);
+  assert.equal(w.early, undefined, 'a sub-agent asks the model nothing before its start is in the log');
   await a.send('what now');
   await completed(a);
   const last = w.bodies.at(-1);
