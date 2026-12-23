@@ -218,6 +218,8 @@ export class Children {
       nextRolloutOrdinal(lines);
       const keep = async (line: string) => {
         lines.push(line);
+        // It is followed from after this line: a script it ends is read as ended here.
+        child.code.readLine(line);
         journal.append(rolloutStream(record.threadId), line);
         await journal.flush();
       };

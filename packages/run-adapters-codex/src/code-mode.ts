@@ -302,7 +302,7 @@ export function codeMode(deps: CodeModeDeps) {
   // The lines read live open an `exec`'s row and end it. An `exec` of the log restored is on the host's record already; a
   // cut-off one ends here too, when its recovered output (recoverItems) reaches the rollout: after the rows of the calls the
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
-  machine.onRolloutLine?.((line) => {
+  const readLine = (line: string): void => {
     const said = scripts.note(line);
     if (!said) return;
     // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
@@ -313,7 +313,8 @@ export function codeMode(deps: CodeModeDeps) {
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
     else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);
-  });
+  };
+  machine.onRolloutLine?.(readLine);
 
   /** Each `exec` an answer of the model's carried (the proxy's announcement, before Codex has it), with its script, until
    *  Codex answers it. */
@@ -412,6 +413,8 @@ export function codeMode(deps: CodeModeDeps) {
     /** `never` calls the interrupted turn completed answer their re-issue from the log until the turn ends (a sub-agent's
      *  thread, whose turn no recovery note resumes: children.ts). */
     arm,
+    /** A line of the rollout written here, that no tail of it reads (a sub-agent's repair: children.ts). */
+    readLine,
     /** Whether a script is out with the code-mode host now: an `exec` or `wait` waits on it, or a nested call of a script runs.
      *  The host's own silence bound (HOST_SILENCE_MS) times that wait; the harness's bound on Codex's silence does not. */
     withHost(): boolean {
