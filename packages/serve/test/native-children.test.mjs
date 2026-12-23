@@ -25,7 +25,8 @@ const CHILDREN = ["child-a", "child-b", "child-c"];
 
 /** A harness whose one turn starts three children at once, each making one call, and answers once all are done. Its own
  *  log keeps which calls it was handed a result for; a session opened again issues the others again under their ids.
- *  `late`: the child whose first call comes after the others'. `searches`: each searches the web itself first. */
+ *  `late`: the child whose first call comes after the others'. `searches`: each searches the web itself first,
+ *  or (`script`) makes its call from a script of its own. */
 function toolWithChildren(seen, late, searches) {
   return {
     id: "made-up",
@@ -43,7 +44,10 @@ function toolWithChildren(seen, late, searches) {
         io.onEvent({ type: "text", delta: `${conversation} looks.`, conversation });
         if (conversation === late && !again) await new Promise((resolve) => setTimeout(resolve, 300));
         if (closing.signal.aborted) return;
-        if (searches) {
+        if (searches === "script") {
+          await io.ownCalls.opened(`script-${conversation}`, "exec", { script: "lookup" }, conversation);
+          io.ownCalls.nestedIn(callId, `script-${conversation}`);
+        } else if (searches) {
           await io.ownCalls.opened(`search-${conversation}`, "web_search", { query: conversation }, conversation);
           await io.ownCalls.ended(`search-${conversation}`, "searched", false);
         }
@@ -52,6 +56,7 @@ function toolWithChildren(seen, late, searches) {
         const result = answer === "allow" ? await spec.tools[0].call({ q: conversation }, { callId, signal: io.signal }) : { text: answer.deny };
         if (io.signal.aborted) return;
         await io.writer.append([{ kind: "made-up.result", data: callId }]);
+        if (searches === "script") await io.ownCalls.ended(`script-${conversation}`, "ran", false);
         seen.push([conversation, result.text]);
         io.onEvent({ type: "text", delta: `${conversation} ends.`, conversation });
         io.onEvent({ type: "child", id: conversation, state: "idle" });
@@ -135,6 +140,17 @@ test("a child's own call, one its harness ran itself, is on that child's convers
   const { of } = await runOf(t, { searches: true });
   assert.deepEqual(of(), ["Find them.", "Main answers."]);
   for (const id of CHILDREN) assert.deepEqual(of(id), [`${id} looks.`, `start search-${id}`, `done search-${id}`, `start call-${id}`, `done call-${id}`, `${id} ends.`]);
+});
+
+test("a call a child's own script makes is under that script, and the script under its child", async (t) => {
+  const { records, of } = await runOf(t, { searches: "script" });
+  assert.deepEqual(of(), ["Find them.", "Main answers."]);
+  const rows = timelineOf(piShaped(inLogOrder(records.entries)), { settled: true });
+  for (const id of CHILDREN) {
+    assert.deepEqual(of(id), [`${id} looks.`, `start script-${id}`, `start call-${id}`, `done call-${id}`, `done script-${id}`, `${id} ends.`]);
+    const under = (callId) => rows.filter((row) => row.tool_use_id === callId).map((row) => row.parent_tool_use_id);
+    assert.deepEqual([under(`script-${id}`), under(`call-${id}`)], [[id, id], [`script-${id}`, `script-${id}`]]);
+  }
 });
 
 test("the Timeline nests each child's rows under a call of its own, says it as pi's are said, and answers in the run's words alone", async (t) => {

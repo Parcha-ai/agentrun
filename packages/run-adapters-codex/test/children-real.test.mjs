@@ -427,6 +427,26 @@ test("a sub-agent's own web search is a call of its own, on the live events and 
   await a.close();
 });
 
+test("a sub-agent's script is a row of its own on the host's record, and one in the history it was started with is not", { skip, timeout: 60_000 }, async (t) => {
+  const rows = [];
+  const ownCalls = { opened: async (...row) => void rows.push(['opened', ...row]), nestedIn: (...row) => void rows.push(['nestedIn', ...row]), ended: async (...row) => void rows.push(['ended', ...row]) };
+  const w = world(t, CODE, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [lookupBy(CODE, 'main')] : k === 1 ? [spawn('child_a', 'all')] : [words('main')];
+    return k === 0 ? [lookupBy(CODE, 'child')] : k === 1 ? [{ type: 'custom_tool_call', name: 'exec', input: 'text("no call")' }] : [words('done')];
+  }, { ownCalls });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const { id } = w.children().get('child_a');
+  const opened = rows.filter(([what]) => what === 'opened');
+  assert.deepEqual(opened.map(([, , name, input, whose]) => [name, /"main"|"child"|"no call"/.exec(input.script)[0], whose]), [['exec', '"main"', undefined], ['exec', '"child"', id], ['exec', '"no call"', id]]);
+  const scripts = opened.map(([, exec]) => exec);
+  assert.deepEqual(rows.filter(([what]) => what === 'nestedIn').map(([, , exec]) => exec), scripts.slice(0, 2));
+  await until(() => rows.filter(([what]) => what === 'ended').length >= 3);
+  assert.deepEqual(rows.filter(([what]) => what === 'ended').map(([, exec, , failed]) => [exec, failed]), scripts.map((exec) => [exec, false]));
+  await a.close();
+});
+
 test("a sub-agent started with a history that holds a script a restart answered fails nothing", { skip, timeout: 60_000 }, async (t) => {
   let running;
   const reached = new Promise((resolve) => (running = resolve));

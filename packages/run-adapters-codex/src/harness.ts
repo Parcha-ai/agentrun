@@ -903,6 +903,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         broken: (err) => broken(err),
         changed: () => rested(),
         hostFailed: (text) => hostFailed(text),
+        ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}),
         searched: (item, conversation) => record({ id: String(item.id), input: webSearchInput(item), conversation }),
         log,
       }) : undefined;

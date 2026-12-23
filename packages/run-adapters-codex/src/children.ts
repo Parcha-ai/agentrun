@@ -8,7 +8,7 @@
 //  - A restart answers the calls each thread was cut in, from the log, before Codex starts. Codex starts none of them
 //    again: the main thread is told once which were cut and that it may go on with them.
 //  - A forked thread's file begins with its parent's history. The calls in it are the parent's: never answered or run here.
-import type { GateAnswer, GateCall } from '@parcha/agentrun-kernel';
+import type { GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
 import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
 import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
@@ -73,6 +73,8 @@ export interface ChildrenDeps {
   changed(): void;
   /** The code-mode host did not run a sub-agent's script: the session's turn fails, as for one of the main thread's. */
   hostFailed(text: string): void;
+  /** The host's record of a script, as the sub-agent's own. */
+  ownCalls?: OwnCalls;
   /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item). */
   searched(item: Record<string, any>, conversation: string): Promise<void>;
   log(message: string, fields?: Record<string, unknown>): void;
@@ -171,6 +173,9 @@ export class Children {
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
+    // A script in the history it was started with is its parent's: its row and its end are the parent's to say.
+    const inherited = (exec: string) => (record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged)?.has(exec) ?? false;
+    const own = deps.ownCalls;
     const child: Child = {
       record,
       lines,
@@ -195,11 +200,15 @@ export class Children {
         declined: deps.declined,
         ...(deps.budget ? { budget: budget as ResultBudget } : {}),
         deadline: deps.deadline,
-        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. A script in the
-        // history it was started with is its parent's, answered there (a restart's answer to one has no status either).
+        ...(own ? { ownCalls: {
+          opened: async (exec, name, input) => (inherited(exec) ? undefined : own.opened(exec, name, input, id)),
+          nestedIn: (callId, exec) => own.nestedIn(callId, exec),
+          ended: async (exec, output, failed) => (inherited(exec) ? undefined : own.ended(exec, output, failed)),
+        } } : {}),
+        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. An inherited one
+        // was answered by its parent (a restart's answer to one has no status either).
         hostFailed: (text, exec) => {
-          const before = record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged;
-          if (!text.includes(': aborted by user') && !before?.has(exec!)) deps.hostFailed(text);
+          if (!text.includes(': aborted by user') && !inherited(exec!)) deps.hostFailed(text);
         },
         // Its rollout may open with a script of its parent's, whose end it never holds: Codex's own bound on a quiet host serves.
         timed: false,
