@@ -13,6 +13,7 @@ import { after, test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { stranger } from "./fixtures/stranger.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -42,6 +43,8 @@ const until = async (done, what, ms = 60_000) => {
 async function responsesGateway(t, text) {
   const seen = [];
   const server = createServer(async (req, res) => {
+    // Another program's probe of the fresh port is no request of the run's.
+    if (stranger(req, res, { own: (path, method) => method === "POST" && path === "/v1/responses" })) return;
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push(body);
