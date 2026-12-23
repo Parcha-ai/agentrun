@@ -120,8 +120,8 @@ const until = async (done, what, ms = 40_000) => {
  *  refused in it), as a CLI's recipe turn's is. `maxCostUsd`:
  *  the run's cap; `settleOn`: the run states it is read at once its runner lets it go (a park for a raise is "parked").
  *  `crashInCall`: the first runner is lost while the workflow's node request is out (nothing more it writes lands), and a
- *  second runner takes the run. */
-async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
+ *  second runner takes the run. `origin`: the job is a trigger's, not a person's. */
+async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, origin, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
   const holdNode = givenHold ?? (crashInCall ? async () => crash() : undefined);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-workflow-first-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -156,7 +156,7 @@ async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, que
   for (const [name, value] of Object.entries(saved)) await putSealedKey(server, SEAL_KEY, name, value);
   // `beforeRun(dir)`: what changes on the agent's main after the run's seed was pinned, before the run starts.
   await beforeRun?.(dir);
-  const launch = { operatorSystem, input, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learned ? { learning: startAt(seed) } : {}), ...(workflowFirst === false ? { workflowFirst: false } : {}), ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
+  const launch = { ...(origin ? { inputOrigin: origin } : {}), operatorSystem, input, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learned ? { learning: startAt(seed) } : {}), ...(workflowFirst === false ? { workflowFirst: false } : {}), ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15 + (usage.cacheRead ?? 0) * 0.3 + (usage.cacheWrite ?? 0) * 3.75) / 1e6;
@@ -381,6 +381,23 @@ test("a workflow call a restart cut is a hand-back the summary counts as `cut`, 
   const escalated = await piRun(t, { sure: false });
   assert.deepEqual([escalated.row.metrics?.path, escalated.row.metrics?.workflow_cut], ["handed_back", undefined], JSON.stringify(escalated.row.metrics));
   assert.deepEqual((await agentCostOverStore(escalated.server, "agent-1")).summary.hand_backs, { ran: 1, back: 1, cut: 0 }, "the workflow's own escalate");
+});
+
+// A trigger's job is written with its origin before its workflow runs: that entry is no turn of the agent's, so the next
+// claim still hands it the job.
+const TRIGGERED = { kind: "trigger", source: "schedule", trigger_id: "tr-1" };
+test("a trigger's workflow call a restart cut: the next claim hands the agent the job", async (t) => {
+  const cut = await piRun(t, { crashInCall: true, origin: TRIGGERED });
+  assert.equal(cut.row.state, "ended", JSON.stringify(cut.row));
+  assert.equal(cut.claims, 2, "a second claim took the run");
+  const asked = cut.gateway.requests.filter((request) => !isNode(request));
+  assert.equal(asked.length, 1, "one request of the agent's");
+  assert.match(JSON.stringify(asked[0]), /handed it back to you/, "with the hand-back");
+});
+
+test("a follow-up on a trigger's run its workflow answered alone: the agent is told what it answered", async (t) => {
+  const { gateway } = await piRun(t, { followUp: LABEL, origin: TRIGGERED });
+  assert.match(textOf(gateway.requests.find((request) => !isNode(request)).body), /ran first on this job and answered it/);
 });
 
 // The quote check is code (the DSL's quote_missing): an answer quoting text the run's page does not hold hands the job

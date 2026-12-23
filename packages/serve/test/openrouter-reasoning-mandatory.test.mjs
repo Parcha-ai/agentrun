@@ -2,9 +2,9 @@
 // "none". On the runner's route (model-route.ts routeOf, the translation pi's session reaches an OpenRouter model through),
 // pi-ai's Chat Completions client turns reasoning off with `reasoning: {effort: "none"}` unless the model's thinkingLevelMap
 // maps off to null, and OpenRouter answers that with a 400, "Reasoning is mandatory for this endpoint and cannot be
-// disabled.", on every request. ERNIE 5.5 Flash Preview (free) is one: pi-ai 1.8.0 lists it with off mapped to "none",
-// and serve maps it to null (local-models.ts MUST_REASON). Ling 3.2 Flash (free), which lists `reasoning` among its
-// supported parameters too but whose reasoning is not mandatory, keeps off. The mirror of #2918 (Sonnet 5.5 on a gateway).
+// disabled.", on every request. MiniMax M4 is one: pi-ai's catalog lists it with off mapped to null, so a catalog that
+// drops the mark fails here. Ling 3.2 Flash (free), which lists `reasoning` among its supported parameters too but whose
+// reasoning is not mandatory, keeps off. The mirror of #2918 (Sonnet 5.5 on a gateway).
 // The upstream here is a stand-in for OpenRouter's Chat Completions endpoint that refuses as OpenRouter does: nothing
 // leaves loopback.
 import assert from "node:assert/strict";
@@ -15,10 +15,10 @@ const { routeOf } = await import("../dist/runner/model-route.js");
 /** OpenRouter's key, plainly a test value. */
 const KEY = `not-a-secret-${"openrouter"}`;
 const OR_ALONE = { OPENROUTER_API_KEY: KEY };
-const ERNIE = "baidu/ernie-5.5-flash-preview:free";
+const MINIMAX = "minimax/minimax-m4";
 const LING = "inclusionai/ling-3.2-flash:free";
-/** OpenRouter's `reasoning.mandatory`, as GET https://openrouter.ai/api/v1/models answered on 2026-11-16. */
-const MANDATORY_HERE = new Set([ERNIE]);
+/** OpenRouter's `reasoning.mandatory`, as GET https://openrouter.ai/api/v1/models answered on 2026-12-23. */
+const MANDATORY_HERE = new Set([MINIMAX]);
 const MANDATORY = "Reasoning is mandatory for this endpoint and cannot be disabled.";
 
 const chunk = (model, fields) => `data: ${JSON.stringify({ id: "gen-1", object: "chat.completion.chunk", created: 1, model, ...fields })}\n\n`;
@@ -57,8 +57,8 @@ async function askOn(model) {
   return { bodies: upstream.bodies, text: await response.text() };
 }
 
-test("ERNIE 5.5 Flash Preview (free), which OpenRouter says must reason: its request never turns reasoning off, so OpenRouter answers it", async () => {
-  const { bodies, text } = await askOn(ERNIE);
+test("MiniMax M4, which OpenRouter says must reason: its request never turns reasoning off, so OpenRouter answers it", async () => {
+  const { bodies, text } = await askOn(MINIMAX);
   assert.equal(bodies.length, 1, "one request reached OpenRouter");
   assert.notEqual(bodies[0].reasoning?.effort, "none", `reasoning sent: ${JSON.stringify(bodies[0].reasoning)}`);
   assert.ok(!text.includes(MANDATORY), `the answer: ${text.slice(0, 400)}`);

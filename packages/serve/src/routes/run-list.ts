@@ -100,7 +100,7 @@ export function runListRoutes({
     // again meanwhile stays behind, for the lister or the next page), so a busy run costs one build a page, never the
     // several a status filter makes below (listNow), which this page has no need of.
     if (url.searchParams.has("scope")) return factoryRunsPage(store, url, { ...filter, ...scopeOf() }, async (rows) => {
-      const secrets = serverSecrets();
+      const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
       const now = vd.now ?? Date.now;
       const ids = rows.map((row) => row.id);
       const kept = new Map((await store.runs.listings(ids)).map((read) => [read.id, read]));
@@ -110,12 +110,12 @@ export function runListRoutes({
         const read = kept.get(row.id);
         // A run purged since the page's rows were read has no listing to show (Runs.listings).
         if (!read) continue;
-        const held = read.listing !== null && !read.behind && builtOfNow(read.listing, secrets) && keptFactory(read.listing, secrets) ? read.listing : undefined;
+        const held = read.listing !== null && !read.behind && builtOfNow(read.listing, secrets, passing) && keptFactory(read.listing, secrets, passing) ? read.listing : undefined;
         const listing = held ?? (await lister.build(row.id, read.listMark, vd)).listing;
-        const factory = listing && keptFactory(listing, secrets);
+        const factory = listing && keptFactory(listing, secrets, passing);
         if (!listing || !factory) continue;
         const observation = await observationOf(store, factory.observed, liveOf(row, now()), ticks.get(row.id), now);
-        const summary = { ...listedItem(listing, origin, row.archivedAt ?? read.agentArchivedAt, secrets), factory: { ...factory.activity, observation } };
+        const summary = { ...listedItem(listing, origin, row.archivedAt ?? read.agentArchivedAt, secrets, passing), factory: { ...factory.activity, observation } };
         runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx })) });
       }
       return runs;
@@ -134,7 +134,7 @@ export function runListRoutes({
         if ((mark = await store.runs.listMark(runId)) === undefined) return listing;
       }
     };
-    const secrets = serverSecrets();
+    const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
     const runs: Record<string, unknown>[] = [];
     // A status filter: only a run still going whose listing is behind can show another status than its row says (a
     // settled run's list_status is set by the write that settled it, and a current listing's by its build), so the rows
@@ -157,10 +157,10 @@ export function runListRoutes({
           if (runs.length === limit) return full();
           // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
           if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
-          const kept = listing === null || behind || !builtOfNow(listing, secrets) ? (await lister.build(row.id, listMark, vd)).listing : listing;
+          const kept = listing === null || behind || !builtOfNow(listing, secrets, passing) ? (await lister.build(row.id, listMark, vd)).listing : listing;
           if (!kept || kept.item.status !== status) continue;
           if (skipped < offset) { skipped++; continue; }
-          runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
+          runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing));
         }
         const last = read.rows.at(-1)?.row;
         if (!read.more || !last) return { runs, next_cursor: null };
@@ -172,8 +172,8 @@ export function runListRoutes({
     for (const { row, agentArchivedAt, listing, listMark, behind } of page.rows) {
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
-      const kept = listing === null || behind || !builtOfNow(listing, secrets) ? await listNow(row.id, listMark) : listing;
-      if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
+      const kept = listing === null || behind || !builtOfNow(listing, secrets, passing) ? await listNow(row.id, listMark) : listing;
+      if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing));
     }
     return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
   }

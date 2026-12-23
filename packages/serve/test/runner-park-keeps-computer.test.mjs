@@ -295,8 +295,9 @@ test("a stop of a run with live usage parked at its cap ends its desktop at once
   await one.server.command(RUN, { kind: "stop" });
   await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
   await deleted(one.vendor, ["d1"], "let go at the stop");
-  const rows = await one.server.computerIntervals.forRun(RUN);
-  assert.ok(rows.length === 1 && rows[0].endedAt !== null, JSON.stringify(rows));
+  // The interval's end is written after the vendor's delete returns.
+  await until(async () => (await one.server.computerIntervals.forRun(RUN)).every((row) => row.endedAt !== null), "the interval ended");
+  assert.equal((await one.server.computerIntervals.forRun(RUN)).length, 1);
 });
 
 test("a run stopped at its cap takes a message with a lower cap and goes on on the same desktop", { timeout: 120_000 }, async (t) => {

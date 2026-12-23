@@ -16,7 +16,7 @@ import { createServer as createHttps } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
-import { PAUSED_WORDS, RUN_PAUSED } from "./pane.mjs";
+import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
  *  and their subdomains only, and the proxy ends TLS for them only. */
@@ -200,6 +200,8 @@ const LATE = Symbol("late");
 const LEFT_MS = 200;
 /** The largest request body read. */
 const MAX_BODY = 16 * 1024 * 1024;
+/** Between the header's two names: sent together, the TUI draws neither change. */
+const RENAME_MS = 50;
 
 /**
  * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
@@ -215,7 +217,7 @@ const MAX_BODY = 16 * 1024 * 1024;
  * hears it said). Any other refusal (access taken away) is final, paused or not. `capped()` reads what is said of a run that
  * waits at its cap, else undefined: asked when a woken run has no session, as one that went straight to its cap has none.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, idlePaused = async () => false, capped = async () => undefined }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), idlePaused = async () => false, capped = async () => undefined }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -258,15 +260,18 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // on or as its assistant messages name it. Two of them, since the TUI draws the header again only when the model's name
   // changes, and takes a folder only once it has looked the path up on this machine's disk: named together, a slow lookup
   // left this machine's folder there for good. The folder on the TUI's first stream, the model `folderMs` later, or at the
-  // first one seen after that when none was known.
+  // first one seen after that when none was known. A plain name goes RENAME_MS before the model's: 2.1.355 shows the
+  // model's 1M spelling (claudeLaunch) and its plain one alike, so the model alone would change no name.
   let header; // undefined before the TUI's first stream, then { settled: the folder has had its time, named: the model is sent }
   const init = (said) => push({ type: "system", subtype: "init", ...said, uuid: randomUUID() });
+  let settling;
+  let naming;
   const nameModel = () => {
     if (!header?.settled || header.named || !model) return;
     header.named = true;
-    init({ model });
+    init({ model: "Claude" });
+    naming = setTimeout(() => init({ model }), RENAME_MS);
   };
-  let settling;
   const startHeader = () => {
     header = { settled: false, named: false };
     init({ cwd: "/workspace" });
@@ -365,9 +370,34 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // Closed here while it dialed: the new socket goes too, and nothing holds the CLI open.
       if (shut) return void ws.close(1000);
       socket = ws;
-      ws.addEventListener("message", (event) => typeof event.data === "string" && onFrame(event.data));
+      // A line that dies without a word sends no close for many minutes. Once this socket has pinged, silence for `silentMs`
+      // (the clock jumping in a sleep counts) is a lost line: the socket is left, and nothing it says after is heard.
+      let heard = Date.now();
+      let pinged = false;
+      let left = false;
+      let watch;
+      ws.addEventListener("message", (event) => {
+        if (!left && typeof event.data === "string") onFrame(event.data);
+      });
+      // Bytes, not whole messages: a long one still coming in holds the pings behind it, and is no silence.
+      ws.addEventListener("data", () => (heard = Date.now()));
+      ws.addEventListener("ping", () => (pinged = true));
       ws.addEventListener("error", () => {});
-      const { code, reason } = await new Promise((resolve) => ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason })));
+      const { code, reason } = await new Promise((resolve) => {
+        ws.addEventListener("close", (event) => left || resolve({ code: event.code, reason: event.reason }));
+        watch = setInterval(() => {
+          if (!pinged || Date.now() - heard < silentMs) return;
+          left = true;
+          resolve({ code: 1006, reason: "" });
+          try {
+            ws.close(1001);
+          } catch {
+            // Already gone.
+          }
+        }, Math.max(1, silentMs / 4));
+        watch.unref();
+      });
+      clearInterval(watch);
       socket = undefined;
       for (const settle of acks.values()) settle({ error: { message: "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again" } });
       if (shut) return;
@@ -548,6 +578,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     shut = true;
     clearTimeout(lost);
     clearTimeout(settling);
+    clearTimeout(naming);
     wake?.(false);
     for (const resolve of live.splice(0)) resolve();
     for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });

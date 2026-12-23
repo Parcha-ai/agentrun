@@ -136,7 +136,7 @@ export type ArchilWorkspaceOptions = {
   readonly region?: string;
   /** The disk token a computer's mount takes, asked for when a mount is made (the claim's, archil-claim.ts). */
   readonly mountToken?: () => string | Promise<string>;
-  /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has the whole disk read-only at /ws too. */
+  /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has its desk/ and repos/ read-only at /ws too. */
   readonly view?: boolean;
   /** The view's own token, asked for when a mount with the view is made: a read-only disk user's (the claim's
    *  viewToken, archil-claim.ts), never mountToken's. A view without it is refused. */

@@ -318,7 +318,7 @@ export function AgentToolSettings({ agent, harness, model, tools, choices, gates
         }} />
       {JEV_TOOLS.some((name) => granted.has(name)) && <div className="mt-3 flex items-start gap-3">
         <Switch checked={jevOn(value)} onChange={(on) => onChange(withJev(value, on))} label="Jev ranks web results" />
-        <p className="text-small text-muted-foreground"><span className="font-mono text-foreground">Jev</span> {jevOn(value) ? "ranks this agent's web_search results and picks the parts of a web_fetch page that hold its objective, where this server runs it." : "is off for this agent's web_search and web_fetch: their results are not ranked, and nothing is sent to TypeSafe."}</p>
+        <p className="text-small text-muted-foreground"><span className="font-mono text-foreground">Jev</span> {jevOn(value) ? "ranks this agent's web_search results and picks the parts of a web_fetch page that hold its objective, where this server runs it." : "ranking and picking are off for this agent's web_search and web_fetch. The safety check still runs where this server has it on."}</p>
       </div>}
       {rest.map((m) => <p key={m} className="mt-2 font-mono text-small text-destructive-text" role="alert">{m}</p>)}
     </section>

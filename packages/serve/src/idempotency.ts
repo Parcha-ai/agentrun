@@ -28,6 +28,10 @@ export type Kept = { fingerprint: string; at: number; answer?: { status: number;
 export const replayed = (path: string, body: unknown): unknown => (path === "/triggers" ? shownTrigger(body) : body);
 
 const slotOf = (path: string, key: string): string => `${path}\n${key}`;
+/** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
+const originOf = (slot: string): string => `idk_${sha256Hex(slot).slice(0, 32)}`;
+/** The origin of a POST /runs sent under `key` by the request being served, in its workspace. */
+export const runOriginOf = (key: string): string => originOf(scopedSlot(slotOf("/runs", key)));
 /** The runs, agents and trigger a kept answer names, by its request's path and its body (namesForgotten's rule, and a
  *  trigger create's trigger): what a delete forgets it by, and what a sealed field masks it by. */
 export const namesOf = (path: string, body: unknown): string[] => {
@@ -302,8 +306,6 @@ export function createIdempotency({
     return imported;
   }
 
-  /** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
-  const originOf = (slot: string): string => `idk_${sha256Hex(slot).slice(0, 32)}`;
   /** `work`, a run create (POST /runs, POST /agents/{agent_id}/runs) sent under an Idempotency-Key, marked as at work in the
    *  store from before its body is read until it answers: one settings row per request, under its key's origin. A
    *  replay-only read (replayOnly) on any server on the store answers 409 idempotency_in_progress while one is there,

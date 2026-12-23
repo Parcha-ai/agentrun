@@ -192,7 +192,7 @@ export interface PiAdapterOptions {
 
 const PROVIDER = "agentrun-session";
 
-/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.8.0) sends in a
+/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.11.0) sends in a
  *  run's first model request before the agent's own prompt: pi writes no system prompt of its own, so it is serve's (the
  *  environment line and the wrapper around the agent's instructions) and the host's code mode tool, which every run is
  *  offered, with no tool granted.
@@ -612,11 +612,23 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   if (existing) input = await run.harness.submission(existing.id, context);
   // Once that first input is settled, a later input of the root still in flight (a follow-up a reopen sent, its turn cut by
   // a lost claim or a drain) is the turn the session is in: its end is the one recover() reads, never the first input's.
-  const later = existing && (existing.status === "done" || existing.status === "unanswered")
+  // A run started blank has no first input: one still in flight is a terminal's or a message's turn, cut the same way.
+  const later = !existing || existing.status === "done" || existing.status === "unanswered"
     ? (await run.harness.inspect(context)).submissions.filter((one) => one.conversationId === root.id && one.type === "input").at(-1)
     : undefined;
   if (later) input = await run.harness.submission(later.id, context);
-  let state: AdapterSession["state"] = existing === undefined ? "new" : later ? "open_turn" : existing.status === "done" ? "idle" : "open_turn";
+  /** Whether the root ever took an input: a run started blank that had its turns is idle, never new, on a later claim. An
+   *  input entry with no request id is the job as the run's learned workflow took it first, which its agent never had. */
+  const hadTurn = async (): Promise<boolean> => {
+    let cursor: Cursor | undefined;
+    do {
+      const page = await root.entries({ order: "ascending" }, TURN_PAGE, cursor, context);
+      if (page.items.some((entry) => entry.kind === "pi.user" || (entry.kind === KINDS.input && typeof (entry.data as { requestId?: unknown } | undefined)?.requestId === "string"))) return true;
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return false;
+  };
+  let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? ((await hadTurn()) ? "idle" : "new") : existing.status === "done" ? "idle" : "open_turn";
   let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {
@@ -665,12 +677,12 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     get state() {
       return state;
     },
-    ...(hub ? { attach: hub.attach } : {}),
+    ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
       stopping = false;
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.
       // With `origin` (a trigger's first input), the host's input entry carries it, as a trigger's steer's does.
-      const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
+      const entry = options?.origin ? inputEntry(options.origin, options.id) : {};
       input = await root.submit({ type: "input", content: text, requestId: options?.id ?? INPUT_REQUEST, ...entry } as never, context);
       state = "open_turn";
       watch(input);
@@ -711,11 +723,15 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     // commit that places it is the one that takes its row. `origin` (a trigger's message): its input is the host's user
     // entry (KINDS.input) with that origin, in the same submission, so the attribution lands with the message or not at all.
     async steer(text: string, id?: string, mode: "steer" | "followUp" = "steer", options?: { readonly origin?: { readonly [key: string]: unknown } }) {
-      const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
+      const entry = options?.origin ? inputEntry(options.origin, id) : {};
       await root.submit({ type: "input", content: text, whenBusy: mode, ...(id ? { requestId: id } : {}), ...entry } as never, context);
     },
   } satisfies AdapterSession;
 }
+
+/** The host's input entry for a message with an origin: its origin, and its request id when it has one, which says what a
+ *  server's text told (runner/loop/background-ended.ts backgroundIn). */
+const inputEntry = (origin: unknown, requestId: string | undefined) => ({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as JsonValue } });
 
 /** A refused call's words by call (the gate's deny, main's words), held from the refusal (beforeTool's block) to the
  *  call's result (afterTool): a blocked result becomes those words alone, an error, as main gives a refused call's

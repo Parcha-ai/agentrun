@@ -27,7 +27,7 @@ const FABLE = price(8, 40, 0.2, 10);
 const SOL = price(2, 10, 0.1, 2.5, above(272_000, 4, 15, 0.2, 5));
 const TERRA = price(1, 5, 0.05, 1.25, above(272_000, 2, 7.5, 0.1, 2.5));
 const LUNA = price(0.1, 0.5, 0.01, 0.125, above(272_000, 0.2, 0.75, 0.02, 0.25));
-// GPT-6.2, serve's own entries (local-models.ts ADDED_MODELS) at OpenAI's list price.
+// GPT-6.2 at OpenAI's list price.
 const SOL_6_2 = price(2, 10, 0.1, 2.5, above(272_000, 4, 15, 0.2, 5));
 const ASTRA_6_2 = price(8, 40, 0.4, 10, above(272_000, 16, 60, 0.8, 20));
 // Particle's list price (particle-provider.ts PARTICLE_1_PRICE), never OpenRouter's promotional one in pi-ai's catalog.
@@ -37,7 +37,7 @@ const FREE = price(0, 0, 0, 0);
 /** Each listed model's price, by the vendor's own id. */
 const BY_ID = {
   "claude-sonnet-5-5": SONNET, "claude-opus-5-5": OPUS, "claude-haiku-5-5": HAIKU, "claude-fable-5-2": FABLE,
-  // Claude 5.6, serve's own entries (local-models.ts ADDED_MODELS) at Anthropic's list price: Opus 5.5's, and Sonnet 5.5's.
+  // Claude 5.6 at Anthropic's list price: Opus 5.5's, and Sonnet 5.5's.
   "claude-sonnet-5-6": SONNET, "claude-opus-5-6": OPUS,
   "gpt-6.2-sol": SOL_6_2, "gpt-6.2-astra": ASTRA_6_2, "gpt-6.1-sol": SOL, "gpt-6.1-terra": TERRA, "gpt-6-luna": LUNA,
   "particle-1": PARTICLE,
@@ -64,7 +64,7 @@ const FORMS = {
   deepseek: (id) => [`deepseek/${id}`, `openrouter/deepseek/${id === "deepseek-flash" ? "deepseek-v4.1-flash" : id}`],
 };
 /** serve's own entries on OpenRouter at $0. */
-const OWN_FREE = ["openrouter/inclusionai/ling-3.2-flash:free", "openrouter/baidu/ernie-5.5-flash-preview:free"];
+const OWN_FREE = ["openrouter/inclusionai/ling-3.2-flash:free"];
 
 const costOf = async (env, ref) => {
   const { models, model, unpriced } = await runModels(env, ref);

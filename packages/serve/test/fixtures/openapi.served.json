@@ -574,6 +574,7 @@
         "Features.inline_media_program",
         "Features.subagents",
         "Features.caller_run_id",
+        "Features.workspace_disk_learns",
         "Features.run_learning",
         "Features.browser_live",
         "Features.computers",
@@ -629,6 +630,8 @@
         "Cost.basis.unpriced",
         "Usage.basis.reported",
         "Usage.basis.unpriced",
+        "Effort.xhigh",
+        "Effort.max",
         "RunStatus.paused",
         "InputIssue.reason.not_set_up_here",
         "InputIssue.reason.redirect",
@@ -14768,7 +14771,7 @@
           "computers"
         ],
         "summary": "The computers held for you now, and those let go in the last day",
-        "description": "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start.",
+        "description": "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start. With `lookup_only`, no list: the one computer started under that key.",
         "parameters": [
           {
             "name": "name",
@@ -14780,11 +14783,22 @@
               "minLength": 1,
               "maxLength": 64
             }
+          },
+          {
+            "name": "lookup_only",
+            "in": "query",
+            "required": false,
+            "description": "In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`, and a run deleted since is one with `run_deleted` and its `id`; a start still at work under it is 409 idempotency_in_progress.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "The computers held, and those let go in the last day.",
+            "description": "The computers held, and those let go in the last day; with `lookup_only`, the run made under that key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -15098,6 +15112,10 @@
                           }
                         }
                       }
+                    },
+                    "id": {
+                      "$ref": "#/components/schemas/Id",
+                      "description": "With `lookup_only` alone: the first run made under that key."
                     }
                   }
                 }
@@ -15106,6 +15124,12 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
@@ -18484,7 +18508,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made",
-        "description": "In Archil mode a workspace may have one disk of its own, which every pane of the workspace mounts whole (each pane writes its own `wt/<pane>` folder alone). The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
+        "description": "In Archil mode a workspace may have one disk of its own, where every pane of the workspace keeps its agent's workspace (`agents/<agent>/workspace`); a pane's computer also reads the disk's `desk/` and `repos/` at `/ws`, and no other folder. The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
         "responses": {
           "200": {
             "description": "The workspace's disk, or none yet.",
@@ -18570,7 +18594,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it."
+                      "description": "The workspace's own disk, which every pane of the workspace keeps its agent's workspace on: null until POST /workspace/disk makes it."
                     }
                   }
                 }
@@ -18687,7 +18711,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it."
+                      "description": "The workspace's own disk, which every pane of the workspace keeps its agent's workspace on: null until POST /workspace/disk makes it."
                     },
                     "made": {
                       "type": "boolean"
@@ -64596,6 +64620,23 @@
                 "max_concurrent_runs"
               ],
               "properties": {
+                "effort_levels": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Effort"
+                  },
+                  "description": "Native reasoning levels for the default model, or the harness levels when there is no default model."
+                },
+                "model_effort_levels": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Effort"
+                    }
+                  },
+                  "description": "Native reasoning options keyed by exact provider/model-id. An empty list means no advertised override."
+                },
                 "id": {
                   "type": "string",
                   "pattern": "^[a-z][a-z0-9-]{0,39}$",
@@ -64739,7 +64780,7 @@
                 }
               }
             },
-            "x-agentrun-serve": "harness/6"
+            "x-agentrun-serve": "harness/7"
           },
           "tools": {
             "type": "array",
@@ -65738,6 +65779,11 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "runid/1"
+          },
+          "workspace_disk_learns": {
+            "type": "boolean",
+            "description": "Whether a run started in a workspace whose `archil_disk` is that workspace's own disk learns as a run on its agent's disk does, where its agent and its start ask for learning and this server's learning is on. A request naming no workspace, or another disk, learns nothing as before. False on a server that takes no workspace header (one not API-only). Absent on an earlier server, where a run that names a disk learns nothing.",
+            "x-agentrun-serve": "workspacedisklearns/1"
           },
           "run_learning": {
             "type": "boolean",
@@ -67099,7 +67145,7 @@
                   },
                   "jev": {
                     "const": "off",
-                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev off for both of this agent's web tools, as AGENTRUN_WEB_JEV_OFF does for every agent: their results are not ranked, a fetch's objective picks no chunks, and a run of it is handed no TypeSafe key and sends TypeSafe nothing. capabilities' why for this agent's web tools then ends with \"Jev off (this agent's setting)\"; with the server's switch on, the server's words. Left out, Jev runs as the server has it.",
+                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it.",
                     "x-agentrun-serve": "agentjev/1"
                   }
                 }
@@ -67130,7 +67176,7 @@
                   },
                   "jev": {
                     "const": "off",
-                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev off for both of this agent's web tools, as AGENTRUN_WEB_JEV_OFF does for every agent: their results are not ranked, a fetch's objective picks no chunks, and a run of it is handed no TypeSafe key and sends TypeSafe nothing. capabilities' why for this agent's web tools then ends with \"Jev off (this agent's setting)\"; with the server's switch on, the server's words. Left out, Jev runs as the server has it.",
+                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it.",
                     "x-agentrun-serve": "agentjev/1"
                   }
                 }
@@ -68820,13 +68866,16 @@
         }
       },
       "Effort": {
-        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note.",
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. Agentic runs accept low, medium and high with native provider mapping or the harness default if the harness lacks the level. Unsupported explicit xhigh or max returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions.",
         "type": "string",
         "enum": [
           "low",
           "medium",
-          "high"
-        ]
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "x-agentrun-serve": "effort/2"
       },
       "RunStatus": {
         "type": "string",
@@ -68959,7 +69008,7 @@
                 "maxLength": 65536
               }
             },
-            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most 64 media calls, and each of the five counts as one. Selected files go to fal.",
             "x-agentrun-serve": "mediaprogram/1"
           },
           "revision": {
@@ -69372,7 +69421,7 @@
                 "description": "The disk id Archil returned when the disk was made (`dsk-` and 16 hex digits): Archil's API addresses disks by id, not by owner/name. In this server's Archil region (the account key's)."
               }
             },
-            "description": "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim.",
+            "description": "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim. A run on a disk named here learns nothing, unless it is the request's own workspace disk (GET /workspace/disk): that run learns as one on its agent's disk does.",
             "x-agentrun-serve": "archil/1"
           },
           "hold": {
@@ -76540,7 +76589,7 @@
                 "maxLength": 65536
               }
             },
-            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most 64 media calls, and each of the five counts as one. Selected files go to fal.",
             "x-agentrun-serve": "mediaprogram/1"
           },
           "model_key": {
@@ -76818,7 +76867,7 @@
                 "maxLength": 65536
               }
             },
-            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most 64 media calls, and each of the five counts as one. Selected files go to fal.",
             "x-agentrun-serve": "mediaprogram/1"
           },
           "limits": {
@@ -77103,7 +77152,7 @@
                 "description": "The disk id Archil returned when the disk was made (`dsk-` and 16 hex digits): Archil's API addresses disks by id, not by owner/name. In this server's Archil region (the account key's)."
               }
             },
-            "description": "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim.",
+            "description": "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim. A run on a disk named here learns nothing, unless it is the request's own workspace disk (GET /workspace/disk): that run learns as one on its agent's disk does.",
             "x-agentrun-serve": "archil/1"
           },
           "hold": {

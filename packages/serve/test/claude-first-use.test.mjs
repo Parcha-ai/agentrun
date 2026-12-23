@@ -20,8 +20,8 @@ import { startFakeOAuth } from "./fixtures/fake-oauth-server.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
 const SDK = "@anthropic-ai/claude-agent-sdk";
-const PIN = "0.3.286";
-const LATER = "0.3.300";
+const PIN = "0.3.355";
+const LATER = "0.3.400";
 const MCP = "@modelcontextprotocol/sdk";
 /** A release of the MCP library newer than the one in the locks (fakeRegistry's `later`). */
 const LATE_MCP = "1.99.0";
@@ -221,7 +221,7 @@ test("the pin is the one the harness package names", () => {
   assert.equal(CLAUDE_AGENT_SDK_VERSION, PIN);
 });
 
-test("the first claude-agent run installs exactly 0.3.286 into <data>/harnesses/claude-agent and starts on it", { timeout: 300_000, skip }, async (t) => {
+test("the first claude-agent run installs exactly 0.3.355 into <data>/harnesses/claude-agent and starts on it", { timeout: 300_000, skip }, async (t) => {
   const registry = await fakeRegistry(t);
   const anthropic = await anthropicEndpoint(t);
   await firstUseEnv(t, registry, anthropic.fake);

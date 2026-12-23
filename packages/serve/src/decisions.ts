@@ -15,7 +15,7 @@ import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
 import { type DecisionProvider, DecisionProviderError } from "@parcha/agentrun-dsl";
 import { openRouterApp } from "@parcha/agentrun-kernel/host";
 import { JEV_MODEL } from "@parcha/agentrun-web";
-import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
+import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff, asksJevOfResults } from "./env-switch.js";
 import { FAUX_ENV } from "./model.js";
 import { keyNeeded } from "./key-words.js";
 import { gatewayDecision, HOSTED_JEV_MODELS, hostedJev, hostedModelsOnly, jevGatewayBase } from "./jev-operator.js";
@@ -104,7 +104,8 @@ export function jevRoute(env: NodeJS.ProcessEnv) {
  *  run's gateway route, spend the operator's key; on TypeSafe's key the server holds, that key. On the gateway route
  *  with no operator key Jev spends only a run's own model key, which such a run holds none of; an OpenRouter key never
  *  runs the web's Jev; an unavailable route sends nothing. None while Jev is off for web tools, on the server or in the
- *  run's plane (`jevOff`). */
+ *  run's plane (`jevOff`): Jev then ranks and picks nothing, and the safety check, which runs for every run on the
+ *  server's key and is billed to none, keeps no run from its host's login (claim-secrets.ts keeps that key from it). */
 export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean {
   if (jevOff || webJevOff(env)) return false;
   const hosted = hostedJev(env);
@@ -112,12 +113,21 @@ export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean
   return handedKeyOf(env, JEV_KEY_ENV) !== undefined;
 }
 
-export function pageGuardStatus(env: NodeJS.ProcessEnv) {
-  const { mode } = pageGuardFrom(env);
+/** Where the server's own check goes under `env`, where `asked` of it at all. */
+function checkRoute(env: NodeJS.ProcessEnv, asked: boolean) {
   const hosted = hostedJev(env);
   const available = hosted ? Boolean(hosted.guard) : isSet(env[JEV_KEY_ENV]);
-  return { mode, route: webJevOff(env) || !available ? "unavailable" : hosted ? "operator_gateway" : "direct" } as const;
+  return !asked || !available ? "unavailable" : hosted ? "operator_gateway" : "direct";
 }
+
+export function pageGuardStatus(env: NodeJS.ProcessEnv) {
+  const { mode } = pageGuardFrom(env);
+  return { mode, route: checkRoute(env, !(webJevOff(env) && mode === "off")) } as const;
+}
+
+/** What judges an MCP result's injection under `env` (GET /capabilities' result_guard.injection): the result guard's own
+ *  judge, whatever the page guard's mode. */
+export const resultInjectionRoute = (env: NodeJS.ProcessEnv) => checkRoute(env, asksJevOfResults(env));
 
 /** Where a claim's environment holds the run's own model key for Jev on the gateway route: a reader, asked at each
  *  request, never the key itself (claim-secrets.ts layJevRunKey lays it). A symbol, so no spawn, no JSON and no list of
@@ -194,19 +204,21 @@ export type DecisionNeeds = { providers: readonly string[]; parallelWeb: boolean
 
 /** What capabilities' why says of Jev on `tool` under the server's `env`: on, on TypeSafe's route or the gateway's, naming what the tool
  *  sends TypeSafe (a search: its objective and each result's URL, title, snippet and published date; a fetch given an objective: the
- *  page's text and the objective); off by AGENTRUN_WEB_JEV_OFF; off with only an OpenRouter key (the web decider runs
+ *  page's text and the objective); ranking and picking off by AGENTRUN_WEB_JEV_OFF, naming the check that still runs; off with only an OpenRouter key (the web decider runs
  *  on TypeSafe's route alone). Nothing with no Jev key at all. */
 export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetch" | "browser" = "web_search"): string | undefined {
-  if (webJevOff(env)) return `Jev off (${WEB_JEV_OFF_ENV})`;
-  const route = jevRoute(env);
   const status = pageGuardStatus(env);
   const guards = status.mode !== "off" && status.route !== "unavailable";
+  const off = webJevOff(env);
+  if (off && !guards) return `Jev off (${WEB_JEV_OFF_ENV})`;
+  const route = jevRoute(env);
   if (tool === "browser") {
     return guards ? `Each browser read or snapshot can send its URL and up to four windows of 16,000 characters each (64,000 total) of redacted content to TypeSafe for Jev (${JEV_MODEL}) at the operator's expense${status.route === "operator_gateway" ? " through the model gateway" : ""}. The same check applies to text and JSON results from run scripts only in gate mode.` : undefined;
   }
   const guard = status.mode === "gate"
     ? `Jev (${JEV_MODEL}) checks the URL, title and returned text and links or selected chunks in windows of up to 16,000 characters with TypeSafe at the operator's expense`
     : `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe at the operator's expense`;
+  if (off) return `Jev ranking and picking off (${WEB_JEV_OFF_ENV}); ${guard}`;
   const plain = guards ? guard : "a fetch without an objective sends TypeSafe nothing";
   if (hostedJev(env)) {
     const payment = route === "operator_gateway" ? "the operator" : "the run's own model key when present";

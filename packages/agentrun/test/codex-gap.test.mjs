@@ -59,6 +59,12 @@ function dial() {
       // As the real one does to title a conversation: an ephemeral thread beside the one on screen.
       send({ id: "side", method: "thread/start", params: { ephemeral: true } });
       deadline = undefined;
+      if (resumes === 1 && process.env.SLOW) (c.pause(), setTimeout(() => c.resume(), 1_200));
+      if (resumes === 1 && process.env.TYPE) {
+        let n = 0;
+        const typing = setInterval(() => (c.destroyed ? clearInterval(typing) : send({ id: "typed" + n++, method: "thread/list", params: {} })), 50);
+        typing.unref();
+      }
       if (resumes === 1 && process.env.SEND) send({ id: "first", method: "turn/start", params: {} });
       if (log.some((event) => event.closed) || file !== process.env.LOG) setTimeout(done, 2_500);
     }
@@ -117,7 +123,7 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `readAway`: the run's read while it is away. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
  *  wake it. */
-async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false } = {}) {
+async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood } = {}) {
   const seen = { upgrades: [], requests: [], answers: [], whilePaused: [] };
   let woken = false;
   const parked = () => paused && droppedAt !== undefined && !woken;
@@ -153,6 +159,7 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
       // the TUI's to have ({ code, reason }).
       if (drop === "close") socket.end(closeFrame(1001, "the session stopped"));
       else if (drop === "lost") socket.destroy();
+      else if (drop === "silent") return;
       else socket.end(closeFrame(drop.code, drop.reason));
     };
     const read = wholeFrames({
@@ -169,6 +176,14 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
         send({ id: message.id, result: thread ? { thread } : {} });
         if (message.method === "thread/resume" && droppedAt === undefined) {
           if (ask) send({ id: "q1", method: "item/tool/requestUserInput", params: {} });
+          // `flood`: binary frames, after the first pings, that the TUI does not read (it is slow), so the link's own reading is held back.
+          if (flood) setTimeout(() => { for (let n = 0; n < flood; n++) socket.write(serverFrame(2, Buffer.alloc(60_000))); }, 300);
+          if (pings && droppedAt === undefined) {
+            // `pings.count` pings `pings.everyMs` apart (none: a server that never pings); then `go` runs as `drop` says.
+            let sent = 0;
+            const beat = setInterval(() => (sent++ < pings.count && socket.writable ? socket.write(serverFrame(9, Buffer.alloc(0))) : clearInterval(beat)), pings.everyMs);
+            socket.once("close", () => clearInterval(beat));
+          }
           setTimeout(go, dropAfterMs);
         }
       },
@@ -212,8 +227,45 @@ for (const drop of ["close", "lost"]) {
   });
 }
 
+// A line that dies without a word sends no close. The server pings; the CLI drops a link that has pinged and then gone
+// silent for the limit, and the usual redial follows. The limit here is short.
+const SILENT = { AGENTRUN_LINE_SILENT_MS: "600" };
+const ENDED = { code: 1000, reason: "the run ended" };
+
+for (const [name, typing] of [["", false], [", the person typing all the while", true]])
+  test(`a line that pings and goes silent without closing${name}: one redial, the TUI told and back, its draft kept`, { timeout: 60_000 }, async (t) => {
+    const { out, seen, events, notices } = await attach(t, `silent-${typing}`, { drop: "silent", awayMs: 0, dropAfterMs: 400, pings: { count: 3, everyMs: 100 }, silent: ["thread/list"] }, { ...SILENT, ...(typing ? { TYPE: "1" } : {}) });
+    assert.equal(out.code, 0, out.err);
+    const lost = await attach(t, "silent-baseline", { drop: "lost", awayMs: 0, dropAfterMs: 400 });
+    assert.equal(seen.upgrades.length, lost.seen.upgrades.length, "one redial, no burst: as many dials as a plain drop makes");
+    assert.deepEqual(notices, [SAY_AWAY, SAY_BACK]);
+    assert.equal(events.filter((event) => event.got?.id === "resume").length, 2);
+  });
+
+for (const [name, pings, dropAfterMs] of [["pings and no other traffic for longer than the limit", { count: Infinity, everyMs: 100 }, 2_000], ["no ping ever", undefined, 2_000]])
+  test(`${name}: the link is not cut`, { timeout: 60_000 }, async (t) => {
+    const { out, seen, notices } = await attach(t, `kept-${name.split(" ")[0]}`, { drop: ENDED, awayMs: 60_000, dropAfterMs, pings }, SILENT);
+    assert.equal(out.code, 0, out.err);
+    assert.equal(seen.upgrades.length, 2, "the start's probe and the TUI's connection: no more");
+    assert.deepEqual(notices, []);
+  });
+
 test("a request the server had when the connection dropped is answered as unconfirmed, and sent once", { timeout: 60_000 }, async (t) => {
   const { out, seen, answer } = await attach(t, "gap-inflight", { silent: ["turn/start"] }, { SEND: "1" });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(answer("first")?.error, { code: -32603, message: UNCONFIRMED });
+  assert.equal(seen.requests.filter((method) => method === "turn/start").length, 1);
+});
+
+test("a TUI that reads slowly holds the link's reading back: that is not silence, and the link is not cut", { timeout: 60_000 }, async (t) => {
+  const { out, seen, notices, events } = await attach(t, "slow-tui", { drop: ENDED, awayMs: 60_000, dropAfterMs: 2_500, pings: { count: Infinity, everyMs: 100 }, flood: 500 }, { ...SILENT, SLOW: "1" });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.upgrades.length, 2, "the start's probe and the TUI's connection: no more");
+  assert.deepEqual(notices, []);
+});
+
+test("a request out when the line dies silently is answered as unconfirmed, and never sent again", { timeout: 60_000 }, async (t) => {
+  const { out, seen, answer } = await attach(t, "silent-inflight", { drop: "silent", awayMs: 0, dropAfterMs: 400, pings: { count: 3, everyMs: 100 }, silent: ["turn/start"] }, { ...SILENT, SEND: "1" });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(answer("first")?.error, { code: -32603, message: UNCONFIRMED });
   assert.equal(seen.requests.filter((method) => method === "turn/start").length, 1);

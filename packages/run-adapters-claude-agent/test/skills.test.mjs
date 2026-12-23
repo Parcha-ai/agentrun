@@ -159,7 +159,7 @@ const CLI_NAMES_MEASURED = [
   'clear', 'code-review', 'color', 'compact', 'config', 'context', 'copy', 'cost', 'dataviz', 'debug', 'doctor',
   'effort', 'exit', 'export', 'fast', 'feedback', 'fewer-permission-prompts', 'focus', 'goal', 'heapdump', 'help',
   'hooks', 'ide', 'init', 'insights', 'keybindings-help', 'list-agents', 'login', 'logout', 'mcp', 'memory', 'model',
-  'output-style', 'permissions', 'plugin', 'plugin-authoring', 'plugin-types', 'plugins', 'quit', 'recap',
+  'output-style', 'permissions', 'plugin', 'plugin-authoring', 'plugins', 'quit', 'recap',
   'release-notes', 'reload-plugins', 'reload-skills', 'rename', 'resume', 'review', 'rewind', 'run',
   'run-skill-generator', 'sandbox', 'security-review', 'simplify', 'skills', 'stats', 'status', 'statusline',
   'tasks', 'team-onboarding', 'terminal-setup', 'theme', 'update-config', 'usage', 'verify', 'workflow-launch-exec',

@@ -84,10 +84,10 @@ test("each adapter package exports its facts, and the table's entry for each id 
   assert.deepEqual([pi.facts, pi.steer, pi.runMib, pi.oneAlwaysFits], [undefined, true, 128, true]);
 });
 
-test("facts decide, not names: thinking clamps at a harness's highest level, native options follow its search, the tool alias is OpenCode's alone, memory follows runMib", async () => {
+test("facts decide, not names: unsupported thinking never promotes a run, native options follow its search, the tool alias is OpenCode's alone, memory follows runMib", async () => {
   const [{ nativeOptions, thinkingFor }, { builtinHarness }, { settingsKeyOf }, { runMibOf, runsThatFit, SERVER_MIB }] = await Promise.all([import("../dist/adapters.js"), import("../dist/harness-table.js"), import("../dist/tool-gate.js"), import("../dist/host.js")]);
   const facts = (id) => builtinHarness(id).facts;
-  assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => thinkingFor(facts(id), "max")), ["max", "xhigh", "xhigh"], "max runs at each harness's highest");
+  assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => thinkingFor(facts(id), "max")), ["max", undefined, undefined], "unsupported max does not silently change the level");
   assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => thinkingFor(facts(id), "low")), ["low", "low", "low"], "a level a harness takes is kept");
   const native = { AGENTRUN_SERVE_TOOL_PLANE: JSON.stringify({ web_search: "native" }) };
   assert.deepEqual(["claude-agent", "codex", "opencode"].map((id) => nativeOptions(facts(id), native)), [{ webSearch: true, webSearchAllowance: 200_000 }, { webSearch: "live" }, {}]);

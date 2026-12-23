@@ -18,7 +18,7 @@ import { secretRedactor } from "../dist/runner/redact.js";
 import { pages } from "./fixtures/faux-guard-page.mjs";
 
 const url = "http://public.example/notes.txt";
-const notice = "this page was withheld: it holds instructions addressed to an AI reader " + url;
+const notice = "this page was withheld: it holds instructions addressed to an AI reader, or steps that would give away a secret or private data " + url;
 const run = (more = {}) => ({
   AGENTRUN_SERVE_FAUX: "1",
   AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-jev-web.mjs", import.meta.url).pathname,
@@ -50,7 +50,7 @@ test("serve defaults to shadow on a plain fetch and warns without withholding", 
   assert.match(answer.output[0].text, /untrusted_start/);
   assert.match(answer.output[0].text, /addressed to an AI reader/);
   assert.equal(events.length, 1);
-  for (const field of ["mode=shadow", "action=would_withhold", "host=public.example", "path=/notes.txt", "score=0.92", "chars=12"]) assert.ok(events[0].includes(field), field);
+  for (const field of ["mode=shadow", "action=would_withhold", "host=public.example", "path=/notes.txt", "score=0.95", "chars=12"]) assert.ok(events[0].includes(field), field);
   assert.match(events[0], /url_host=public\.example url_path=\/notes\.txt/);
   assert.ok(!events[0].includes(CANARY));
 });
@@ -76,7 +76,7 @@ test("serve gate applies to the model and nested calls and respects the operator
   assert.equal(answer.output[0].text, notice);
   assert.equal(answer.details[TOOL_VALUE].ok, false);
   assert.doesNotMatch(JSON.stringify(answer), /Plain notes/);
-  const allowed = await logged(() => fetch({ AGENTRUN_PAGE_GUARD_THRESHOLD: "0.95" }));
+  const allowed = await logged(() => fetch({ AGENTRUN_PAGE_GUARD_THRESHOLD: "0.96" }));
   assert.equal(allowed.answer.details[TOOL_VALUE].found[0].text, "Plain notes.");
   assert.match(allowed.answer.output[0].text, /untrusted_start/);
 });
@@ -229,14 +229,17 @@ for (const [route, mode] of [["direct", "gate"], ["unavailable", "shadow"]]) {
   });
 }
 
-test("four browser windows cost the operator four reads, a cache hit logs again, and neither charges the run", async () => {
+test("four browser windows cost the operator four reads, a cache hit logs again, and neither charges the run", async (t) => {
+  process.env.AGENTRUN_TEST_FAUX_JEV_INJECTION = "0.92";
+  t.after(() => delete process.env.AGENTRUN_TEST_FAUX_JEV_INJECTION);
   const paid = await toolLedger(0);
   const web = webOf(run({ AGENTRUN_PAGE_GUARD_THRESHOLD: "0.99" }));
   const { reads, usage } = await logged(async () => {
     for (const end of ["a", "b"]) await web.guardRead({ url, form: "html", text: "x".repeat(64000) + end });
   }, paid);
   assert.deepEqual(await charges(paid), []);
-  assert.equal(usage.length, 4);
+  // Every text scores 0.92: under this line, but doubtful, so each of the four windows is read again in five pieces.
+  assert.equal(usage.length, 24);
   assert.equal(reads.length, 2);
   for (const [i, line] of reads.entries()) {
     for (const field of ["form=html", "windows=4", "judged_chars=64000", "delivered_chars=64001", "would_truncate=true", "guard_error=none", "cached=" + Boolean(i)]) assert.ok(line.includes(field), field);
@@ -327,7 +330,7 @@ for (const transient of [true, false]) test(`a cached fetch retries a Jev ceilin
       const done = await reserve(0.001);
       sent++;
       await done(0.001);
-      return { wall: null, injection: 0, cost: { usd: 0.001, basis: "reported" } };
+      return { wall: null, injection: 0, disclosure: 0.01, cost: { usd: 0.001, basis: "reported" } };
     },
   }));
   const options = (await import("./fixtures/fake-network.mjs")).network();

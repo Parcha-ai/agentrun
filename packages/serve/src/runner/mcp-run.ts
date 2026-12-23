@@ -23,7 +23,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
 import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearningJudge } from "../learning-judge.js";
-import { resultGuardFrom, webJevOff } from "../env-switch.js";
+import { resultGuardFrom, asksJevOfResults } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
 import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
@@ -33,7 +33,7 @@ import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
 import { hostedJev } from "../jev-operator.js";
-import { fetchOptions, hostedGuard, jevWebOf } from "../web-run.js";
+import { fetchOptions, hostedGuard, jevWebOf, keyedGuard } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import type { SaveSlots } from "../web-save.js";
 import { dialAt, mcpServerAt, type OAuthNetwork, publicMcpServerAt, systemNetwork } from "../mcp-oauth.js";
@@ -259,14 +259,15 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Se
   const check = await connectorResultCheckOf(settings, options.data);
   if (!check) return undefined;
   const { agentId, labels } = await claimed();
+  const asksJev = asksJevOfResults(env);
   if (hostedJev(env)) {
-    return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
+    return { runId, agentId, labels, mode, check, decider: asksJev ? hostedGuard(env) : undefined, log: line => errLine(line, "info", runId) };
   }
   let judgeEnv = env;
   let kept = false;
   let unread = false;
   let noInjection = false;
-  if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
+  if (env[JEV_KEY_ENV] === undefined && asksJev) {
     const sealedKeys = { get: async (name: string) => { const row = await options.store.sealedKeys.get(name); kept = row !== undefined; return row; } };
     const saved = await getSealedKey({ sealedKeys }, options.sealKey, JEV_KEY_ENV).catch(() => {
       // In gate a failed read is not taken for no key, which would leave the claim without the injection check.
@@ -281,8 +282,9 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Se
       Object.defineProperty(judgeEnv, JEV_KEY_ENV, { value: saved, enumerable: false });
     }
   }
-  const judge = judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
-  const decider = typeof judge === "function" ? judge() : judge;
+  const judge = asksJev && judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
+  // With Jev ranking nothing for the run, the check still runs (keyedGuard).
+  const decider = (typeof judge === "function" ? judge() : judge) ?? (asksJev ? keyedGuard(judgeEnv) : undefined);
   // A failed read (shadow alone gets this far) serves this call, and the next one reads the key again.
   return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId), ...(noInjection ? { noInjection: true as const } : {}), ...(unread ? { unkept: true as const } : {}) };
 }

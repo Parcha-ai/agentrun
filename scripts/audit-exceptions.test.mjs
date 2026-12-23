@@ -191,8 +191,8 @@ test('if npm rates pi-coding-agent high through undici, the chain carries it too
 
 // pi 1.5.2's pinned copies as the package check's consumer had them: cross-spawn 7.0.6 hoisted to the top level and
 // required at that version only by pi-coding-agent and pi-mcp, minimatch 11.0.3 pinned exactly by pi-coding-agent, and
-// ws 8.21.0 installed for chord's exact optional peer, with the chains they reach up to the server. pi 1.8.0 pins
-// cross-spawn 7.1.2 and minimatch 11.0.9 and takes ws at ^8.21.0, so the real list names none of them.
+// ws 8.21.0 installed for chord's exact optional peer, with the chains they reach up to the server. pi 1.11.0 pins
+// cross-spawn 7.1.2 and minimatch 11.0.13 and takes ws at ^8.21.0, so the real list names none of them.
 const pkg = (name, overrides) => ({ name, severity: 'critical', isDirect: false, effects: [], nodes: [`node_modules/${name}`], ...overrides });
 const pinnedReport = () => ({
   'cross-spawn': pkg('cross-spawn', { via: [advisory('GHSA-ghv9-86vm-4v8m', 'critical')], effects: ['@earendil-works/pi-coding-agent', '@earendil-works/pi-mcp'] }),

@@ -29,7 +29,7 @@ import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
-import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -380,13 +380,15 @@ export interface AdapterRunSpec {
     pausing?(): void;
     /** This claim woke the run from an idle pause. */
     readonly woken?: boolean;
+    /** pi's alone: the run was paused idle since its last end. */
+    readonly pausedOnce?: boolean;
     /** A start's answer on the record said that its end is told: this claim holds the run for it, with no terminal yet. */
     promised?(): void;
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
   };
-  /** The run's hands (a CLI's, record "loop"): the runner looks at the run's background processes through them while one
-   *  may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
+  /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal): the runner looks at the run's
+   *  background processes through them while one may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
   readonly hands?: Hands;
   /** For tests: how often that look is made (default BACKGROUND_LOOK_MS). */
   readonly backgroundLookMs?: number;
@@ -1427,12 +1429,59 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
    *  the next look tells it again. */
   const tellBackground = async (words: string, keys: readonly string[]): Promise<boolean> => {
-    if (!gate || !session || !cliRecord || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason || deps.signal.aborted) return false;
-    if (session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined) return false;
-    const requestId = backgroundRequest(keys);
-    if (session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
-    afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
+    const closed = (): boolean => !gate || !session || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason !== undefined || deps.signal.aborted;
+    // A CLI's text goes on the loop's record; pi keeps its own.
+    if (closed() || (specNow?.record === "loop" && !cliRecord)) return false;
+    if (session!.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined) return false;
+    let requestId = backgroundRequest(keys);
+    if (cliRecord) {
+      if (session!.steer && !holding) return "taken" in (await placed(steerCli(session!, cliRecord, gate!, undefined, words, requestId, BACKGROUND_ORIGIN)));
+      afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
+      return true;
+    }
+    if (!harness || !root) return false;
+    // pi places nothing twice under one id. A text a stop withdrew unread, its runner lost before it was sent again, goes
+    // under a new one; one still queued in pi is waited on as a steer is.
+    const [on, rootId] = [harness, root.id];
+    const read = () => on.commit((tx) => tx.submissionByRequest(rootId, requestId), context);
+    let sent = await read();
+    for (; sent?.status === "unanswered" && sent.entry === undefined; sent = await read()) requestId = `${requestId}:again`;
+    // Read past the narrowing TypeScript did before the reads.
+    if (closed()) return false;
+    const message = { text: words, requestId, origin: BACKGROUND_ORIGIN };
+    if (sent) {
+      if (sent.status === "queued" || sent.status === "placed") steeredPi(message);
+      return true;
+    }
+    // A steer of the turn in flight, tracked as a person's is (steeredPi). Behind what a stop held back, or between turns,
+    // the next turn: a steer of an idle session would start a turn no send tracks.
+    if (session!.steer && !holding && session!.state === "open_turn" && !afterTurn.some((one) => one.rowTaken)) {
+      try {
+        await placed(session!.steer(words, requestId, "steer", { origin: BACKGROUND_ORIGIN }).then(() => steeredPi(message)));
+      } catch {
+        return false;
+      }
+      return true;
+    }
+    afterTurn.push(message);
     return true;
+  };
+
+  /** `ends` as the texts that tell them: one, but for what an earlier claim gave pi and pi has yet to place, told as that
+   *  claim did, under the id pi knows it by. In one text with what ended since, it would be told twice. */
+  const tellTogether = async <End extends { readonly key: string }>(ends: readonly End[]): Promise<End[][]> => {
+    if (ends.length < 2 || cliRecord || !harness || !root) return [[...ends]];
+    const rootId = root.id;
+    let rest = [...ends];
+    const groups: End[][] = [];
+    for (const one of (await harness.inspect(context)).submissions) {
+      const keys = one.conversationId === rootId ? backgroundKeys(one.requestId) : [];
+      const group = keys.map((key) => rest.find((end) => end.key === key)).filter((end) => end !== undefined);
+      if (!group.length || group.length < keys.length) continue;
+      groups.push(group);
+      rest = rest.filter((end) => !group.includes(end));
+    }
+    return rest.length ? [...groups, rest] : groups;
   };
 
   /** A person's message placed (steer): as the run's next turn, into the turn in flight, or after it. */
@@ -3262,6 +3311,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // none of them is a turn of the follow-up's.
           const lastInRoot = lastRootStep(foundEntries);
           const inFlight = (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootId && one.type === "input");
+          const [journaled, onRecord] = [harness, spec.record];
+          const firstTurnFailed = async (): Promise<boolean> => {
+            if (onRecord === "loop") return false;
+            const first = await journaled.commit((tx) => tx.submissionByRequest(rootId, INPUT_REQUEST), context);
+            return first?.status === "unanswered" && first.reason !== "aborted";
+          };
           if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
           // Old queued stops wrote their only end on a non-root, ownerless conversation. Remove this lookup when the
           // count of runs with that old stopped layout is zero on every store that can reopen them.
@@ -3298,7 +3353,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Woken from an idle pause: the message that woke it is this claim's turn, sent the same way. With none (a
           // terminal's wake), the claim goes on holding for its clients.
           // A turn still open here is one an Esc stopped before the pause: settled, never recovered.
-          if (!endsRoot && !inFlight && spec.record === "loop" && spec.attached?.woken) {
+          // pi's session reads that turn open on every later claim too, one after a woken claim lost (pausedOnce) among them.
+          // One pi's record says failed on its own (its claim lost before its end was written) is recovered: its end is told.
+          if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn")) && !(await firstTurnFailed())) {
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = {};
           }
@@ -3632,7 +3689,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         else if (session!.state === "open_turn") await session!.recover();
         // Read before inputSent: from there to the hold for a first client nothing may wait, or a message placed between the
         // two is steered into a session with no turn, and the hold ends as if none had come.
-        const background = spec.hands && record ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
+        const background = spec.hands ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
         if (background?.promised) spec.attached?.promised?.();
         // A message handed over while the session was new is placed from here on, after what was just sent.
         inputSent();
@@ -3667,8 +3724,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const ends = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
               showTasks();
               if (!ends?.length || (await wrapUp()) !== undefined) return;
-              const keys = ends.map((end) => end.key);
-              if (await tellBackground(backgroundWords(ends, deps.redact), keys)) for (const key of keys) toldNow.add(key);
+              for (const group of await tellTogether(ends)) {
+                const keys = group.map((end) => end.key);
+                if (await tellBackground(backgroundWords(group, deps.redact), keys)) for (const key of keys) toldNow.add(key);
+              }
             } catch (error) {
               options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
             } finally {

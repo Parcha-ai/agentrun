@@ -1,4 +1,4 @@
-// The model gateway serves every Gemini 4 model (neon, argon, carbon, hydrogen), which pi-ai 1.8.0's catalog lists, and
+// The model gateway serves every Gemini 4 model (neon, argon, carbon, hydrogen), which pi-ai 1.11.0's catalog lists, and
 // serve prices a gateway model from its catalog (model.ts gatewayPrices, local-models.ts PRICE_OVERRIDES). So each Gemini
 // 4 model has Google's price: the list price on google (and OpenRouter), Vertex's non-global price on google-vertex,
 // and, named bare or under the gateway's prefix (agent-model/), the higher of the two, as a gateway's id names no

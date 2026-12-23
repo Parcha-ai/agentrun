@@ -118,6 +118,8 @@ export interface ViewDeps {
   readonly factory?: boolean | "kept";
   readonly origin: string;
   readonly serverSecrets: () => string[];
+  /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
+  readonly passingSecrets?: () => string[];
   readonly signIns?: SignInReader;
   /** The server's seal key, which opens what a run's caller handed it while its launch holds it (run-cut.ts runCutValues);
    *  undefined when it has none, and a run that holds some is then withheld. */
@@ -1580,7 +1582,9 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
  *  or a tool report);
  *  and what outside the run it read (LISTING_HELD, LISTING_KEYED). Undefined for an unknown run. */
 export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<RunListing | undefined> {
-  const cut = secretsDigest(deps.serverSecrets());
+  // Read before the passing ones: a token made between the two is then in the second list alone, which changes no digest.
+  const lasting = deps.serverSecrets();
+  const cut = listingDigest(lasting, deps.passingSecrets?.() ?? []);
   // The same read gives what a scoped list shows beside the item (KeptFactory), so that list reads rows alone too.
   const run = await storeRunOf(store, runId, { ...deps, factory: "kept" });
   if (!run) return undefined;
@@ -1615,18 +1619,34 @@ export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observatio
 
 /** What `listing` keeps for the Agent Factory, cut again of the server's secrets as `listedItem` cuts its item when they
  *  moved since its build; undefined for a listing built before one was kept, which a scoped list builds again, once. */
-export function keptFactory(listing: KeptListing, serverSecrets: readonly string[]): KeptFactory | undefined {
+export function keptFactory(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): KeptFactory | undefined {
   const kept = listing.factory;
   if (!isObject(kept) || !isObject(kept.activity) || !isObject(kept.observed)) return undefined;
   const { activity, observed } = kept as unknown as KeptFactory;
-  return listing.cut === secretsDigest(serverSecrets) ? { activity, observed } : { activity: redactedOutput(activity, [...serverSecrets]) as KeptFactory["activity"], observed };
+  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed };
 }
 
-/** Whether `listing` is cut of the server's secrets as they are now, and built by a server that knew every field its
- *  item carries now. A list builds any other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value
- *  whole where it holds a secret (a note's name reads [redacted]), which cutting the built item again could not do. */
-export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[]): boolean {
-  return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);
+/** What a listing was cut of: the server's secrets but for the `passing` ones among them (ViewDeps.passingSecrets). A
+ *  listing built before a token was made cannot hold it, and a run that writes one later moves its own mark, so no token
+ *  made or gone has a list build every run's view again. */
+const listingDigest = (serverSecrets: readonly string[], passing: readonly string[]): string => {
+  const short = new Set(passing);
+  return secretsDigest(serverSecrets.filter((value) => !short.has(value)));
+};
+
+/** `value` of `listing` as a list serves it: cut of every secret when the lasting ones moved since its build, else of the
+ *  passing ones alone, for a token made and written while the listing was being built. */
+function cutAtServe(listing: KeptListing, value: unknown, serverSecrets: readonly string[], passing: readonly string[]): unknown {
+  const cut = listing.cut === listingDigest(serverSecrets, passing) ? passing : serverSecrets;
+  return cut.length > 0 ? redactedOutput(value, [...cut]) : value;
+}
+
+/** Whether `listing` is cut of the server's secrets as they are now, but for the passing ones (listingDigest), and built
+ *  by a server that knew every field its item carries now. A list builds any other again before it shows it
+ *  (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
+ *  [redacted]), which cutting the built item again could not do. */
+export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): boolean {
+  return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);
 }
 
 /** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
@@ -1640,10 +1660,10 @@ const LISTING_SINCE = ["stopped_for", "budget_refused_calls"] as const;
 
 /** A listing's list item as a list serves it (listingOverStore): its console link at `origin`, its archive time now
  *  (`archivedAt`, ms, the run's or its agent's), and, when the server's secrets moved between its build and this (within
- *  one list), every string in it cut again of them (redactedOutput), so a secret saved since never shows. */
-export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, serverSecrets: readonly string[]): Record<string, unknown> {
+ *  one list), every string in it cut again of them (cutAtServe), so a secret saved since never shows. */
+export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, serverSecrets: readonly string[], passing: readonly string[] = []): Record<string, unknown> {
   const item = { ...listing.item, console_url: runLink(origin, String(listing.item.run_id)), archived_at: archivedAt === null ? null : iso(archivedAt) };
-  return listing.cut === secretsDigest(serverSecrets) ? item : (redactedOutput(item, [...serverSecrets]) as Record<string, unknown>);
+  return cutAtServe(listing, item, serverSecrets, passing) as Record<string, unknown>;
 }
 
 /** A set of secrets' digest, the same for the same set in any order: what a listing was cut of. Of the sorted values'
