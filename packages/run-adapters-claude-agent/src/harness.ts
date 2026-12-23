@@ -1213,7 +1213,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               const end = capCut ? { ...ended, capCut } : ended;
               // The CLI rests the main conversation while its sub-agents work, and starts a turn of it for each answer: the
               // session's turn ends with the last of them. What it said so far is a message of its own.
-              const goesOn = (await children?.goesOn()) === true;
+              // One it started itself to say what a restart cut has answered none of what was sent.
+              const goesOn = (await children?.goesOn()) === true || (end.unasked === true && outstanding.size > 0);
               if (goesOn) {
                 transcript.goOn(undefined);
                 ctx.live({ type: 'text_end' });
@@ -1223,7 +1224,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                 if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
               }
               if (end.consumed) for (const u of end.consumed) outstanding.delete(u);
-              else outstanding.clear();
+              else if (!end.unasked) outstanding.clear();
               if (goesOn || end.queued > 0 || outstanding.size > 0) continue;
               await stopSteering();
               // A steer placed while the turn was ending starts another turn.

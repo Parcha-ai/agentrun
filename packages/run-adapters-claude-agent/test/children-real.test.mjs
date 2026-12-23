@@ -127,6 +127,7 @@ for (const background of [true, false]) {
     assert.deepEqual(w.ran, []);
 
     w.resumed = true;
+    const before = w.events.length;
     const b = await w.open(undefined, async () => 'allow');
     assert.equal(b.state, 'open_turn');
     await b.recover();
@@ -138,6 +139,8 @@ for (const background of [true, false]) {
     assert.ok(system(w.followed).includes(CUT) && system(w.followed).includes(id), 'the main conversation is told which');
     if (!background) assert.match(w.followed.text, new RegExp(`agentId: ${id}`), 'and its call is answered with it');
     assert.ok(w.bodies.filter((one) => one.who === 'CHILD-a').at(-1).text.includes('found'), 'the sub-agent goes on with its call\'s result');
+    assert.equal(w.children().get('a').state, 'idle');
+    assert.ok(w.events.slice(before).some((e) => e.type === 'text' && e.conversation === undefined && e.delta.includes('main rests')), 'the turn ends after what the main conversation said last');
     await b.close();
     const c = await w.open();
     await c.send('and then');
