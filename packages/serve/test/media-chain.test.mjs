@@ -204,13 +204,23 @@ test("the VM budget survives a lost claim and a paid wait does not consume anoth
   const first = await f.claim(chain);
   const passes = () => f.history.filter(e => e.type === "script").length;
   assert.ok(passes() > 0);
-  f.history.push({ type: "script", remaining: 0, allowance: f.history.findLast(e => e.type === "script").allowance });
+  const { allowance } = f.history.findLast(e => e.type === "script");
+  f.history.push({ type: "script", remaining: 0, allowance });
   const consumed = passes();
   const waiting = await f.claim(chain, first.wakeAt - 1);
   assert.equal(waiting.state, "parked");
   assert.equal(passes(), consumed);
-  await assert.rejects(f.claim(chain, first.wakeAt), /time exhausted/);
+  const spentAt = finished => error => {
+    assert.deepEqual(error.reason, { kind: "time_limit", seconds: allowance / 1000, finished });
+    return true;
+  };
+  const answered = f.history.filter(e => e.type === "answer").length;
+  await assert.rejects(f.claim(chain, first.wakeAt), spentAt(answered + 1));
   assert.equal(f.submits.length, 1);
+  assert.deepEqual(f.bookings.map(([action]) => action), ["admit", "settle"]);
+  // The last of its time runs out inside a pass, before that pass's script can end.
+  f.history.push({ type: "script", remaining: 5, allowance });
+  await assert.rejects(f.claim(chain, first.wakeAt), spentAt(answered + 1));
 });
 
 // A run started by a build that recorded no allowance, and allowed 32 calls in 90 s, resumes on this one: its answers
@@ -238,7 +248,7 @@ test("a program started under the smaller allowance resumes past its old limit a
   const middle = f.history.slice(0, from + spent.length);
   middle.push({ type: "script", remaining: 0 });
   f.history.splice(0, f.history.length, ...middle.filter(e => e.type !== "answer" || e.record.index < 20));
-  await assert.rejects(f.claim(code, first.wakeAt), /time exhausted/);
+  await assert.rejects(f.claim(code, first.wakeAt), error => error.reason?.kind === "time_limit");
 });
 
 

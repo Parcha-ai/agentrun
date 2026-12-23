@@ -229,9 +229,12 @@ export async function runMediaProgram(program: MediaProgram, records: readonly M
     },
   };
   try {
-    const answer = language === "python"
-      ? await runPython(python(code), tools, nested, signal, options)
-      : await runScript(javascript(code), tools, nested, signal, options);
+    const run = () => language === "python"
+      ? runPython(python(code), tools, nested, signal, options)
+      : runScript(javascript(code), tools, nested, signal, options);
+    let answer = await run();
+    // Its sandbox did not start, so nothing of the script ran: started once more, within the same pass's time.
+    if (answer.jailUnavailable && Date.now() < options.until) answer = await run();
     signal.throwIfAborted();
     // Script output, traceback and child diagnostics may include caller data. Do not send them to the journal.
     if (answer.jailUnavailable) throw new MediaProblem({ kind: "jail" });

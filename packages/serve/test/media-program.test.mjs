@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -211,6 +211,24 @@ for (const [language, code] of Object.entries(listing)) {
     }
   });
 }
+
+test("a sandbox that fails to start is started once more, and the program goes on", async () => {
+  const previous = process.env[SCRIPT_JAIL_PATH_ENV];
+  const flaky = join(dir, "flaky-launcher"), starts = join(dir, "starts");
+  writeFileSync(flaky, `#!/bin/sh\necho x >> ${starts}\n[ "$(wc -l < ${starts})" -le "$FAILS" ] && exit 1\nexec ${previous} "$@"\n`.replace("$FAILS", "1"), { mode: 0o700 });
+  process.env[SCRIPT_JAIL_PATH_ENV] = flaky;
+  keepWarmChild(false);
+  try {
+    for (const language of ["javascript", "python"]) {
+      rmSync(starts, { force: true });
+      assert.deepEqual(await runMediaProgram({ code: "return 1", language }, [], signal), { status: "complete", value: 1 });
+      assert.equal(readFileSync(starts, "utf8").trim().split("\n").length, 2);
+    }
+  } finally {
+    process.env[SCRIPT_JAIL_PATH_ENV] = previous;
+    keepWarmChild(true);
+  }
+});
 
 test("a script host that disappears after admission has a specific error without the launcher path", async () => {
   const previous = process.env[SCRIPT_JAIL_PATH_ENV];

@@ -200,13 +200,21 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
   // Debit a whole pass before entering the VM. A lost claim cannot reset the allowance.
   // On a clean exit return the unused part. Network and queue time use the outer deadline.
   async function execute(): Promise<MediaStep> {
+    const spentUp = () => new MediaProblem({ kind: "time_limit", seconds: SCRIPT_MS / 1000, finished: records.length });
+    if (remaining < 1) throw spentUp();
     const budget = Math.min(10_000, remaining, until - now());
-    if (budget < 1) throw new Error("Media program time exhausted.");
+    if (budget < 1) throw new Error("Media program expired.");
     await host.persist({ type: "script", remaining: remaining - budget, allowance: SCRIPT_MS });
     const before = performance.now();
-    const next = await runMediaProgram(program, records, host.signal, budget);
-    remaining -= Math.max(1, Math.ceil(performance.now() - before));
-    if (remaining < 0 || now() >= until) throw new Error("Media program time exhausted.");
+    const used = () => Math.max(1, Math.ceil(performance.now() - before));
+    const next = await runMediaProgram(program, records, host.signal, budget).catch((error: unknown) => {
+      // Stopped by the last of the program's script time: told as that, never as a failed script or runner.
+      const named = error instanceof MediaProblem && error.reason.kind !== "jail";
+      throw !named && !host.signal.aborted && budget === remaining && used() >= budget ? spentUp() : error;
+    });
+    remaining -= used();
+    if (remaining < 0) throw spentUp();
+    if (now() >= until) throw new Error("Media program expired.");
     await host.persist({ type: "script", remaining, allowance: SCRIPT_MS });
     return next;
   }
