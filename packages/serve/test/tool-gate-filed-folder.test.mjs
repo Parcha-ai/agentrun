@@ -94,7 +94,7 @@ test("two filed tools: each folder is refused, and the words name the setting wh
   assert.equal(await verdictOf(gate, "read", { path: "stripe/pages/a.json" }), refusal("read", "stripe/pages/a.json"));
 });
 
-test("a path with one leading @ is the path the file tools open (pi's read, write and edit strip it): @ spellings in the folder are refused, by every name of it, for read, write and edit and claude-agent's Read, Write and Edit", async () => {
+test("a path with one leading @ is held as the path without it too (pi before 1.11.0 dropped it, and a CLI's file tools may): @ spellings in the folder are refused, by every name of it, for read, write and edit and claude-agent's Read, Write and Edit", async () => {
   const gate = gateOn("pi", FILED, ["/workspace", SCRATCH]);
   const inside = ["@stripe/pages/a.json", "@/workspace/stripe/pages/a.json", `@${RUN}/stripe/pages/a.json`, `@${SCRATCH}/stripe/pages/a.json`, "@./stripe/pages/a.json", "@notes/../stripe/pages/a.json", "@stripe/pages", "@/../stripe/pages/a.json"];
   for (const given of inside) {
@@ -156,16 +156,33 @@ test("browser_upload's path is a run file it reads into a page: in the folder it
   assert.equal(await verdictOf(gate, "browser_upload", { path: "reports/q3.pdf", selector: "input[type=file]" }), "allow");
 });
 
-test("the gate's spelling of a path is pi's own: piToolPath answers what pi's read, write and edit resolve (pi-durable's resolveToolPath), so a pi upgrade that changes it fails here", async () => {
-  const { piToolPath } = await import("../dist/workspace/paths.js");
+test("the gate's spellings of a path are pi's own: piToolPaths answers every path pi's read and edit look for, in order, and write's as written, so a pi upgrade that changes them fails here", async () => {
+  const { piToolPaths } = await import("../dist/workspace/paths.js");
   // pi's path-utils is not among its package's exports: loaded by its file, beside the tools module the exports name.
-  const { resolveToolPath } = await import(new URL("./path-utils.js", import.meta.resolve("@earendil-works/pi-durable/tools")).href);
-  const env = { absolutePath: async (path) => ({ ok: true, value: path }) };
-  const spaces = [" ", ...Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x2000 + i)), " ", " ", "　"];
-  const cases = ["stripe/pages/a.json", "@stripe/pages/a.json", "@@stripe/pages/a.json", "@/workspace/stripe/a.json", " @stripe/a.json", " @stripe/a.json", "@ stripe/a.json", "stripe/ pages/a.json", "@", "", "~/a.json", "​stripe/a.json", "＠stripe/a.json", ...spaces.map((space) => `stripe${space}pages/a.json`), ...spaces.map((space) => `${space}@a.json`)];
-  for (const given of cases) assert.equal(piToolPath(given), await resolveToolPath(env, given, {}), JSON.stringify(given));
-  assert.equal(piToolPath("@stripe/pages/a.json"), "stripe/pages/a.json");
-  assert.equal(piToolPath("stripe　pages/a.json"), "stripe pages/a.json");
+  const { resolveReadToolPath, resolveWriteToolPath } = await import(new URL("./path-utils.js", import.meta.resolve("@earendil-works/pi-durable/tools")).href);
+  /** Every path pi places for `given` where no file is there, so each spelling is tried. */
+  const tried = async (given) => {
+    const paths = [];
+    await resolveReadToolPath({ absolutePath: async (path) => (paths.push(path), { ok: true, value: path }), exists: async () => ({ ok: true, value: false }) }, given, {});
+    return paths;
+  };
+  const spaces = ["\u00A0", ...Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x2000 + i)), "\u202F", "\u205F", "\u3000"];
+  const cases = ["stripe/pages/a.json", "@stripe/pages/a.json", "@@stripe/a.json", "@", "", "~/a.json", "\u200Bstripe/a.json", "Shot 9.41 AM.png", "Shot\u00A09.41 pm.png", "caf\u00E9/l'\u00E9t\u00E9.txt", "/work/Zo\u00EB's\u3000files/a.json", ...spaces.map((space) => `stripe${space}pages/a.json`)];
+  for (const given of cases) {
+    assert.deepEqual(piToolPaths(given), await tried(given), JSON.stringify(given));
+    assert.equal(piToolPaths(given)[0], await resolveWriteToolPath({ absolutePath: async (path) => ({ ok: true, value: path }) }, given, {}), `write ${JSON.stringify(given)}`);
+  }
+  assert.deepEqual(piToolPaths("@stripe/pages/a.json"), ["@stripe/pages/a.json"], "a leading @ stays");
+  assert.deepEqual(piToolPaths("stripe\u3000pages/a.json"), ["stripe\u3000pages/a.json", "stripe pages/a.json"]);
+});
+
+test("a run whose own folder has an accent, an apostrophe or a no-break space in its name: the filed folder is refused by each spelling pi would find it by", async () => {
+  for (const [root, given] of [["/work/Zoe\u0308/run", "/work/Zo\u00EB/run"], ["/work/Zoe\u2019s/run", "/work/Zoe's/run"], ["/work/my files/run", "/work/my\u00A0files/run"]]) {
+    const gate = gateOn("pi", FILED, [root]);
+    const path = `${given}/stripe/pages/a.json`;
+    for (const [tool, args] of [["read", { path }], ["edit", { path, edits: [] }]]) assert.equal(await verdictOf(gate, tool, args), refusal(tool, path), `${tool} ${JSON.stringify(path)}`);
+    assert.equal(await verdictOf(gate, "read", { path: `${given}/notes/a.json` }), "allow");
+  }
 });
 
 // A computer that mounts the run's folder holds the filed folder too, under /workspace, and its kernel reaches a file by

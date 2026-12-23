@@ -10,7 +10,7 @@ tools of its own. The run's journal holds the conversation; the console, the API
 
 The `claude` CLI has a thin-client mode, `claude --cloud <session>`: the UI reads a session's history and live events and
 posts the person's turns, while the loop runs elsewhere. A small shim on the person's machine (step 3) answers that
-mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.286) does in that mode, checked against a
+mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.355) does in that mode, checked against a
 stand-in session with the CLI's own recorded output:
 
 - It draws each block once the block ends, with a token counter while it streams, exactly as it does with a local loop.

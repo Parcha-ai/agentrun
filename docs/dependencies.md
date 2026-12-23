@@ -8,15 +8,15 @@ The graph starts from the runtime dependencies of `@parcha/agentrun-dsl`, `@parc
 
 ## Release review
 
-- **@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-linux-x64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk-win32-x64@0.3.286:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
-- **@anthropic-ai/claude-agent-sdk@0.3.286:** SEE LICENSE IN README.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-linux-x64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk-win32-x64@0.3.355:** SEE LICENSE IN LICENSE.md — License expression needs release-owner review.
+- **@anthropic-ai/claude-agent-sdk@0.3.355:** SEE LICENSE IN README.md — License expression needs release-owner review.
 - **@bufbuild/protobuf@2.17.0:** (Apache-2.0 AND BSD-3-Clause) — License expression needs release-owner review.
 - **@bytecodealliance/preview2-shim@0.19.0:** (Apache-2.0 WITH LLVM-exception) — License expression needs release-owner review.
 - **@zone-eu/mailsplit@5.4.30:** (MIT OR EUPL-1.1+) — License expression needs release-owner review.
@@ -42,15 +42,15 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @ai-sdk/gateway | 4.0.149 | Apache-2.0 | eve | no | 1 |
 | @ai-sdk/provider-utils | 5.0.82 | Apache-2.0 | eve | no | 1 |
 | @ai-sdk/provider | 4.0.39 | Apache-2.0 | eve | no | 1 |
-| @anthropic-ai/claude-agent-sdk-darwin-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-darwin-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-arm64-musl | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-x64-musl | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-linux-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-win32-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk-win32-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
-| @anthropic-ai/claude-agent-sdk | 0.3.286 | SEE LICENSE IN README.md | agentrun, run-adapters-claude-agent, serve | no | 1 |
+| @anthropic-ai/claude-agent-sdk-darwin-arm64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-darwin-x64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-arm64-musl | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-arm64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-x64-musl | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-linux-x64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-win32-arm64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk-win32-x64 | 0.3.355 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
+| @anthropic-ai/claude-agent-sdk | 0.3.355 | SEE LICENSE IN README.md | agentrun, run-adapters-claude-agent, serve | no | 1 |
 | @anthropic-ai/sdk | 0.129.0 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | @archildata/api-types | 0.0.98 | MIT | agentrun, computer, serve | no | 1 |
 | @aws-sdk/client-bedrock-runtime | 3.1127.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
@@ -92,17 +92,17 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @connectrpc/connect-web | 2.3.0 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @connectrpc/connect | 2.3.0 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @e2b/dockerfile-utils | 0.1.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
-| @earendil-works/chord | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-agent-core | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-ai | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-codemode | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-coding-agent | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-durable | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/chord | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/pi-agent-core | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-ai | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-codemode | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/pi-coding-agent | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-durable | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-images | 0.1.1 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-mcp | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-schema | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-telemetry | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-tui | 1.8.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-mcp | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-schema | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-telemetry | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-tui | 1.11.0 | MIT | agentrun, serve | no | 1 |
 | @emnapi/core | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/runtime | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/wasi-threads | 2.2.0 | MIT | eve | yes | 1 |
@@ -467,7 +467,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | mime-types | 2.1.35 | MIT | agentrun, pi-browser, serve, slack | no | 1 |
 | mime-types | 3.0.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | minimatch | 11.0.10 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
-| minimatch | 11.0.9 | BlueOak-1.0.0 | agentrun, serve | no | 1 |
+| minimatch | 11.0.13 | BlueOak-1.0.0 | agentrun, serve | no | 1 |
 | minipass | 7.1.3 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
 | modal | 0.11.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | ms | 2.1.3 | MIT | agentrun, client, decisions, eve, import, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -569,7 +569,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | safer-buffer | 2.1.2 | MIT | agentrun, client, computer, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | scheduler | 0.23.2 | MIT | workflow-ui | no | 1 |
 | selderee | 0.12.0 | MIT | agentrun, serve | no | 1 |
-| semver | 7.8.5 | ISC | agentrun, serve | no | 1 |
+| semver | 7.8.6 | ISC | agentrun, serve | no | 1 |
 | send | 1.2.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | serve-static | 2.2.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | setprototypeof | 1.2.0 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |

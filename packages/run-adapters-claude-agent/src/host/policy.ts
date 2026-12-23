@@ -30,7 +30,7 @@ export const CLAUDE_MESSAGES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "POST", path: "/v1/messages/count_tokens", query: ["beta=true"], headers: ANTHROPIC_HEADERS, free: true },
 ]);
 
-/** The `anthropic-beta` values the pinned CLI (2.1.286) sends, recorded per model behind this proxy (the real-CLI test
+/** The `anthropic-beta` values the pinned CLI (2.1.355) sends, recorded per model behind this proxy (the real-CLI test
  *  and a probe of claude-sonnet-4-5, claude-sonnet-5-5, claude-opus-5-5 and claude-haiku-5-5): the set depends on the
  *  model. Any other is refused, so a CLI or a model that starts sending a new one is seen before it is trusted. */
 export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
@@ -38,17 +38,15 @@ export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
   "context-management-2025-06-27",
   "effort-2025-11-24",
   "interleaved-thinking-2025-05-14",
-  "mid-conversation-system-2026-04-07",
   "mid-conversation-tool-changes-2026-07-01",
   "per-turn-control-2026-07-01",
-  "prompt-caching-scope-2026-01-05",
   "thinking-token-count-2026-05-13",
 ]);
 
-/** The beta the pinned CLI (2.1.286) adds with its own tool search on (ENABLE_TOOL_SEARCH, `toolSearch`): its tools sent
+/** The beta the pinned CLI (2.1.355) adds with its own tool search on (ENABLE_TOOL_SEARCH, `toolSearch`): its tools sent
  *  with `defer_loading`, and its ToolSearch's answer as `tool_reference` blocks naming them. Admitted only then. */
 export const CLAUDE_TOOL_SEARCH_BETA = "advanced-tool-use-2025-11-20";
-/** The CLI's own tools its tool search adds (recorded behind a local server, CLI 2.1.286): ToolSearch, which runs in the
+/** The CLI's own tools its tool search adds (recorded behind a local server, CLI 2.1.355): ToolSearch, which runs in the
  *  CLI and answers with the deferred tools it found, and a deferred placeholder it never calls. */
 export const CLAUDE_TOOL_SEARCH_TOOLS: readonly string[] = Object.freeze(["ToolSearch", "DeferredToolPlaceholder"]);
 /** The keys of a `tool_reference` block, as the CLI's ToolSearch answers. */
@@ -58,16 +56,16 @@ const TOOL_REFERENCE_KEYS: ReadonlySet<string> = new Set(["type", "tool_name"]);
 const MESSAGES_KEYS = new Set(["model", "messages", "system", "max_tokens", "metadata", "stop_sequences", "stream", "temperature", "top_k", "top_p", "tools", "tool_choice", "thinking", "context_management", "output_config"]);
 const COUNT_TOKENS_KEYS = new Set(["model", "messages", "system", "tools", "tool_choice", "thinking", "context_management", "output_config"]);
 const OUTPUT_CONFIG_KEYS = new Set(["effort", "format", "task_budget"]);
-/** The content blocks the pinned CLI (2.1.286) sends in a session, recorded behind this proxy (the real-CLI test, with
+/** The content blocks the pinned CLI (2.1.355) sends in a session, recorded behind this proxy (the real-CLI test, with
  *  a model that thinks): any other type is refused, so a block the provider runs or resolves on its own (a server
  *  tool's call or result, an MCP block, a container upload, an image or document it would fetch) never passes, under
  *  whatever name the API gives it. A session's tools answer in text and its prompt is text, so it sends no image or
  *  document. */
 export const CLAUDE_BLOCKS: ReadonlySet<string> = new Set(["text", "thinking", "redacted_thinking", "tool_use", "tool_result"]);
 
-/** Anthropic's web search server tool as the pinned CLI (2.1.286) asks for it: when the model calls the CLI's WebSearch,
+/** Anthropic's web search server tool as the pinned CLI (2.1.355) asks for it: when the model calls the CLI's WebSearch,
  *  the CLI sends a request of its own on the session's model with this one tool (recorded behind a local server,
- *  test/fixtures/web-search-request-cli-2.1.286.json): its type and name, `max_uses: 8`, and the domains the model named.
+ *  test/fixtures/web-search-request-cli-2.1.355.json): its type and name, `max_uses: 8`, and the domains the model named.
  *  A later version (dynamic filtering runs code execution) or any other field is refused. */
 export const CLAUDE_WEB_SEARCH_TOOL = "web_search_20250305";
 const WEB_SEARCH_KEYS: ReadonlySet<string> = new Set(["type", "name", "max_uses", "allowed_domains", "blocked_domains"]);

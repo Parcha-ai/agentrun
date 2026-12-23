@@ -5,7 +5,7 @@
 // on Anthropic's Messages API and any other on OpenAI's Responses API (gatewayWire); otherwise pi-ai's providers serve
 // it, each with its keys from the server's secrets (PROVIDER_KEYS): the
 // launcher hands the server every one, and a run's process those of its model's provider, never in an environment.
-import { GATEWAY_OUTPUTS, GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
+import { GATEWAY_KEPT, GATEWAY_OUTPUTS, GATEWAY_PRICE_IDS, gatewayToolsAs, isRouter, withLocalModels } from "./local-models.js";
 import { pathToFileURL } from "node:url";
 import type { ModelCost, Provider, ProviderStreams } from "@earendil-works/pi-ai";
 import type { Wire } from "@parcha/agentrun-kernel";
@@ -998,12 +998,16 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
 }
 
 /** `catalog` with each GATEWAY_PRICE_IDS entry's provider entry (its `of`, PRICE_OVERRIDES applied) listed under its
- *  `id` too, unless that provider already lists one there. */
+ *  `id` too, and each GATEWAY_KEPT entry under its own, unless that provider already lists one there. */
 export function withGatewayPriceIds<C extends Map<string, Listed[]>>(catalog: C): C {
   for (const { provider, id, of } of GATEWAY_PRICE_IDS) {
     const entry = catalog.get(of)?.find((listed) => listed.provider === provider);
     const under = catalog.get(id) ?? [];
     if (entry && !under.some((listed) => listed.provider === provider)) catalog.set(id, [...under, entry]);
+  }
+  for (const { id, ...entry } of GATEWAY_KEPT) {
+    const under = catalog.get(id) ?? [];
+    if (!under.some((listed) => listed.provider === entry.provider)) catalog.set(id, [...under, entry]);
   }
   return catalog;
 }

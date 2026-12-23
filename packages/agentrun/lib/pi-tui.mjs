@@ -28,7 +28,7 @@ export const CWD = "/workspace";
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
 /** The words for one that would open, fork, name or export a conversation (the hub's NEW_RUN): a run is one conversation. */
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun pi";
-/** pi's built-in commands on a conversation of its own (pi 1.8.0's slash commands), refused in NEW_RUN's words as the hub
+/** pi's built-in commands on a conversation of its own (pi 1.11.0's slash commands), refused in NEW_RUN's words as the hub
  *  refuses their RPC commands. */
 const NEW_RUN_COMMANDS = new Set(["new", "resume", "tree", "fork", "clone", "import", "name", "export", "share"]);
 /** pi's other built-in commands, and the pane TUI's /raise-cap: the run decides each itself (NOT_OFFERED). */

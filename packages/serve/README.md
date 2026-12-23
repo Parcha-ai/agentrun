@@ -7036,7 +7036,7 @@ harness. If a volume mount already changed image permissions, start a fresh cont
 See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
-pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.179.0`) from npm into `<data>/harnesses/claude-agent`
+pins (`@anthropic-ai/claude-agent-sdk@0.3.355`, `@openai/codex@0.179.0`) from npm into `<data>/harnesses/claude-agent`
 or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
 Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'

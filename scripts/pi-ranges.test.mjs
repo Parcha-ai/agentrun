@@ -1,4 +1,4 @@
-// The pi family in this repository is one version: pi 1.8.0, tracked at the latest (pi pins its own packages to exact
+// The pi family in this repository is one version: pi 1.11.0, tracked at the latest (pi pins its own packages to exact
 // versions, so an install is one whole family). Every package depends on the family at exactly that version and names
 // it so in its peer ranges; the packages Pi itself provides to the packages it loads (pi-ai, pi-agent-core,
 // pi-coding-agent, pi-tui, typebox) stay "*", as Pi's package guidance asks. One typebox serves the whole tree: the one
@@ -12,11 +12,11 @@ import { lockedPackages, readLock } from './pnpm-lock.mjs';
 
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 /** The pi family's version: every @earendil-works package, pinned and peered at exactly this. */
-export const PI = '1.8.0';
-/** The one typebox of the tree: pi-coding-agent 1.8.0 pins it exactly. */
+export const PI = '1.11.0';
+/** The one typebox of the tree: pi-coding-agent 1.11.0 pins it exactly. */
 export const TYPEBOX = '1.3.27';
 const FAMILY = '@earendil-works/';
-/** The family's packages pi versions apart from the family, each at the version the family pins it to (pi-durable 1.8.0
+/** The family's packages pi versions apart from the family, each at the version the family pins it to (pi-durable 1.11.0
  *  pins pi-images, its image decoder, at 0.1.1). No package here names one: it comes with pi. */
 const OWN_VERSION = { '@earendil-works/pi-images': '0.1.1' };
 const HOST_PROVIDED = ['@earendil-works/pi-ai', '@earendil-works/pi-agent-core', '@earendil-works/pi-coding-agent', '@earendil-works/pi-tui', 'typebox'];

@@ -255,7 +255,7 @@ Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/claude`.
 - `--run RUN_ID` (string, this CLI's own): attach to a run on the claude-agent harness that is still going, at its conversation
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
-- `--claude PATH` (string, this CLI's own): the Claude Code CLI to run (default: CLAUDE_BIN, else claude on PATH when it is the harness's version, 2.1.286, else that version's npm package, fetched once into ~/.cache/agentrun/claude/ and checked against its pinned integrity)
+- `--claude PATH` (string, this CLI's own): the Claude Code CLI to run (default: CLAUDE_BIN, else claude on PATH when it is the harness's version, 2.1.355, else that version's npm package, fetched once into ~/.cache/agentrun/claude/ and checked against its pinned integrity)
 
 ## cli-learning
 

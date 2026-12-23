@@ -202,14 +202,18 @@ export function portPath(given: string, names: readonly string[]): string | unde
   return undefined;
 }
 
-/** The unicode spaces pi's file tools read as a plain space. */
-const UNICODE_SPACES = /[  -   　]/g;
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+/** `path` and the spellings pi looks a macOS name up by: a narrow no-break space before AM/PM, decomposed accents, a curly
+ *  apostrophe, and both of these. */
+const macSpellings = (path: string): string[] => {
+  const decomposed = path.normalize("NFD");
+  return [path, path.replace(/ (AM|PM)\./gi, "\u202F$1."), decomposed, path.replace(/'/g, "\u2019"), decomposed.replace(/'/g, "\u2019")];
+};
 /**
- * `given` as pi's read, write and edit take it before they resolve it: each unicode space a plain space, then one leading
- * `@` dropped (pi-durable's tools/path-utils normalizeToolPath, which its package does not export). So `@stripe/a.json`
- * opens `stripe/a.json`. A test holds this to pi's own, so a pi upgrade that changes it fails there.
+ * Every spelling of `given` pi's file tools may open, each once: as written first, which is the only one write takes, then
+ * those read and edit look for when no file is there (pi-durable's tools/path-utils, which its package does not export).
+ * A leading `@` stays. A `file:` URL is answered as written alone: portPath refuses one in any spelling. A test holds this
+ * to pi's own, so a pi upgrade that changes it fails there.
  */
-export function piToolPath(given: string): string {
-  const spaced = given.replace(UNICODE_SPACES, " ");
-  return spaced.startsWith("@") ? spaced.slice(1) : spaced;
-}
+export const piToolPaths = (given: string): string[] =>
+  given.startsWith("file://") ? [given] : [...new Set([...macSpellings(given), ...macSpellings(given.replace(UNICODE_SPACES, " "))])];

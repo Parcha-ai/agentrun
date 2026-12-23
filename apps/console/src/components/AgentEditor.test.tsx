@@ -226,7 +226,7 @@ describe("AgentEditor, creation and Settings configuration parity", () => {
 
 // Runtime setup remains accessible by keyboard or touch and keeps long install instructions inside the pane.
 describe("AgentEditor, a runtime this server doesn't run", () => {
-  const REASON = "Claude Agent SDK not installed: @anthropic-ai/claude-agent-sdk 0.3.286 is not installed beside @parcha/agentrun-harness-claude, and no module was given (sdk); install it with: npm install --save-exact @anthropic-ai/claude-agent-sdk@0.3.286; once it is installed, restart AgentRun to pick it up.";
+  const REASON = "Claude Agent SDK not installed: @anthropic-ai/claude-agent-sdk 0.3.355 is not installed beside @parcha/agentrun-harness-claude, and no module was given (sdk); install it with: npm install --save-exact @anthropic-ai/claude-agent-sdk@0.3.355; once it is installed, restart AgentRun to pick it up.";
   const off = { ...caps, harnesses: [{ id: "pi", available: true }, { id: "claude-agent", available: false, reason: REASON }] };
   it("keeps the full setup reason in a collapsed disclosure with wrapping text", () => {
     const host = document.createElement("div");
