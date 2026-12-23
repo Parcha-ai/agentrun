@@ -1,6 +1,6 @@
 // The model gateway serves Claude Opus 5.6 and Claude Sonnet 5.6 (claude-opus-5-6, claude-sonnet-5-6, released
-// 2026-12-21), which pi-ai 1.8.0's catalog does not list, and serve prices a gateway model from its catalog (model.ts
-// gatewayPrices, local-models.ts ADDED_MODELS). So each has Anthropic's price, named bare or under the gateway's prefix
+// 2026-12-21), which pi-ai's catalog lists, and serve prices a gateway model from its catalog (model.ts
+// gatewayPrices). So each has Anthropic's price, named bare or under the gateway's prefix
 // (agent-model/), and a capped run on one is let through the launch check (unpricedModels) instead of refused with "has
 // no price here". The Model picker offers both beside 5.5. No network: runModels only builds the models, with dummy keys.
 import assert from "node:assert/strict";

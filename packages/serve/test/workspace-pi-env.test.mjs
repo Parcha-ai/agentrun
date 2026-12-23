@@ -178,18 +178,16 @@ test("a file over the whole-read bound, or one replaced by a bigger file after i
   const inner = localWorkspace(root);
   const reads = [];
   let swap;
-  let seen = 0;
   const recorded = new Proxy(inner, { get(target, key, receiver) {
     const value = Reflect.get(target, key, receiver);
-    if (key === "stat") return async (...args) => {
-      const stat = await value.apply(target, args);
-      // Replaced by a bigger file right after the reader's opening stat (the second: the first is the path check), as
-      // another writer would: the reader still thinks it small, and its bounded first read finds it isn't.
-      if (swap && args[0] === swap && ++seen === 2) writeFileSync(join(root, swap), huge), (swap = undefined);
-      return stat;
-    };
     if (key !== "read") return typeof value === "function" ? value.bind(target) : value;
-    return async (rel, range) => (reads.push(range), value.call(target, rel, range));
+    return async (rel, range) => {
+      // Replaced by a bigger file after the reader's opening stat and before its first read, as another writer would: the
+      // reader still thinks it small, and its bounded first read finds it isn't.
+      if (swap && rel === swap) writeFileSync(join(root, swap), huge), (swap = undefined);
+      reads.push(range);
+      return value.call(target, rel, range);
+    };
   } });
   const env = piEnv(recorded, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
   const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
@@ -199,8 +197,9 @@ test("a file over the whole-read bound, or one replaced by a bigger file after i
   reads.length = 0;
   swap = "a.txt";
   const swapped = await call(tools, "read", { path: "/workspace/a.txt" });
-  // The bigger file is a change pi sees (the stat after): its retry reads the file anew, in ranges.
+  // The first read finds the bigger file, and what is read after it is read in ranges.
   assert.equal(swapped.isError, false, swapped.text);
+  assert.match(swapped.text, /^line 0 x/, "the bigger file's text");
   assert.ok(reads.length > 1, `the bounded first read, then ranges: ${JSON.stringify(reads)}`);
   assert.ok(reads.every((range) => range !== undefined && range.length <= 1024 * 1024 + 1), `no read past the bound: ${JSON.stringify(reads)}`);
 });

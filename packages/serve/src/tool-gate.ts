@@ -29,7 +29,7 @@
 
 import { COMPUTER_OP_TOOL, computerToolDefs, defaultPermissionOf, hostToolDefs, savePathOf, SHELL_FAMILY, SHELL_WATCHERS, type ShellPlace, shellPermission, shellToolOf } from "@parcha/agentrun-kernel/kernel";
 import { type AdapterFacts, READ_SKILL_FILE } from "@parcha/agentrun-kernel";
-import { COMPUTER_ROOT, piToolPath, portPath } from "./workspace/paths.js";
+import { COMPUTER_ROOT, piToolPaths, portPath } from "./workspace/paths.js";
 import type { Workspace } from "./workspace/workspace.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { DEFAULT_HARNESS } from "./harness.js";
@@ -191,11 +191,12 @@ function runFilePaths(key: string, name: string, args: unknown): NamedFiles | un
   return undefined;
 }
 /** `given` as a path in the run's folder (`names`: its names, this machine's path, the computer's and each alias its file
- *  tools take, a CLI's scratch folder among them), relative to it ("" for the folder), each way a tool opens it: as given,
- *  and as pi's read, write and edit take it (piToolPath: one leading `@` dropped, unicode spaces plain), each resolved by
- *  the port's own portPath. Lexical (posix): no file is read, so a link is not followed. */
+ *  tools take, a CLI's scratch folder among them), relative to it ("" for the folder), each way a tool may open it: every
+ *  spelling pi's file tools try (piToolPaths, as given first), and with one leading `@` dropped, which pi kept to before
+ *  1.11.0 and a CLI's own file tools may. Each is resolved by the port's own portPath. Lexical (posix): no file is read,
+ *  so a link is not followed. */
 const inRunFolder = (names: readonly string[], given: string): string[] =>
-  [...new Set([given, piToolPath(given)])].flatMap((path) => portPath(path, names) ?? []);
+  [...new Set([given, given.replace(/^@/, "")].flatMap(piToolPaths))].flatMap((path) => portPath(path, names) ?? []);
 /** The run-file paths a call saves a file a tool makes at, which inputsRefusal holds: computer_screenshot's save_as as the
  *  kernel saves it and web_save's path as where it saves (runFilePaths), and a browser screenshot's save_as as the write
  *  tool reads a path; each refused in the tool's own name. Undefined for any other call, the agent's own write and edit
@@ -817,7 +818,7 @@ export class RunGate {
    *  run-file path (runFilePaths: the agent's own read, write and edit, web_save, browser_upload, a call node's
    *  pdf_pages) at or under a folder the revision's own `mcp:` setting files answers in, by its words against the run's
    *  folder by every name of it (`work`, the computer's root and the names its file tools take: RunTools.names, a CLI's
-   *  scratch folder among them; `..` and ./ resolved), as given and as pi's file tools take it (a leading `@` dropped), or,
+   *  scratch folder among them; `..` and ./ resolved), in every spelling a file tool may open it by (inRunFolder), or,
    *  for a tool with a rule of its own (pdf_pages, a screenshot's save_as), as that rule opens it, each segment folded as a disk that folds names
    *  takes it. Only grep reads an ancestor recursively, so it is refused there too. A sibling and a path outside the
    *  run's folder are not refused. The gate does not check paths in bash commands. */

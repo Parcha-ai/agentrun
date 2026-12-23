@@ -52,10 +52,10 @@ export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true; jailUnavailable?: true };
 
 export type SearchDocument = { readonly name: string; readonly text: string };
-/** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools') and the words it reads a text as (stop
- *  words left out, each in its singular form), the same file its own tools rank with: the package exports its tools but
- *  not the ranker, so it is read from beside the package's entry. */
-export const { rankDocuments, tokenize } = (await import(new URL("./search.js", import.meta.resolve("@earendil-works/pi-durable")).href)) as {
+/** pi-codemode's BM25 ranking (pi-durable's tool_search and code mode's searchTools rank with it) and the words it reads a
+ *  text as (stop words left out, each in its singular form), the same file its own tools rank with: the package exports
+ *  its tools but not the ranker, so it is read from beside the package's entry. */
+export const { rankDocuments, tokenize } = (await import(new URL("./ranking.js", import.meta.resolve("@earendil-works/pi-codemode")).href)) as {
   rankDocuments: (query: string, documents: readonly SearchDocument[], limit: number) => string[];
   tokenize: (text: string) => string[];
 };
