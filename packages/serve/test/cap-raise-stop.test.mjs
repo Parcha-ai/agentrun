@@ -83,3 +83,19 @@ test("a raise naming an older message while the Stop is pending is raise_superse
   assert.deepEqual([answer.status, answer.body.error?.code], [409, "raise_superseded"], JSON.stringify(answer.body));
   assert.deepEqual(await commandsOf(store, runId, "raise"), []);
 });
+
+// The server's own runner, the one a message with max_cost_usd does not wait for (the release floor).
+test("a message sets a higher cap on a run stopped while paused at its cap: it goes on under that cap", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { faux: OUTPUT_PRICED });
+  assert.equal((await api("POST", "/agents", agent("stopped-then-messaged"))).status, 201);
+  const { run_id: runId } = (await api("POST", "/agents/stopped-then-messaged/runs", { input: { content: "Write one.md" }, max_cost_usd: 0.05 })).body;
+  await follow(api, runId, ["input_required", "completed", "failed", "cancelled"]);
+  assert.equal((await view(api, runId)).pending?.kind, "budget");
+  assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
+  assert.equal((await stopped(api, store, runId)).pending?.kind, "stopped");
+  const sent = await api("POST", `/runs/${runId}/messages`, { content: "Go on", max_cost_usd: 1 });
+  assert.deepEqual([sent.status, sent.body.max_cost_usd], [202, 1], JSON.stringify(sent.body));
+  await follow(api, runId, ["completed", "failed", "cancelled"]);
+  const done = await view(api, runId);
+  assert.deepEqual([done.status, done.cost.cap_usd, done.pending ?? null], ["completed", 1, null], JSON.stringify(done));
+});
