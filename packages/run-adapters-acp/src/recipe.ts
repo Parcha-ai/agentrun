@@ -110,7 +110,8 @@ export interface AcpRecipe {
   /** Where in HOME the agent keeps its own sessions: mirrored into the session's records, so another runner's agent
    *  loads them (session/load). Credential files under them are never mirrored. */
   readonly state?: readonly string[];
-  /** The MCP config files the agent reads, each JSON with an `mcpServers` object: `~/<path>` or `$HOME/<path>` in its
+  /** The MCP config files the agent reads, each JSON with an `mcpServers` object (one that is not JSON, Grok's TOML, has
+   *  the name refused when its text holds it): `~/<path>` or `$HOME/<path>` in its
    *  private HOME, else a path in the work directory (Cursor 2026.11.13: `~/.cursor/mcp.json` and `.cursor/mcp.json`).
    *  Under a per-start server name and at least one of these, the run keeps one name across its starts; one of these
    *  that declares a server under it has it refused for that start (a fresh name, the run told which file), and the file

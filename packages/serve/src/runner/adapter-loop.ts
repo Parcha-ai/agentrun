@@ -451,6 +451,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   answer: "a person's answer to its question",
   cap: "a raise of its cap",
   refusal: "a raise of its cap",
+  stale: "a raise of its cap",
   workflow: "a person's approval of a tool call",
   delivery: "a fal job's output",
   idle: "a message",
@@ -3845,7 +3846,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               kind: HOST_PHASE, data: { summary: staleUsage, at: now() },
             }), context);
             await parked;
-            return await parkClaim(harness, gate, "refusal");
+            return await parkClaim(harness, gate, "stale");
           }
           else if ((outcome.status !== "completed" || (pausedAtRefusal && refusedOwn)) && refused) {
             // A turn the host's check refused: what that does to the run is the cap's rule (parkOf), as on main. A refusal a

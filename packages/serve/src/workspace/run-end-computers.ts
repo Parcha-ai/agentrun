@@ -65,8 +65,8 @@ import { settingOf } from "./computer-for-claim.js";
 import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { cleanupProviderOptions, keptMountRevoke } from "./computer-janitor.js";
-import { endingKept, finishedKept, forgetEnded, type KeptMountRevoke } from "./computer-kept.js";
+import { cleanupProviderOptions, keptMountRevoke, sweepKeptComputers } from "./computer-janitor.js";
+import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, keptForRaise, type KeptMountRevoke, readKept } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import type { ComputerSetting } from "./resolve-computer.js";
 import { endingDeletes, intervalWrites } from "./computer-intervals.js";
@@ -77,6 +77,8 @@ import { redactedProviderText } from "./provider-error-words.js";
 export const RUN_END_COMPUTERS_MS = 120_000;
 /** The pause before a run's end asks a provider that did not answer again. */
 export const RUN_END_RETRY_MS = 5_000;
+/** How often a run whose kept computer a stop left for its raise is read for a cancel. */
+export const RUN_END_WATCH_MS = 5_000;
 
 /** Why a run's end can't have its provider here, which no later try changes: its keys or options. */
 class NoProviderHere extends Error {}
@@ -174,6 +176,8 @@ export interface RunEndComputersDeps {
   readonly timeoutMs?: number;
   /** The pause between tries. Default RUN_END_RETRY_MS. */
   readonly retryMs?: number;
+  /** The pause between reads for a cancel. Default RUN_END_WATCH_MS. */
+  readonly watchMs?: number;
   /** The plane vendor `vendor`'s provider over `env` (the runner's environment with the run's browser keys): the
    *  registry's (browser-computer.ts planeComputer), unless a test stands in for it. */
   readonly planeVendor?: (vendor: string, env: NodeJS.ProcessEnv) => Promise<ComputerProvider>;
@@ -305,7 +309,49 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       log(`run ${runId} is over, but its browser sessions could not be read: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
     }
   };
-  return async ({ runId, epoch, startedAt }) => {
+  /** The run's kept computer a stop at its cap leaves for the raise (keptForRaise), its time still ahead. A read that
+   *  fails leaves nothing: the end goes on as at any stop. */
+  const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | undefined> => {
+    try {
+      const kept = await readKept(store.settings, runId);
+      if (!kept || kept.ending || kept.ended || kept.taking !== undefined || kept.epoch > epoch) return undefined;
+      if (!(await keptForRaise(store.settings, await store.runs.get(runId), runId, kept))) return undefined;
+      const leftMs = kept.until - (await store.sealedKeys.clock());
+      return leftMs > 0 ? { id: kept.id, leftMs } : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  /** A purge erases the run's launch, which a run's end picks the provider by. The kept row names its own, so the
+   *  janitor's kept pass is run at once, over this run's row alone. */
+  const endPurged = async (runId: string): Promise<void> => {
+    if (!deps.env) return;
+    const secrets = new Set<string>();
+    const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
+    for (const words of swept?.failed ?? []) log(`run ${runId} is purged, but its kept computer could not be ended, so it is left to the computer janitor: ${redactedProviderText(words, [...secrets])}`);
+  };
+  /** A cancel or a purge of a stopped run is written with no runner to end it (store cancelStopped, runs.purge), so the
+   *  run is read until the keep's time, and either ends its computer at once. A follow-up ends the watch: the run is a
+   *  claim's again. A row gone leaves it to the janitor, as a process gone does: no end can tell whose it was. */
+  const watchForCancel = (claim: Pick<Claim, "runId" | "epoch" | "startedAt">, leftMs: number): void => {
+    const last = Date.now() + leftMs;
+    const look = async (): Promise<void> => {
+      const read = await store.runs.get(claim.runId).then((run) => ({ run }), () => undefined);
+      if (!read) return next();
+      if (read.run?.state !== "stopped" || read.run.startedAt !== claim.startedAt) return;
+      if (read.run.purgedAt != null) await endPurged(claim.runId);
+      else if (read.run.outcome === "cancelled") await end(claim);
+      else next();
+    };
+    const next = (): void => {
+      if (Date.now() >= last) return;
+      setTimeout(() => {
+        void look().catch((error: unknown) => log(`run ${claim.runId}'s kept computer could not be ended after its stop, so it is left to its keep's time: ${redactedProviderText(error instanceof Error ? error : String(error), [])}`));
+      }, deps.watchMs ?? RUN_END_WATCH_MS).unref?.();
+    };
+    next();
+  };
+  const end = async ({ runId, epoch, startedAt }: Pick<Claim, "runId" | "epoch" | "startedAt">): Promise<void> => {
     if (startedAt === undefined) {
       log(`run ${runId}'s end at claim ${epoch} leaves computers for the janitor because the claim has no run start`);
       return;
@@ -320,6 +366,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       if (read) await endPlaneBrowsers(runId, epoch, read);
     }
   };
+  return end;
   /** The computers' end for the claim at `epoch` (the file's header), once a first read found no later claim. `movedOnNow`:
    *  told when the second read finds one. */
   async function endComputers(runId: string, epoch: number, startedAt: number, movedOnNow: () => void, readRun: (run: EndingRun) => void): Promise<void> {
@@ -330,7 +377,11 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     // a machine whose row no try marked is not deleted, since a claim could still take the row and attach it mid-delete:
     // it is left for its row's own time (its keeper's end, or a janitor's pass, which marks the row first). A row that
     // could not even be read names no machine, so none of the run's is deleted here, and the janitor's sweep ends them.
-    const marked = await endingKept(store.settings, runId, epoch, startedAt);
+    const held = await leftForRaise(runId, epoch);
+    if (held) watchForCancel({ runId, epoch, startedAt }, held.leftMs);
+    // The note names one keep, so one left behind matches no other: a failed remove holds up nothing.
+    else await Promise.resolve().then(() => store.settings.remove(capKeepKeyOf(runId))).catch(() => undefined);
+    const marked = held ? { kind: "left" as const, id: held.id } : await endingKept(store.settings, runId, epoch, startedAt);
     if (marked.kind === "unmarked") {
       log(`run ${runId} is over, but its kept computer's row could not be marked ending (${marked.why}): ${marked.id === undefined ? "no computer of the run is let go here, and the computer janitor's next sweep ends them" : `${marked.id} is left for its row's time, which ends it`}`);
       if (marked.id === undefined) return;
