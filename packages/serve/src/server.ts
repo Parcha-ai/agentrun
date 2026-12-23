@@ -339,7 +339,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2656,7 +2656,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
         const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));
-        return { diskId: named, kind: "launch", ...(region ? { region } : {}) };
+        // The request's own workspace disk, named, is no disk of the caller's: its runs learn (learn/learning-of.ts).
+        const workspace = workspaceNow();
+        const own = workspace !== undefined && (await workspaceOfDisk(store, named)) === workspace;
+        return { diskId: named, kind: own ? "workspace" : "launch", ...(region ? { region } : {}) };
       }
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;

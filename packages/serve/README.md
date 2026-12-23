@@ -6000,7 +6000,9 @@ it. A request with no header has no workspace to bind: it names a disk no worksp
 none. With placement or a regional key configured, a pane started without a header can also name the ready
 workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
 A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
-same words; an agent's own disk binds nothing.
+same words; an agent's own disk binds nothing. A run that names its own workspace's disk
+(`GET /v2/workspace/disk`) names no launch disk: it learns as a run on its agent's disk does, where a run on a launch
+disk learns nothing.
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
 in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next

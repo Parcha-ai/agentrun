@@ -21,6 +21,8 @@ import { schemaProblems } from "./schema-support.mjs";
 import { answerFlow, call, scratch, serve, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { readLaunchBody } from "../dist/run-launch.js";
+import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fakeClock, until } from "./trigger-support.mjs";
 
@@ -535,6 +537,40 @@ for (const placed of [true, false]) test(`an unscoped pane naming its agent's wo
   assert.equal(refused.status, 422, refused.text);
   assert.equal(refused.body.error.fields[0].field, "archil_disk.disk_id");
   assert.deepEqual(await server.store.settings.get(`archil.launch.${other}`), { workspace: W1 });
+});
+
+test("a run that names its own workspace's disk learns as one on its agent's disk does: a customer's disk learns nothing, a start that asks for no learning gets none, and its claim takes that disk", async (t) => {
+  const region = "aws-us-east-1", customer = "dsk-0000000000000d01";
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" });
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: customer, name: "customer-d" }] });
+  const server = await scopedServer(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => new FakeArchilDisk() } });
+  await saveArchilSettings(server.store, { region, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  const made = await inW1(server, "POST", "/v2/workspace/disk");
+  assert.equal(made.status, 200, made.text);
+  const own = made.body.workspace_disk.disk_id;
+  const agentWith = async (name, learning) => (await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [], learning } } })).body.agent_id;
+  const learner = await agentWith("Learns", true), plain = await agentWith("Plain", false);
+  const start = async (agent, disk) => {
+    const answer = await inW1(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." }, archil_disk: { disk_id: disk } } });
+    assert.equal(answer.status, 202, answer.text);
+    const runId = answer.body.run_id;
+    return { runId, launch: (await server.store.runs.launch(runId)).body, row: await server.store.runs.get(runId) };
+  };
+  const mine = await start(learner, own);
+  assert.equal(mine.launch.archil_disk.kind, "workspace");
+  assert.equal(mine.row.disk, null, "its history is the agent's own");
+  assert.ok(mine.launch.learning, "it learns");
+  assert.notEqual(mine.launch.learning.seedFailed, "other_disk");
+  const theirs = await start(learner, customer);
+  assert.equal(theirs.launch.archil_disk.kind, "launch");
+  assert.equal(theirs.row.disk, customer);
+  assert.equal(theirs.launch.learning.seedFailed, "other_disk");
+  for (const disk of [own, customer]) assert.equal((await start(plain, disk)).launch.learning, undefined, "no learning asked, none given");
+  const unscopedStart = await unscoped(server, "POST", `/v2/agents/${learner}/runs`, { body: { input: { content: "Hello." }, archil_disk: { disk_id: own } } });
+  assert.equal(unscopedStart.status, 422, unscopedStart.text);
+  // A follow-up is another claim of the same launch record: the claim takes that disk, for the run's own workspace.
+  const claimed = await runDiskOf({ store: server.store, agentId: learner, runId: mine.runId, launch: readLaunchBody(mine.launch).archilDisk, control: { region, key: () => "fake-test-key", baseUrl: control.baseUrl, fetch: control.fetch }, defaultRegion: region });
+  assert.deepEqual([claimed.diskId, claimed.kind], [own, "workspace"]);
 });
 
 test("a scoped API-only request uses its workspace disk's saved account and another workspace gets no disk", async (t) => {
