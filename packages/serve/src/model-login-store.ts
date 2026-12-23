@@ -14,8 +14,8 @@
 // object is named by its id's hash: a connection id may hold dots and colons and differ by case alone, and a hash is one
 // plain name on any disk.
 //
-// THE BYTES MUST BE CIPHERTEXT, AND BOUND BY THE HOST. The folder is kept from the API, not from everyone who mounts the
-// disk: a pane mounts the whole disk read-only at /ws, so an agent's commands can read an object, and whoever holds the
+// THE BYTES MUST BE CIPHERTEXT, AND BOUND BY THE HOST. The folder is kept from the API and a pane's /ws, not from
+// everyone who mounts the disk: a run's mount token reaches the whole disk, and whoever holds the
 // disk's account key (each runner does) can overwrite, delete or put back an older one. So the host seals the login
 // under a key this server never holds, and names in the seal's authenticated data (AEAD associated data) the workspace,
 // the person, the provider, the connection, its generation and its version, checked against the host's own record when

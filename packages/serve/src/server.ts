@@ -339,7 +339,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -1120,6 +1120,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
+       *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
+      workspace_disk_learns: switched.apiOnly === true,
       operator_system: true as boolean,
       /** Whether a run's `egress: "open"` from a server token (runegress/1, run-egress.ts) can open its computer here: this
        *  server's list is a list, not none, and a provider set up here makes an open network through its egress proxy. The
@@ -2656,7 +2659,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
         const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));
-        return { diskId: named, kind: "launch", ...(region ? { region } : {}) };
+        // The request's own workspace disk, named, is no disk of the caller's: its runs learn (learn/learning-of.ts).
+        const workspace = workspaceNow();
+        const own = workspace !== undefined && (await workspaceOfDisk(store, named)) === workspace;
+        return { diskId: named, kind: own ? "workspace" : "launch", ...(region ? { region } : {}) };
       }
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
