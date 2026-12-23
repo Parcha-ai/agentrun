@@ -39,7 +39,7 @@ import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { EXPECT_MODE_FLOOR, LEARN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
-import { RUNNER_STALE_MS } from "./store/store.js";
+import { REFUSAL_CODES, RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { MEDIA_FAILED, MEDIA_MAX_CALLS } from "./runner/media-failure.js";
@@ -6012,10 +6012,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     refused_messages: {
       type: "array",
       description: "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused; and a message a stop came for before its turn began, which did not run, or may have started when it was being sent as the stop came. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
-      items: closed({
+      items: closedWith({
         message_id: { type: "string", description: "The `message_id` the message's 202 answered." },
         reason: { type: "string", description: "Why it was refused, in words, cut of every secret as the run's other words are. A run whose words are withheld (a sign-in it was handed can't be read back) says fixed words instead." },
         refused_at: { type: "string", format: "date-time", description: "When it was refused." },
+      }, {
+        code: { enum: [...REFUSAL_CODES], description: "Why it was refused, where the reason is one of these, also on a run whose words are withheld. `withdrawn_by_stop`: a stop came before its turn began, so it did not run. `stopped_while_sending`: a stop came as it was being sent, so it may have started. `ended_before_taken`: the run ended (a cancel, its end or a failure) before it was taken. Absent for any other reason." },
       }),
       "x-agentrun-serve": "refusedmessages/1",
     },

@@ -99,7 +99,7 @@ import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND, holdFinishingIn }
 import { heldIn } from "./computer-held.js";
 import type { PendingAsk } from "./browser-person.js";
 import { approvalsOf, type Approvals } from "./approvals.js";
-import { type Command, endedReason, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stoppedByPerson, type Store } from "./store/store.js";
+import { type Command, endedReason, FINAL_STATES, type KeptListing, lastMessageId, refusalCodeOf, type RunListing, type RunRow, stoppedByPerson, type Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import type { RecordingView } from "./run-recordings.js";
@@ -1720,6 +1720,8 @@ export type RunStated = { readonly kind: string; readonly revision: string; read
 export interface RefusedMessage {
   readonly message_id: string;
   readonly reason: string;
+  /** Why, as a code (refusalCodeOf), where its reason is one of those: it holds no text, so a withheld run serves it too. */
+  readonly code?: string;
   readonly refused_at: string;
 }
 
@@ -1740,7 +1742,8 @@ export function refusedMessagesOf(commands: readonly Command[], words: (text: st
     if (command.kind !== "steer" && !(command.kind === "deny" && command.body.by === "message")) continue;
     const id = command.body.message_id;
     if (typeof id !== "string" || !id) continue;
-    refused.push({ message_id: id, reason: words(command.refused), refused_at: iso(command.takenAt ?? command.createdAt) });
+    const code = refusalCodeOf(command.refused);
+    refused.push({ message_id: id, reason: words(command.refused), ...(code ? { code } : {}), refused_at: iso(command.takenAt ?? command.createdAt) });
   }
   return refused;
 }

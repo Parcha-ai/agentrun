@@ -194,6 +194,17 @@ test("a withdrawn message is refused with a reason of its own and is read back b
   assert.match(WITHDRAWN_BY_STOP, /did not run.*send it again/);
 });
 
+test("a refused message carries a code for why, beside the words, also where the words are withheld; any other reason carries none", () => {
+  const row = (refused, at) => ({ kind: "steer", body: { message_id: `m${at}` }, refused, takenAt: at, createdAt: at });
+  const reasons = [WITHDRAWN_BY_STOP, STOPPED_WHILE_SENDING, endedReason("stopped"), endedReason("ended"), endedReason("failed"), "the steer was not placed", `${WITHDRAWN_BY_STOP} `];
+  const codes = ["withdrawn_by_stop", "stopped_while_sending", "ended_before_taken", "ended_before_taken", "ended_before_taken", undefined, undefined];
+  for (const words of [(text) => text, () => "withheld"]) {
+    const refused = refusedMessagesOf(reasons.map(row), words);
+    assert.deepEqual(refused.map((one) => one.code), codes);
+    assert.deepEqual(refused.map((one) => "code" in one), codes.map(Boolean), "no code is absent, never a guess");
+  }
+});
+
 test("the stop's end that withdrew the message leaves the run claimable for nothing: a later message reopens it and runs once", async (t) => {
   const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }, { reopen: "m2" }]);
   const rows = await played.rows();

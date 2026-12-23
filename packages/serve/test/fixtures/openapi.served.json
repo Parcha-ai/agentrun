@@ -71496,6 +71496,14 @@
                   "type": "string",
                   "format": "date-time",
                   "description": "When it was refused."
+                },
+                "code": {
+                  "enum": [
+                    "withdrawn_by_stop",
+                    "stopped_while_sending",
+                    "ended_before_taken"
+                  ],
+                  "description": "Why it was refused, where the reason is one of these, also on a run whose words are withheld. `withdrawn_by_stop`: a stop came before its turn began, so it did not run. `stopped_while_sending`: a stop came as it was being sent, so it may have started. `ended_before_taken`: the run ended (a cancel, its end or a failure) before it was taken. Absent for any other reason."
                 }
               }
             },

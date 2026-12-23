@@ -46,6 +46,16 @@ export const WITHDRAWN_BY_STOP = "the run was stopped before this message was ta
  *  row still untaken): the tool may already have it, so it is never run a second time. */
 export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
 
+/** The public codes of `refused_messages`: why a message was refused, for a host to act on without reading its words. */
+export const REFUSAL_CODES = ["withdrawn_by_stop", "stopped_while_sending", "ended_before_taken"] as const;
+
+/** The code of a stored refusal reason, and none for a reason of any other kind: never a guess. */
+export function refusalCodeOf(reason: string): (typeof REFUSAL_CODES)[number] | undefined {
+  if (reason === WITHDRAWN_BY_STOP) return "withdrawn_by_stop";
+  if (reason === STOPPED_WHILE_SENDING) return "stopped_while_sending";
+  return FINAL_RUN_STATES.some((state) => reason === endedReason(state)) ? "ended_before_taken" : undefined;
+}
+
 /** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
  *  person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
 export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING));

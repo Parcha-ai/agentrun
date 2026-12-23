@@ -8229,10 +8229,14 @@ class RunFolderSyncFailed(TypedDict):
     at: str | None
 
 
-class RunRefusedMessagesItem(TypedDict):
+class _RunRefusedMessagesItemRequired(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunRefusedMessagesItem(_RunRefusedMessagesItemRequired, total=False):
+    code: Literal["withdrawn_by_stop", "stopped_while_sending", "ended_before_taken"]
 
 
 class RunRecordingsItem(TypedDict):

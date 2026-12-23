@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { WITHHELD_SIGN_IN, WITHHELD_TITLE } from "../dist/run-view.js";
 import { REFUSED_WITHHELD } from "../dist/store-view.js";
+import { WITHDRAWN_BY_STOP } from "../dist/store/store.js";
 import { marked, pointerOf, reads, runSaying as said, saved, server as served, sha, written } from "./custody-support.mjs";
 
 /** The shared server, its agent `alpha` of `tools` (`more` beside them in its definition). */
@@ -79,6 +80,9 @@ test("a message the run refused reads its reason cut by the run's one cut, fixed
   const withheld = await reads(s, withheldRun);
   assert.equal(withheld.view.title, WITHHELD_TITLE);
   assert.deepEqual(withheld.view.refused_messages.map(({ message_id, reason }) => [message_id, reason]), [["msg-1", REFUSED_WITHHELD]]);
+  // The code holds no text of the person or the model, so a withheld run still serves it.
+  await written(s, "UPDATE commands SET refused = ? WHERE run_id = ?", WITHDRAWN_BY_STOP, withheldRun);
+  assert.deepEqual((await reads(s, withheldRun)).view.refused_messages.map(({ reason, code }) => [reason, code]), [[REFUSED_WITHHELD, "withdrawn_by_stop"]]);
   for (const [where, shown] of Object.entries({ cut, withheld })) {
     assert.ok(!JSON.stringify(shown).includes(pointer) && !JSON.stringify(shown).includes(lost), `${where} holds a pointer`);
   }

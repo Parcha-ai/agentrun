@@ -1261,6 +1261,7 @@ export interface components {
       message_id: string;
       reason: string;
       refused_at: string;
+      code?: "withdrawn_by_stop" | "stopped_while_sending" | "ended_before_taken";
     }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
