@@ -5,8 +5,10 @@
 // so the run goes on at once. No second resume path: the claim is any claim, and its gate decides as it always does.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { approvalsOf } from "./approvals.js";
+import { modelAccessOf } from "./model-access.js";
 import { answersOf, asksOf } from "./run-view.js";
 import { journalEntries } from "./runner/journal-reader.js";
+import { modelLoginProvidersKnown } from "./runner/presence.js";
 import type { Store } from "./store/index.js";
 import { type PermissionSettings, permissionFrom, pinnedEffect, SHELL_FAMILY, type ToolEffect } from "./tool-gate.js";
 import { isMcpName } from "./tool-names.js";
@@ -15,6 +17,13 @@ import type { ToolSettingsMap, ToolSettingsRead } from "./tool-plane.js";
 /** The store slice a wake reads and writes: the parked runs, their pinned revisions, MCP pins and journals, and the wake
  *  itself. */
 export type WakeStore = Pick<Store, "runs" | "agents" | "readJournal" | "mcp">;
+
+/** Whether every runner here can read run `runId`'s launch, by the login its host supplies for it (runner/presence.ts
+ *  modelLoginProvidersKnown, the rule its messages are held to): a ChatGPT login's alone waits on one. */
+export async function loginTurnReadable(store: Pick<Store, "runs" | "runners">, runId: string): Promise<boolean> {
+  const login = modelAccessOf(((await store.runs.launch(runId).catch(() => undefined))?.body as { model_access?: unknown } | undefined)?.model_access)?.provider;
+  return login !== "chatgpt" || (await modelLoginProvidersKnown(store.runners)).includes(login);
+}
 
 /** Whether a save changed any tool key's permission (added, removed or changed), or an MCP server's Allow reads
  *  (`allow_reads` on its wildcard, which lifts a read-only tool's ask). It does not predict which edit flips a call's
@@ -37,9 +46,10 @@ export function permissionsChanged(before: ToolSettingsMap, after: ToolSettingsM
  * The run's gate stays the judge: the claim reads the settings again at the call, so a run woken here whose call reads
  * otherwise by then (a pin, a setting changed since) parks again or is refused, in the gate's words. Where the server
  * can't tell the run's answer, nothing is woken: settings that do not read (the gate holds to its last good read), and a
- * shell tool on its default, which is where the run's shell is (no computer: bash asks).
+ * shell tool on its default, which is where the run's shell is (no computer: bash asks). Nor a run `readable` says a
+ * runner here could claim and not read (loginTurnReadable): it stays parked, its call still its person's to answer.
  */
-export async function wakeAnsweredBySetting(store: WakeStore, read: ToolSettingsRead, before: ToolSettingsMap): Promise<string[]> {
+export async function wakeAnsweredBySetting(store: WakeStore, read: ToolSettingsRead, before: ToolSettingsMap, readable: (runId: string) => Promise<boolean> = async () => true): Promise<string[]> {
   if (read.unreadable) return [];
   // A save that changed no permission (a provider alone, a pin) answers no ask: no run is listed, no journal read.
   if (!permissionsChanged(before, read.settings)) return [];
@@ -62,7 +72,7 @@ export async function wakeAnsweredBySetting(store: WakeStore, read: ToolSettings
       const { permission, from } = permissionFrom(tool, server, agent, approvalsOf(body.approvals), {}, effectOf(tool));
       return permission === "allow" && !(from === "default" && Object.hasOwn(SHELL_FAMILY, tool));
     });
-    if (allowed && (await store.runs.wake(run.id))) woken.push(run.id);
+    if (allowed && (await readable(run.id)) && (await store.runs.wake(run.id))) woken.push(run.id);
   }
   return woken;
 }

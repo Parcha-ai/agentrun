@@ -308,7 +308,7 @@ import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, TOOL_SETTINGS_KEY, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { followSettings, type SettingsFollower } from "./settings-follow.js";
-import { wakeAnsweredBySetting } from "./settings-wake.js";
+import { loginTurnReadable, wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { listedEffect, noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
@@ -2398,7 +2398,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, stopping, mcpServers, heldEmailPassword, heldCalendar,
     settings, recompose, log,
     readTools: () => loadToolSettings(store),
-    wake: (read, before) => wakeAnsweredBySetting(store, read, before),
+    wake: (read, before) => wakeAnsweredBySetting(store, read, before, (runId) => loginTurnReadable(store, runId)),
     grants: (request) => secretGrantsRoute(store.settings, request),
     email: (name, body) => emailRoute({ store, sealKey }, name, body),
     calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),

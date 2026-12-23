@@ -56,7 +56,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLoginTurnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
@@ -346,6 +346,8 @@ export async function message(
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
   if (moment.harness !== undefined) await refuseHarnessWhileEarlierRunner(store.runners, moment.harness);
+  // And one that can't read the launch of a run on its host's ChatGPT login would claim its turn and fail it.
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   const launchBody = await controlLaunchBody(store, moment.id);
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");
@@ -523,7 +525,7 @@ async function raiseState(store: RunsStore, moment: RunMoment) {
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
  *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   let from = moment.maxCostUsd;
@@ -555,6 +557,7 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
     return moment.paused && !last.taken ? resumed() : { resumed: false };
   }
   if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   try {
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
     await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
@@ -583,7 +586,7 @@ const RAISE_TRIES = 3;
  *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
  *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
  *  `known`: the providers an allowance may name. */
-export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
@@ -636,7 +639,7 @@ async function endBefore(store: RunsStore, runId: string, { before = Number.POSI
  *  again changes nothing, another is 409 already-answered — and a run with no such waiting call is 404. Two answers at once
  *  each write or lose to the store's one-answer index, and the one that loses reads the one that won. The note is the
  *  person's words, carried on the command for the run's gate. */
-export async function approve(store: RunsStore, moment: RunMoment, id: string, decision: "allow" | "deny", note?: string, confirmed = false): Promise<void> {
+export async function approve(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, id: string, decision: "allow" | "deny", note?: string, confirmed = false): Promise<void> {
   const settle = (given: { decision: ApprovalDecision; ended?: true }): void => {
     if (given.decision !== decision) throw alreadyAnswered(id, given.decision, given.ended === true);
   };
@@ -660,6 +663,7 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
   // and arguments that card names, whatever the run writes in its journal after.
   const card = moment.approvalCards?.get(id);
   const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}), ...(card !== undefined ? { card } : {}) };
+  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
   let sent: { id: number };
   try {
     sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body });

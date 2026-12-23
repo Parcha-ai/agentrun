@@ -13,6 +13,7 @@ import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
+import type { HostLoginProvider } from "./model-access.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
@@ -404,6 +405,8 @@ export interface RunView {
   agentId: string;
   /** The harness its revision names, for whether a message steers it mid-turn (momentOf). */
   harness: string;
+  /** The provider of the model login its host supplies (its launch's `model_access`); absent for a run on a key. */
+  modelLogin?: HostLoginProvider;
   /** Imported history (`agentrun-serve import`): the source it ran in; absent for a run started here. */
   imported?: { source: string; session: string };
   kind: RevisionKind;
@@ -653,6 +656,9 @@ export interface RunMoment {
   /** The harness its revision names (run.harness): a trigger's message to a run on a plan-billed recipe is refused
    *  (trigger-targets.ts). Absent only where a caller builds a moment by hand. */
   readonly harness?: string;
+  /** The provider of the model login its host supplies (run.modelLogin): what brings the run back to a claim waits while a
+   *  runner that can't read its launch is there (runner/presence.ts refuseLoginTurnWhileEarlierRunner). */
+  readonly modelLogin?: HostLoginProvider;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -743,6 +749,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     agentId: run.agentId,
     kind: run.kind,
     harness: run.harness,
+    ...(run.modelLogin ? { modelLogin: run.modelLogin } : {}),
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,

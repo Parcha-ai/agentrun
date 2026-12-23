@@ -424,9 +424,9 @@ export function knowsModelLogin(version: string | null, server: string = RUNNER_
 
 /** The first release whose runners run a run on a ChatGPT login its host supplies (`model_access` provider `chatgpt`). A
  *  runner that knows the field and not the provider can't read the launch, and refuses every such claim. By
- *  EXPECT_MODE_FLOOR's rule: past the newest release tag when this was written (v0.1.0-beta.1223), with room for the
+ *  EXPECT_MODE_FLOOR's rule: past the newest release tag when this was written (v0.1.0-beta.1226), with room for the
  *  releases cut before it lands; once it has shipped, the floor moves down to the first release tag that carries it. */
-export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1232";
+export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1250";
 
 /** Whether a runner whose row says `version` runs a run on its host's ChatGPT login (CHATGPT_LOGIN_FLOOR), by knowsLearn's
  *  rule. */
@@ -447,6 +447,14 @@ export async function modelLoginProvidersKnown(runners: Pick<Runners, "live">, b
 export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, provider: HostLoginProvider = "claude", build: string = RUNNER_VERSION): Promise<void> {
   if (provider === "chatgpt") return refuseWhileEarlierRunner(runners, build, knowsChatGPTLogin, "model_access on a ChatGPT login", CHATGPT_LOGIN_FLOOR, "it could claim this run and can't run it on its host's ChatGPT login");
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Refuses what brings a run already started back to a claim (a message, a raise of its cap, an approval's answer, an
+ *  attach that wakes it), its launch on `login`'s provider, while a runner that can't read that launch is there: such a
+ *  runner could claim the turn and fail it. A ChatGPT login's alone: every runner a Claude login's run started among reads
+ *  its launch. 503 `unavailable`, retryable: called before anything is written. A stop or cancel never waits on it. */
+export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "live">, login: HostLoginProvider | undefined, build: string = RUNNER_VERSION): Promise<void> {
+  if (login === "chatgpt") await refuseModelLoginWhileEarlierRunner(runners, login, build);
 }
 
 /** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of
