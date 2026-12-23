@@ -85,12 +85,18 @@ export function deepseekFeeOf(path: string): Fee | undefined {
   const op = path === "/v1/tools/search" ? "search" : path === "/v1/tools/fetch" ? "fetch" : undefined;
   return op && { name: `DeepSeek's ${op}`, by: "deepseek", usd: DEEPSEEK_REQUEST_USD, basis: `DeepSeek's list price for a ${op}` };
 }
+/** What DeepSeek bills for an answer, by its billing rules, since it reports no figure: its price for one with results or page
+ *  text, $0 for an empty one; undefined for one that is neither, an error's body too. */
+export function deepseekBilledOf(_path: string, json: unknown): number | undefined {
+  const { results, content } = (json ?? {}) as { results?: unknown; content?: unknown };
+  const found = Array.isArray(results) ? results : typeof content === "string" ? content : undefined;
+  return found === undefined ? undefined : found.length ? DEEPSEEK_REQUEST_USD : 0;
+}
 /** What an answer of `status` held at `fee` is charged: $0 for a failure or a search with no results. A 200 this server
  *  cannot read is charged its fee: an unknown is never free. */
-export function deepseekChargeOf(fee: Fee, _path: string, json: unknown, status: number): { usd: number; basis: string } {
+export function deepseekChargeOf(fee: Fee, path: string, json: unknown, status: number): { usd: number; basis: string } {
   if (status !== 200) return { usd: 0, basis: `DeepSeek answered ${status}, which it does not bill` };
-  const { results, content } = (json ?? {}) as { results?: unknown; content?: unknown };
-  if ((Array.isArray(results) && !results.length) || content === "") return { usd: 0, basis: "DeepSeek answered nothing found, which it does not bill" };
+  if (deepseekBilledOf(path, json) === 0) return { usd: 0, basis: "DeepSeek answered nothing found, which it does not bill" };
   return { usd: fee.usd, basis: fee.basis };
 }
 
