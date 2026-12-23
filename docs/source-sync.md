@@ -51,8 +51,9 @@ new run from the current saved project.
 A checkpoint keeps the pinned source versions of files that programs can load automatically. These include
 Git settings and hook directories, shell startup files, MCP definitions, editor tasks, project instructions and
 agent configuration such as `.agents/`, `.claude/` and `.codex/`, including nested copies. Edits, additions,
-moves and deletions remain in the original run. To adopt a change, review it separately and update the source
-you sync. A saved skill can also be changed through the agent's skill editor.
+moves and deletions remain in the original run. If a file replaces a directory needed for pinned settings,
+that file also stays in the run so the checkpoint can save unrelated outputs. To adopt a change, review it
+separately and update the source you sync. A saved skill can also be changed through the agent's skill editor.
 
 Git history can still contain those changes. Restoration rebuilds Git metadata and the index separately from
 the working files. A file present only in a commit can therefore appear deleted in the restored working tree.

@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
 import { secretShapes } from "../redact/secrets.js";
+import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
 import { foldedName } from "../workspace/folded.js";
 import { relativeSegments } from "../workspace/paths.js";
@@ -65,18 +66,21 @@ const credentialPath = (path: string): boolean => path.split("/").some(part => /
 
 // Only the pinned source may supply files that programs discover on their own. Decide from the final
 // relative name at every depth, independently of how it was written or what existed at launch.
+const nativeConfigNames = Object.values(NATIVE_RUNTIME_FACTS).map(runtime => runtime.binary);
+const automaticConfigDirs = new Set(["git", "fish", "nvim", "zed", ...nativeConfigNames]);
 const automaticNames = new Set([
   ".gitconfig", ".gitmodules", ".gitattributes", ".githooks", ".husky",
   ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bashrc", ".bash_aliases", ".bash_env",
   ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".kshrc", ".cshrc", ".login", ".envrc",
   ".mcp.json", "mcp.json", ".vscode", ".idea", ".zed", ".devcontainer", ".vimrc", ".exrc", ".nvim.lua",
-  ".agents", ".codex", ".claude", ".pi", ".gemini", ".cursor", ".grok", ".muse", "copilot-instructions.md",
+  ...nativeConfigNames.map(name => `.${name}`),
+  ".agents", ".pi", ".gemini", ".cursor", ".grok", ".muse", "copilot-instructions.md",
   "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules",
 ]);
 function automatic(path: string): boolean {
   const parts = path.split("/").map(foldedName);
   return parts.some((part, index) => automaticNames.has(part) || part.endsWith(".code-workspace")
-    || (parts[index - 1] === ".config" && ["git", "fish", "nvim", "zed", "claude", "codex"].includes(part)));
+    || (parts[index - 1] === ".config" && automaticConfigDirs.has(part)));
 }
 
 /** Workspace.stat intentionally carries no modes, and Archil's file API cannot identify links. A bounded trusted
@@ -159,8 +163,18 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     if (git.bundle.length > cap.gitBytes) throw new ProjectCaptureRefusal("limit", "Git history exceeds the project checkpoint limit.");
   }
   const before = git?.inventory ?? await inventory(work, options.exclude, cap, signal);
+  // A replacement file cannot occupy a parent of a pinned file. Keep that path available for
+  // seeding the directory, without discarding unrelated outputs from the checkpoint.
+  const requiredDirs = new Set<string>(), pinned: SourceSnapshotEntry[] = [];
+  for (const entry of baseline.entries) {
+    const path = sourcePath(baseline, entry);
+    if (path === undefined || !automatic(path)) continue;
+    pinned.push(entry);
+    for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) requiredDirs.add(path.slice(0, at));
+  }
   // Work stays editable in the run. Only ordinary outputs can replace files in a later run.
   const selected = (entry: InventoryEntry): boolean => entry.path !== ".git" && !automatic(entry.path)
+    && !(entry.type === "file" && requiredDirs.has(entry.path))
     && (!git || entry.path === "" || git.files.some(path => entry.path === path || entry.type === "directory" && contains(entry.path, path)));
   const entries = baseline.entries.filter(entry => entry.role === "instruction").map(entry => ({ ...entry }));
   const blobs: Record<string, string> = Object.create(null), observed = new Map<string, string>(); let expanded = 0;
@@ -186,9 +200,7 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
   }
   // The baseline's automatic files, each with the bytes the seed laid: a skill
   // rewrite's destination where the source was rewritten at the move, whose receipt this checkpoint does not keep.
-  for (const entry of baseline.entries) {
-    const path = sourcePath(baseline, entry);
-    if (path === undefined || !automatic(path)) continue;
+  for (const entry of pinned) {
     const transform = baseline.transforms?.find(item => item.path === entry.path);
     const kept: SourceSnapshotEntry = transform ? { ...entry, sha256: transform.destination_sha256, bytes: transform.destination_bytes } : { ...entry };
     if (kept.sha256) { blobs[kept.sha256] = baseline.blobs[kept.sha256]!; expanded += kept.bytes; }

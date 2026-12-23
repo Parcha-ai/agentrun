@@ -160,22 +160,29 @@ for (const backend of ["local", "archil"]) test(`${backend}: checkpoint takes au
   const { work } = await fixture(t, backend), before = baseline();
   const original = Buffer.from("owner settings\n"), sha256 = digest(original);
   before.blobs[sha256] = original.toString("base64");
-  for (const path of ["AGENTS.md", ".vscode/tasks.json"]) {
+  for (const path of ["AGENTS.md", ".vscode/tasks.json", "docs/nested/AGENTS.md"]) {
     before.entries.push({ path: `project/${path}`, role: "project", type: "file", mode: 0o644, bytes: original.length, sha256 });
   }
   before.digest = sourceSnapshotDigest(before);
   await current(work);
   const paths = [".gitconfig", ".githooks/pre-commit", ".bashrc", ".profile", ".config/fish/config.fish", ".zshenv", ".mcp.json",
+    ".config/codex/config.toml", ".config/claude/settings.json", "sub/.CONFIG/CoDeX/config.toml",
     ".claude/settings.json", "sub/.CoDeX./config.toml", "sub/.agents/skills/a/SKILL.md", "sub/AGENTS.override.md",
     ".idea/workspace.xml", "editor.code-workspace", ".pi/extensions/new.js", "sub/CLAUDE.md"];
   for (const path of paths) await work.write(path, "task edit");
+  await work.write(".config/example/data.txt", "ordinary data");
+  await work.write("docs", "replaced a parent directory");
   await work.write("AGENTS.md", "replacement");
   await work.write("staging/tasks.json", "moved");
   assert.equal((await work.exec(["mv", "staging", ".vscode"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 3000 })).code, 0);
   const after = await captureProject({ workspace: work, baseline: before, exclude });
   assert.deepEqual(bytesOf(after, "project/AGENTS.md"), original);
   assert.deepEqual(bytesOf(after, "project/.vscode/tasks.json"), original);
+  assert.deepEqual(bytesOf(after, "project/docs/nested/AGENTS.md"), original);
+  assert.ok(!after.entries.some(entry => entry.path === "project/docs" && entry.type === "file"));
+  assert.equal(Buffer.from(await work.read("docs")).toString(), "replaced a parent directory");
   for (const path of paths) assert.ok(!after.entries.some(entry => entry.path === `project/${path}`), path);
+  assert.equal(bytesOf(after, "project/.config/example/data.txt").toString(), "ordinary data");
   assert.equal(bytesOf(after, "project/keep.txt").toString(), "after\n");
   assert.equal(Buffer.from(await work.read(".vscode/tasks.json")).toString(), "moved", "edits stay in the run");
 });

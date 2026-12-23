@@ -175,6 +175,14 @@ test("credential-bearing history split by a control character, a terminal sequen
   await assert.doesNotReject(capture(p, { secretValues: [held] }));
 });
 
+test("Git capture rejects a folded Git control name before copying the database", async t => {
+  const p = await fixture(t, "local");
+  await repository(p.work);
+  await p.work.write(".git/extra/.GiT./config", "settings");
+  await assert.rejects(capture(p), error => error.code === "prerequisite");
+  assert.deepEqual(await p.scratch.list(""), []);
+});
+
 test("a committed MCP definition stays in history alone and private Git settings and hooks stay in the run", async t => {
   const p = await fixture(t, "local");
   await git(p.work, "init", "--quiet", "--template=", "--initial-branch=fixture");

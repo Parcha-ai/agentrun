@@ -3321,6 +3321,37 @@ async function bridgeSession(t, underClaim, makeBox, options = {}) {
   return { session, hand };
 }
 
+test("the Codex bridge forwards the fresh home to the exec-server and pane commands", { timeout: 15_000 }, async t => {
+  const { WebSocket } = await import("ws");
+  const started = Promise.withResolvers(), command = Promise.withResolvers();
+  let home;
+  const client = {
+    async call(method, params) {
+      if (method === "exec.run") {
+        if (params.argv[0] === "pwd") command.resolve(params);
+        else home = params.env;
+        return { ok: true, value: { exitCode: 0, stdout: Buffer.from("/image/codex").toString("base64"), stderr: "" } };
+      }
+      if (method === "process.start") {
+        started.resolve(params);
+        return { ok: true, value: { id: "exec-server" } };
+      }
+      if (method === "process.read") return { ok: true, value: { data: "", nextOffset: 0, exited: true } };
+      if (method === "files.read") return { ok: true, value: { data: "", eof: true, size: 0 } };
+      return { ok: true, value: {} };
+    },
+  };
+  const { hand } = await bridgeSession(t, operation => operation(), async () => ({ client, release: async () => {} }));
+  const server = await started.promise;
+  assert.ok(home.HOME);
+  assert.deepEqual(server.env, home);
+  const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  ws.send(JSON.stringify({ id: 1, method: "command/exec", params: { command: ["pwd"], env: { HOME: "/workspace", LANG: "C" } } }));
+  assert.deepEqual((await command.promise).env, { ...home, LANG: "C" });
+});
+
 test("the Codex bridge does not install Codex on a computer delivered after a handoff", { timeout: 15_000 }, async (t) => {
   const making = Promise.withResolvers();
   const deliver = Promise.withResolvers();
