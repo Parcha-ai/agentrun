@@ -24,6 +24,7 @@ test("only the gateway's own refusal of the key is read: a spent budget or a blo
     [400, body('Budget has been exceeded! Current cost: 1.2, Max budget: 1.0', 'budget_exceeded')],
     [422, body('ExceededBudget: the key is over its limit', 'budget_exceeded')],
     [429, body('Budget has been exceeded! Team=t1 Current cost: 3')],
+    [422, JSON.stringify({ error: { message: 'Request refused', type: 'invalid_request_error', litellm_error_type: 'budget_exceeded' } })],
     [401, body('Authentication Error, Team=team-a is blocked. Update via `/team/unblock` if your admin.', 'auth_error')],
     [401, body('Authentication Error, Key is blocked. Update via `/key/unblock` if you are admin.', 'auth_error')],
   ]) assert.ok(gatewayKeyRefusalOf(status, text), `${status} ${text}`);
