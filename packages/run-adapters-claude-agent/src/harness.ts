@@ -773,6 +773,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                     if (hook.hook_event_name !== 'PreToolUse') return {};
                     const who = (await children?.join(hook.tool_use_id, hook.agent_id)) ?? main;
                     if (bridged(hook.tool_name)) return {};
+                    if (children?.stopped(hook.tool_use_id)) return deny('the sub-agent that made this call was stopped');
                     if (children && AGENT_TOOLS.includes(hook.tool_name)) {
                       const refused = ctx.signal.aborted ? 'the session stopped' : children.refusal(hook.tool_name, hook.tool_use_id, (hook.tool_input ?? {}) as Record<string, unknown>);
                       return refused ? deny(refused) : allow();

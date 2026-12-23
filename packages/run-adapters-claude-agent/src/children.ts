@@ -125,6 +125,12 @@ export class Children<T> {
     return this.callers.get(callId.split('/')[0]!)?.run ?? this.running(id);
   }
 
+  /** Whether the call `callId` is of a sub-agent that was stopped since, also when it has new work. */
+  stopped(callId: string): boolean {
+    const caller = this.callers.get(callId);
+    return caller !== undefined && caller.run !== this.running(caller.id);
+  }
+
   /** Before a request of the sub-agent `id` goes to the model: its start is in the log, so a stop or a restart from here
    *  on names it to the main conversation. */
   async recorded(id: string): Promise<void> {

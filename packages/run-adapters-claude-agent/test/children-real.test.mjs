@@ -253,6 +253,8 @@ test('a call is held to the run it came in: a stop since, new work since, and a 
   const start = (run) => task('task_started', run, { task_type: 'local_agent' });
   const stop = (run) => task('task_notification', run, { status: 'stopped' });
   const stopped = (callId) => children.cameIn('a', callId) !== children.running('a');
+  // What the CLI runs itself (its Agent, SendMessage and TaskStop) is asked by the call's own id.
+  const own = () => ['c1', 'c2', 'c3', 'main'].map((callId) => children.stopped(callId));
   start('r1');
   await children.join('c1', 'a');
   assert.deepEqual(['c1', 'c1/nested'].map(stopped), [false, false]);
@@ -263,6 +265,8 @@ test('a call is held to the run it came in: a stop since, new work since, and a 
   await late;
   await children.join('c3', 'a');
   assert.deepEqual(['c1', 'c2', 'c3', 'asked-again'].map(stopped), [true, true, false, false]);
+  await children.join('main', undefined);
+  assert.deepEqual(own(), [true, true, false, false]);
 });
 
 test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, timeout: 60_000 }, async (t) => {

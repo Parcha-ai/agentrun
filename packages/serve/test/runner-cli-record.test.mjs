@@ -24,6 +24,7 @@ function fixture() {
         },
         submissionByRequest: async (_, id) => submissions.find(row => row.requestId === id),
         createSubmission: async row => submissions.push(row),
+        createConversation: async () => ({ id: 2 }),
       });
       batches.push(batch);
       return result;
@@ -92,4 +93,22 @@ test("the last look-back answer is submitted once and stays out of job messages"
   await (await open()).answered("r", "reflect", "completed");
   assert.deepEqual(entries.map(row => [row.kind, row.data.text]), [[KINDS.endOfRunTurn, "reflect"], [KINDS.endOfRunTurn, "final"]]);
   assert.deepEqual(submissions, [{ type: "input", conversationId: 1, requestId: "r", status: "done", entry: 1, answer: 2 }]);
+});
+
+test("a park keeps what a sub-agent says while its earlier words are written, and does not wait on one that never stops", { timeout: 10_000 }, async () => {
+  const { open, entries } = fixture();
+  const record = await open();
+  const say = (delta) => record.onEvent({ type: "text", delta, conversation: "a" });
+  const said = () => entries.filter(({ kind }) => kind === KINDS.message).map(({ data }) => data.text);
+  record.onEvent({ type: "child", id: "a", state: "running" });
+  say("one");
+  const parking = record.flushChildren();
+  say("two");
+  await parking;
+  assert.deepEqual(said(), ["one", "two"]);
+  const push = entries.push;
+  entries.push = (...added) => (say("more"), push.apply(entries, added));
+  say("more");
+  await record.flushChildren(50);
+  assert.ok(said().length > 3);
 });
