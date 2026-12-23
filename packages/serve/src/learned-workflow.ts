@@ -173,7 +173,7 @@ export function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unk
     const prefix = nestedLabel(label) + "-";
     if (!key.startsWith(prefix)) continue;
     const parts = /^([0-9a-f]{16})(?:-([1-9][0-9]*))?$/.exec(key.slice(prefix.length));
-    if (!parts || (parts[2] && !call.poll && (call.retry?.attempts ?? 1) <= 1)) continue;
+    if (!parts || (!call.poll && Number(parts[2] ?? 0) >= (call.retry?.attempts ?? 1))) continue;
     if (dynamic || prefix + parts[1] === nestedKey(label, step.path, undefined)) return true;
   }
   return false;

@@ -348,6 +348,7 @@ test("the runner accepts loop positions and numbered retry and poll keys", async
     assert.equal(await check(sent), undefined);
     assert.equal(await check({ ...sent, callId: sent.callId + "-1" }), undefined);
     assert.match(await check({ ...sent, callId: sent.callId + "-01" }), /needs a person's approval/);
+    if (repeat.retry) assert.match(await check({ ...sent, callId: sent.callId + "-2" }), /needs a person's approval/);
   }
 });
 
