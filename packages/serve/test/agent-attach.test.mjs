@@ -513,14 +513,14 @@ test("the session's front runs a person's !command in the box, shows it as Codex
   client.send({ id: 3, method: "thread/shellCommand", params: { threadId: "th-1", command: "make test 'x'" } });
   await client.until(() => client.got.some((m) => m.method === "turn/completed"));
   assert.ok(!app.got.some((m) => m.method === "thread/shellCommand"), "app-server never sees it: it would refuse it (no local environment), and the TUI would exit");
-  assert.deepEqual(ran.map(({ signal, ...rest }) => rest), [{ argv: ["bash", "-lc", "make test 'x'"], cwd: "/workspace/app", timeoutMs: 30 * 60_000 }], "in the box, in the thread's folder as app-server named it");
+  assert.deepEqual(ran.map(({ signal, ...rest }) => rest), [{ argv: ["bash", "-c", "make test 'x'"], cwd: "/workspace/app", timeoutMs: 30 * 60_000 }], "in the box, in the thread's folder as app-server named it");
   assert.ok(ran[0].signal instanceof AbortSignal && !ran[0].signal.aborted, "with the signal a person's interrupt stops it by");
   assert.deepEqual(touched, ["attach", "work", "done"], "the TUI attached, then its running command: work on the clock while it runs");
   const after = client.got.slice(client.got.findIndex((m) => m.id === 3));
   assert.deepEqual(after.map((m) => m.method ?? `answer ${m.id}`), ["answer 3", "thread/status/changed", "turn/started", "item/started", "item/commandExecution/outputDelta", "item/completed", "thread/status/changed", "turn/completed"], "Codex's own sequence for a person's command");
   assert.deepEqual(after[0], { id: 3, result: {} });
   const done = after.find((m) => m.method === "item/completed").params.item;
-  assert.deepEqual([done.type, done.source, done.command, done.cwd, done.exitCode, done.status, done.aggregatedOutput], ["commandExecution", "userShell", `/bin/bash -lc "make test 'x'"`, "/workspace/app", 3, "failed", "in the box\n"]);
+  assert.deepEqual([done.type, done.source, done.command, done.cwd, done.exitCode, done.status, done.aggregatedOutput], ["commandExecution", "userShell", `/bin/bash -c "make test 'x'"`, "/workspace/app", 3, "failed", "in the box\n"]);
   const turns = new Set(after.filter((m) => m.params?.turnId || m.params?.turn).map((m) => m.params.turnId ?? m.params.turn.id));
   assert.equal(turns.size, 1, "one turn holds it");
 
@@ -692,22 +692,19 @@ test("a person's command's record is cut at a whole character: an emoji the cut 
   assert.match(lone, /\[\.\.\. 2 more characters not kept\]/, "half a character already in the output is no pair: the cut stays where it was");
 });
 
-// An open pane's Codex reads nothing of the box's folder as instructions or settings: no project doc (project_doc_max_bytes
-// = 0, no fallback names), and the folder untrusted, so its .codex/config.toml, which loads over the session's own file
-// in a trusted folder, loads not at all. A listed pane's config is unchanged, the folder trusted.
-test("an open pane's Codex config reads no project doc and trusts no project config in the box's folder; a listed pane's is unchanged", async () => {
+test("Codex keeps runner instructions and MCP settings while disabling project discovery", async () => {
   const { parse } = await import("smol-toml");
-  const base = { model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" };
-  const open = JSON.parse(JSON.stringify(parse(sessionConfig({ ...base, openEgress: true }))));
-  assert.deepEqual([open.project_doc_max_bytes, open.project_doc_fallback_filenames], [0, []], "(a) no project doc on an open pane");
-  assert.deepEqual(open.projects, { "/workspace": { trust_level: "untrusted" } }, "(a2) the box's folder untrusted on an open pane: no project config loads");
-  assert.equal(open.approval_policy, "never", "the approval and sandbox stay as set");
-  assert.equal(open.sandbox_mode, "danger-full-access");
-  const listedText = sessionConfig(base);
-  const listed = JSON.parse(JSON.stringify(parse(listedText)));
-  assert.ok(!("project_doc_max_bytes" in listed) && !("project_doc_fallback_filenames" in listed), "(b) a listed pane's config keeps Codex's project docs");
-  assert.deepEqual(listed.projects, { "/workspace": { trust_level: "trusted" } }, "(b) and its folder trusted, as before");
-  assert.equal(sessionConfig({ ...base, openEgress: false }), listedText, "openEgress false is a listed pane's config, byte for byte");
+  const config = parse(sessionConfig({
+    model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K", instructions: "Reviewed instructions",
+    mcp: { name: "reviewed", url: "http://example.invalid", tokenEnv: "PANE_KEY" },
+  }));
+  assert.equal(config.project_doc_max_bytes, 0);
+  assert.deepEqual(config.project_doc_fallback_filenames, []);
+  assert.equal(config.projects["/workspace"].trust_level, "untrusted");
+  assert.equal(config.developer_instructions, "Reviewed instructions");
+  assert.deepEqual(Object.keys(config.mcp_servers), ["reviewed"]);
+  assert.equal(config.approval_policy, "never");
+  assert.equal(config.sandbox_mode, "danger-full-access");
 });
 
 test("the session's config names the model by its own id (a gateway's provider/model route stays the proxy's) and carries the run's effort when it has one", () => {
@@ -812,3 +809,26 @@ for (const [cli, harness, runtime, state, expected] of [
     assert.equal(await harnessAttach(store, "run", cli), expected);
   });
 }
+
+test("acquiring the same box twice starts Codex with separate homes and no login scripts", async () => {
+  const { boxCodex } = await import("../dist/runner/codex-attach.js");
+  const calls = [];
+  const client = { async call(method, request) {
+    assert.equal(method, "exec.run");
+    calls.push(request);
+    return { ok: true, value: { exitCode: 0, stdout: Buffer.from("/image/codex").toString("base64"), stderr: "" } };
+  } };
+  for (let n = 0; n < 2; n++) {
+    const held = await boxCodex(client, ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, new AbortController().signal);
+    const { env, argv, cwd } = calls[n];
+    assert.deepEqual(argv.slice(0, 2), ["bash", "-c"]);
+    assert.equal(cwd, "/");
+    assert.equal(env.BASH_ENV, "/dev/null");
+    assert.match(env.HOME, /^\/tmp\/agentrun-codex-[a-f0-9]+$/);
+    assert.equal(env.CODEX_HOME, `${env.HOME}/.codex`);
+    assert.equal(env.TMPDIR, `${env.HOME}/tmp`);
+    assert.deepEqual(held.env, env);
+    assert.match(argv[2], /^set -eu\nmkdir -m 700 "\$HOME" "\$TMPDIR"\ncd "\$HOME"/);
+  }
+  assert.notEqual(calls[0].env.HOME, calls[1].env.HOME);
+});

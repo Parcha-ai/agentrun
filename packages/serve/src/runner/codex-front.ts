@@ -129,8 +129,8 @@ export function quoted(word: string): string {
   }
   return out || "''";
 }
-/** A person's command as Codex shows one: `/bin/bash -lc` and the command, quoted. */
-const shown = (command: string) => `/bin/bash -lc ${quoted(command)}`;
+/** A person's command as Codex shows one: `/bin/bash -c` and the command, quoted. */
+const shown = (command: string) => `/bin/bash -c ${quoted(command)}`;
 
 /** A person's command's output as its record keeps it: its first RECORD_CHARS, and how much more there was. */
 export function recordOutput(output: string): string {
@@ -327,7 +327,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       let exitCode: number | null | undefined;
       let output = "";
       try {
-        const ran = await opts.run({ argv: ["bash", "-lc", command], cwd, timeoutMs, signal: stop.signal });
+        const ran = await opts.run({ argv: ["bash", "-c", command], cwd, timeoutMs, signal: stop.signal });
         const both = `${ran.stdout}${ran.stderr}`;
         exitCode = ran.exitCode;
         output = ran.timedOut ? `${both}${both.endsWith("\n") || !both ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : both;

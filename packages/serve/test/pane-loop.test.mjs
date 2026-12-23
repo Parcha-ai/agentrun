@@ -2471,10 +2471,9 @@ for (const open of [true, false]) test(`${open ? "an open-egress" : "a listed"} 
   assert.ok(await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 }), `the attach woke it: ${said()}`);
   await until(async () => (await told()).length === 2, `the woken claim's instructions mirrored: ${said()}`);
   const woken = (await told())[1];
-  // Codex's own reads of the box's folder: an open pane's config reads no project doc and trusts no project config there,
-  // at its start and at its wake; a listed pane's is as it was (the fake doesn't model the CLI's discovery itself).
+  // The fake records the actual config at both starts. Network policy never grants project trust.
   const folders = (await toldLines()).map((line) => line.folder);
-  assert.deepEqual(folders, [0, 1].map(() => (open ? { docBytes: "0", fallbacks: "[]", trust: "untrusted" } : { docBytes: null, fallbacks: null, trust: "trusted" })), JSON.stringify(folders));
+  assert.deepEqual(folders, [0, 1].map(() => ({ docBytes: "0", fallbacks: "[]", trust: "untrusted" })));
   if (open) {
     assert.ok(/MARK-FIRST/.test(woken) && !/MARK-LATER/.test(woken), `the woken open pane is told what its start read: ${woken}`);
     assert.equal((await entries()).filter((e) => e.kind === PANE_LAYERS).length, 1, "kept once, at its start");

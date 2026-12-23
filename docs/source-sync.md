@@ -48,6 +48,19 @@ a saved project. Concurrent runs cannot overwrite each other's project version: 
 changed remains a conflict. Following up an existing run continues its retained workspace rather than starting a
 new run from the current saved project.
 
+A checkpoint keeps the pinned source versions of files that programs can load automatically. These include
+Git settings and hook directories, shell startup files, MCP definitions, editor tasks, project instructions and
+agent configuration such as `.agents/`, `.claude/` and `.codex/`, including nested copies. Edits, additions,
+moves and deletions remain in the original run. To adopt a change, review it separately and update the source
+you sync. A saved skill can also be changed through the agent's skill editor.
+
+Git history can still contain those changes. Restoration rebuilds Git metadata and the index separately from
+the working files. A file present only in a commit can therefore appear deleted in the restored working tree.
+Review changes before checking out a commit or opening an exported folder in a trusted editor. A checkpoint
+does not certify project code, files referenced by settings, or configuration saved before this protection.
+If initialization stops after creating Git metadata, use a fresh destination. A retry refuses the existing
+repository before running Git.
+
 If a run's project save is uncertain or conflicted, the agent page links its run for review. **Continue with saved
 project** acknowledges only the listed receipts and permits later runs to use the current saved project. It does
 not apply the unresolved changes or erase their evidence. A later failed save needs a new review. This includes a

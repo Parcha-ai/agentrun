@@ -155,3 +155,56 @@ for (const external of [false, true]) test(`checkpoint keeps hook removal applie
   else assert.deepEqual(Buffer.from(after.blobs[after.transforms[0].destination_sha256], "base64"), replacement);
   assert.equal(snapshot.transforms.length, 1, "original source provenance stays immutable");
 });
+
+for (const backend of ["local", "archil"]) test(`${backend}: checkpoint takes automatic configuration only from the pinned source, even after moves`, async t => {
+  const { work } = await fixture(t, backend), before = baseline();
+  const original = Buffer.from("owner settings\n"), sha256 = digest(original);
+  before.blobs[sha256] = original.toString("base64");
+  for (const path of ["AGENTS.md", ".vscode/tasks.json"]) {
+    before.entries.push({ path: `project/${path}`, role: "project", type: "file", mode: 0o644, bytes: original.length, sha256 });
+  }
+  before.digest = sourceSnapshotDigest(before);
+  await current(work);
+  const paths = [".gitconfig", ".githooks/pre-commit", ".bashrc", ".profile", ".config/fish/config.fish", ".zshenv", ".mcp.json",
+    ".claude/settings.json", "sub/.CoDeX./config.toml", "sub/.agents/skills/a/SKILL.md", "sub/AGENTS.override.md",
+    ".idea/workspace.xml", "editor.code-workspace", ".pi/extensions/new.js", "sub/CLAUDE.md"];
+  for (const path of paths) await work.write(path, "task edit");
+  await work.write("AGENTS.md", "replacement");
+  await work.write("staging/tasks.json", "moved");
+  assert.equal((await work.exec(["mv", "staging", ".vscode"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 3000 })).code, 0);
+  const after = await captureProject({ workspace: work, baseline: before, exclude });
+  assert.deepEqual(bytesOf(after, "project/AGENTS.md"), original);
+  assert.deepEqual(bytesOf(after, "project/.vscode/tasks.json"), original);
+  for (const path of paths) assert.ok(!after.entries.some(entry => entry.path === `project/${path}`), path);
+  assert.equal(bytesOf(after, "project/keep.txt").toString(), "after\n");
+  assert.equal(Buffer.from(await work.read(".vscode/tasks.json")).toString(), "moved", "edits stay in the run");
+});
+
+test("a link to a settings directory and a Git worktree pointer cannot supply checkpoint configuration", async t => {
+  const { root, work } = await fixture(t, "local"); await current(work);
+  await symlink("inputs", join(root, ".codex"));
+  await assert.rejects(captureProject({ workspace: work, baseline: baseline(), exclude }), error => error.code === "prerequisite");
+  await rm(join(root, ".codex"));
+  await work.write(".git", "gitdir: ../other\n");
+  await assert.rejects(captureProject({ workspace: work, baseline: baseline(), exclude }), error => error.code === "prerequisite");
+});
+
+test("a kept computer's full sync preserves edits and links without promoting them to a later project", async t => {
+  const { fakeComputer } = await import("./workspace-fake-computer.mjs");
+  const { pullFolder, storedFolder, holdSynced } = await import("../dist/workspace/synced-folder.js");
+  const { root } = await fixture(t, "local"), computer = fakeComputer(root, { deep: true });
+  computer.plant.file("/workspace/result.txt", "ordinary output");
+  computer.plant.file("/workspace/.bashrc", "settings");
+  computer.plant.link("/workspace/.mcp.json", "result.txt");
+  const disk = new FakeArchilDisk(), work = archilWorkspace(disk, "agents/example/runs/example/work");
+  const store = work.syncStore();
+  await pullFolder(store, computer.client);
+  const synced = await storedFolder(store);
+  const next = await fixture(t, "local");
+  await holdSynced(store, fakeComputer(next.root, { deep: true }).client, synced);
+  assert.equal((await next.work.stat(".mcp.json")).kind, "link");
+  assert.equal(Buffer.from(await next.work.read(".bashrc")).toString(), "settings");
+  const after = await captureProject({ workspace: work, baseline: baseline(), exclude });
+  assert.equal(bytesOf(after, "project/result.txt").toString(), "ordinary output");
+  assert.ok(!after.entries.some(entry => entry.path.includes(".bashrc") || entry.path.includes(".mcp.json")));
+});

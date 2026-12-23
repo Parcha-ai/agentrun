@@ -174,3 +174,20 @@ test("credential-bearing history split by a control character, a terminal sequen
   await p.work.write("old.txt", "harmless \u001b[0m line\n"); await git(p.work, "add", "old.txt"); await git(p.work, "commit", "--quiet", "-m", "Historical content");
   await assert.doesNotReject(capture(p, { secretValues: [held] }));
 });
+
+test("a committed MCP definition stays in history alone and private Git settings and hooks stay in the run", async t => {
+  const p = await fixture(t, "local");
+  await git(p.work, "init", "--quiet", "--template=", "--initial-branch=fixture");
+  await p.work.write(".mcp.json", "{}");
+  await p.work.write("ordinary.txt", "keep");
+  await git(p.work, "add", ".");
+  await git(p.work, "commit", "--quiet", "-m", "Project edits");
+  await git(p.work, "config", "core.hooksPath", "local-hooks");
+  await p.work.write(".git/hooks/pre-commit", "exit 1");
+  const snapshot = await capture(p);
+  assert.deepEqual(snapshot.project.git.deleted, [".mcp.json"]);
+  assert.equal(snapshot.project.git.dirty, true);
+  assert.ok(snapshot.entries.some(entry => entry.path === "project/ordinary.txt"));
+  assert.ok(!snapshot.entries.some(entry => entry.path.endsWith(".mcp.json") || entry.path.startsWith("project/.git/")));
+  assert.doesNotMatch(Buffer.from(await p.scratch.read("database/config")).toString(), /local-hooks/);
+});
