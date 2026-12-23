@@ -776,12 +776,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
         if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
-        // A provider not reached past the launch's tries (its class down): computer_unavailable, retryable, in the same
+        // A provider not reached past the launch's tries (its class down), or its computer not ready in time (unready): computer_unavailable, retryable, in the same
         // sentence (computer-capacity.ts unreachedEnd), so no reader takes it for the run's own failure.
         // Any other: computer_unavailable too, reason start_refused (computer-capacity.ts startRefusedEnd), in serve's words.
         if (!isOwnWords(error)) {
           const said = providerFailed(error, { provider: entry.label, kind, site: "claim" }, told);
-          return unavailable(said.class === "down" ? unreachedEnd(entry.label, kind, said.words) : startRefusedEnd(entry.label, kind, said.words));
+          return unavailable(said.class === "down" || said.class === "unready" ? unreachedEnd(entry.label, kind, said.words) : startRefusedEnd(entry.label, kind, said.words));
         }
         return unavailable(startRefusedEnd(entry.label, kind, error.message));
       };

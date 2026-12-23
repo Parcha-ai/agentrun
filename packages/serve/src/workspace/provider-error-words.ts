@@ -41,6 +41,8 @@ export type ProviderSaid = { readonly class: ProviderErrorClass; readonly words:
  *  on pi's retries, so none of the sentences here holds them (provider-answered-5xx.test.mjs checks each). */
 export const DOWN_UNREACHED = " couldn't be reached. Try again, or pick another place in Settings.";
 export const DOWN_ANSWERED = " answered with an error on its side. Try again, or pick another place in Settings.";
+/** How class unready's sentence ends: a run's end is read back by it (computer-capacity.ts UNREACHED_TAILS). */
+export const NOT_READY = " did not get ready in time. Start a new run to try again.";
 
 /** The one fixed sentence per class, in serve's voice: what happened, then what the person can do. Class down has two
  *  (DOWN_UNREACHED, DOWN_ANSWERED); its WORDS entry is the not-reached one. */
@@ -59,7 +61,7 @@ const WORDS: Readonly<Record<ProviderErrorClass, (provider: string, kind: string
   release: (_provider, kind) => `this server's parts are on different AgentRun releases (usually an update still rolling out), so the daemon every ${kind} computer runs didn't match and nothing started. Starting the run again won't help until they're on one release.`,
   // Nobody refused it and nothing answered with an error: it was only slow. The run it was for is over by the time a person
   // reads this, and takes no message, so the words ask for a new run.
-  unready: (_provider, kind) => `the ${kind} did not get ready in time. Start a new run to try again.`,
+  unready: (_provider, kind) => `the ${kind}${NOT_READY}`,
   other: (provider) => `${provider} answered with an error. The server log has the details.`,
 };
 

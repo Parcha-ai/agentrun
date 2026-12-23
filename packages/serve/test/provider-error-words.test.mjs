@@ -16,6 +16,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey, serverIdOf } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { errorOfRow } from "../dist/run-failure.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
@@ -202,8 +203,11 @@ for (const [n, row] of ROWS.entries()) {
       return;
     }
     // Every start failure begins with its code, as capacity's does: the run reads computer_unavailable, reason unreached
-    // for a provider not reached, start_refused for any other.
+    // for a provider not reached or a computer not ready in time (retryable), start_refused for any other.
     assert.ok(error.message.startsWith("computer_unavailable: Docker could not start a sandbox computer: "), error.message);
+    const retryable = row.cls === "down" || row.cls === "unready";
+    const served = errorOfRow(error.message);
+    assert.deepEqual([served.code, served.retryable, served.details.reason], ["computer_unavailable", retryable, retryable ? "unreached" : "start_refused"]);
     sayOnly(error.message, row.cls, "Docker", "sandbox", "the run's failure words");
     loggedOnce(record.lines, lead, "run-1", "claim", row.cls, "the claim");
   });
