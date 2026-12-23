@@ -104,6 +104,12 @@ describe("raiseCap", () => {
     expect(new Headers(calls[0].init?.headers).get("content-type")).toBe("application/json");
     expect(calls[0].init?.credentials).toBe("same-origin");
   });
+
+  it("names the message the run's read gives as raise_after_message_id", async () => {
+    const { fn, calls } = fakeFetch(() => json(200, { run_id: "r1" }));
+    await createClient({ fetch: fn }).raiseCap("r1", 3, "msg-2");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ max_cost_usd: 3, after_message_id: "msg-2" });
+  });
 });
 
 describe("follow", () => {
