@@ -10,6 +10,9 @@
 //   conn-ok        the first token (MARKER_A); after a refusal of it (refused_fingerprint), the second (MARKER_B)
 //   conn-same      MARKER_A, even after a refusal of it
 //   conn-cut       MARKER_A; after a refusal of it, the connection closed with no answer
+//   conn-short     MARKER_A, which the worker holds for SHORT_MS alone (its expiry is that far past the worker's margin),
+//                  then MARKER_B
+//   conn-ends      as conn-short, then {"error": "connection_revoked"}
 //   conn-revoked   {"error": "connection_revoked"}
 //   conn-old       422 {"code": "unknown_kind"}, as a host from before the kind answers
 //   conn-expired   MARKER_A, already expired
@@ -52,6 +55,11 @@ function seal(token, binding) {
 }
 
 const fingerprint = (token) => `sha256:${createHash("sha256").update(token, "utf8").digest("hex")}`;
+/** The worker asks again once a token has a minute left (HOST_LOGIN_MARGIN_MS). */
+const SHORT_MS = 3_000;
+const short = () => new Date(Date.now() + 60_000 + SHORT_MS).toISOString();
+/** The runs that have had their first token. */
+const answered = new Set();
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
 
 const server = createServer((req, res) => {
@@ -81,6 +89,13 @@ const server = createServer((req, res) => {
         if (!ask.refused_fingerprint) return answerWith(MARKER_A);
         say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered: "cut" });
         return void req.socket.destroy();
+      case "conn-short":
+      case "conn-ends":
+        if (!answered.has(ask.run_id)) {
+          answered.add(ask.run_id);
+          return answerWith(MARKER_A, {}, short());
+        }
+        return ask.connection_id === "conn-short" ? answerWith(MARKER_B) : send(200, { error: "connection_revoked" }, "error");
       case "conn-revoked":
         return send(200, { error: "connection_revoked" }, "error");
       case "conn-old":

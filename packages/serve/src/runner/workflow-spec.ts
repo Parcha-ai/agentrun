@@ -27,7 +27,7 @@ import { runRevision } from "../default-tools.js";
 import { chargedCost, type DecisionProvider, DecisionProviderError, EffectFailure, inspectWorkflow, type LoadImage, type Workflow, type WorkflowDeps } from "@parcha/agentrun-dsl";
 import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
@@ -139,7 +139,7 @@ export interface WorkflowProvider {
   /** The route as the run's GenAI trace names it (adapter-run-spec.ts traceOfRoute). Absent: read from the fields above. */
   readonly trace?: RouteTrace;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
-  readonly refused?: (credential: string) => Promise<void>;
+  readonly refused?: ModelProxyOptions["credentialRefused"];
   /** The server's own key the route sends (model-route.ts ModelRoute.provider.key): what its provider says of it, the
    *  claim's proxy tells the runner (WorkflowSpecDeps.keyHeardFor). */
   readonly key?: string;

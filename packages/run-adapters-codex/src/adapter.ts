@@ -69,8 +69,9 @@ export interface CodexProvider {
   credential: () => Promise<string> | string;
   /** A person's ChatGPT plan (`credential` its access token), whose rules the proxy keeps (codexPolicy's `plan`). */
   plan?: boolean;
-  /** Told the credential a request was sent with when the provider answered 401 to it (ModelProxyOptions.credentialRefused). */
-  refused?: (credential: string) => void | Promise<void>;
+  /** Told the credential a request was sent with when the provider answered 401 to it, and may answer another to send it
+   *  again on (ModelProxyOptions.credentialRefused). */
+  refused?: ModelProxyOptions["credentialRefused"];
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */

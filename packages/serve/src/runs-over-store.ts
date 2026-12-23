@@ -44,7 +44,7 @@ import { importedAgentId } from "./workspace/disk-import.js";
 import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js";
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
-import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
+import { hostLoginModelOf, modelAccessOf, modelAccessRunIssues, planModelNamed } from "./model-access.js";
 import { webModelSpends } from "./decisions.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
@@ -692,7 +692,7 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
 
 /** The revision's body fields a start reads: its default cap, its place, and (agentic) its tools, for the place
  *  fallback. Read with the shapes the old start read them with. */
-type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; readonly tools?: readonly unknown[]; readonly learning?: import("./learning-setting.js").LearningSetting; readonly thinking?: unknown };
+type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; readonly tools?: readonly unknown[]; readonly model?: unknown; readonly learning?: import("./learning-setting.js").LearningSetting; readonly thinking?: unknown };
 
 /** The pieces a start needs that live in the server's request layer, not here: the leaf validators (the create body's field
  *  issues, the revision a run pins, a run's input against its schema, the hint told from the revision, a revision this host
@@ -1616,7 +1616,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
-  const model = modelRefused || internal ? undefined : await deps.modelOf(entry, revision, pane);
+  // On its host's ChatGPT login its model is the one its agent names, read from that name alone (planModelNamed): this
+  // server's keys, gateway and own ChatGPT sign-in choose none for it.
+  const modelAccess = modelAccessOf(body.model_access);
+  const model = modelRefused || internal ? undefined : modelAccess?.provider === "chatgpt" ? planModelNamed(rbody.model) : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
@@ -1665,15 +1668,15 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id, typeof ownRepo === "string" ? ownRepo : undefined) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
   if (picked.refused) throw invalid([{ field: "repo", reason: "not_allowed", message: picked.refused }]);
   // A model login its host supplies (RunCreate `model_access`, model-access.ts): its body's fields were checked with the
-  // rest; here what the run became, before anything is written. Its model is pinned to Anthropic's own Claude model, one
-  // the gateway names included, so no request of it is ever routed to the gateway (provider.ts providerFor).
-  const modelAccess = modelAccessOf(body.model_access);
+  // rest; here what the run became, before anything is written. On a Claude login its model is pinned to Anthropic's own
+  // Claude model, one the gateway names included, so no request of it is ever routed to the gateway (provider.ts
+  // providerFor); on a ChatGPT login it is the plan's model its agent names.
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
-    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [], webSpends: webModelSpends(planeEnv, plane.jev === "off") }, MODEL_PROVIDER);
+    const accessIssues = modelAccessRunIssues({ provider: modelAccess.provider, kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [], webSpends: webModelSpends(planeEnv, plane.jev === "off") }, MODEL_PROVIDER);
     if (accessIssues.length) throw invalid(accessIssues);
   }
-  const pinnedModel = modelAccess ? hostLoginModel(model, MODEL_PROVIDER) : model;
+  const pinnedModel = modelAccess ? hostLoginModelOf(modelAccess.provider, model, MODEL_PROVIDER) : model;
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};

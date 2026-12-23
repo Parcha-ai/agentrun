@@ -75,8 +75,19 @@ export interface ProxyUsage {
 }
 
 /** A provider credential its host can't give now, for good until a person acts (a sign-in signed out or expired): thrown
- *  by `ModelProxyOptions.credential`, its message (words for a person, never a credential) is the request's refusal. */
-export class CredentialUnavailable extends Error {}
+ *  by `ModelProxyOptions.credential`, its message (words for a person, never a credential) is the request's refusal.
+ *  `endsTurn`: the harness is told it too (`onFinal`), so its turn ends in these words whatever its client makes of the
+ *  refusal; and thrown by `credentialRefused`, it is the answer to the request the provider refused. */
+export class CredentialUnavailable extends Error {
+  readonly endsTurn: boolean;
+  constructor(message?: string, options: { readonly endsTurn?: boolean } = {}) {
+    super(message);
+    this.endsTurn = options.endsTurn === true;
+  }
+}
+
+/** The code a request is refused with where its credential is gone (CredentialUnavailable). */
+const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
 
 /** What one provider-native web search costs, in USD, beside the tokens: $10 per 1,000 searches (Anthropic's "Web search tool"
  *  and OpenAI's "Web search (all models)" list the same price). The one figure every fee reads: the proxy policies of the
@@ -909,8 +920,12 @@ export interface ModelProxyOptions {
    *  provider (a free route it may not serve), as a status code only, never a body or a key. */
   onResponse?: (response: { method: string; path: string; free: boolean; status: number }) => void;
   /** Told the credential a request was sent with when the provider answered 401 to it, so a host whose credential
-   *  renews (a sign-in's token) can renew it before the next request. Never logged. */
-  credentialRefused?: (credential: string) => void | Promise<void>;
+   *  renews (a sign-in's token) can renew it before the next request. Never logged. A host that answers another
+   *  credential has the same request sent once more on it, before the client hears anything: the 401 was not paid, and
+   *  the request keeps its one admission. `again`: the credential refused is that second one, and no answer sends the
+   *  request a third time. A CredentialUnavailable that `endsTurn` is the request's answer, in the host's words; with
+   *  nothing answered, or any other error, the 401 reaches the client as the provider said it. */
+  credentialRefused?: (credential: string, refusal: { readonly again: boolean }) => string | void | Promise<string | void>;
   /** Told, once per paid request the provider answered with an error status (never a gateway's 504 or 524, which says
    *  only that the gateway gave up), after its client has the answer: the status, the provider's own words (its error's
    *  message, else the body's first words) as the harness was sent them (the credential and the host's header values
@@ -2318,6 +2333,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     res.end(JSON.stringify({ error: { message, type: "agentrun_proxy", ...(code ? { code } : {}) } }));
   };
 
+  /** Tells the harness, which ends its turn in `message` (onFinal). */
+  const tellFinal = (message: string, code: string) => {
+    try {
+      options.onFinal?.(message, code);
+    } catch (error) {
+      say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  };
+
   /** Serves one request. A note it took and did not bring to its admission (it left before `beforeRequest`: a body with
    *  the note that could not be serialized, an error) is given back to the host then, however it left, so the next
    *  request can take it at once. A request is counted before it takes one, so a client that goes while its request is
@@ -2485,26 +2509,32 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
     // refused without being admitted, so it is never booked and spends no turn.
     let credential = "";
+    const setHeader = (name: string, value: string) => {
+      for (const sent of Object.keys(headers)) if (sent.toLowerCase() === name.toLowerCase()) delete headers[sent];
+      headers[name] = value;
+    };
     try {
       credential = await options.credential();
     } catch (error) {
       say(`model proxy (${policy.id}): the provider credential could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       // A credential its host says is gone (signed out, expired) is refused in the host's words, which the client does
       // not try again.
-      if (error instanceof CredentialUnavailable) return refuse(res, refusedStatus, error.message, req, "credential_unavailable");
+      if (error instanceof CredentialUnavailable) {
+        refuse(res, refusedStatus, error.message, req, CREDENTIAL_UNAVAILABLE);
+        if (error.endsTurn) tellFinal(error.message, CREDENTIAL_UNAVAILABLE);
+        return;
+      }
     }
     if (!credential) return refuse(res, 500, "the session has no provider credential", req);
+    /** Every credential this request went on, each cut from the provider's words. */
+    const credentials = [credential];
     try {
       // OpenRouter's attribution, then the host's own headers, over any the client sent by those names; then the
       // credential's, over everything. A name replaces any other spelling of it, so no two headers of one name reach the
       // provider combined.
-      const set = (name: string, value: string) => {
-        for (const sent of Object.keys(headers)) if (sent.toLowerCase() === name.toLowerCase()) delete headers[sent];
-        headers[name] = value;
-      };
-      for (const [name, value] of Object.entries(attribution)) set(name, value);
-      for (const [name, value] of Object.entries(hostHeaders)) set(name, value);
-      for (const [name, value] of Object.entries(policy.authHeaders(credential))) set(name, value);
+      for (const [name, value] of Object.entries(attribution)) setHeader(name, value);
+      for (const [name, value] of Object.entries(hostHeaders)) setHeader(name, value);
+      for (const [name, value] of Object.entries(policy.authHeaders(credential))) setHeader(name, value);
     } catch (error) {
       say(`model proxy (${policy.id}): the policy could not build the provider's credential headers`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return refuse(res, 500, "the provider's credential headers could not be built", req);
@@ -2811,6 +2841,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       tellFiltered(text);
       tellCut(text);
     };
+    /** The host's callback for the provider's status: one that throws must not lose the answer or its booking. */
+    const tellResponse = (status: number): void => {
+      try {
+        options.onResponse?.({ method: route.method, path: route.path, free: route.free === true, status });
+      } catch (error) {
+        say(`model proxy (${policy.id}): onResponse threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+    };
     /** The answer's events, whole, at most a window of each: what tellEvent reads. */
     const events = eventReader(window);
     /** One whole event of a successful answer: whether it is the provider's error, read by streamErrorOf as the booking
@@ -2834,8 +2872,35 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       move({ kind: "send", at: clock() });
       if (options.gateway === "litellm") stopCount?.start();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      const send = () => forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      let upstream = await send();
       downstream.waitProvider();
+      /** The host's words where it has no credential in a refused one's place (CredentialUnavailable that endsTurn). */
+      let gone: string | undefined;
+      /** The host's answer to a 401 on `refused`: another credential to send this request on, if it gave one. */
+      const renewedAfter = async (refused: string, again: boolean): Promise<string | undefined> => {
+        try {
+          const next = await options.credentialRefused!(refused, { again });
+          return typeof next === "string" && next !== "" ? next : undefined;
+        } catch (error) {
+          if (error instanceof CredentialUnavailable && error.endsTurn) gone = error.message;
+          say(`model proxy (${policy.id}): the host could not renew a refused credential`);
+          return undefined;
+        }
+      };
+      if (upstream.status === 401 && options.credentialRefused) {
+        const next = await renewedAfter(credential, false);
+        if (next !== undefined && !controller.signal.aborted) {
+          tellResponse(upstream.status);
+          await upstream.body?.cancel().catch(() => {});
+          credentials.push(next);
+          for (const [name, value] of Object.entries(policy.authHeaders(next))) setHeader(name, value);
+          downstream.waitProvider();
+          upstream = await send();
+          downstream.waitProvider();
+          if (upstream.status === 401) await renewedAfter(next, true);
+        }
+      }
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut && policy.capCutAnswer) {
@@ -2853,29 +2918,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
-      try {
-        options.onResponse?.({ method: route.method, path: route.path, free: route.free === true, status: upstream.status });
-      } catch (error) {
-        say(`model proxy (${policy.id}): onResponse threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      }
-      if (upstream.status === 401 && options.credentialRefused) {
-        try {
-          await options.credentialRefused(credential);
-        } catch {
-          say(`model proxy (${policy.id}): the host could not renew a refused credential`);
-        }
-      }
+      tellResponse(upstream.status);
       // An error no retry mends (ProviderPolicy.finalError, a plan's limit reached): its client is answered the policy's
       // words at refusedStatus, a status it never asks again on, in place of the provider's. It was not paid: booked as
       // the provider's error answer is, at nothing.
       // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
       // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
       // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
-      if (!upstream.ok && (policy.finalError || upstream.status === 400 || upstream.status === 404)) {
+      // And so is a refused credential its host has none in place of (`gone`), in the host's words.
+      if (!upstream.ok && (policy.finalError || gone !== undefined || upstream.status === 400 || upstream.status === 404)) {
         const text = await upstream.text();
-        let final: { message: string; code: string } | undefined;
+        let final: { message: string; code: string } | undefined = gone === undefined ? undefined : { message: gone, code: CREDENTIAL_UNAVAILABLE };
         try {
-          final = policy.finalError?.(upstream.status, text, { answering });
+          final ??= policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -2894,13 +2949,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ? new Response(JSON.stringify({ error: { message: final.message, type: "agentrun_proxy", code: final.code } }), { status: refusedStatus, headers: { ...providerIdsOf(upstream.headers), "content-type": "application/json" } })
           : new Response(text, { status: upstream.status, headers });
         // The harness ends the turn in the policy's words, whatever its client makes of the answer.
-        if (final) {
-          try {
-            options.onFinal?.(final.message, final.code);
-          } catch (error) {
-            say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-          }
-        }
+        if (final) tellFinal(final.message, final.code);
       }
       // Its ids are kept before its body is read: from here the provider has seen it, whatever cuts it off.
       ids = route.free ? undefined : providerIdsOf(upstream.headers);
@@ -2935,7 +2984,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       eventStream = upstream.ok && /^text\/event-stream\b/i.test(contentType);
       const relay = errorCut(
         !upstream.ok ? "error" : eventStream ? "events" : "as-is",
-        echoForms([credential, ...hostValues.filter((value) => value.length >= MIN_ECHO)]),
+        echoForms([...credentials, ...hostValues.filter((value) => value.length >= MIN_ECHO)]),
         options.redact,
         (message) => say(`model proxy (${policy.id}): ${message}`),
         echoForms(hostValues.filter((value) => value.length < MIN_ECHO)),
@@ -3051,11 +3100,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         else res.destroy();
         if (answering && options.onFinal) {
           stopTold = `stopped after ${Math.round(stallMs / 1000)} s with nothing from the model`;
-          try {
-            options.onFinal(words, MODEL_STALLED);
-          } catch (error) {
-            say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-          }
+          tellFinal(words, MODEL_STALLED);
         }
       } else if (!res.headersSent) refuse(res, 502, "the provider did not answer", req);
       else res.destroy();
@@ -3096,7 +3141,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // In the provider's words, the credential and the host's header values cut, then the host's redactor, as its client
     // was sent them.
     const wordsOf = (said: string) => {
-      const words = errorCut("error", echoForms([credential, ...Object.values(hostHeaders)]), options.redact, (message) => say(`model proxy (${policy.id}): ${message}`));
+      const words = errorCut("error", echoForms([...credentials, ...Object.values(hostHeaders)]), options.redact, (message) => say(`model proxy (${policy.id}): ${message}`));
       return `${words.push(said)}${words.end()}`.slice(0, 300);
     };
     // An error answer cut part way is still an error answer: its status says it was not paid.

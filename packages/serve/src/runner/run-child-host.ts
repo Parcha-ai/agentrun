@@ -2164,7 +2164,7 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
   // own login, never a key.
   if (launch.modelAccess) {
     const refusal = claimRefusal({
-      isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
+      provider: launch.modelAccess.provider, isolation: isolation.kind, harness, inRunner: runsInRunner(harness, launch), personStarted: personStarted(launch),
       learns: launch.learning !== undefined, subagents: launch.subagents?.enabled === true, model: launch.model,
       modelKey: (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined,
       // This runner asks its server's launch hook for the login (heldFor modelLogin), so it has a source where the server

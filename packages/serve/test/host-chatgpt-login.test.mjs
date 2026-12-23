@@ -1,0 +1,273 @@
+// A run on a person's ChatGPT login its host supplies (RunCreate `model_access`, provider `chatgpt`): the Codex harness on
+// that login, end to end. The host seals the token to the run's own process (fixtures/model-login-host.mjs, a process of
+// its own); that process's model proxy is the only thing that sends it, to OpenAI alone; Codex holds the proxy's session
+// key and nothing of the login. A token near its end is asked for again; one OpenAI refuses is one new ask, and the same
+// request sent again; every other end is the turn's typed failure, never a key, a gateway or this server's own sign-in.
+//
+// Codex is the stand-in that speaks its app-server protocol (run-adapters-codex/test/fake-app-server.mjs), and OpenAI a
+// server in this process. Every token is made up, and nothing leaves 127.0.0.1.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { MODEL_KEYS } from "../dist/model.js";
+import { modelAccessOf, MODEL_LOGIN_FAILURES as F } from "../dist/model-access.js";
+import { sealModelLogin, tokenFingerprint } from "../dist/model-login-envelope.js";
+import { hostModelLogin, hostPlanOf } from "../dist/runner/host-model-login.js";
+import { putSealedKey } from "../dist/server-keys.js";
+import { absent, filesText, relayed, standInHelper, storeText } from "./host-login-support.mjs";
+import { agent, client, follow, startInProcessRunner, whenFree, withEnv } from "./support.mjs";
+
+const CODEX_FAKE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
+const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_CODEX", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", ...MODEL_KEYS.map((row) => row.field)];
+const MODEL = "chatgpt/gpt-6.1-sol";
+const ACCESS = { kind: "host_login", provider: "chatgpt", generation: 5 };
+
+/** OpenAI's Responses API, in this process. Each request is kept: which of the host's tokens it came with (`token`: "a",
+ *  "b", or the bearer's own text when it is neither), its path and its body. One with a token of `refuses` is a 401; any
+ *  other takes the next of `replies` (the last one again after that): `{ text }`, or `{ call }`, a call to that tool,
+ *  answered `afterMs` late. */
+async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] } = {}) {
+  const requests = [];
+  let answered = 0;
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bearer = req.headers.authorization ?? "";
+    const token = /-login-([ab])-/.exec(bearer)?.[1] ?? bearer;
+    requests.push({ token, path: `${req.method} ${req.url}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") });
+    // As a provider echoes a wrong key back: whatever it says of the token must not reach the run.
+    if (refuses.includes(token)) return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `Incorrect API key provided: ${bearer.slice(7)}`, type: "invalid_request_error", code: "invalid_api_key" } }));
+    const reply = replies[Math.min(answered++, replies.length - 1)];
+    if (reply.afterMs) await new Promise((resolve) => setTimeout(resolve, reply.afterMs));
+    const id = `${answered}`;
+    const item = reply.call
+      ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: reply.call, arguments: "{}", status: "completed" }
+      : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text, annotations: [] }] };
+    const events = [
+      { type: "response.created", response: { id: `resp_${id}`, status: "in_progress", output: [] } },
+      { type: "response.output_item.added", output_index: 0, item: reply.call ? { ...item, arguments: "" } : { ...item, content: [] } },
+      ...(reply.call ? [] : [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: reply.text }]),
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { id: `resp_${id}`, status: "completed", output: [item], usage: { input_tokens: 120, output_tokens: 12, total_tokens: 132 } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, tokens: () => requests.map((one) => one.token) };
+}
+
+/** A server apart from its runner, with a host and a Codex agent, its runner's runs users of their own. `env`: the
+ *  server's and the runner's own settings (a key, a gateway). `plan`: the server is signed in to ChatGPT itself.
+ *  `start(connection)` starts a run on the host's login; `end(runId)` waits for its end and reads it. `codexSaw()`: every
+ *  environment, argument and config file Codex was started with, and every frame it was sent. */
+async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition = {} } = {}) {
+  withEnv(t, { AGENTRUN_CODEX_STANDIN: "1", ...env }, [...MODEL_VARS.filter((name) => !(name in env)), "AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  const made = await relayed(t);
+  const { server, store, data, runnerData, sealKey, dir } = made;
+  const [started, frames] = [join(dir, "codex-started"), join(dir, "codex-frames")];
+  const codex = join(dir, "codex-stand-in");
+  writeFileSync(codex, `#!/bin/sh\n{ env; echo "$@"; cat "$CODEX_HOME/config.toml"; } >> ${JSON.stringify(started)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CODEX_FAKE)} "$@"\n`, { mode: 0o755 });
+  withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
+  if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
+  const openai = await fakeOpenAI(t, fake);
+  const api = client(server.baseUrl, server.token);
+  const lines = [];
+  const saved = await whenFree(() => api("POST", "/agents", agent("coder", { harness: "codex", model: MODEL, ...definition })));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: openai.url, log: (line) => void lines.push(line) } });
+  t.after(() => close());
+  const { CHATGPT_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
+  /** This checkout's version is the last release's, which a server reads as a build before the login: say one after it. */
+  const known = async () => {
+    for (const end = Date.now() + 15_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      for (const row of await store.runners.live(60_000)) await store.runners.put({ ...row, version: CHATGPT_LOGIN_FLOOR });
+      const { run_isolation: isolation, features } = (await api("GET", "/capabilities")).body;
+      if (isolation === "uid" && features.model_login_providers?.includes("chatgpt")) return;
+      assert.ok(Date.now() < end, `${isolation}, ${JSON.stringify(features.model_login_providers)}`);
+    }
+  };
+  const post = async (connection, body = {}, id = "coder") => {
+    await known();
+    return whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "Do the task." }, model_access: { ...ACCESS, connection_id: connection }, ...body }));
+  };
+  const start = async (connection, body) => {
+    const run = await post(connection, body);
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const end = async (runId) => {
+    const { rows: timeline } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 100_000 });
+    return { view: (await api("GET", `/runs/${runId}`)).body, timeline };
+  };
+  const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
+  return { ...made, api, openai, lines, post, start, end, close, codexSaw };
+}
+
+/** What the host was asked, one line per ask: what it answered, and the refused token named. */
+const askedOf = (host, markers) => host.asks.map(({ ask, answered }) => [answered, ask.refused_fingerprint === undefined ? undefined : ask.refused_fingerprint === tokenFingerprint(markers.a) ? "a" : ask.refused_fingerprint === tokenFingerprint(markers.b) ? "b" : "another"]);
+
+/** A claim's login over a host that answers each ask with the next of `answers`: a token, or a refusal's code. */
+function planOver(answers) {
+  const claim = { runId: "run_plan", epoch: 1, turn: 0 };
+  const access = modelAccessOf({ ...ACCESS, connection_id: "conn-ok" });
+  const asks = [];
+  const login = hostModelLogin({ claim, access, hold: () => {}, ask: async ({ workerPublicKey, refusedFingerprint }) => {
+    asks.push(refusedFingerprint);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const answer = answers.shift();
+    if (answer in F) return { code: F[answer], words: "its host said so" };
+    const [eventId, expiresAt] = [`evt-${asks.length}`, new Date(Date.now() + 3_600_000).toISOString()];
+    return { eventId, login: { envelope: sealModelLogin(answer, { eventId, ...claim, provider: "chatgpt", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt }), expires_at: expiresAt } };
+  } });
+  return { plan: hostPlanOf(login, "gpt-6.1-sol"), asks };
+}
+const [ONE, TWO] = ["one", "two"].map((which) => `not-a-secret-token-${which}`);
+
+test("requests out together on one token OpenAI refuses are one new ask, and each goes on with the new token", async () => {
+  const { plan, asks } = planOver([ONE, TWO]);
+  assert.deepEqual(await Promise.all([plan.token(), plan.token()]), [ONE, ONE]);
+  assert.deepEqual(await Promise.all([plan.refused(ONE, { again: false }), plan.refused(ONE, { again: false })]), [TWO, TWO]);
+  assert.equal(await plan.refused(ONE, { again: false }), TWO, "one answered later still");
+  assert.equal(await plan.token(), TWO);
+  assert.deepEqual(asks, [undefined, tokenFingerprint(ONE)]);
+});
+
+test("once the login is refused for good, every later request of the claim ends in the same words and the host is asked nothing more", async () => {
+  for (const [answers, refuse, code] of [
+    [[ONE, "refused"], (plan) => plan.refused(ONE, { again: false }), F.refused],
+    [[ONE, TWO], async (plan) => { await plan.refused(ONE, { again: false }); return plan.refused(TWO, { again: true }); }, F.tokenRefused],
+  ]) {
+    const { plan, asks } = planOver([...answers, "not-a-secret-token-never"]);
+    assert.equal(await plan.token(), ONE);
+    const ends = (error) => error.endsTurn === true && error.message.startsWith(`${code}: `);
+    await assert.rejects(refuse(plan), ends);
+    await assert.rejects(plan.token(), ends);
+    await assert.rejects(plan.refused(ONE, { again: false }), ends);
+    assert.equal(asks.length, 2);
+  }
+});
+
+test("a Codex run on its host's ChatGPT login and a follow-up run to their ends on a server with no ChatGPT sign-in and no key: OpenAI gets the host's token, usage is billed to the plan at no price, and nothing but the run's own proxy ever holds it", { timeout: 180_000 }, async (t) => {
+  const { api, start, end, openai, host, markers, rows, lines, data, runnerData, codexSaw, close } = await chatgptServer(t, { openai: { replies: [{ call: "no_such_tool" }, { text: "Forty-two." }] } });
+  const runId = await start("conn-ok");
+  const first = await end(runId);
+  assert.equal(first.view.status, "completed", JSON.stringify(first.view.error));
+  assert.deepEqual(askedOf(host, markers), [["sealed A", undefined]], "one ask for the turn's two requests");
+  const [ask] = host.asks;
+  assert.equal(ask.verified, true);
+  assert.deepEqual([ask.ask.run_id, ask.ask.provider, ask.ask.connection_id, ask.ask.generation], [runId, "chatgpt", "conn-ok", 5]);
+  assert.deepEqual(openai.requests.map((one) => [one.path, one.token, one.body.model]), [["POST /v1/responses", "a", "gpt-6.1-sol"], ["POST /v1/responses", "a", "gpt-6.1-sol"]]);
+
+  const said = await api("POST", `/runs/${runId}/messages`, { content: "And again?" });
+  assert.equal(said.status, 202, JSON.stringify(said.body));
+  const second = await end(runId);
+  assert.equal(second.view.status, "completed", JSON.stringify(second.view.error));
+  assert.equal(openai.requests.length, 3);
+  assert.equal(openai.requests[2].token, "a");
+  assert.match(JSON.stringify(openai.requests[2].body.input), /And again\?/);
+  assert.match(JSON.stringify(openai.requests[2].body.input), /Do the task\./, "the follow-up goes on in the same conversation");
+
+  const usage = await api("GET", `/runs/${runId}/usage`);
+  const models = usage.body.lines.filter((line) => line.meter === "tokens");
+  assert.ok(models.length > 0);
+  for (const line of models) {
+    assert.deepEqual([line.billing, line.billable, line.usd, line.charged_by], ["plan", false, 0, null], JSON.stringify(line));
+    assert.ok(line.quantity > 0);
+  }
+
+  const tokens = [markers.a, markers.b];
+  const saw = codexSaw();
+  assert.match(saw, /And again\?/, "positive control: the stand-in kept what Codex was sent");
+  assert.match(saw, /^PATH=/m, "positive control: its environment");
+  assert.match(saw, /base_url = "http:\/\/127\.0\.0\.1:/, "positive control: and its config, which names the run's own proxy");
+  absent(saw, "Codex's environment, arguments, config or frames", tokens);
+  absent(storeText(data), "the store", tokens);
+  absent(rows.join("\n"), "a relay row", tokens);
+  absent(lines.join("\n"), "the runner's or the run's log", tokens);
+  absent(JSON.stringify([first, second, usage.body]), "a read of the run", tokens);
+  await close();
+  absent(filesText(data), "the server's folder", tokens);
+  const files = filesText(runnerData);
+  assert.match(files, /Do the task\./, "positive control: the run's conversation is among the files read");
+  absent(files, "the runner's folder", tokens);
+});
+
+test("a token that ends mid-run is asked for again before the next request, and the run goes on to its end on the new one", { timeout: 120_000 }, async (t) => {
+  const { start, end, openai, host, markers } = await chatgptServer(t, { openai: { replies: [{ call: "no_such_tool", afterMs: 4_000 }, { text: "Done." }] } });
+  const { view } = await end(await start("conn-short"));
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(openai.tokens(), ["a", "b"]);
+  assert.deepEqual(askedOf(host, markers), [["sealed A", undefined], ["sealed B", undefined]], "no token was refused, so none is named");
+});
+
+test("a token OpenAI refuses is one new ask that names its fingerprint; the same request goes again on the new token, and the run to its end", { timeout: 120_000 }, async (t) => {
+  const { start, end, openai, host, markers, data } = await chatgptServer(t, { openai: { refuses: ["a"] } });
+  const { view } = await end(await start("conn-ok"));
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(openai.tokens(), ["a", "b"]);
+  assert.deepEqual(openai.requests[1].body, openai.requests[0].body, "the same request");
+  assert.deepEqual(askedOf(host, markers), [["sealed A", undefined], ["sealed B", "a"]]);
+  absent(storeText(data), "the store", [markers.a, markers.b]);
+});
+
+for (const [why, connection, openaiAs, code, asked, sent] of [
+  ["the new token is refused too", "conn-ok", { refuses: ["a", "b"] }, "model_login_token_refused", [["sealed A", undefined], ["sealed B", "a"]], ["a", "b"]],
+  ["the host answers with the refused token again", "conn-same", { refuses: ["a"] }, "model_login_token_refused", [["sealed A", undefined], ["sealed A", "a"]], ["a"]],
+  ["the host gives no answer after a refusal", "conn-cut", { refuses: ["a"] }, "model_login_unanswered", [["sealed A", undefined], ["cut", "a"]], ["a"]],
+  ["the host refuses before the run", "conn-revoked", {}, "model_login_refused", [["error", undefined]], []],
+  ["the host refuses to renew a token that ends mid-run", "conn-ends", { replies: [{ call: "no_such_tool", afterMs: 4_000 }, { text: "Never." }] }, "model_login_refused", [["sealed A", undefined], ["error", undefined]], ["a"]],
+]) {
+  test(`${why}: the turn ends in its typed failure and nothing more is sent`, { timeout: 120_000 }, async (t) => {
+    // A key and a sign-in of the server's own are there, and neither ever pays for the run.
+    const signIn = `fake-server-sign-in-${randomBytes(8).toString("hex")}`;
+    const { start, end, openai, host, markers, data } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret" }, plan: signIn, openai: openaiAs });
+    const { view } = await end(await start(connection));
+    assert.equal(view.status, "failed", JSON.stringify(view));
+    assert.match(view.error.message, new RegExp(`^${code}: `), JSON.stringify(view.error));
+    assert.equal(view.error.details.reason, "harness_signin");
+    assert.deepEqual(askedOf(host, markers), asked);
+    assert.deepEqual(openai.tokens(), sent);
+    absent(JSON.stringify(view), "the run's read", [markers.a, markers.b]);
+    absent(storeText(data), "the store", [markers.a, markers.b]);
+  });
+}
+
+for (const [why, options] of [
+  ["a server key and the server's own ChatGPT sign-in", { env: { OPENAI_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret-either" }, plan: `fake-server-sign-in-${randomBytes(8).toString("hex")}` }],
+  ["a model gateway and its key", { env: { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL: "gpt-6.1-sol" } }],
+]) {
+  test(`beside ${why}, every request still goes on the host's login`, { timeout: 120_000 }, async (t) => {
+    const { start, end, openai, host, markers } = await chatgptServer(t, options);
+    const { view } = await end(await start("conn-ok", { max_cost_usd: 1 }));
+    assert.equal(view.status, "completed", JSON.stringify(view.error));
+    assert.deepEqual(openai.tokens(), ["a"]);
+    assert.deepEqual(askedOf(host, markers), [["sealed A", undefined]]);
+  });
+}
+
+test("a start on a ChatGPT login is refused by its code for another harness, another model or none; and a Claude login on Codex as before; nothing is asked or written", { timeout: 120_000 }, async (t) => {
+  const { api, post, host, openai } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret", ANTHROPIC_API_KEY: "not-a-secret" } });
+  for (const [id, definition] of [["keyed", { harness: "codex", model: "openai/gpt-6.1-sol" }], ["plain", { harness: "codex" }], ["claude", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5" }], ["pi", { harness: "pi", model: MODEL }]]) {
+    const saved = await api("POST", "/agents", agent(id, definition));
+    assert.equal(saved.status, 201, `${id}: ${JSON.stringify(saved.body)}`);
+  }
+  const refusals = async (id, body) => {
+    const refused = await post("conn-ok", body, id);
+    assert.equal(refused.status, 422, `${id}: ${JSON.stringify(refused.body)}`);
+    assert.ok(refused.body.error.fields.every((field) => field.field === "model_access"), JSON.stringify(refused.body.error.fields));
+    return refused.body.error.fields.map((field) => field.code);
+  };
+  assert.deepEqual(await refusals("keyed"), ["model_access_model"]);
+  assert.deepEqual(await refusals("plain"), ["model_access_model"]);
+  assert.deepEqual(await refusals("claude"), ["model_access_harness", "model_access_model"]);
+  assert.deepEqual(await refusals("pi"), ["model_access_harness"]);
+  assert.deepEqual(await refusals("keyed", { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-ok", generation: 5 } }), ["model_access_harness", "model_access_model"]);
+  assert.deepEqual((await api("GET", "/runs")).body.runs, []);
+  assert.deepEqual(host.asks, []);
+  assert.deepEqual(openai.requests, []);
+});

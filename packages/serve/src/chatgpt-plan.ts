@@ -118,9 +118,12 @@ export interface PlanReader {
   readonly models: readonly string[];
   token(): Promise<string>;
   /** Told OpenAI answered 401 to a request sent with `sent`: the next token() renews it, unless the store already holds
-   *  another. */
-  refused(sent: string): Promise<void>;
+   *  another. One that answers a token has that same request sent again on it, once (`again`: this one was). */
+  refused(sent: string, refusal?: { readonly again: boolean }): Promise<string | void>;
   watch(listener: (tokens: string[]) => void): void;
+  /** On a login the run's host supplies (model-access.ts, runner/host-model-login.ts hostPlanOf), never this server's own
+   *  sign-in: the run's requests all go on it, or nowhere (provider.ts providerFor). `testBaseUrl`: a test's OpenAI. */
+  readonly hostLogin?: { readonly testBaseUrl?: string };
 }
 
 /** Where an environment object carries the plan's reader: a symbol, so no spawn, spread into an env list or JSON of it
