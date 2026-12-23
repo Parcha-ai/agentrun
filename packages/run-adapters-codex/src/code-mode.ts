@@ -82,7 +82,7 @@ export interface CodeModeDeps {
    *  not a nested call of it ran first (a script that lost its host part way is no completed turn); or the host left the
    *  `exec` or `wait` unanswered for `ms` (HOST_SILENCE_MS past its yield), with no nested call of it running. Not for an
    *  output this drive wrote itself (a recovered exec's). `text`: what to say of it. */
-  hostFailed?(text: string): void;
+  hostFailed?(text: string, exec?: string): void;
   /** False: the host's silence is not timed, and only what Codex answers tells `hostFailed`. */
   timed?: false;
   /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
@@ -311,7 +311,7 @@ export function codeMode(deps: CodeModeDeps) {
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
     if (said.kind === "finished") ended.add(said.exec);
-    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`);
+    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`, said.exec);
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
     else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);

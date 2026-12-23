@@ -426,3 +426,25 @@ test("a sub-agent's own web search is a call of its own, on the live events and 
   assert.equal(rows[0][2].query, query);
   await a.close();
 });
+
+test("a sub-agent started with a history that holds a script a restart answered fails nothing", { skip, timeout: 60_000 }, async (t) => {
+  let running;
+  const reached = new Promise((resolve) => (running = resolve));
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return [words('child done')];
+    return k === 0 ? [lookupBy(CODE, 'x')] : w.forked ? [words('main done')] : ((w.forked = true), [spawn('child_a', 'all')]);
+  }, { call: async (_args, { signal }) => (running(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true }))) });
+  const stop = new AbortController();
+  const a = await w.open_(stop.signal);
+  await a.send('go');
+  await reached;
+  stop.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  const b = await w.open_();
+  await b.recover();
+  const end = await b.turnEnd();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.ok(outputs(w.bodies.find((one) => one.who !== ROOT).body).some((o) => o.includes('cut short')), 'its history holds the script');
+  await b.close();
+});
