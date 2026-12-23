@@ -617,12 +617,13 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     ? (await run.harness.inspect(context)).submissions.filter((one) => one.conversationId === root.id && one.type === "input").at(-1)
     : undefined;
   if (later) input = await run.harness.submission(later.id, context);
-  /** Whether the root ever took an input: a run started blank that had its turns is idle, never new, on a later claim. */
+  /** Whether the root ever took an input: a run started blank that had its turns is idle, never new, on a later claim. An
+   *  input entry with no request id is the job as the run's learned workflow took it first, which its agent never had. */
   const hadTurn = async (): Promise<boolean> => {
     let cursor: Cursor | undefined;
     do {
       const page = await root.entries({ order: "ascending" }, TURN_PAGE, cursor, context);
-      if (page.items.some((entry) => entry.kind === "pi.user" || entry.kind === KINDS.input)) return true;
+      if (page.items.some((entry) => entry.kind === "pi.user" || (entry.kind === KINDS.input && typeof (entry.data as { requestId?: unknown } | undefined)?.requestId === "string"))) return true;
       cursor = page.next;
     } while (cursor !== undefined);
     return false;
