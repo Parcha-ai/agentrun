@@ -1,7 +1,7 @@
 // DeepSeek on the run's key (https://api-docs.deepseek.com/guides/search): /v1/tools/search for web_search,
 // /v1/tools/fetch for web_fetch, each one paid request (fees.ts deepseekFeeOf) through the run's Pay, as a bearer. A 401
 // refuses the key for the run; a 403 does not, since a fetch answers one for a URL its policy denies.
-import { deepseekChargeOf, deepseekFeeOf, type Pay } from "../fees.js";
+import { deepseekBilledOf, deepseekChargeOf, deepseekFeeOf, type Pay } from "../fees.js";
 import { clip, markdownRead, type Read, TITLE_CAP } from "../page.js";
 import { failed, failure, type Hit, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun } from "../provider.js";
@@ -17,7 +17,7 @@ const FETCH_PATH = "/v1/tools/fetch";
 
 /** DeepSeek on `apiKey`, each request paid through `pay`. */
 export const deepseekClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = DEEPSEEK_API_URL): Keyed =>
-  keyedClient({ who: "DeepSeek", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: deepseekFeeOf, chargeOf: deepseekChargeOf, timeoutMs: DEEPSEEK_MS, refuseOn: [401] }, send, pay);
+  keyedClient({ who: "DeepSeek", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: deepseekFeeOf, chargeOf: deepseekChargeOf, billedOf: deepseekBilledOf, timeoutMs: DEEPSEEK_MS, refuseOn: [401] }, send, pay);
 
 /** `{objective, queries?, n?, after?}` (searchArgs) searched through `client` (null: the run holds no key): the first
  *  keyword query, `after` as the operator DeepSeek reads, and the objective as the question behind it. */
