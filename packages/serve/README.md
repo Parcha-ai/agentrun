@@ -2403,8 +2403,9 @@ On `GET /v2/runs/{id}/timeline`, look for `phase` rows with `sandbox`. The repor
 `policy_version: "sandbox/1"`. This identifies the interpretation of the fields. It does not identify an immutable grant.
 
 - A runner's launch reports the child process and user separation when known. `filesystem: "run_folder"` describes
-  the run's file tools only. The shell runs on a computer, on serverless exec (`local`), or is absent (`none`).
-  `command_credentials` describes the GitHub and 1Password environment grants configured for these commands.
+  the run's file tools only. The run-folder shell runs on a computer, on serverless exec (`local`), or is absent
+  (`none`). A computer can still expose its own commands without a run-folder shell.
+  `command_credentials` describes the GitHub and 1Password environment grants configured for either kind of command.
   A configured grant can go unused. A bash policy withholds these grants. A serverless `deny_requested` records
   the request alone.
 - For a computer, `requested` is the saved network request, `selected` the provider spec, and `enforced` the mode

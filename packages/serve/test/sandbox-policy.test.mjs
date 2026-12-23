@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computerObservation, denial, runnerPolicy, sandboxEvent, sandboxReporter } from "../dist/sandbox-policy.js";
+import { computerObservation, denial, runnerPolicy, sandboxReporter } from "../dist/sandbox-policy.js";
+import { sandboxEvent } from "../dist/timeline/sandbox.js";
 import { keepPresence } from "../dist/runner/presence.js";
 import { serve } from "./support.mjs";
 
@@ -39,6 +40,12 @@ test("a flood coalesces by reason and phase and leaves room for an unknown outco
   assert.equal(events.at(-1).next, "reconcile");
   assert.equal(new Set(events.map(event => event.operation_id)).size, events.length);
   for (const event of events) assert.deepEqual(sandboxEvent(event), event);
+});
+
+test("a computer can still receive command grants without a run-folder shell", () => {
+  assert.equal(runnerPolicy("process", "none", undefined, true).command_credentials, "configured");
+  assert.equal(runnerPolicy("process", "none", "read-only", true).command_credentials, "withheld");
+  assert.equal(runnerPolicy("process", "none", undefined, false).command_credentials, "unset");
 });
 
 test("only host decisions can assert non-dispatch, never a provider code or arbitrary returned text", () => {

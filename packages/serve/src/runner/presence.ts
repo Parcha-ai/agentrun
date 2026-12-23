@@ -13,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
-import { POLICY_VERSION } from "../sandbox-policy.js";
+import { POLICY_VERSION } from "../timeline/sandbox.js";
 import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";

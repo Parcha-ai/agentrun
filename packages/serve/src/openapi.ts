@@ -1,4 +1,4 @@
-import { POLICY_VERSION, sandboxSchema } from "./sandbox-policy.js";
+import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
