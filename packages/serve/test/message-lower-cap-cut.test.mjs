@@ -1,4 +1,4 @@
-// A message may lower the cap of a run whose spend is an upper bound only because a model request was cut and counts at
+// A message may set the cap of a run whose spend is an upper bound only because a model request was cut and counts at
 // its hold: every held figure is such a request, shown by the journal, and the new cap is at least the bound. The gateway
 // is a loopback stand-in.
 import assert from "node:assert/strict";
@@ -123,8 +123,8 @@ test("a step or receipt left open after the check is refused in the write itself
   const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
   const key = runnerLedgerKey(at.runId);
   const row = (await at.store.settings.get(key)) ?? { epoch: 1, settled: 0, open: {} };
-  const cap = at.cost.usd + 0.5;
-  for (const held of [{ awaiting: { "receipt-1": { step: "s", usd: 1000 } } }, { open: { "step-1": { usd: 1000 } } }]) {
+  // Below the run's $5 and above it: a cap set either way is refused alike.
+  for (const cap of [at.cost.usd + 0.5, 8]) for (const held of [{ awaiting: { "receipt-1": { step: "s", usd: 1000 } } }, { open: { "step-1": { usd: 1000 } } }]) {
     late = () => at.store.settings.put(key, { ...row, ...held });
     const before = (await at.store.commands(at.runId, 0)).length;
     const refused = await at.send({ max_cost_usd: cap });

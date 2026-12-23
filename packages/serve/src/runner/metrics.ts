@@ -145,7 +145,7 @@ export function sessionConversations(entries: readonly EntryLike[]): Map<string,
 /** The requests of the run booked at their hold (turnCostOf's atMost) and their sum, when every one of them is a model
  *  request cut or stopped part way: its booking says so (`cut`, or the rule "stopped"), its runner.request is there and is
  *  not a paid tool's, and it is not in the paid-tools or decisions conversation. Null when any held booking is not proven
- *  so. A cap lowered over a bound rests on this (lowerCapOf): the count the run's view carries says how many, not what. */
+ *  so. A cap set over a bound rests on this (messageCapOf): the count the run's view carries says how many, not what. */
 export function heldModelRequests(entries: readonly EntryLike[]): { count: number; usd: number } | null {
   const keyed = sessionConversations(entries);
   const others = [keyed.get(TOOL_SESSION), keyed.get(DECISION_SESSION)];

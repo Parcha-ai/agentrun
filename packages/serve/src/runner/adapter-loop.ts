@@ -62,7 +62,7 @@ const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_P
  *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
  *  end is a fresh reopen. */
 export const lastRootStep = <T extends { readonly kind: string; readonly data?: unknown }>(entries: readonly T[]): T | undefined =>
-  // A lower cap's raise entry is bookkeeping too: the claim that reopened the run writes it before the turn's message.
+  // The raise entry of a cap a message set is bookkeeping too: the claim that reopened the run writes it before the turn's message.
   entries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind) && !(entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers !== undefined));
 
 /** A learned workflow's handback is the server's message to the agent, never the person's. */
@@ -242,7 +242,7 @@ export interface AdapterRunSpec {
    *  names and the next raise is checked against. */
   readonly cap?: {
     readonly capUsd: number;
-    /** A lower cap a message carried that `entries` has not journaled yet (journal-kinds.ts loweringOf, over the run's
+    /** A cap a message carried that `entries` has not journaled yet (journal-kinds.ts loweringOf, over the run's
      *  command rows). Absent: the harness takes no such message. */
     lowering?(entries: Parameters<typeof loweringOf>[1]): Promise<ReturnType<typeof loweringOf>>;
     park(refusal: { message: string; forGood: boolean; figures?: Refusal["figures"] }, capUsd: number): { outcome: "parked"; pending: BudgetData["pending"]; words: string } | { outcome: "failed"; error: string };
@@ -3287,7 +3287,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Its allowances the same way (allowancesNowOf: the same raise's, else the launch's from the spec).
         if (spec.cap) {
           let entries = await entriesOf(gate.journal, root.id, context);
-          // A lower cap the message that reopened the run carried: journaled before anything else reads the cap.
+          // A cap the message that reopened the run carried: journaled before anything else reads the cap.
           const lowered = await spec.cap.lowering?.(entries);
           if (lowered) {
             const [journalOf, rootOf] = [harness, root];

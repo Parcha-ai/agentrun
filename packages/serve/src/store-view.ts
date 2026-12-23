@@ -762,7 +762,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // The run's cap as it stands, through the one reader the runner's gate reads too (capNowOf): a raise taken shows in the
   // run's cost.cap_usd and its budget card, never the old cap.
   const paneBudget = launch?.pane ? paneBudgetNowOf(launch, records.entries) : undefined;
-  // A lower cap a message carried reads from that message's write, before the claim journals it.
+  // A cap a message carried reads from that message's write, before the claim journals it.
   const capUsd = paneBudget ? paneBudget.capUsd : (loweringOf(commands, records.entries)?.capUsd ?? capNowOf(launch?.maxCostUsd, records.entries));
   // The budgets that cap is split into, as its newest raise its runner took left them (read only for a run that has them).
   const limits = launch?.limits ? limitsNowOf(launch.limits, await commandsNow()) : undefined;

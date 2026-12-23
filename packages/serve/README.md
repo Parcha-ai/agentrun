@@ -2703,16 +2703,16 @@ program, a backend SDK run and cursor fail as before. Such a run spends only its
 message that opens a turn without `model_key` is 422 `model_key_required`, nothing written. A run that took the option reads `on_model_key_spent: "wait"`, in
 its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
 
-**Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
-`max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first
-request. The answer carries `max_cost_usd`, on a replay too. A message only lowers: a cap at or above the run's (raise
-it with `PATCH`), below what it spent, or over a spend that is not final yet (a bound, an unknown cost, a call still
-held) is 422, and so is one on a run started with `limits`; a run in any other state, or that moved on meanwhile, is 409
-`not_continuable`. Nothing is written then, the message included. From then on every `PATCH` of the run's cap sends
-`after_message_id`, and is 409 `raise_superseded` without it: a raise written for an earlier turn never undoes the
-lower cap. The run's read gives `after_message_id` (the newest message's `message_id`, null while the start alone has
-opened its turns); a message may send it back too, and is refused the same way once the run has taken a later
-message.
+**Setting a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
+`max_cost_usd`: the run's new whole-run cap, higher or lower, written with the message and in force before the next
+turn's first request. The answer carries `max_cost_usd`, on a replay too. A cap below what the run spent is 422, as is
+one over a spend that is not final yet (an unknown cost, a call or receipt still open) and one on a run started with
+`limits`; a run in any other state, or that moved on meanwhile, is 409 `not_continuable`. Nothing is written then, the
+message included. A spend that is a bound only because model requests were cut or stopped part way takes a cap at or
+above the bound. From then on every `PATCH` of the run's cap sends `after_message_id`, and is 409 `raise_superseded`
+without it: a raise written for an earlier turn never changes the cap a message set. The run's read gives
+`after_message_id` (the newest message's `message_id`, null while the start alone has opened its turns); a message may
+send it back too, and is refused the same way once the run has taken a later message.
 
 **The revoke contract: `learning_work`.** The write that ends a run's turn erases its key from the store. Every model
 request tied to the turn finishes before then: the job, its subagents, its learned workflows' nodes, its end-of-run

@@ -2938,9 +2938,9 @@ export interface StoreSchemaState {
 }
 
 /** A raise or a message whose `after_message_id` is not the run's newest message (lastMessageId), or a raise without it
- *  once a message lowered the run's cap: the run has gone on since its sender read it. Nothing is written. */
+ *  once a message set the run's cap: the run has gone on since its sender read it. Nothing is written. */
 export class CapFenced extends ApiError {
-  constructor() { super("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message lowered a run's cap, a raise must name it. Nothing was written."); }
+  constructor() { super("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message set a run's cap, a raise must name it. Nothing was written."); }
 }
 
 /** A reopen that hands no launch secrets, of a run that asked to wait on a spent key: its end erased its caller's key, so

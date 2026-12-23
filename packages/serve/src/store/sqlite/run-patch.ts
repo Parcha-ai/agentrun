@@ -289,7 +289,7 @@ async function recordEach(connection: Pick<StoreConnection, "all" | "dialect" | 
 }
 
 /** The check of what a message or a raise names as `after_message_id`, under the run's row lock. A raise that names none
- *  is held to it too once a message lowered the run's cap (its steer marked `cap_fence`). */
+ *  is held to it too once a message set the run's cap (its steer marked `cap_fence`). */
 export async function refuseMovedOn(tx: Pick<SqliteExecutor, "all">, runId: string, named: unknown, raise?: true): Promise<void> {
   const rows = await tx.all<{ kind: string; body: string; refused: string | null }>("SELECT kind, body, refused FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') ORDER BY id", runId);
   const commands = rows.map((row) => ({ kind: row.kind, refused: row.refused, body: JSON.parse(row.body) as { cap_fence?: unknown } | null }));

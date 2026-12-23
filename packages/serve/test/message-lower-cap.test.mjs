@@ -94,8 +94,9 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
   const { runId, spent } = await at.waiting();
   const before = (await at.store.commands(runId, 0)).length;
   for (const [body, status] of [
-    [{ max_cost_usd: 5 }, 422], [{ max_cost_usd: 7 }, 422], [{ max_cost_usd: spent / 2 }, 422],
-    [{ max_cost_usd: 0 }, 422], [{ max_cost_usd: "2" }, 422],
+    [{ max_cost_usd: spent / 2 }, 422],
+    [{ max_cost_usd: 0 }, 422],
+    [{ max_cost_usd: "2" }, 422],
     [{ max_cost_usd: 2, expect_mode: "steer" }, 422],
   ]) {
     const refused = await at.send(runId, body);
@@ -108,6 +109,21 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
   const done = await at.settle(runId, () => at.posts().length === 3);
   assert.equal(done.status, "completed", JSON.stringify(done));
   assert.equal((await at.send(runId, { max_cost_usd: 2 })).status, 409);
+});
+
+test("a message sets a higher cap: the turn it opens is held to that one, and a raise then has to name the message", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting({ max_cost_usd: 0.2 });
+  // The most output a request asks for is what the run's cap leaves it.
+  const room = (request) => request.body.max_output_tokens;
+  const sent = await at.send(runId, { max_cost_usd: 8 });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await at.read(runId)).cost.cap_usd, 8);
+  const unnamed = await at.raise(runId, { max_cost_usd: 9 });
+  assert.deepEqual([unnamed.status, unnamed.body.error?.code], [409, "raise_superseded"], JSON.stringify(unnamed.body));
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 8], JSON.stringify(done));
+  assert.ok(room(at.posts()[2]) > 2 * room(at.posts()[0]), `${room(at.posts()[0])} under $0.20, ${room(at.posts()[2])} under $8`);
 });
 
 test("a run started with budgets takes no lower cap", { timeout: 200_000 }, async (t) => {
@@ -185,18 +201,18 @@ test("a lower cap sent before a stop's end is written is answered retry, and tak
   assert.equal((await at.read(runId)).cost.cap_usd, body.max_cost_usd);
 });
 
-test("a spend that is not final takes no lower cap", async () => {
-  const { lowerCapOf } = await import("../dist/runs-over-store.js");
+test("a spend that is not final takes no cap", async () => {
+  const { messageCapOf } = await import("../dist/runs-over-store.js");
   const store = (unsettled = false) => ({ runs: { launch: async () => ({ body: {} }) }, toolAdmissions: { hasUnsettledTools: async () => unsettled } });
   const row = { id: "run_1", state: "stopped", endedAt: 1, epoch: 1 };
   const view = (cost = {}) => ({ status: "input_required", state: "idle", pending: { kind: "stopped" }, cost: { usd: 3, cap_usd: 8, ...cost } });
-  assert.deepEqual(await lowerCapOf(store(), row, view(), 6), { capUsd: 6, endedAt: 1 });
+  assert.deepEqual(await messageCapOf(store(), row, view(), 6), { capUsd: 6, endedAt: 1 });
   for (const cost of [{ upper_bound: true }, { usd: null }, { usd: null, unknown: "booking_unread" }, { unpriced: 1 }, { repair: "pending" }, { cap_usd: null }]) {
-    await assert.rejects(lowerCapOf(store(), row, view(cost), 6), { code: "input_invalid" }, JSON.stringify(cost));
+    await assert.rejects(messageCapOf(store(), row, view(cost), 6), { code: "input_invalid" }, JSON.stringify(cost));
   }
-  await assert.rejects(lowerCapOf(store(true), row, view(), 6), { code: "input_invalid" });
-  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "unavailable" });
-  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, { ...view(), status: "working", state: "working", pending: null }, 6), { code: "not_continuable" });
+  await assert.rejects(messageCapOf(store(true), row, view(), 6), { code: "input_invalid" });
+  await assert.rejects(messageCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "unavailable" });
+  await assert.rejects(messageCapOf(store(), { ...row, state: "running", endedAt: null }, { ...view(), status: "working", state: "working", pending: null }, 6), { code: "not_continuable" });
 });
 
 test("a paid tool call past the lower cap is refused, its provider never reached", { timeout: 200_000 }, async (t) => {
@@ -344,9 +360,9 @@ test("a lowering entry drops the older raise's ceiling and key figure, and an ea
   assert.deepEqual([capNowOf(5, entries), ceilingNowOf(10, entries), keyNowOf(entries)], [6, undefined, undefined]);
   assert.equal(keyNowOf([...entries, { kind: KINDS.raise, data: { capUsd: 7, takes: [3], keyUsd: 7 } }]), 7);
   const live = (version) => ({ live: async () => [{ runner: "r", incarnation: "i", version }] });
-  const { refuseLowerCapWhileEarlierRunner } = await import("../dist/runner/presence.js");
-  await assert.rejects(refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1399")), { code: "unavailable" });
-  await refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1400"));
+  const { refuseMessageCapWhileEarlierRunner } = await import("../dist/runner/presence.js");
+  await assert.rejects(refuseMessageCapWhileEarlierRunner(live("0.1.0-beta.1399")), { code: "unavailable" });
+  await refuseMessageCapWhileEarlierRunner(live("0.1.0-beta.1400"));
 });
 
 test("a message that lands while the run is ending takes over the fence with the turn it opens", { timeout: 200_000 }, async (t) => {
@@ -448,10 +464,10 @@ test("a message written into a claim's turn takes over the raise fence, with no 
 });
 
 test("a media run takes no lower cap", async () => {
-  const { lowerCapOf } = await import("../dist/runs-over-store.js");
+  const { messageCapOf } = await import("../dist/runs-over-store.js");
   const store = { runs: { launch: async () => ({ body: { media_program: { version: 1 } } }) }, toolAdmissions: { hasUnsettledTools: async () => false } };
   const view = { status: "input_required", state: "idle", pending: { kind: "stopped" }, cost: { cap_usd: 5, usd: 1 } };
-  await assert.rejects(lowerCapOf(store, { id: "r", state: "stopped", endedAt: 1 }, view, 2), (error) => error.fields?.[0]?.reason === "not_allowed" || /lowered/.test(JSON.stringify(error)));
+  await assert.rejects(messageCapOf(store, { id: "r", state: "stopped", endedAt: 1 }, view, 2), (error) => error.fields?.[0]?.reason === "not_allowed" || /cannot be set/.test(JSON.stringify(error.message)));
 });
 
 for (const harness of ["codex"]) {
