@@ -39,18 +39,18 @@ export function appToolsOf(workflow: unknown, servers: Servers, settings: ToolSe
   });
 }
 
-/** What each tool's setting was when its switch last changed it, by name: undefined for a tool that had none. */
-export type Replaced = Map<string, ToolSettings[string] | undefined>;
+/** Each tool's own permission as it was when its switch last changed it, by name: undefined for a tool that had none. */
+export type Replaced = Map<string, Permission | undefined>;
 
 /** `settings` with `name` let to run without asking, or made to ask again; one equal to what applies anyway is no setting.
- *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. Switched back, it takes the setting
- *  `replaced` holds for it again, saved or not: off and on is no change. */
+ *  With `approvals` "never", a tool that would ask runs, so one not allowed is refused. Switched back, it takes the
+ *  permission `replaced` holds for it again, saved or not: off and on is no change. The rest of its setting, a pin of its
+ *  arguments, is never touched. */
 export function allowAppTool(settings: ToolSettings, name: string, allowed: boolean, servers: Servers, replaced: Replaced, approvals?: string): ToolSettings {
-  const { [name]: now, ...others } = settings;
   const was = replaced.get(name);
-  const back = was ? { ...others, [name]: was } : others;
+  const back = was ? { ...settings, [name]: { ...settings[name], permission: was } } : withPermission(settings, name, undefined, "ask");
   const kept = replaced.has(name) && runs(name, back, servers, approvals) === allowed;
-  replaced.set(name, now);
+  replaced.set(name, settings[name]?.permission);
   return kept ? back : withPermission(settings, name, allowed ? "allow" : approvals === "never" ? "deny" : "ask", fallbackOf(name, settings, servers));
 }
 

@@ -10,8 +10,8 @@ import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
  *  settings with one of them switched, the server's check asked under the agent's tool settings and approvals as the form
  *  has them, and the node form's choices with a way to find another tool. `servers` undefined: this server runs no MCP
  *  tools, and none is offered. */
-export function useWorkflowAppTools({ workflow, servers, readServers, settings, approvals, capabilities, validate }: {
-  workflow: unknown; servers: McpServer[] | null | "failed" | undefined; readServers: () => void; settings: ToolSettings; approvals?: string;
+export function useWorkflowAppTools({ workflow, servers, readServers, revision, settings, approvals, capabilities, validate }: {
+  workflow: unknown; servers: McpServer[] | null | "failed" | undefined; readServers: () => void; revision?: string; settings: ToolSettings; approvals?: string;
   capabilities?: NodeFormOptions["capabilities"]; validate?: ValidateWorkflow;
 }) {
   const read = useRef(readServers);
@@ -22,7 +22,8 @@ export function useWorkflowAppTools({ workflow, servers, readServers, settings, 
     ...(capabilities ? { capabilities: withAppTools(capabilities, workflow, servers ?? null) } : {}),
     ...(servers !== undefined ? { findTool: ({ named, onPick }) => <FindMcpTool servers={servers} named={named} onPick={onPick} onRetry={() => read.current()} /> } : {}),
   }), [capabilities, workflow, servers]);
-  const replaced = useRef<Replaced>(new Map());
-  const allow = (name: string, allowed: boolean) => allowAppTool(settings, name, allowed, servers ?? null, replaced.current, approvals);
+  // What a switch replaced is of the revision on screen: another one, saved or loaded, starts afresh.
+  const replaced = useMemo<Replaced>(() => new Map(), [revision]);
+  const allow = (name: string, allowed: boolean) => allowAppTool(settings, name, allowed, servers ?? null, replaced, approvals);
   return { appTools, allow, validate: check, nodeFormOptions };
 }

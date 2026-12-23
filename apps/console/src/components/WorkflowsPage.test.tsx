@@ -713,6 +713,28 @@ describe("Workflows, a step's app tools", () => {
     expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ ...held, [SEND]: { permission: "allow" } });
   });
 
+  it("switches off a tool another save allowed with a pin, once reloaded after a conflict, and keeps the pin", async () => {
+    const pin = { to: "team@ours.example" };
+    let theirs = false;
+    const { v2, writes } = server((c) => {
+      const agent = { ...agentOf("mailer", "Mailer", "workflow", { workflow: sends, ...(theirs ? { tool_settings: { [SEND]: { permission: "allow", pin } } } : { tool_settings: { [SEND]: { permission: "deny" } } }) }), revision: theirs ? "mailer-r2" : "mailer-r1" };
+      if (c.method === "GET" && c.path === "/v2/agents/mailer") return json(agent, 200, { etag: theirs ? "\"m-r2\"" : "\"m-r1\"" });
+      if (c.method === "GET" && c.path === "/v2/settings/mcp-servers") return json({ servers: [MAIL] });
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "PUT" && !theirs) { theirs = true; return refusal(412, "precondition_failed", "The agent changed since it was read."); }
+      if (c.method === "PUT") return json({ ...agent, revision: "mailer-r3", revisions: 3, definition: (c.body as { definition: Record<string, unknown> }).definition }, 200, { etag: "\"m-r3\"" });
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    await page.click(/^Allow Send email to run without asking$/);
+    await page.click(/^Save revision$/);
+    await page.click(/^Reload$/);
+    await until(() => page.button(/^Save revision$/)?.disabled === true);
+    await page.click(/^Allow Send email to run without asking$/);
+    await page.click(/^Save revision$/);
+    expect((writes().filter((c) => c.method === "PUT").at(-1)!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { pin } });
+  });
+
   it("can't allow a tool the server refuses to every agent, and says so", async () => {
     const wipes = { ...sends, root: { ...sends.root, steps: [WF.root.steps[0], { ...sends.root.steps[1], tool: "mcp:mail/WIPE" }] } };
     const page = await mount({ v2: appServer({ workflow: wipes, tool_settings: { "mcp:mail/WIPE": { permission: "allow" } } }).v2, go: vi.fn(), workflow: "mailer" });

@@ -58,7 +58,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
   }, [v2, agentId, tries]);
   const workflow = useMemo(() => parsed(text), [text]);
   const [servers, readServers] = useMcpServers(v2, true);
-  const { appTools, allow, validate, nodeFormOptions } = useWorkflowAppTools({ workflow, servers, readServers, settings: toolSettings, approvals: agent?.definition.approvals, capabilities, validate: v2.validateWorkflow });
+  const { appTools, allow, validate, nodeFormOptions } = useWorkflowAppTools({ workflow, servers, readServers, revision: agent?.revision, settings: toolSettings, approvals: agent?.definition.approvals, capabilities, validate: v2.validateWorkflow });
   const settingsChanged = !!agent && !same(toolSettings, agent.definition.tool_settings ?? {});
   // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
   // its keys in another order it is the same workflow; text that does not parse is an edit in progress.

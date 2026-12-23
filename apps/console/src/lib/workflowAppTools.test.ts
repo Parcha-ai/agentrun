@@ -19,3 +19,12 @@ it.each([
   expect(again[SEND]).toEqual({ permission: "allow" });
   expect(flip(again, false)).toEqual(held(then));
 });
+
+it("switched back, a tool keeps the pin its setting was given meanwhile", () => {
+  const replaced: Replaced = new Map();
+  const pin = { to: "team@ours.example" };
+  allowAppTool({ [SEND]: { permission: "deny" } }, SEND, true, null, replaced);
+  expect(allowAppTool({ [SEND]: { permission: "allow", pin } }, SEND, false, null, replaced)).toEqual({ [SEND]: { permission: "deny", pin } });
+  replaced.set(SEND, undefined);
+  expect(allowAppTool({ [SEND]: { permission: "allow", pin } }, SEND, false, null, replaced)).toEqual({ [SEND]: { pin } });
+});

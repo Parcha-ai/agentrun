@@ -336,7 +336,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
   const toolSettings = f.tool_settings ?? d?.tool_settings ?? NO_SETTINGS;
   const workflowNow = useMemo(() => parsedWorkflow(f.workflowText) ?? d?.workflow, [f.workflowText, d?.workflow]);
-  const app = useWorkflowAppTools({ workflow: workflowNow, servers: caps.mcp ? mcpServers : undefined, readServers: () => onRetryMcp?.(), settings: toolSettings, approvals: f.approvals ?? d?.approvals, capabilities: nodeFormCapabilities, validate });
+  const app = useWorkflowAppTools({ workflow: workflowNow, servers: caps.mcp ? mcpServers : undefined, readServers: () => onRetryMcp?.(), revision: agent?.revision, settings: toolSettings, approvals: f.approvals ?? d?.approvals, capabilities: nodeFormCapabilities, validate });
   const setToolSettings = (next: ToolSettings) => (!saving && same(next, d?.tool_settings ?? {}) ? setF(({ tool_settings: _gone, ...rest }) => rest) : set({ tool_settings: next }));
   const selectedComputer = f.computer ?? (d?.computer as AgentFields["computer"]);
   const allowDevice = toolSettings.embedded?.permission === "allow";
