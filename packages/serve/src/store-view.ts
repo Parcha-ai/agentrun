@@ -6,7 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { budgetStopOf, cutTurnRowOf, keptFailureCause, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
+import { budgetStopOf, cutTurnRowOf, keptFailureCause, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, HOST_PHASE, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
@@ -21,6 +21,7 @@ import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT, RELEASE_MARGIN_MS }
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { webRankingOf } from "./tool-plane.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
 import { forgetKeptAnswers } from "./kept-answers.js";
@@ -70,7 +71,7 @@ import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -390,6 +391,8 @@ interface StoreRun {
   readonly failureCause?: FailureCause;
   readonly mediaFailure?: EndData["mediaFailure"];
   readonly cutTokens?: number;
+  /** Where the plan of a run on its host's model login stands, as its newest turn that said kept it (planLimitNowOf). */
+  readonly planLimit?: PlanLimit;
   /** An ended agentic run's structured answer against its revision's output schema (definition.output_schema), read off
    *  its final answer as the journal keeps it, whole and uncut (answer-json.ts structuredAnswer), or why it has none (a
    *  run with no final answer among them: result.output_error): undefined when the agent has no schema or the run has not
@@ -834,6 +837,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
   const cutTokens = stop ? servedEnd?.outputTokens : undefined;
+  const planLimit = launch?.modelAccess ? planLimitNowOf(records.entries) : undefined;
   // What its decisions booked (their own session, never on the usage row, which counts its model requests and paid tools).
   const booked = bookedSpend(records.entries as never, "decisions");
   const decisions = booked.requests ? booked : undefined;
@@ -870,7 +874,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
   const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1493,6 +1497,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...(launch?.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     // That Jev ranks nothing for its web tools, and why, where its model login says so; absent for any other run.
     ...(webRankingOf(launch) ? { web_ranking: webRankingOf(launch) } : {}),
+    // Where the plan its host's model login is on stands; absent until a turn's end said.
+    ...(run.planLimit ? { plan_limit: planLimitBody(run.planLimit) } : {}),
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
     // absent when it did not.
     ...(launch?.raises ? { raises: launch.raises } : {}),

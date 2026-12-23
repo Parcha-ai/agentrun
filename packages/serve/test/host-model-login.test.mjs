@@ -478,9 +478,9 @@ test("a runner that runs its runs as one user, there only after the start was ta
   assert.deepEqual(host.asks, [], "the host was asked for nothing");
 });
 
-/** A run on `connection` through the pinned CLI, its model behind a gate that answers 401 to the tokens `refuses` names
+/** A run on `connection` through the pinned CLI, its model behind a gate that answers `status` (401) to the tokens `refuses` names
  *  ("a", "b"). `reached`: the tokens the model requests came with, in order. */
-async function refusedRun(t, connection, refuses) {
+async function refusedRun(t, connection, refuses, { status = 401, type = "authentication_error", headers = {} } = {}) {
   const run = await loginRun(t, connection);
   const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
   t.after(() => fake.close());
@@ -491,7 +491,7 @@ async function refusedRun(t, connection, refuses) {
       if (reached.at(-1) !== token) reached.push(token);
       if (refuses.includes(token)) {
         req.resume();
-        return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "made up" } }));
+        return void res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify({ type: "error", error: { type, message: "made up" } }));
       }
     }
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
@@ -530,6 +530,35 @@ for (const [connection, refuses, code, answered] of [
     assert.equal(view.error.details.reason, "harness_signin");
     assert.deepEqual(host.asks.map((one) => one.answered), answered);
     assert.deepEqual(reached, refuses);
+  });
+}
+
+for (const [what, status, type, headers, code] of [
+  ["a reached plan limit", 429, "rate_limit_error", { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": "4102444800", "anthropic-ratelimit-unified-representative-claim": "five_hour", "retry-after": "7200" }, "model_login_plan_limit"],
+  ["a 403", 403, "permission_error", {}, "model_login_forbidden"],
+  ["a model the login has none of", 404, "not_found_error", {}, "model_login_model_unavailable"],
+]) {
+  test(`${what} fails the run under its own code, asks its host for no new token, and is said on the run's read`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const refuses = ["a"];
+    const { api, runId, view, host, markers, data } = await refusedRun(t, "conn-ok", refuses, { status, type, headers });
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, new RegExp(`^${code}: `));
+    assert.equal(view.error.retryable, false);
+    const limit = { limit: "five_hour", status: "rejected", resets_at: "2100-01-01T00:00:00.000Z" };
+    const reached = code === "model_login_plan_limit";
+    assert.deepEqual(view.error.details, { reason: "harness_signin", ...(reached ? { plan_limit: limit } : {}) });
+    assert.deepEqual(view.plan_limit, reached ? limit : undefined);
+    if (reached) assert.match(view.error.message, /five_hour.*2100-01-01T00:00:00\.000Z/);
+    assert.deepEqual(host.asks.map((one) => one.answered), ["sealed A"]);
+    absent(storeText(data), "the store", [markers.a]);
+    if (!reached) return;
+    // A failed run takes no message, the limit reset or not. Its record keeps the CLI session a later run can go on from.
+    refuses.length = 0;
+    const sent = await api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+    assert.deepEqual([sent.status, sent.body.error?.code], [409, "not_continuable"], JSON.stringify(sent.body));
+    const kept = storeText(data);
+    assert.match(kept, /"kind":"agentrun\.session\.key"/, "the run's record names its CLI session");
+    assert.match(kept, /"name":"journal".*"streams":\{"claude":\{"from":0,"entries":\[/, "and holds that session's own journal from its start");
   });
 }
 

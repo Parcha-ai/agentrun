@@ -1307,6 +1307,7 @@ __all__ = [
     "RunError",
     "RunErrorCode",
     "RunErrorDetails",
+    "RunErrorDetailsPlanLimit",
     "RunFactory",
     "RunFactoryChildrenItem",
     "RunFactoryControls",
@@ -1363,6 +1364,7 @@ __all__ = [
     "RunPending6",
     "RunPlace1",
     "RunPlace2",
+    "RunPlanLimit",
     "RunRecordingsItem",
     "RunRefusedMessagesItem",
     "RunResult",
@@ -4291,9 +4293,20 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
+    plan_limit: RunErrorDetailsPlanLimit
     spec: Literal[True]
     provider: str
     status: int
+
+
+class _RunErrorDetailsPlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunErrorDetailsPlanLimit(_RunErrorDetailsPlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -7923,6 +7936,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
+    plan_limit: RunPlanLimit
     github: Literal["operator"]
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
@@ -8150,6 +8164,16 @@ class RunWebRanking(TypedDict):
     enabled: Literal[False]
     reason: Literal["host_login"]
     message: str
+
+
+class _RunPlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunPlanLimit(_RunPlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})

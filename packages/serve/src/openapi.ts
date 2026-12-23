@@ -4,6 +4,7 @@ import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-le
 import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV, FAL_TOOL } from "./fal-gateway-models.js";
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, FAL_OFFER_LOOKUPS, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
+import { MODEL_LOGIN_FAILURES } from "./model-access.js";
 import { SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS } from "./runner/meta-tools.js";
@@ -1109,6 +1110,16 @@ const EMAIL_SCOPE = {
   enum: [...EMAIL_SCOPES],
   description: "An agent's own setting on email_read, email_search and email_file only, never the server's. thread (the default): on a run an email trigger started, the tool sees (and email_file files) the thread of the message that started it alone (that message, and every message whose References or In-Reply-To links it, in any mailbox), and a message outside it is answered \"outside this run's thread\" and never fetched; mailbox: the whole account. A run no email started sees the whole account either way.",
   "x-agentrun-serve": "email/1",
+};
+/** planlimit/1: where a person's plan stands with one of its limits (end-evidence.ts planLimitBody). */
+const PLAN_LIMIT = {
+  type: "object", additionalProperties: false, required: ["status"],
+  properties: {
+    limit: { type: "string", description: "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes." },
+    status: { type: "string", enum: ["allowed", "allowed_warning", "rejected"], description: "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it." },
+    used_percent: { type: "number", minimum: 0, maximum: 100, description: "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0." },
+    resets_at: { type: "string", format: "date-time", description: "When the limit resets." },
+  },
 };
 /** agentjev/1: Jev off for an agent's web tools, in its own tool settings (tool-plane.ts agentJevOff). */
 const JEV_OFF = {
@@ -5905,6 +5916,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On the run read alone, never a list's: that Jev ranks no search results and picks no passages for this run's web tools, whatever its agent's `tool_settings` say. `host_login`: the run is on a model login its host supplies (RunCreate `model_access`). The page safety check is not part of it. Absent for any other run: its agent's `jev` and the server decide, as they say.",
       "x-agentrun-serve": "webranking/1",
     },
+    plan_limit: {
+      ...PLAN_LIMIT,
+      description: "On the run read alone, never a list's: where the plan stands that a run's model login is on (RunCreate `model_access`), as the model's provider last said during the run's newest turn that heard of it. Written as a turn ends, so it is as old as that turn. Only `status` is always there. Absent for any other run, and until a turn's end said. It names no account.",
+      "x-agentrun-serve": "planlimit/1",
+    },
     github: { type: "string", enum: ["operator"], description: "On the run read alone, never a list's: `operator` when its start asked the launch hook's host for its shell commands' GitHub token (RunCreate `github`); absent when it did not. Never the token.", "x-agentrun-serve": "githuboperator/1" },
     egress: { type: "string", enum: ["open"], description: "On the run read alone, never a list's: `open` when its start opened its computer's egress (RunCreate `egress`); absent when it did not.", "x-agentrun-serve": "runegress/1" },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
@@ -6091,6 +6107,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: {
         reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, ...ANSWER_CUT_REASONS, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] },
         model: { type: "string", description: "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none." },
+        plan_limit: { ...PLAN_LIMIT, description: `With \`harness_signin\` and a message that starts with \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit of the login's plan that ended the run, and when it resets. Absent on any other failure.` },
         spec: { const: true, description: `With \`${START_REFUSED_REASON}\`: the computer's provider refused its spec itself, before any call to its vendor (an image, a network form, labels that don't fit what the vendor keeps), so no machine was made. Starting the run again gets the same answer until the agent's computer settings change. Absent on any other refusal.` },
         provider: { type: "string", description: `With \`${RATE_LIMITED_REASON}\`: the computer provider whose rate limit refused the run's computer, by its id (\`groundbox\`). Absent for a provider that is not built in.` },
         status: { type: "integer", minimum: 400, maximum: 599, description: "With `rate_limited`: 429, what the computer provider kept answering. With `model_error` or `harness_error`: the HTTP status the run's model request failed with (its provider's, or a gateway's in front of it), read from where the run's harness puts it at the start of its error (`401: …`, `… API error (404): …`, `API Error: 529 …`, `unexpected status 404 …`), or from AgentRun's own words for a provider's refusal of the run's model, which a CLI harness's run ends on (`the model provider does not serve <model> (HTTP 404): …`), never from the provider's words. Absent when the error starts with none." },

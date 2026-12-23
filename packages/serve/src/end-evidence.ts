@@ -4,6 +4,8 @@ import { CAP_TOLERANCE } from "./cap.js";
 import { providerStatus } from "./key-refusal.js";
 import { LEARNING_LABEL } from "./learning.js";
 import type { errorOfRow } from "./run-failure.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
+import { MODEL_LOGIN_FAILURES } from "./model-access.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
 import type { FailureCause } from "./runner/failure-cause.js";
@@ -119,7 +121,21 @@ export function fallbackFailure(summary: string | null, stop?: EndData["stop"]):
 interface FailedRun {
   readonly failureCause?: FailureCause;
   readonly launch: RunLaunch | undefined;
+  readonly planLimit?: PlanLimit;
 }
+
+/** A plan's standing as a run's read says it (openapi planlimit/1): its reset time as a date. */
+export const planLimitBody = ({ limit, status, usedPercent, resetsAt }: PlanLimit) => ({
+  ...(limit === undefined ? {} : { limit }),
+  status,
+  ...(usedPercent === undefined ? {} : { used_percent: usedPercent }),
+  ...(resetsAt === undefined ? {} : { resets_at: new Date(resetsAt).toISOString() }),
+});
+
+/** Beside the end of a run whose host's login reached a limit of its plan (its code first): that limit, as its last turn's
+ *  end kept it. */
+const planLimitEnd = (run: FailedRun, said: string | null) =>
+  said?.startsWith(`${MODEL_LOGIN_FAILURES.planLimit}: `) && run.planLimit?.status === "rejected" ? { plan_limit: planLimitBody(run.planLimit) } : {};
 
 /** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
  *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
@@ -149,5 +165,5 @@ export function withFailureReason(
   if (rowError.code !== "run_failed" || rowError.details !== undefined) return rowError;
   if (workflow && errorRow === undefined) return { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } };
   if (!run.failureCause) return rowError;
-  return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } };
+  return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason), ...planLimitEnd(run, failedReason) } };
 }

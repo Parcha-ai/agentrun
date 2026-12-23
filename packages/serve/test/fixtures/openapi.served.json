@@ -404,6 +404,7 @@
         "Run.tool_quotas",
         "Run.tool_settings",
         "Run.web_ranking",
+        "Run.plan_limit",
         "Run.github",
         "Run.egress",
         "Run.cap_pricing",
@@ -69769,6 +69770,40 @@
                 "type": "string",
                 "description": "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
               },
+              "plan_limit": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "limit": {
+                    "type": "string",
+                    "description": "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes."
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "allowed",
+                      "allowed_warning",
+                      "rejected"
+                    ],
+                    "description": "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it."
+                  },
+                  "used_percent": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0."
+                  },
+                  "resets_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "When the limit resets."
+                  }
+                },
+                "description": "With `harness_signin` and a message that starts with `model_login_plan_limit`: the limit of the login's plan that ended the run, and when it resets. Absent on any other failure."
+              },
               "spec": {
                 "const": true,
                 "description": "With `start_refused`: the computer's provider refused its spec itself, before any call to its vendor (an image, a network form, labels that don't fit what the vendor keeps), so no machine was made. Starting the run again gets the same answer until the agent's computer settings change. Absent on any other refusal."
@@ -71183,6 +71218,41 @@
             },
             "description": "On the run read alone, never a list's: that Jev ranks no search results and picks no passages for this run's web tools, whatever its agent's `tool_settings` say. `host_login`: the run is on a model login its host supplies (RunCreate `model_access`). The page safety check is not part of it. Absent for any other run: its agent's `jev` and the server decide, as they say.",
             "x-agentrun-serve": "webranking/1"
+          },
+          "plan_limit": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "limit": {
+                "type": "string",
+                "description": "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes."
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "allowed",
+                  "allowed_warning",
+                  "rejected"
+                ],
+                "description": "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it."
+              },
+              "used_percent": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0."
+              },
+              "resets_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the limit resets."
+              }
+            },
+            "description": "On the run read alone, never a list's: where the plan stands that a run's model login is on (RunCreate `model_access`), as the model's provider last said during the run's newest turn that heard of it. Written as a turn ends, so it is as old as that turn. Only `status` is always there. Absent for any other run, and until a turn's end said. It names no account.",
+            "x-agentrun-serve": "planlimit/1"
           },
           "github": {
             "type": "string",
