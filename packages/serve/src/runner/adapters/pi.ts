@@ -17,7 +17,7 @@ import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtensi
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
-import { conversationLabel, LOCAL_MODEL_STALL_MS, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { conversationLabel, LOCAL_MODEL_STALL_MS, MODEL_ANSWER_BROKEN, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { boundTo, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
@@ -163,6 +163,11 @@ export interface PiAdapterOptions {
    *  Default the kernel's MODEL_STALL_MS. Given, pi's client waits on the proxy that long too (port-models.ts
    *  sessionProvider's `wait`), past the transport's own 5 minutes. */
   readonly stallMs?: number;
+  /** The proxies' clock (a test's). Default Date.now. */
+  readonly now?: () => number;
+  /** Told of each answer the proxies ended because it broke off long after it began (the kernel's MODEL_ANSWER_BROKEN):
+   *  its model, how long it was open and how it broke off, never its text. */
+  readonly answerBroken?: (said: Readonly<Record<string, unknown>>) => void;
   /** The runner's one redactor, which a provider's error passes through in the session's proxy before pi has it
    *  (ModelProxyOptions.redact; the proxy's own cut of the credential comes first). */
   readonly redact: HeldRedact;
@@ -229,13 +234,13 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
   // The session's route: pi-ai's requests reach the provider only through this proxy, which admits and books each one
   // through the runner's booking (io.models).
   // Its web_search native (options.webSearch): the session's own proxy admits the hosted search and prices its searches.
-  const proxy = await routeProxy(options, io.models, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.redact, undefined, options.webSearch === true);
+  const proxy = await routeProxy(options, io.models, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.redact, undefined, options.webSearch === true, options.answerBroken, options.now);
   // An open that fails from here (the claim lost while the session opened) closes the proxies: their servers would hold
   // the runner's process open.
   let tiers: TierProxies | undefined;
   try {
     // A tier's proxy admits the session's tools too: a subagent's child on the tier offers them (runner/subagent.ts).
-    tiers = await openTierProxies(options.tiers ?? new Map(), io.models, options.redact, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)]);
+    tiers = await openTierProxies(options.tiers ?? new Map(), io.models, options.redact, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.answerBroken);
     return await sessionOn(proxy, options, spec, io, context, tiers);
   } catch (error) {
     await proxy.close().catch(() => undefined);
@@ -265,7 +270,7 @@ export interface TierProxies {
  *  origin, credential, price and fetch, its provider's errors through `redact`. `tools`: the tool names its policy admits
  *  by name on a request of the session's own key (none for a tier's: only side keys reach it). `webSearch`: the session's
  *  own proxy admits its provider's hosted search and prices each search it ran (policyFor, withSearches). */
-async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: readonly string[], redact: (text: string) => string, tier?: string, webSearch = false): Promise<ModelProxy> {
+async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: readonly string[], redact: (text: string) => string, tier?: string, webSearch = false, answerBroken?: PiAdapterOptions["answerBroken"], now?: () => number): Promise<ModelProxy> {
   const price = route.price && webSearch ? await withSearches(route.provider.api, route.price) : route.price;
   return startModelProxy({
     // A tier's proxy names its tier on each request (ModelRequest.route), so the run's cap prices it as this route books it.
@@ -284,6 +289,9 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
     ...(route.fetch ? { fetch: route.fetch } : {}),
     ...(tierStallMs(route) === undefined ? {} : { stallMs: tierStallMs(route) }),
     redact,
+    ...(now ? { now } : {}),
+    // Of the proxy's lines, the one of an answer it ended (its fields alone).
+    ...(answerBroken ? { log: (_message: string, detail?: Record<string, unknown>) => void (detail?.code === MODEL_ANSWER_BROKEN && answerBroken(detail)) } : {}),
   }, randomBytes(32).toString("base64url"));
 }
 
@@ -293,13 +301,13 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
  *  keys, AdapterSession.port's `tier`), sent by pi-ai's client of the tier model's own wire (port-models.ts), so a tier
  *  proxy speaks its model's route (model-route.ts routeOf, its translation fetch for a model of neither wire), never the
  *  harness's. One that fails to start closes those started. */
-export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hooks: SessionIO["models"], redact: (text: string) => string, tools: readonly string[] = []): Promise<TierProxies> {
+export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hooks: SessionIO["models"], redact: (text: string) => string, tools: readonly string[] = [], answerBroken?: PiAdapterOptions["answerBroken"]): Promise<TierProxies> {
   const open = new Map<string, { proxy: ModelProxy; route: TierModel }>();
   const close = async () => {
     for (const { proxy } of open.values()) await proxy.close().catch(() => undefined);
   };
   try {
-    for (const [tier, route] of tiers) open.set(tier, { proxy: await routeProxy(route, hooks, tools, redact, tier), route });
+    for (const [tier, route] of tiers) open.set(tier, { proxy: await routeProxy(route, hooks, tools, redact, tier, false, answerBroken), route });
   } catch (error) {
     await close();
     throw error;

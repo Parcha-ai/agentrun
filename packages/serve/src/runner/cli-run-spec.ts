@@ -90,6 +90,7 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
+import { proxyLogLine } from "./proxy-log.js";
 import { endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -1052,7 +1053,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const session = await built.open(spec, cliSessionIO(io, dir, scratch));
       let tiers: TierProxies;
       try {
-        tiers = await openTierProxies(tierRoutes, io.models, cut);
+        tiers = await openTierProxies(tierRoutes, io.models, cut, [], (said) => log(proxyLogLine(`run ${claim.runId} model: `, "the answer broke off and is not asked for again", said)));
       } catch (error) {
         await session.close().catch(() => undefined);
         throw error;

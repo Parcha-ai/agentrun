@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnswer, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf, watchedAnswers } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, gatewayBilledCost, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { PLAN_PROVIDER } from "../chatgpt-plan.js";
@@ -336,6 +336,9 @@ const localNetwork = uncutFetch(true);
 /** How long pi-ai's client waits for a local model's headers: past the proxy's stall bound, so the bound ends it. */
 const LOCAL_HEADERS_MS = LOCAL_MODEL_STALL_MS + HEADERS_GRACE_MS;
 
+/** The APIs whose pi-ai client sends with the fetch it is given, and with the global one when given none. */
+const TAKES_FETCH: ReadonlySet<string> = new Set(["anthropic-messages", "google-generative-ai", "mistral-conversations", "openai-completions", "openai-responses"]);
+
 /** A fetch that answers Anthropic Messages requests on `target`, through pi-ai's `models`. A provider's error text, which
  *  pi records, goes through `redact` (the runner's one redactor): a provider that echoes its key leaves none there.
  *  `upstream`: the route's own fetch, for a model that does not speak Messages (absent: the network). A request pi-ai
@@ -354,7 +357,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     providerIds.set(safe, id);
     return safe;
   };
-  return (async (_url: unknown, init: { body?: unknown; signal?: AbortSignal; edgeAsks?: EdgeAsks; heard?: ProviderHeard; inputRead?: ProviderInputRead } = {}) => {
+  return (async (_url: unknown, init: { body?: unknown; signal?: AbortSignal; edgeAsks?: EdgeAsks; heard?: ProviderHeard; inputRead?: ProviderInputRead; providerAnswer?: ProviderAnswer } = {}) => {
     const body = JSON.parse(String(init.body ?? "{}")) as MessagesRequest;
     const built = contextOf(body, target, (id) => providerIds.get(id) ?? id) as PiContext;
     // A model that takes its tools as text (its catalog entry's toolsAs): its tools in its system prompt, every call and
@@ -364,7 +367,12 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     // Keep each OpenRouter or Particle answer's end for structured failures inside a successful HTTP stream.
     const network = upstream ?? (ollama ? localNetwork : undefined);
     const tap = piOnOpenRouter(target) || particle ? tapped(network) : undefined;
-    const sendWith = tap?.fetch ?? network;
+    // Whether the provider's answer broke off (its connection dropped, or its stream closed with no final event), told the
+    // proxy before this translation says the request failed: its own stream always ends whole.
+    const told = init.providerAnswer;
+    const upstreamFetch = tap?.fetch ?? network;
+    const watched = told && (upstreamFetch || TAKES_FETCH.has(target.api)) ? watchedAnswers(upstreamFetch ?? globalThis.fetch, () => told.sent()) : undefined;
+    const sendWith = watched?.fetch ?? upstreamFetch;
     const level = levelOf(body);
     // A caller that sizes its own requests (Claude Code) does not know a gateway model's ceiling: its ask is held to it
     // (model.ts gatewayOutputCeiling), as the cap's hold is, so no provider behind the gateway is asked for more.
@@ -399,7 +407,11 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
         // model began is never read as a refusal.
         const sendError = (words: string, used?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; reasoning?: number }, cost?: number) => {
           const failed = tap ? statusErrorOf(tap) : undefined;
-          if (failed === undefined) return sendWords(words);
+          if (failed === undefined) {
+            const how = watched?.broke();
+            if (how) told?.broke(how);
+            return sendWords(words);
+          }
           const tokens = used ? { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead ?? 0, cache_creation_input_tokens: used.cacheWrite ?? 0, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }) } : undefined;
           if ((tokens && tokens.input_tokens + tokens.output_tokens + tokens.cache_read_input_tokens + tokens.cache_creation_input_tokens > 0) || cost !== undefined) {
             send({ type: "message_delta", delta: { stop_reason: null, stop_sequence: null }, usage: { ...(tokens ?? { input_tokens: 0, output_tokens: 0 }), ...(cost === undefined ? {} : { cost }) } });

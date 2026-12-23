@@ -23,6 +23,7 @@
 //  - an OpenRouter refusal answers as Gemini's error (`{error: {code, message, status}}`) at the same status, its words
 //    with the key and the server's secrets cut; an error inside OpenRouter's stream ends the stream with one.
 // The client's abort ends the request to OpenRouter.
+import type { ProviderAnswer } from "@parcha/agentrun-kernel/host";
 import { applyOpenRouterReportedCost } from "@earendil-works/pi-ai/utils/openrouter-cost";
 import { OPENROUTER_BASE } from "../provider.js";
 
@@ -413,6 +414,7 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
     // The model proxy's stall bound (ProviderHeard): told of every chunk OpenRouter sends, the ones held back from the
     // client too (a whole answer's, a tool call's arguments, hidden reasoning), so an answer still coming is never cut.
     const heard = (init as { heard?: () => void } | undefined)?.heard;
+    const providerAnswer = (init as { providerAnswer?: ProviderAnswer } | undefined)?.providerAnswer;
     const key = options.key();
     const cut = (text: string) => {
       let out = key ? text.split(key).join("[redacted]") : text;
@@ -496,7 +498,10 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
           for (;;) {
             const next = await chunks.next();
             if (next.done) {
-              if (answer.finish === undefined) fail(controller, 502, UNFINISHED);
+              if (answer.finish === undefined) {
+                providerAnswer?.broke("closed");
+                fail(controller, 502, UNFINISHED);
+              }
               else controller.enqueue(line(chunkOf(answer.end(), version, answer.id, finishOf(answer.finish), answer.usageFields())));
               controller.close();
               return;

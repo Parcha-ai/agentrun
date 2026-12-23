@@ -182,6 +182,11 @@ const PLAN_LIMIT_CODE = "plan_limit_reached";
 /** The code of the model proxy's answer to a request it stopped because the provider sent nothing for its stall bound (the
  *  kernel's MODEL_STALLED): its words are the run's error as they are. */
 const MODEL_STALLED_CODE = "model_stalled";
+/** The code of the model proxy's answer to a request whose answer broke off long after it began (the kernel's
+ *  MODEL_ANSWER_BROKEN): its words are the run's error as they are. */
+const MODEL_ANSWER_BROKEN_CODE = "model_answer_broken";
+/** Those words alone, as OpenAI's client gives them on (it drops the code). */
+const ANSWER_BROKEN_WORDS = /^The model's answer broke off after \d+ minutes, before it was finished\./;
 /** The code of the model proxy's answer to a request whose provider refused its model (the kernel's MODEL_REFUSED): its
  *  words, which name the model and never carry the provider's body, are the run's error as they are. */
 const MODEL_REFUSED_CODE = "model_refused";
@@ -1259,12 +1264,16 @@ function createProjector(options: TimelineOptions) {
       const round = metered === "continued" && answers.has(conv) ? answers.get(conv) : entry.id;
       if (metered !== "continued") answers.set(conv, entry.id);
       if (message.stopReason === "error") {
-        // A ChatGPT plan's limit reached, a request stopped for its provider's silence, one whose model its provider
-        // refused, or one it refused on a safety policy (the model proxy's own answer, by its code), reads in its own
-        // words alone.
+        // A ChatGPT plan's limit reached, a request stopped for its provider's silence, an answer that broke off, one
+        // whose model its provider refused, or one it refused on a safety policy (the model proxy's own answer, by its
+        // code), reads in its own words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
-        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE || proxied?.code === CONTENT_FILTER_CODE ? proxied.message : undefined;
+        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_ANSWER_BROKEN_CODE || proxied?.code === MODEL_REFUSED_CODE || proxied?.code === CONTENT_FILTER_CODE ? proxied.message : undefined;
         const why = redactedWhy(own || (str(message.errorMessage) ?? "unknown error"));
+        // An answer that broke off is not asked for again, so what it had written is all there is of it: shown, before its
+        // error. (Any other failed answer's text is written again by the retry.) Its tool calls never ran: none is shown.
+        const written = proxied?.code === MODEL_ANSWER_BROKEN_CODE || ANSWER_BROKEN_WORDS.test(why) ? redactText(textOf(message)) : "";
+        if (written) add(make("text_block", conv, `${base}:written`, { summary: saidSummary(written), text: written }));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
         const priced = Number.isFinite(obj(obj(message.usage)?.cost)?.total);
