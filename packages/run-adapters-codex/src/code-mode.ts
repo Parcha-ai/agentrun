@@ -83,6 +83,8 @@ export interface CodeModeDeps {
    *  `exec` or `wait` unanswered for `ms` (HOST_SILENCE_MS past its yield), with no nested call of it running. Not for an
    *  output this drive wrote itself (a recovered exec's). `text`: what to say of it. */
   hostFailed?(text: string): void;
+  /** False: the host's silence is not timed, and only what Codex answers tells `hostFailed`. */
+  timed?: false;
   /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
   deadline?: number;
   /** What the host's silence is timed on (CodexHarnessOptions.clock). Default the real clock. */
@@ -253,7 +255,7 @@ export function codeMode(deps: CodeModeDeps) {
   const watch = () => {
     if (silence !== undefined) clock.clearTimeout(silence);
     silence = undefined;
-    if (!awaited || nestedLive > 0 || !deps.hostFailed) return;
+    if (!awaited || nestedLive > 0 || !deps.hostFailed || deps.timed === false) return;
     const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - clock.now());
     const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
     silence = clock.setTimeout(() => {

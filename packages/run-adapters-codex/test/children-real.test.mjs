@@ -1,9 +1,9 @@
 // Codex's own sub-agents in a hosted session: the actual pinned Codex, its model a scripted fetch behind the local proxy.
 // No provider credentials, external network or paid request.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -20,7 +20,7 @@ const ROOT = '/root';
 
 /** A session's world: `script(who, asked, body)` gives each answer's items, `who` the sub-agent's path and `asked` how many
  *  requests of its the model had before this one. */
-function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 } } = {}) {
+function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 }, more, ownCalls } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-children-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = { asked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
@@ -31,6 +31,7 @@ function world(t, model, script, { gate = async () => 'allow', call = async () =
     price: () => 0,
     sessionsDir: join(dir, 'sessions'),
     ...(subagents ? { subagents } : {}),
+    ...more,
     fetch: async (_url, init) => {
       const body = JSON.parse(init.body);
       const who = body.input.findLast((item) => item.type === 'agent_message' && item.recipient !== ROOT)?.recipient ?? ROOT;
@@ -63,6 +64,7 @@ function world(t, model, script, { gate = async () => 'allow', call = async () =
       writer: await store.open('s1'), signal,
       models: { beforeRequest: async (request) => { w.asked.push(request.conversation); return { turn: 0 }; }, afterRequest: async () => {} },
       onEvent: (event) => w.events.push(event),
+      ...(ownCalls ? { ownCalls } : {}),
       gate: async (one) => { w.gated.push(one); return as(one); },
     });
     t.after(() => session.close());
@@ -299,4 +301,60 @@ test('with sub-agents off, none is offered', { skip, timeout: 60_000 }, async (t
     assert.ok(!JSON.stringify(w.bodies).includes('spawn_agent'));
     await a.close();
   }
+});
+
+test("a sub-agent's script the host did not run fails the turn, naming the host", { skip, timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-no-host-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Codex starts its host from its own directory: this one has none by the time a script needs it.
+  const host = join(dir, 'codex-code-mode-host');
+  copyFileSync(binary.path, join(dir, 'codex'));
+  copyFileSync(join(dirname(binary.path), 'codex-code-mode-host'), host);
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return k === 0 ? (rmSync(host), [lookupBy(CODE, 'x')]) : [words('I could not')];
+    return k === 0 ? [spawn('child_a')] : [words('all is well')];
+  }, { more: { binary: { path: join(dir, 'codex') }, codeModeHostJail: { mode: 'off' } } });
+  const a = await w.open_();
+  await a.send('go');
+  const end = await a.turnEnd();
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, /codex-code-mode-host did not run the model's script/);
+  assert.deepEqual(w.ran, []);
+  assert.equal(w.open, 0);
+  await a.close();
+});
+
+test("a sub-agent the main thread interrupts in a script fails nothing", { skip, timeout: 60_000 }, async (t) => {
+  let calling;
+  const called = new Promise((resolve) => (calling = resolve));
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return [lookupBy(CODE, 'x')];
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+  }, { replay: 'safe', call: () => (calling(), new Promise((resolve) => setTimeout(resolve, 2_000, 'late'))) });
+  const a = await w.open_();
+  await a.send('go');
+  const end = await a.turnEnd();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.equal(w.children().get('child_a').state, 'idle');
+  assert.ok((await w.store.read('s1')).some((r) => JSON.stringify(r).includes('aborted by user')), 'Codex wrote the script as stopped');
+  await a.close();
+});
+
+test("a sub-agent's own web search is a call of its own, on the live events and the host's record", { skip, timeout: 60_000 }, async (t) => {
+  const rows = [];
+  const ownCalls = { opened: async (...row) => void rows.push(row), nestedIn: () => {}, ended: async (id) => void rows.push([id, 'ended']) };
+  const query = 'agentrun';
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words('main')];
+    return [{ type: 'web_search_call', status: 'completed', action: { type: 'search', query } }, words('found it')];
+  }, { more: { webSearch: 'live' }, ownCalls });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const { id } = w.children().get('child_a');
+  assert.deepEqual(w.events.filter((e) => e.conversation === id).map((e) => e.type), ['tool_start', 'tool_end', 'text', 'text_end']);
+  assert.equal(w.events.find((e) => e.type === 'tool_start').name, 'web_search');
+  assert.deepEqual(rows.map(([, name, , whose]) => [name, whose]), [['web_search', id], ['ended', undefined]]);
+  assert.equal(rows[0][2].query, query);
+  await a.close();
 });
