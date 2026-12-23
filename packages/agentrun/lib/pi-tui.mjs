@@ -247,6 +247,8 @@ export class PiScreen {
     /** Whether the run is paused and nothing has woken it, and the message typed meanwhile, sent once it is back. */
     this.asleep = false;
     this.queued = undefined;
+    /** How many background commands the run has, as it last said. */
+    this.background = 0;
     this.keys = new T.KeybindingsManager({ ...T.TUI_KEYBINDINGS, ...APP_KEYS });
     T.setKeybindings(this.keys);
     // No OSC 8 hyperlinks: a link's target is the model's, and a terminal that draws them hides it behind the text
@@ -346,7 +348,8 @@ export class PiScreen {
 
   drawFooter() {
     const link = this.link === "attached" ? "" : YELLOW(this.link);
-    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "" }, { text: link }];
+    const background = this.background ? `${this.background} background command${this.background === 1 ? "" : "s"}` : "";
+    this.footer.parts = [{ text: CWD, drop: 1 }, { text: this.model ?? "" }, { text: background, drop: 2 }, { text: link }];
     this.ui.requestRender();
   }
 
@@ -368,6 +371,7 @@ export class PiScreen {
     this.pending.clear();
     if (this.queued) this.editor.setText([this.queued.text, this.editor.getText()].filter(Boolean).join("\n"));
     this.queued = undefined;
+    this.background = 0;
     this.detached(PAUSED_LINK);
     this.drawStatus();
   }
@@ -421,6 +425,8 @@ export class PiScreen {
     this.synced = true;
     this.working = frame.open === true;
     this.model = typeof frame.model === "string" ? frame.model : undefined;
+    // The run says its background commands after a history when it has any; an older server never does.
+    this.background = 0;
     if (typeof frame.error === "string") this.say(frame.error, "error");
     else {
       if (frame.truncated === true) this.say("agentrun: only the latest part of this run's conversation is shown");
@@ -481,6 +487,9 @@ export class PiScreen {
         if (event.aborted === true) for (const tool of this.tools.values()) tool.updateResult({ content: [{ type: "text", text: "Operation aborted" }], isError: true });
         this.tools.clear();
         return this.drawStatus();
+      case "background":
+        this.background = Array.isArray(event.tasks) ? event.tasks.length : 0;
+        return this.drawFooter();
       case "queue_update": {
         this.pending.clear();
         for (const text of event.steering ?? []) this.pending.addChild(new T.Text(DIM(`Steering: ${text}`), 1, 0));

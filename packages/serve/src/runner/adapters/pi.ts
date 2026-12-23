@@ -612,11 +612,12 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   if (existing) input = await run.harness.submission(existing.id, context);
   // Once that first input is settled, a later input of the root still in flight (a follow-up a reopen sent, its turn cut by
   // a lost claim or a drain) is the turn the session is in: its end is the one recover() reads, never the first input's.
-  const later = existing && (existing.status === "done" || existing.status === "unanswered")
+  // A run started blank has no first input: one still in flight is a terminal's or a message's turn, cut the same way.
+  const later = !existing || existing.status === "done" || existing.status === "unanswered"
     ? (await run.harness.inspect(context)).submissions.filter((one) => one.conversationId === root.id && one.type === "input").at(-1)
     : undefined;
   if (later) input = await run.harness.submission(later.id, context);
-  let state: AdapterSession["state"] = existing === undefined ? "new" : later ? "open_turn" : existing.status === "done" ? "idle" : "open_turn";
+  let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? "new" : existing.status === "done" ? "idle" : "open_turn";
   let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {
@@ -665,7 +666,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     get state() {
       return state;
     },
-    ...(hub ? { attach: hub.attach } : {}),
+    ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
       stopping = false;
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.

@@ -122,6 +122,13 @@ test("out: a message the redactor leaves no longer JSON, or too large, goes in i
   assert.equal(out({ ack: "a b" }), undefined);
 });
 
+test("out: the run's background commands, rebuilt from their id and description, each as a string and redacted", () => {
+  const redact = (text) => text.replaceAll("hunter2", "[cut]");
+  const sent = piFrameOut({ message: { type: "background", tasks: [{ task_id: 1, description: "watch --token hunter2", command: "hunter2", cwd: "/x" }, "no task"], more: "hunter2" } }, redact, WITHHELD_ANSWER);
+  assert.deepEqual(JSON.parse(sent), { message: { type: "background", tasks: [{ task_id: "1", description: "watch --token [cut]" }] } });
+  assert.deepEqual(JSON.parse(piFrameOut({ message: { type: "background" } }, redact, WITHHELD_ANSWER)), { message: { type: "background", tasks: [] } });
+});
+
 test("in: a turn with an ack, its text alone and within the door's bound; abort; any other command by its name alone, for the hub to answer; anything else refused in words or dropped", () => {
   const frame = (event, ack) => JSON.stringify({ event, ...(ack ? { ack } : {}) });
   for (const type of ["prompt", "steer", "follow_up"]) {
@@ -528,22 +535,23 @@ async function loseClaim(data, id) {
   await db.close();
 }
 
-for (const later of [false, true]) {
-  test(`a pi run's ${later ? "later" : "first"} turn an Esc stopped before the pause never comes back: not on a terminal's wake, a lost runner's or the next message`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+// `asked`: the run started with that turn as its input; else blank, its turns the terminal's.
+for (const [later, asked] of [[false, false], [true, false], [false, true]]) {
+  test(`a pi run's ${asked ? "input's" : later ? "later" : "first"} turn an Esc stopped before the pause never comes back: not on a terminal's wake, a lost runner's or the next message`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const served = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
     const { api, url, token, store, data } = served;
     const made = await api("POST", "/agents", agent("asked", { computer: { kind: "sandbox", provider: "docker" }, output_schema: SCHEMA }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
-    const id = (await api("POST", "/agents/asked/runs", { input: { content: "" } })).body.run_id;
+    const words = later ? "Slowly, please." : "Take your time";
+    const id = (await api("POST", "/agents/asked/runs", { input: { content: asked ? words : "" } })).body.run_id;
     await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
     const tui = await attachPi(t, url, token, id);
-    const words = later ? "Slowly, please." : "Take your time";
     if (later) {
       tui.send({ event: { type: "prompt", message: "first words" }, ack: "a0" });
       await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
-    tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
+    if (!asked) tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
     await until(() => transcript(tui).includes(`user: ${words}`), "the turn going", 60_000);
     await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
     assert.ok(!(await read(api, id)).idle_paused && (await read(api, id)).claim !== null, "a turn still runs");
@@ -574,6 +582,42 @@ for (const later of [false, true]) {
     assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
   });
 }
+
+// A woken claim can be handed back (a lost lease, a deploy) mid-turn, the pause's words already off the row: its turn is
+// still the run's to finish, unlike one an Esc stopped before the pause.
+test("a woken pi run whose claim is lost mid-turn finishes that turn on the next claim and pauses again, never ends for want of a client", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, url, token, store, data, id, tui } = await idleRun(t);
+  await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
+  await paused(api, id);
+  const out = join(data, "asked");
+  const words = `Take your time, and mark ${out} as you start.`;
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: words })).status, 202);
+  await until(() => existsSync(out), "the woken turn's request", 60_000);
+  const { epoch } = await store.runs.get(id);
+  await loseClaim(data, id);
+  await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
+  await paused(api, id);
+  assert.equal((await read(api, id)).status, "working");
+  const again = await attachPi(t, url, token, id, WAKE);
+  assert.deepEqual(transcript(again).filter((line) => line === `user: ${words}` || line === "assistant: Done slowly."), [`user: ${words}`, "assistant: Done slowly."], JSON.stringify(transcript(again)));
+});
+
+// The same loss with no pause behind it: a run started blank has no input of its own to find the turn by.
+test("a pi run started blank whose claim is lost mid-turn finishes that turn on the next claim", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, url, token, store, data } = await sandboxServe(t);
+  const id = await blankRun(api, store);
+  const tui = await attachPi(t, url, token, id);
+  const out = join(data, "asked");
+  const words = `Take your time, and mark ${out} as you start.`;
+  tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
+  await until(() => existsSync(out), "the turn's request", 60_000);
+  const { epoch } = await store.runs.get(id);
+  await loseClaim(data, id);
+  await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
+  const again = await attachPi(t, url, token, id);
+  await until(() => answered(again, "Done slowly."), "the turn finished", 120_000);
+  assert.equal(transcript(again).filter((line) => line === `user: ${words}`).length, 1, JSON.stringify(transcript(again)));
+});
 
 test("a sandbox pi run started blank pauses before its first message, which wakes it as its first turn", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const { api, url, token, store } = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
@@ -613,11 +657,21 @@ test("a pi run does not pause while a background command runs; once its end is t
   const id = (await api("POST", "/agents/watcher/runs", { input: { content: "" } })).body.run_id;
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
   const tui = await attachPi(t, url, token, id);
+  const lists = (client) => client.got.flatMap((f) => (f.message?.type === "background" ? [f.message.tasks.map((task) => task.description)] : []));
   tui.send({ event: { type: "prompt", message: "Start a watcher of 15 seconds." }, ack: "a1" });
   await until(() => answered(tui, "Started."), "the command started", 120_000);
+  await until(() => lists(tui).length === 1, "the command in the list", 30_000);
+  assert.deepEqual(lists(tui), [["sleep 15"]], "none at its join, then the one started");
+  const late = await attachPi(t, url, token, id);
+  await until(() => lists(late).length > 0, "a new terminal's list", 30_000);
+  assert.deepEqual(lists(late), [["sleep 15"]], "sent after its history");
+  assert.ok(late.got.findIndex((f) => f.history) < late.got.findIndex((f) => f.message?.type === "background"));
+  await late.close();
   await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
   assert.ok(!(await read(api, id)).idle_paused, "a command still runs");
   await until(() => answered(tui, "Saw it end."), "its end told", 60_000);
+  await until(() => lists(tui).length === 2, "the list without it", 30_000);
+  assert.deepEqual(lists(tui)[1], [], "sent once it ended");
   await paused(api, id);
   assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
   await until(async () => (await store.runs.get(id)).state === "stopped", "the paused run stopped", 30_000);

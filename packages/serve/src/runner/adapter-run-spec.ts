@@ -90,7 +90,7 @@ import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";
 import { codexStandIn } from "../adapters.js";
 import { PI_CLI, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, attachable, type RunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, type RunFront } from "./codex-run-front.js";
 import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { agentEntriesOf, type BoundTimer } from "./loop.js";
 import { routedSubagentTiers, SUBAGENT_TOOL, type SubagentTier, subagentTool } from "./subagent.js";
@@ -1179,8 +1179,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // stays open in its session.
   const { woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
+  // The session the front is on, for the terminal's list of background commands.
+  let frontSession: AttachableSession | undefined;
   const attached = attachCli
-    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, pausedOnce }
+    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, pausedOnce, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
     : undefined;
   const made = await runner.adapter({
     run,
@@ -1245,10 +1247,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         throw error;
       }
       front = opened.front;
+      frontSession = session;
       const close = session.close.bind(session);
       return Object.assign(session, {
         close: async () => {
           front = undefined;
+          frontSession = undefined;
           await opened.close();
           await close();
         },

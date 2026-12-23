@@ -637,3 +637,40 @@ test("leaving while the run wakes says the typed message was not sent", async (t
   await term.type("\x04");
   assert.deepEqual(await result, { left: "quit", unsent: true });
 });
+
+const tasks = (n) => ({ type: "background", tasks: Array.from({ length: n }, (_, i) => ({ task_id: `${i + 1}`, description: `sleep ${i}` })) });
+
+test("the footer counts the run's background commands: one, two, none at zero; a pause and a new history clear it, and a server that never says them shows none", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  // An older server sends a history alone.
+  assert.doesNotMatch(await term.screen(), /background command/);
+  const shows = (words) => until(async () => (await term.screen()).includes(words), words);
+  const none = () => until(async () => !(await term.screen()).includes("background command"), "no count");
+  hub.live(tasks(1));
+  await shows("1 background command");
+  assert.doesNotMatch(await term.screen(), /background commands/);
+  hub.live(tasks(2));
+  await shows("2 background commands");
+  hub.live(tasks(0));
+  await none();
+  hub.live(tasks(2));
+  await shows("2 background commands");
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2, "the redial");
+  await none();
+  hub.live(tasks(1));
+  await shows("1 background command");
+  hub.drop(1000, "the run is paused");
+  await shows("paused, press Enter to wake it");
+  await none();
+  // An event it does not know, as this one's count is to an older launcher, changes nothing.
+  await term.type("\r");
+  await until(() => hub.sockets.length === 3, "the wake");
+  await shows("Fixed add");
+  const before = await term.screen();
+  hub.live({ type: "something_newer", tasks: [{}] });
+  await settle();
+  assert.equal(await term.screen(), before);
+});
