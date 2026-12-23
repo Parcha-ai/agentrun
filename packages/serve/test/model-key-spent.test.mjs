@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
+import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 import { sandboxForClaim } from "./workspace-fake-processes.mjs";
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -92,6 +93,8 @@ test("a finished step is kept and not run again, on a new computer, and the seco
   const waiting = await at.settle(runId);
   assert.equal(waiting.pending?.kind, "model_key_spent", JSON.stringify(waiting));
   assert.ok(waiting.cost.usd > 0, "the answered request is booked");
+  for (let tries = 0; computer.released() < computer.made.length && tries < 200; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([computer.made.length, computer.released()], [1, 1], "the computer is let go while the run waits");
   // The computer the first part ran on is gone.
   computer = sandboxForClaim();
   at.state.refusal = undefined;
@@ -105,13 +108,28 @@ test("a finished step is kept and not run again, on a new computer, and the seco
 });
 
 test("a second refusal waits again; a blocked team counts; a stop and a cancel still work on a waiting run", { timeout: 200_000 }, async (t) => {
-  const at = await behindGateway(t, "pi");
+  const hook = await receiver(t);
+  const at = await behindGateway(t, "pi", { server: PRIVATE_OK });
+  assert.equal((await at.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+  const told = () => ofType(hook.got, "run.needs_input").map((request) => JSON.parse(request.body).data.pending?.kind);
   at.state.refusal = BLOCKED;
   const runId = await at.start({ on_model_key_spent: "wait" });
-  assert.equal((await at.settle(runId)).pending?.kind, "model_key_spent");
+  const first = await at.settle(runId);
+  assert.equal(first.pending?.kind, "model_key_spent");
+  assert.ok(first.pending.said.includes("Team=team-a is blocked"), "the gateway's words, the team they name among them");
+  for (const path of ["/runs", "/agents/spender/runs"]) {
+    const listed = (await at.api("GET", path)).body.runs.find((run) => run.run_id === runId);
+    assert.deepEqual([listed.status, listed.pending?.kind ?? "model_key_spent"], ["input_required", "model_key_spent"], `${path}: ${JSON.stringify(listed)}`);
+  }
+  assert.deepEqual((await at.api("GET", "/runs?status=working&view=light")).body.working, [], "a waiting run is not working");
+  const usage = (await at.api("GET", `/runs/${runId}/usage`)).body;
+  assert.ok(Array.isArray(usage.lines) && !Number.isNaN(Date.parse(usage.ended_at)) && usage.reason === null, JSON.stringify(usage));
+  await hook.when(() => told().length === 1);
   assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
   const again = await at.settle(runId, () => at.posts().length === 2);
   assert.equal(again.pending?.kind, "model_key_spent", JSON.stringify(again));
+  await hook.when(() => told().length === 2);
+  assert.deepEqual(told(), ["model_key_spent", "model_key_spent"], "each wait is told once, never as a person's stop");
   // A stop of a run that is already stopped writes nothing: it goes on waiting, and takes no request.
   const stopped = await at.api("POST", `/runs/${runId}/stop`, {});
   assert.ok(stopped.status < 300, JSON.stringify(stopped.body));
