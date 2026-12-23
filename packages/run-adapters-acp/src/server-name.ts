@@ -85,7 +85,7 @@ export function configDeclaring(name: string, configs: readonly string[], home: 
     try {
       servers = (JSON.parse(text) as { mcpServers?: unknown } | null)?.mcpServers;
     } catch {
-      if (!text.includes(name) && !text.includes("\\u")) continue;
+      if (!text.includes(name) && !/\\u/i.test(text)) continue;
       log("acp: an MCP config the agent reads does not parse as JSON and names our server or spells a name with \\u escapes; the name is refused", { config });
       return { file: config, how: "names" };
     }

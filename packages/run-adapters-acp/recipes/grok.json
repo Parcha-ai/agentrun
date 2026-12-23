@@ -19,6 +19,7 @@
   },
   "announces": { "tool": "rawInput.tool_name", "args": "rawInput.tool_input" },
   "state": [".grok/agent-host/sessions"],
+  "mcpConfigs": ["~/.grok/config.toml", ".grok/config.toml", ".mcp.json", "~/.claude.json", "~/.cursor/mcp.json", ".cursor/mcp.json"],
   "declares": { "load": true, "mcp": "http" },
   "quirks": { "permissionTie": "title" },
   "ownTools": "refused",

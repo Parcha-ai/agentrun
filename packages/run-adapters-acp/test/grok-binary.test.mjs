@@ -203,11 +203,20 @@ test("a project's .grok/ and AGENTS.md planted in the work folder load nothing a
 });
 
 test('a session goes on in another start\'s folders once its first are gone, with what was said and what our tool answered', async (t) => {
-  const origin = await fakeAnthropic({ step });
+  // A later start's model calls our tool on the server its first start named: the name it reads in its history.
+  let server;
+  const origin = await fakeAnthropic({ step: (body) => {
+    const last = body.messages.at(-1).content;
+    if (JSON.stringify(last).includes('tool_result')) return step(body);
+    const plan = server === undefined ? step(body) : { tool: 'CallMcpTool', input: { server, toolName: 'echo', description: 'Echo', arguments: { text: 'called again' } } };
+    server ??= plan.input?.server;
+    return plan;
+  } });
   t.after(() => origin.close());
   const logs = [];
   const store = memorySessionStore();
-  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => ({ text: `ECHO:${args.text}` }) };
+  const calls = [];
+  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => (calls.push(args.text), { text: `ECHO:${args.text}` }) };
   const says = ['CALL_ECHO please', 'And again.', 'Once more.'];
   for (const [at, say] of says.entries()) {
     const sessionsDir = join(scratch(), 'sessions');
@@ -231,5 +240,6 @@ test('a session goes on in another start\'s folders once its first are gone, wit
     rmSync(sessionsDir, { recursive: true, force: true });
   }
   assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'each later start loaded the session');
+  assert.deepEqual(calls, ['hello from the fake model', 'called again', 'called again'], 'our tool ran at each start, called on the name the first one gave its server');
   assert.deepEqual(logs.filter((l) => /^model proxy.*refused/.test(l.message) && l.status === 403), [], 'no start offered a tool of its own');
 });

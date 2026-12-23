@@ -18,7 +18,9 @@
 //    the start's own (grokProxy), wherever the host would have Grok put it;
 //  - its sessions in `.grok/agent-host/sessions`, mirrored so another runner's Grok loads them, each given
 //    first the work folder of the start that does, and our agent (grok-folder.ts): Grok goes by what it saved, whatever
-//    session/load and GROK_AGENT say; MCP over http, its calls tied to its permission asks by their title.
+//    session/load and GROK_AGENT say; MCP over http, its calls tied to its permission asks by their title;
+//  - one name for our MCP server across a run's starts (mcpConfigs, server-name.ts): Grok names the server to its model
+//    once, in the session's first message, and a resumed session's model goes on calling it by that name.
 import { constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { createHash } from "node:crypto";

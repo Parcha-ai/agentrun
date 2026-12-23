@@ -7,6 +7,8 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { basename, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { ACP_CODES, MUSE_SIDE_LOGGED, museAdapter } from '@parcha/agentrun-harness-acp';
+import { modelPortFor } from '@parcha/agentrun-kernel';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { defaultStep, fakeResponses } from './fake-responses.mjs';
 import { openSession, scratch, until } from './helpers.mjs';
 
@@ -88,6 +90,32 @@ const plantIn = (work, ran) => {
 const ECHO = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => ({ text: `ECHO:${args.text}` }) };
 /** Muse on `origin`, its sessions under `sessionsDir`. */
 const museOn = (origin, sessionsDir, logs) => museAdapter({ binary: MUSE, model: 'muse-spark-1.3', provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.001, sessionsDir, env: HOST_ENV, log: (message, fields) => logs.push({ message, ...(fields ?? {}) }) });
+
+test('a session goes on at a later start under the name its first gave our server: a call its model copies from what was said runs', async (t) => {
+  let named;
+  const origin = await fakeResponses({ step: (body) => {
+    if (body.input?.at(-1)?.type === 'function_call_output') return defaultStep(body);
+    const plan = named === undefined ? defaultStep(body) : { call: named, args: { text: 'called again' } };
+    named ??= plan.call;
+    return plan;
+  } });
+  t.after(() => origin.close());
+  const calls = [];
+  const logs = [];
+  const store = memorySessionStore();
+  const echo = { ...ECHO, call: async (args) => (calls.push(args.text), { text: `ECHO:${args.text}` }) };
+  for (const say of ['CALL_ECHO now', 'And again.']) {
+    const writer = await store.open('m1');
+    const booking = await modelPortFor(writer, { key: 'm1' });
+    const session = await museOn(origin, join(scratch(), 'sessions'), logs).open({ key: 'm1', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+  }
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'the later start loaded the session');
+  assert.deepEqual(calls, ['hello from the fake model', 'called again']);
+});
 
 test("our write, which Muse names \"edit\" by its name: the tie allows it once (its kind the recipe's for write), the bridge asks the gate, and the file lands; Muse writes nothing in its sealed folder", async (t) => {
   const origin = await fakeResponses({ step: calling('write', { path: 'notes/hello.txt', content: 'written through the bridge' }) });
