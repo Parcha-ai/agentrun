@@ -107,6 +107,9 @@ export interface RunLaunch {
    *  and a claim refuses it where its runner cannot keep it (model-access.ts claimRefusal). Absent: the run's model goes
    *  on a key, as ever. */
   readonly modelAccess?: ModelAccess;
+  /** The run left its host's model login for a model key (model-access-move.ts): the message that moved it, the turn it
+   *  came after (a `completed_turn`) and when. Written with that message, in `model_access`'s place, and kept for good. */
+  readonly modelAccessMoved?: ModelAccessMoved;
   /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
    *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
    *  server's. */
@@ -377,6 +380,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
+    ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
@@ -515,6 +519,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),
+    ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
@@ -551,6 +556,17 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
+
+/** A run's move from its host's model login to a model key, as its launch keeps it. */
+export interface ModelAccessMoved {
+  readonly messageId: string;
+  readonly afterTurn: string;
+  readonly at: number;
+}
+/** `moved` as a launch body keeps it. */
+export const modelAccessMovedBody = (moved: ModelAccessMoved): Json => ({ message_id: moved.messageId, after_turn: moved.afterTurn, at: moved.at });
+const readModelAccessMoved = (value: unknown): ModelAccessMoved | undefined =>
+  isObject(value) && typeof value.message_id === "string" && typeof value.after_turn === "string" && typeof value.at === "number" ? { messageId: value.message_id, afterTurn: value.after_turn, at: value.at } : undefined;
 
 /** A launch's tool quotas as it keeps them (launchBody), else undefined (none kept), or null for ones that can't be read
  *  (a corrupt row, another version's): read as none, the run would call its tools unheld. Checked for shape alone: their

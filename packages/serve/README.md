@@ -6861,7 +6861,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    (`allowed`, `allowed_warning` or `rejected`), `used_percent` (0 to 100) and `resets_at`. Only `status` is always
    there. Anthropic mostly sends the percent only near a limit, so no `used_percent` means unknown, not zero. It is
    written as a turn ends, so it is as old as the run's last turn, and it names no account.
-   A run never falls back to a key or this machine's own Claude Code login, and never runs on none.
+   A run never falls back to a key or this machine's own Claude Code login, and never runs on none. Only its host can
+   move it to a key, by asking for it (item 8).
 6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
    is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
@@ -6876,6 +6877,30 @@ The server, the store's relay and the runner carry ciphertext alone.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
+8. **Moving to a model key.** A host can continue a run on a key of its own, for example when the plan's limit is reached
+   and the person would rather pay than wait (`features.model_login_move`):
+
+   ```sh
+   curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+     -H "content-type: application/json" -H "idempotency-key: $KEY" \
+     -d '{"content": "Go on.", "model_access": {"kind": "model_key"}, "model_key": "<a model key>"}'
+   ```
+
+   It is the same run: its conversation, files and Claude model stay. From this message's turn on it is a run on a key
+   like any other. The host is asked for no login again, a runner that restarts included; the web tools rank as the
+   agent and the server say; and the cap and the cost count what the key spends. The login's turns stay at zero. Later
+   messages take a `model_key` as on any run, with no `model_access`.
+   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only, between
+     turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
+     one 409. `follow_up_after` and `expected_turn_id` work with it.
+   - **The key is checked first.** The run's model must go through the model gateway at `AGENT_MODEL_BASE_URL`, and the
+     gateway must list the model to this key (`GET /v1/models`). A key it refuses, or lists other models to, is 422
+     `model_access_key_model` at `model_key`, and nothing is written. A list that can't be read refuses nothing.
+   - **A retry.** Under the same `Idempotency-Key` it answers as the first did. A second move is 409 with
+     `details.reason` `model_access_moved`.
+   - **Who paid.** `GET /runs/{id}` has `model_payer`: `{"now": "host_login"}`, or once moved `{"now": "model_key",
+     "moved": {"after_turn", "message_id", "at"}}`. Every turn up to and with `after_turn` (its `completed_turn`) ran on
+     the login. The usage lines of those turns have `billing` `plan` and `usd` 0.
 
 #### A sealed model login kept on the workspace's disk
 

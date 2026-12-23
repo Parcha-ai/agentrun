@@ -11,7 +11,7 @@ import type { McpServersOverStore } from "../mcp-servers-store.js";
 import { getMcpServer } from "../mcp-store.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, undeclaredKeys } from "../run-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { HOST_LOGIN_KEY, modelKeyMisfit, modelKeyOf, modelKeyRequired, runModelOrigin, serverKeyMissing } from "../run-model-key.js";
+import { HOST_LOGIN_KEY, type ModelKeyTarget, modelKeyMisfit, modelKeyOf, modelKeyRequired, runModelOrigin, serverKeyMissing } from "../run-model-key.js";
 import { MODEL_ACCESS_CODES } from "../model-access.js";
 import { runTokenOf } from "../onepassword/run-token.js";
 import type { StartOptions } from "../runs-over-store.js";
@@ -140,13 +140,14 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  key its template declared and this host does not hold (its last turn's end erased them) is refused, 409, nothing
    *  written. A value the run held that the message replaces is kept sealed as `retired`, only to be cut, until the turn's
    *  end erases the seal; where what the run holds does not open here, or past RETIRED_MAX values replaced, the seal says
-   *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). */
-  async function messageSeal(run: { id: string; kind: string }, handed: Handed): Promise<LaunchSealed | undefined> {
+   *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). `moved`:
+   *  where its model requests go once this message moved the run to a model key (model-access-move.ts), over its launch's. */
+  async function messageSeal(run: { id: string; kind: string }, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined> {
     const launch = readLaunchBody((await store.runs.launch(run.id)).body);
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
     // words): nothing to seal, and no key check answers before that refusal (its launch pins no model to check).
     if (launch?.hold?.refused) return undefined;
-    const target = { kind: run.kind, model: launch?.model, native: Boolean(launch?.native), ...(launch?.modelAccess ? { hostLogin: true as const } : {}) };
+    const target: ModelKeyTarget = moved ?? { kind: run.kind, model: launch?.model, native: Boolean(launch?.native), ...(launch?.modelAccess ? { hostLogin: true as const } : {}) };
     if (handed.model !== undefined) {
       const why = modelKeyMisfit(getEnv(), target);
       if (why) throw misfit(why);

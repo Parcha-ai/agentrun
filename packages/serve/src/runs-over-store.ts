@@ -45,6 +45,7 @@ import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js"
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
 import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
+import { alreadyMoved, type KeyMove } from "./model-access-move.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
@@ -56,7 +57,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -335,7 +336,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, afterMessageId }: { /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, afterMessageId, relaunch }: { /** The run leaves its host's model login with this message (model-access-move.ts): its launch as the message leaves it. */ relaunch?: KeyMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -368,7 +369,7 @@ export async function message(
   // does (answers false, refused above). Marked as the person's message (`by`), so its approval reads "Declined by your
   // message", as main's declineBy kept it. A person's answer to that call written first (not taken yet) stands, and the store refuses this deny (one answer per
   // approval): the message is then a message like any other, below.
-  if (answers === true && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
+  if (answers === true && moment.kind === "agentic" && moment.waitingApprovalId !== undefined && !relaunch) {
     // A working run can already have an outstanding approval. A guarded steer cannot decline it.
     if (receipt && !anyMode) throw modeNotExpected("answer");
     const messageId = newMessageId();
@@ -410,6 +411,22 @@ export async function message(
     });
     return { mode: "follow_up", messageId };
   }
+  const moves = relaunch && { relaunch: ((launch, end) => relaunch(launch, { messageId, afterTurn: `${end.epoch}.${end.endedAt}`, at: end.now })) satisfies Relaunch };
+  // A move is the first write of a turn that has not begun, so it only ever opens the run again: never a steer into a turn
+  // that runs on the login, nor an answer to one that waits.
+  if (moves && !completed) {
+    try {
+      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      return { mode: "follow_up", messageId };
+    } catch (error) {
+      if (error instanceof TurnConflict) throw staleTurn();
+      if (!(error instanceof RunFinal)) throw error;
+      if (readLaunchBody((await store.runs.launch(moment.id)).body)?.modelAccessMoved) throw alreadyMoved();
+      const state = (await store.runs.get(moment.id))?.state;
+      if (state === undefined || !(FINAL_STATES as readonly string[]).includes(state)) throw new ApiError("precondition_failed", "Not sent: the run's turn has not ended, and a run moves to a model key between turns. Send it once the run waits for a message or is done.", { details: { reason: "mode_not_expected", mode: modeOf(moment) } });
+      throw finished({ ...moment, terminal: true, terminalKind: state === "failed" ? "failed" : state === "stopped" ? "cancelled" : "completed" });
+    }
+  }
   if (completed) {
     // A working harness can also report follow_up. Never send this as a steer.
     if (!receipt || mode !== "follow_up") throw modeNotExpected(mode);
@@ -417,7 +434,7 @@ export async function message(
       const { epoch, endedAt, expectedTurnId } = completed;
       const saved = receipt(mode, messageId);
       const result = await store.runs.reopen(moment.id, { kind: "steer", body }, {
-        epoch, endedAt, receipt: saved, launchSealed, ...named,
+        epoch, endedAt, receipt: saved, launchSealed, ...named, ...moves,
         turn: expectedTurnId === undefined ? undefined : {
           expectedTurnId,
           acknowledge: (cut) => ({

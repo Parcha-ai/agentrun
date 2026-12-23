@@ -757,6 +757,7 @@ export interface components {
     run_onepassword?: boolean;
     github_operator?: boolean;
     model_login?: boolean;
+    model_login_move?: boolean;
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
@@ -985,6 +986,9 @@ export interface components {
     said?: string;
     learn?: boolean;
     model_key?: string;
+    model_access?: {
+      kind: "model_key";
+    };
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
     } | components["ComposioRunBinding"]>;
@@ -1208,6 +1212,14 @@ export interface components {
       enabled: false;
       reason: "host_login";
       message: string;
+    };
+    model_payer?: {
+      now: "host_login" | "model_key";
+      moved?: {
+        after_turn: string;
+        message_id: string;
+        at: string;
+      };
     };
     plan_limit?: {
       limit?: string;

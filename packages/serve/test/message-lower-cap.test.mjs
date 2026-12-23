@@ -24,10 +24,8 @@ async function behindGateway(t, { definition = {}, server: options = {}, gateway
   await serverStoreOnTarget();
   const state = { refusal: undefined };
   const gw = await startFauxGateway({
-    text: "Answered.",
-    call: () => (posts().length === 1 ? { name: "nothing_here", input: {} } : undefined),
-    refuse: () => (posts().length > 1 ? state.refusal : undefined),
-    ...gateway,
+    text: "Answered.", call: () => (posts().length === 1 ? { name: "nothing_here", input: {} } : undefined),
+    refuse: () => (posts().length > 1 ? state.refusal : undefined), ...gateway,
   });
   const posts = () => gw.requests.filter((request) => request.method === "POST");
   t.after(() => gw.close());
@@ -63,10 +61,8 @@ async function behindGateway(t, { definition = {}, server: options = {}, gateway
 test("a message lowers the cap, the read and the answer say it, and a replay changes nothing", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t);
   const { runId } = await at.waiting();
-  const headers = { "idempotency-key": "lower-1" };
-  const sent = await at.send(runId, { max_cost_usd: 2 }, headers);
-  assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  assert.equal(sent.body.max_cost_usd, 2);
+  const headers = { "idempotency-key": "lower-1" }, sent = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.deepEqual([sent.status, sent.body.max_cost_usd], [202, 2], JSON.stringify(sent.body));
   assert.equal((await at.read(runId)).cost.cap_usd, 2);
   assert.equal((await at.read(runId)).after_message_id, sent.body.message_id);
   const done = await at.settle(runId, () => at.posts().length === 3);
@@ -97,11 +93,8 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
   const { runId, spent } = await at.waiting();
   const before = (await at.store.commands(runId, 0)).length;
   for (const [body, status] of [
-    [{ max_cost_usd: 5 }, 422],
-    [{ max_cost_usd: 7 }, 422],
-    [{ max_cost_usd: spent / 2 }, 422],
-    [{ max_cost_usd: 0 }, 422],
-    [{ max_cost_usd: "2" }, 422],
+    [{ max_cost_usd: 5 }, 422], [{ max_cost_usd: 7 }, 422], [{ max_cost_usd: spent / 2 }, 422],
+    [{ max_cost_usd: 0 }, 422], [{ max_cost_usd: "2" }, 422],
     [{ max_cost_usd: 2, expect_mode: "steer" }, 422],
   ]) {
     const refused = await at.send(runId, body);
@@ -113,8 +106,7 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
   assert.equal((await at.send(runId, {})).status, 202);
   const done = await at.settle(runId, () => at.posts().length === 3);
   assert.equal(done.status, "completed", JSON.stringify(done));
-  const late = await at.send(runId, { max_cost_usd: 2 });
-  assert.equal(late.status, 409, JSON.stringify(late.body));
+  assert.equal((await at.send(runId, { max_cost_usd: 2 })).status, 409);
 });
 
 test("a run started with budgets takes no lower cap", { timeout: 200_000 }, async (t) => {
@@ -123,8 +115,7 @@ test("a run started with budgets takes no lower cap", { timeout: 200_000 }, asyn
   const runId = await at.start({ max_cost_usd: undefined, limits: { time_usd: 0, allowances: [], other_usd: 5 } });
   await at.settle(runId);
   const refused = await at.send(runId, { max_cost_usd: 2 });
-  assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.fields[0].field, "max_cost_usd");
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0].field], [422, "max_cost_usd"], JSON.stringify(refused.body));
 });
 
 test("a run a person stopped takes a lower cap above what its cut request was booked at", { timeout: 200_000 }, async (t) => {
