@@ -1,0 +1,249 @@
+// The sub-agents Claude Code starts itself, each a conversation of its own beside the session's main one. Written for AgentRun.
+//
+// The CLI keeps a sub-agent's transcript as it keeps the main one, and the session store mirrors and restores both
+// (store.ts). This module holds what else is one sub-agent's: who it is, whether it works, and what is owed of it.
+//  - The CLI says a sub-agent's start and end (`task_*`). `claude-child` records keep both, so a restart knows which it cut.
+//  - The tool server is not told whose a call is. The CLI's PreToolUse hook is, and comes first: the two are joined by the
+//    call's id. A call no hook named, or one of a sub-agent the CLI never said it started, runs nothing.
+//  - A restart answers the calls each was cut in, in its own transcript (resume.ts). The CLI starts none of them again: the
+//    main conversation is told which were cut, and goes on with one by SendMessage.
+import type { DriveContext, HostTool } from './host/kernel.js';
+import type { NativeJournal } from './host/process.js';
+import type { JournalSessionStore } from './store.js';
+import { SYNTHETIC_MODEL } from './transcript.js';
+
+/** The CLI's own tools for its sub-agents: they start one, send it more work and stop it. */
+export const AGENT_TOOLS: readonly string[] = Object.freeze(['Agent', 'SendMessage', 'TaskStop']);
+/** Older names the CLI still takes for two of them: one of these turned off turns its tool off. */
+export const AGENT_TOOLS_WERE: readonly string[] = Object.freeze(['Task', 'KillShell']);
+
+/** The CLI's own limits for its sub-agents: how many work at once, and how deep they nest. */
+export interface SubagentsOption {
+  maxThreads: number;
+  maxDepth: number;
+}
+
+/** The harness's `subagents`: the limits, and the host's tools for one sub-agent, which say whose calls they are. */
+export interface HarnessSubagents extends SubagentsOption {
+  tools(conversation: string): HostTool[];
+}
+
+const CHILD_STREAM = 'claude-child';
+/** How long the CLI may take to hand an ended sub-agent's answer on. */
+const WAKE_MS = 10_000;
+
+/** What the log holds of a sub-agent, written at its start and at its end: the last one wins. */
+interface ChildRecord {
+  id: string;
+  /** The CLI's id for this stretch of its work: another once it is sent more. */
+  run: string;
+  working: boolean;
+  parent?: string;
+  callId?: string;
+  title?: string;
+  /** It ended with an answer the CLI hands on as a message of its own, not as its call's result. */
+  owed?: true;
+  /** The main conversation was told that it was cut, or that its answer never came. */
+  told?: true;
+}
+
+interface Child<T> {
+  record: ChildRecord;
+  readonly talk: T;
+  state: 'running' | 'idle' | 'unknown';
+  background: boolean;
+  model?: string;
+  effort?: string;
+}
+
+const str = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
+const ended = (status: unknown) => status === 'completed' || status === 'failed' || status === 'killed' || status === 'stopped';
+
+export interface ChildrenDeps<T> {
+  ctx: DriveContext;
+  journal: NativeJournal;
+  store: Pick<JournalSessionStore, 'notified'>;
+  /** What one sub-agent's calls run through (the harness's Talk). */
+  open(id: string): T;
+  waitMs: number;
+}
+
+export class Children<T> {
+  private readonly known = new Map<string, Child<T>>();
+  private readonly waiting = new Map<string, Set<() => void>>();
+  /** Whose each call is, as the CLI's hook said: a sub-agent's id, or undefined for the main conversation. */
+  private readonly callers = new Map<string, string | undefined>();
+  /** What each `Agent` call asked for beside its work. */
+  private readonly asked = new Map<string, { name?: string; effort?: string }>();
+  /** The names a sub-agent may be sent a message by, beside its id. */
+  private readonly names = new Set(['main']);
+  /** The sub-agents the last process was lost under, and those whose answer it never handed on. */
+  readonly cut: string[] = [];
+  private readonly unheard: string[] = [];
+
+  constructor(private readonly deps: ChildrenDeps<T>) {
+    const records = new Map(deps.journal.records<ChildRecord>(CHILD_STREAM).map((r) => [r.data.id, r.data] as const));
+    for (const record of records.values()) {
+      this.known.set(record.id, { record, talk: deps.open(record.id), state: record.working ? 'unknown' : 'idle', background: false });
+      if (record.working) this.say(record.id);
+      if (record.told) continue;
+      if (record.working) this.cut.push(record.id);
+      else if (record.owed && record.parent === undefined && !deps.store.notified(record.run)) this.unheard.push(record.id);
+    }
+  }
+
+  /** Every sub-agent whose work a lost process cut, with what its calls run through. */
+  restored(): { id: string; talk: T }[] {
+    return [...this.known].filter(([, child]) => child.state === 'unknown').map(([id, { talk }]) => ({ id, talk }));
+  }
+
+  talks(): T[] {
+    return [...this.known.values()].map((child) => child.talk);
+  }
+
+  /** The hook of a call: whose it is. */
+  async join(callId: string, agentId: string | undefined): Promise<T | undefined> {
+    this.callers.set(callId, agentId);
+    return agentId === undefined ? undefined : this.talk(agentId);
+  }
+
+  /** What the call `callId` runs through: undefined for the main conversation's. Rejects for one no hook named. */
+  async caller(callId: string): Promise<T | undefined> {
+    if (!this.callers.has(callId)) throw new Error('The harness did not say which conversation the call is from');
+    const id = this.callers.get(callId);
+    return id === undefined ? undefined : this.talk(id);
+  }
+
+  /** The sub-agent `id`, once the CLI said it started. */
+  private async talk(id: string): Promise<T> {
+    if (!this.known.has(id)) {
+      await new Promise<void>((resolve) => {
+        const waiters = this.waiting.get(id) ?? new Set();
+        this.waiting.set(id, waiters.add(resolve));
+        setTimeout(resolve, this.deps.waitMs).unref();
+      });
+    }
+    const child = this.known.get(id);
+    if (!child) throw new Error('The harness did not say it started the sub-agent the call is from');
+    return child.talk;
+  }
+
+  /** Why a call to one of AGENT_TOOLS is not run, if it is not. A message goes to this session's own sub-agents alone:
+   *  the CLI's SendMessage also reaches other sessions on its machine. */
+  refusal(tool: string, callId: string, input: Record<string, unknown>): string | undefined {
+    if (tool === 'Agent') {
+      if (input.isolation !== undefined) return 'Not run: a sub-agent works in this session\'s own workspace. Start it without `isolation`.';
+      const name = str(input.name);
+      if (name) this.names.add(name);
+      this.asked.set(callId, { ...(name ? { name } : {}), ...(str(input.effort) ? { effort: str(input.effort)! } : {}) });
+      return undefined;
+    }
+    if (tool !== 'SendMessage') return undefined;
+    const to = str(input.to);
+    return to !== undefined && (this.known.has(to) || this.names.has(to)) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
+  }
+
+  private say(id: string): void {
+    const { record, state, model, effort } = this.known.get(id)!;
+    this.deps.ctx.live({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), ...(record.callId ? { callId: record.callId } : {}), ...(record.title ? { title: record.title } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), state });
+  }
+
+  private keep(child: Child<T>, change: Partial<ChildRecord>): void {
+    child.record = { ...child.record, ...change };
+    this.deps.journal.append(CHILD_STREAM, child.record);
+  }
+
+  /** One message of the CLI's: a sub-agent's start, end or words. */
+  observe(m: { type: string; subtype?: string; [k: string]: unknown }): void {
+    const id = str(m.type === 'assistant' ? m.agent_id : m.task_id);
+    if (id === undefined) return;
+    const child = this.known.get(id);
+    if (m.type === 'assistant') {
+      const message = m.message as { model?: unknown; content?: unknown } | undefined;
+      if (!child || message?.model === SYNTHETIC_MODEL) return;
+      if (str(message?.model) && child.model !== message!.model) {
+        child.model = message!.model as string;
+        this.say(id);
+      }
+      for (const block of Array.isArray(message?.content) ? message.content : []) {
+        if (block?.type !== 'text' || !block.text) continue;
+        this.deps.ctx.live({ type: 'text', delta: block.text, conversation: id });
+        this.deps.ctx.live({ type: 'text_end', conversation: id });
+      }
+    } else if (m.subtype === 'task_started' && m.task_type === 'local_agent') this.started(id, m);
+    else if (!child || child.record.run !== str(m.run_id)) return;
+    else if (m.subtype === 'task_updated') {
+      const patch = (m.patch ?? {}) as { status?: unknown; is_backgrounded?: unknown };
+      if (patch.is_backgrounded === true) child.background = true;
+      if (ended(patch.status)) this.end(id, child, patch.status);
+    } else if (m.subtype === 'task_notification' && m.reason === undefined) this.end(id, child, m.status);
+  }
+
+  private started(id: string, m: Record<string, unknown>): void {
+    const callId = str(m.tool_use_id);
+    const asked = callId === undefined ? undefined : this.asked.get(callId);
+    const parent = str(m.parent_task_id);
+    let child = this.known.get(id);
+    // Sent more work, it keeps who started it, by which call, and as what.
+    if (!child) this.known.set(id, (child = { record: { id, run: '', working: true, ...(parent ? { parent } : {}), ...(callId ? { callId } : {}), ...(str(m.description) ? { title: str(m.description)! } : {}) }, talk: this.deps.open(id), state: 'running', background: false, ...(asked?.effort ? { effort: asked.effort } : {}) }));
+    const { owed: _owed, told: _told, ...kept } = child.record;
+    child.record = kept;
+    child.state = 'running';
+    // One its caller waits for answers as its call's result.
+    child.background = m.is_backgrounded === true && m.awaited !== true;
+    this.keep(child, { run: str(m.run_id) ?? '', working: true });
+    this.say(id);
+    for (const wake of this.waiting.get(id) ?? []) wake();
+    this.waiting.delete(id);
+  }
+
+  private end(id: string, child: Child<T>, status: unknown): void {
+    if (child.state !== 'running') return;
+    child.state = 'idle';
+    // A stopped one has no answer.
+    this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { owed: true as const } : {}) });
+    this.say(id);
+  }
+
+  /**
+   * The CLI's turn of the main conversation ended: whether the session's turn goes on, because a sub-agent works still, or
+   * one ended whose answer the CLI hands on in a turn it starts itself. The Agent SDK gives the store a turn's transcript
+   * before its result, so an answer the transcript lacks here is one no turn has read.
+   */
+  async goesOn(): Promise<boolean> {
+    const until = Date.now() + WAKE_MS;
+    const owed = [...this.known.values()].filter(({ state, record }) => state === 'idle' && record.owed && !record.told && !this.unheard.includes(record.id) && !this.deps.store.notified(record.run));
+    for (;;) {
+      if ([...this.known.values()].some((child) => child.state === 'running')) return true;
+      if (owed.length === 0 || this.deps.ctx.signal.aborted || Date.now() >= until) return false;
+      if (owed.some(({ record }) => this.deps.store.notified(record.run))) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  /** What the main conversation is told, in the harness's own words, of the sub-agents a restart cut and those whose answer
+   *  it never read: by id alone, since a title is the model's. */
+  note(): string | undefined {
+    if (this.cut.length + this.unheard.length === 0) return undefined;
+    return [
+      'The harness, not the user, adds this about the sub-agents you started earlier:',
+      ...(this.cut.length ? [`These were interrupted before they finished, and are not running now: ${this.cut.join(', ')}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
+      ...(this.unheard.length ? [`These finished, and their last answer did not reach you: ${this.unheard.join(', ')}.`] : []),
+      'To go on with one, or to ask for its answer, use SendMessage with that id. Do not start it again with Agent.',
+    ].join('\n');
+  }
+
+  /** The turn that was told (`note`) ended. */
+  told(): void {
+    for (const id of [...this.cut.splice(0), ...this.unheard.splice(0)]) {
+      const child = this.known.get(id)!;
+      if (child.state !== 'running' && !child.record.told && (child.record.working || child.record.owed)) this.keep(child, { told: true });
+    }
+  }
+
+  /** What answers the `Agent` call a sub-agent a restart cut was started by, when its caller waited for it. */
+  interruptedBy(callId: string): string | undefined {
+    const id = this.restored().find((one) => this.known.get(one.id)!.record.callId === callId)?.id;
+    return id && `This sub-agent (agentId: ${id}) was interrupted before it finished, and is not running now. It keeps its conversation. To go on with it, use SendMessage with that id; do not start it again.`;
+  }
+}

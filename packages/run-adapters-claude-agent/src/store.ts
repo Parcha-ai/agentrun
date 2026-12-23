@@ -41,6 +41,8 @@ export interface TranscriptLine {
 export const CLAUDE_STREAM = 'claude';
 /** The journal stream of a subagent transcript (`subpath` like `subagents/agent-<id>`). */
 export const subStream = (subpath: string) => `${CLAUDE_STREAM}/${subpath}`;
+/** The transcript of the CLI's sub-agent `id` (children.ts); the main one's with none. */
+const streamFor = (id?: string) => (id === undefined ? CLAUDE_STREAM : subStream(`subagents/agent-${id}`));
 const streamOf = (key: SessionKey) => (key.subpath ? subStream(key.subpath) : CLAUDE_STREAM);
 
 /** The `tool_use` ids an assistant entry carries. */
@@ -127,6 +129,7 @@ export class JournalSessionStore {
   private readonly waiters = new Map<string, (() => void)[]>();
   private readonly results = new Set<string>();
   private readonly resultWaiters = new Map<string, (() => void)[]>();
+  private readonly notifications = new Set<string>();
   /** The message stream each call was made in (its `parent_tool_use_id`, `''` for the main thread), from the SDK's live
    *  blocks, until its message's `message_stop`. */
   private readonly callScopes = new Map<string, string>();
@@ -189,6 +192,11 @@ export class JournalSessionStore {
   whenUser(uuid: string): Promise<void> {
     if (this.users.has(uuid)) return Promise.resolve();
     return new Promise<void>((resolve) => this.userWaiters.set(uuid, [...(this.userWaiters.get(uuid) ?? []), resolve]));
+  }
+
+  /** Whether a transcript holds the CLI's word that this run of a sub-agent ended (its answer, handed to who started it). */
+  notified(run: string): boolean {
+    return this.notifications.has(run);
   }
 
   /** Whether an assistant entry that made this tool call is in the transcript. */
@@ -260,20 +268,21 @@ export class JournalSessionStore {
     }
   }
 
-  /** The main transcript as a resume loads it: the log's lines as of the drive's start, and those `extend` added. */
-  lines(): readonly TranscriptLine[] {
-    return this.loaded.get(CLAUDE_STREAM) ?? [];
+  /** The main transcript, or the sub-agent `child`'s, as a resume loads it: the log's lines as of the drive's start, and
+   *  those `extend` added. */
+  lines(child?: string): readonly TranscriptLine[] {
+    return this.loaded.get(streamFor(child)) ?? [];
   }
 
   /**
-   * A line the harness writes into the main transcript before the CLI loads it (a dangling call's result on a resume):
+   * A line the harness writes into the main transcript, or the sub-agent `child`'s, before the CLI loads it (a dangling call's result on a resume):
    * on the log, deduped by its `uuid` like the CLI's own, and in what `load` returns, after the lines before it.
    */
-  extend(entry: TranscriptLine): void {
+  extend(entry: TranscriptLine, child?: string): void {
     // A cut that threw (release): nothing more is taken.
     if (this.failure) throw this.failure;
-    this.loaded.set(CLAUDE_STREAM, [...this.lines(), entry]);
-    this.held.push({ stream: CLAUDE_STREAM, entry });
+    this.loaded.set(streamFor(child), [...this.lines(child), entry]);
+    this.held.push({ stream: streamFor(child), entry });
     this.note(entry);
     this.release();
   }
@@ -350,7 +359,9 @@ export class JournalSessionStore {
 
   private note(entry: TranscriptLine): void {
     if (entry.type === 'user' && entry.uuid) this.user(entry.uuid);
-    const attachment = entry.type === 'attachment' ? (entry.attachment as { type?: unknown; source_uuid?: unknown } | undefined) : undefined;
+    const attachment = entry.type === 'attachment' ? (entry.attachment as { type?: unknown; source_uuid?: unknown; origin?: unknown } | undefined) : undefined;
+    const run = ((entry.type === 'user' ? entry.origin : attachment?.origin) as { runId?: unknown } | undefined)?.runId;
+    if (typeof run === 'string') this.notifications.add(run);
     if (attachment?.type === 'queued_command' && typeof attachment.source_uuid === 'string') this.user(attachment.source_uuid);
     for (const id of toolUseIds(entry)) {
       this.calls.add(id);

@@ -63,6 +63,8 @@ export interface LocalMachineOptions {
     webSearchAllowance?: number;
     /** The CLI's own tool search is on: its beta, its tools and its tool references pass (anthropicPolicy). */
     toolSearch?: boolean;
+    /** The CLI runs its own sub-agents, whose requests name them (anthropicPolicy). */
+    subagents?: boolean;
     /** The day of the run's clock, when the host set it: the CLI's date lines say it (anthropicPolicy `day`). */
     day?: () => string;
     /** The tokens' price; each web search a response reports is added to it (`withWebSearches`). */
@@ -206,6 +208,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         ...(po.webSearch ? { webSearch: true, ...(po.webSearchAllowance !== undefined ? { webSearchAllowance: po.webSearchAllowance } : {}) } : {}),
         ...(po.auth ? { auth: po.auth } : {}),
         ...(po.toolSearch ? { toolSearch: true } : {}),
+        ...(po.subagents ? { subagents: true } : {}),
         ...(po.day ? { day: po.day } : {}),
         onThinkingDisabled: ({ model: main }) => po.log?.("claude-agent: thinking.disabled", { model: main }),
       }),

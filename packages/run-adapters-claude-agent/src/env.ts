@@ -82,6 +82,8 @@ export interface DurableEnvOptions {
    * comes where a turn's results are held to what the window has left.
    */
   contextWindow?: number;
+  /** The session has the CLI's own sub-agents: its limits for them, and its background tasks on, which they run as. */
+  subagents?: { maxThreads: number; maxDepth: number };
   /**
    * The app's own variables (`sandbox({ env })`, checked there and again at
    * spawn): added under everything above, so none can replace the model
@@ -167,7 +169,9 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
     BUN_ENABLE_CRASH_REPORTING: '0',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+    ...(options.subagents
+      ? { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(options.subagents.maxThreads), CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: String(options.subagents.maxDepth) }
+      : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }),
     CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND: '1',
     CLAUDE_CODE_DISABLE_MCP_TASKS: '1',
     CLAUDE_CODE_DISABLE_CRON: '1',

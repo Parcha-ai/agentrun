@@ -524,7 +524,7 @@ for (const [listed, launch, handed] of [
   ["", { subagents: { enabled: true } }, undefined],
   ["other", { subagents: { enabled: true } }, undefined],
   ["codex", { subagents: { enabled: false } }, undefined],
-  ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2 }],
+  ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2, maxDepth: 1 }],
   ["codex", { subagentsDefault: { enabled: false } }, undefined],
 ]) {
   test(`with sub-agents listed for ${listed === undefined ? "nothing" : JSON.stringify(listed)} and ${JSON.stringify(launch)}, a run's adapter is handed ${JSON.stringify(handed) ?? "none"}`, async (t) => {
