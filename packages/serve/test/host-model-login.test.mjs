@@ -717,6 +717,46 @@ test("a run its plan's limit stopped goes on on a model key when its host asks: 
   absent(storeText(run.data), "the store", [run.markers.a, first, second]);
 });
 
+test("a run whose sign-in was refused goes on at a newer sign-in of the same connection, again and again: the host is asked for that generation alone, and the conversation stays", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const refuses = [];
+  let calls = 0;
+  const run = await refusedRun(t, "conn-again", refuses, { tools: ["write"], reply: () => {
+    if (calls++) return { text: "done" };
+    refuses.push("a"); // The sign-in is withdrawn while the call runs.
+    return { tool: { name: "mcp__hands__write", input: { path: "once.md", content: "written once" } } };
+  } });
+  await stoppedByLogin(run, run.view, "model_login_token_refused");
+  await asReleased(run);
+  const tokens = async () => (await run.api("GET", `/runs/${run.runId}/usage`)).body.lines.filter((line) => line.meter === "tokens");
+  const before = await tokens();
+  assert.ok(before.length, "positive control: the first turn used the plan");
+  const generations = () => run.host.asks.map(({ ask }) => ask.generation);
+  assert.deepEqual([...new Set(generations())], [5]);
+  /** The run after a message that moves it to `generation` (none: a plain one), and the generations its turn asked for. */
+  const next = async (content, generation) => {
+    const asked = run.host.asks.length;
+    const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
+    const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content, ...access });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.deepEqual([sent.body.run_id, sent.body.mode], [run.runId, "follow_up"]);
+    const view = await run.settled();
+    assert.equal(view.status, "completed", JSON.stringify(view.error));
+    return [...new Set(generations().slice(asked))];
+  };
+  assert.deepEqual(await next("I signed in again.", 6), [6]);
+  assert.deepEqual(run.reached, ["a", "b"]);
+  const last = run.fake.messages().at(-1);
+  for (const words of ["Do the task.", "I signed in again."]) assert.ok(JSON.stringify(last.messages).includes(words), words);
+  const blocks = last.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
+  const after = await tokens();
+  assert.deepEqual(after.map((line) => [line.billing, line.usd]), before.map(() => ["plan", 0]));
+  assert.ok(after[0].quantity > before[0].quantity, "what the first turn used is still counted, with the new turn's");
+  assert.deepEqual(await next("More."), [6], "a plain message stays on it");
+  assert.deepEqual(await next("And again.", 8), [8]);
+  absent(storeText(run.data), "the store", [run.markers.a, run.markers.b]);
+});
+
 test("a move to a model key sent while no runner is there: the runner that starts next runs the turn on the key and asks for no login", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
   const gateway = await keyGateway(t);
   const run = await refusedRun(t, "conn-ok", ["a"], LIMITED);

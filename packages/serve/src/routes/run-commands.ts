@@ -9,8 +9,8 @@ import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
 import type { MessageGuards } from "../message-guards.js";
-import { MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD } from "../model-access.js";
-import { type KeyMove, moveBodyIssues } from "../model-access-move.js";
+import { type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessOf } from "../model-access.js";
+import { type AccessMove, moveBodyIssues } from "../model-access-move.js";
 import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
@@ -45,7 +45,9 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   byServerToken(req: IncomingMessage): boolean;
   /** The run's move from its host's model login to the model key and tool keys (by name) a message hands
    *  (model-access-move.ts keyMoveOf); throws its refusal, nothing written. */
-  keyMove(run: RunMoment, key: string, keys: readonly string[]): Promise<KeyMove>;
+  keyMove(run: RunMoment, key: string, keys: readonly string[]): Promise<AccessMove>;
+  /** The run's move to `access`, a newer sign-in of its connection (signInMoveOf), checked as a start on it is. */
+  signInMove(run: RunMoment, access: ModelAccess): Promise<AccessMove>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
   /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
    *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
@@ -65,7 +67,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
   triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
@@ -158,10 +160,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
     const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
-    // `model_access`: the run leaves its host's model login for the key this message hands, the host's decision alone, as
-    // the login was at its start (routes/run-create.ts).
+    // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in
+    // of it, the host's decision alone, as the login was at its start (routes/run-create.ts).
     const moves = body[MODEL_ACCESS_FIELD] !== undefined;
     if (moves && !byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set model_access: the run's host decides who pays for its model.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: MODEL_ACCESS_FIELD } });
+    const signIn = modelAccessOf(body[MODEL_ACCESS_FIELD]);
     const moveIssues = moveBodyIssues(body, sent.model_key !== undefined || body.resolve_only === true);
     if (moveIssues.length) throw invalid(moveIssues);
     const given = body.content;
@@ -208,7 +211,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
-      const move = moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
+      const move = signIn ? await signInMove(run, signIn) : moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
       const seal = await messageSeal(run, secrets, move?.target);
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its

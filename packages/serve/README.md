@@ -6766,7 +6766,7 @@ The server, the store's relay and the runner carry ciphertext alone.
    hook's secret never leaves the server.
 
    Before it asks the host, and again before it hands the answer on, the server checks the ask against its own records:
-   the claim that asks still holds the run, the run was started on that connection and generation, and the worker key is
+   the claim that asks still holds the run, the run is on that connection and generation, and the worker key is
    the first one that claim asked with. An ask from a runner that lost its claim, for a run that ended, or with a second
    key in one claim is refused (`model_login_unanswered`, the reason in its words); so is one the server can't check. A
    run whose runner restarted is a new claim: it asks with a new key and gets its login. This is a consistency check. It
@@ -6823,8 +6823,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    - `model_login_model_unavailable`: HTTP 404 for the model. There is no such model, or this login has no access to it.
 
    **Two of these stop the turn and not the run**: `model_login_plan_limit` and `model_login_token_refused`. Waiting, or
-   signing in again on the same connection at the same `generation` (the run keeps asking for the one it started with),
-   mends them. The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
+   signing in again on the same connection, mends them. The run keeps asking for the `generation` it is on until a message
+   names a newer one ("A newer sign-in" below). The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
    go. It has no `error`: `pending` is `{"kind": "stopped", "reason": "<the code>", "message": "..."}`, with
    `plan_limit` for a reached limit. A person's stop has no `reason`. The `run.needs_input` webhook carries
    `pending.kind` and `pending.reason`. A message starts the next turn on the kept conversation, and a tool call that
@@ -6876,6 +6876,28 @@ The server, the store's relay and the runner carry ciphertext alone.
    - **Who paid.** `GET /runs/{id}` has `model_payer`: `{"now": "host_login"}`, or once moved `{"now": "model_key",
      "moved": {"after_turn", "message_id", "at"}}`. Every turn up to and with `after_turn` (its `completed_turn`) ran on
      the login. The usage lines of those turns have `billing` `plan` and `usd` 0.
+
+9. **A newer sign-in.** When the person signed in again and the host holds the connection at a higher `generation`, a
+   message moves the run to it (`features.model_login_generation`):
+
+   ```sh
+   curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+     -H "content-type: application/json" -H "idempotency-key: $KEY" \
+     -d '{"content": "Go on.", "model_access": {"kind": "host_login", "provider": "claude",
+          "connection_id": "<the connection it is on>", "generation": 8}}'
+   ```
+
+   It is the same run: its conversation, files and usage so far stay. From this message's turn on the host is asked for
+   this generation alone. It may happen as often as the person signs in again, and nothing else changes a run's
+   generation: not a retry, a restarted runner or a refusal.
+   - **Who and when.** As for a move to a model key: a server token, a run that waits for a message or is done, and the
+     same answers otherwise (403, 412, 409).
+   - **What is refused**, with nothing written: another connection or provider (422 `model_access_connection`), a
+     generation that is the run's own or lower (422 `model_access_generation`), a `model_key` beside it (422
+     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`).
+   - **Send it first.** A turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run
+     takes no message. So once the host stops answering for a generation, the next message of each run on it names the
+     new one.
 
 #### A sealed model login kept on the workspace's disk
 

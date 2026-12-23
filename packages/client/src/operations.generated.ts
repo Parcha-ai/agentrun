@@ -1392,6 +1392,11 @@ export type MessageCreate = {
   model_key?: string;
   model_access?: {
     kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
   };
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
@@ -1933,6 +1938,7 @@ export type Features = {
   github_operator?: boolean;
   model_login?: boolean;
   model_login_move?: boolean;
+  model_login_generation?: boolean;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;

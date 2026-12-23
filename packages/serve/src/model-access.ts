@@ -65,11 +65,13 @@ export const MODEL_ACCESS_CODES = {
   subagents: "model_access_subagents",
   paidTool: "model_access_paid_tool",
   noSource: "model_login_unavailable",
-  // A message's move to a model key (model-access-move.ts).
+  // A message's move to a model key, or to a newer sign-in of the run's connection (model-access-move.ts).
   moveKey: "model_access_key_missing",
   moveTurn: "model_access_turn",
   moveModel: "model_access_key_model",
   moveNoLogin: "model_access_no_login",
+  moveConnection: "model_access_connection",
+  moveGeneration: "model_access_generation",
   moved: "model_access_moved",
 } as const;
 
