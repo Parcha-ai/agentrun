@@ -129,9 +129,8 @@ function issues({ cards }) {
   };
 }
 
-function workspace({ repo, cards, started_at }) {
+function workspace({ repo, cards, started_at, usd }) {
   const done = cards.filter((card) => card.column === "done").length;
-  const spent = cards.reduce((sum, card) => sum + (card.usd ?? 0), 0);
   const over = cards.every((card) => ["done", "cancelled"].includes(card.column));
   const end = over ? Math.max(...cards.map((card) => card.moved_at)) : Date.now();
   const time = started_at ? `${Math.floor((end - started_at) / 60_000)}m` : "not yet";
@@ -141,7 +140,7 @@ function workspace({ repo, cards, started_at }) {
     rows: [
       { icon: "folder-git-2", label: repo, value: "main", click: ["link", `https://github.com/${repo}`] },
       { icon: "git-merge", label: "Merged", value: `${done} of ${cards.length}` },
-      { icon: "wallet", label: "Spent", value: `$${spent.toFixed(2)}` },
+      { icon: "wallet", label: "Spent", value: `$${usd.toFixed(2)}` },
       { icon: "clock", label: "Running", value: time },
     ],
     draw(g, { icon, label, value }, y, w) {

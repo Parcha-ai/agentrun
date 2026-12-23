@@ -261,15 +261,14 @@ local function draw_activity(c, frame)
     frame:print(x + i - 1, 3, ink(BARS[math.max(1, math.min(8, height))]))
   end
 
-  local usd, last, open_cards = 0, 0, false
+  local last, open_cards = 0, false
   for _, it in ipairs(c.board.cards) do
-    usd = usd + (it.usd or 0)
     last = math.max(last, it.moved_at or 0)
     open_cards = open_cards or (it.column ~= "done" and it.column ~= "cancelled")
   end
   local started = c.board.started_at
   local ended = open_cards and rex.time.now() or last / 1000
-  local spent = started and style.clock(ended - started / 1000) .. "   " .. style.money(usd) or ""
+  local spent = started and style.clock(ended - started / 1000) .. "   " .. style.money(c.board.usd) or ""
   frame:print(x - 4 - #spent, 3, style.ink(style.DIM)(spent))
 end
 

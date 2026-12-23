@@ -24,6 +24,7 @@ export class Screen {
     this.sent = new Map(); // tile key -> { id, look, hits, place }
     this.nextId = 1;
     this.tiles = [];
+    this.half = ""; // of a paste that is still coming in
   }
 
   get cols() {
@@ -71,7 +72,13 @@ export class Screen {
   }
 
   /** Reads what the terminal sent: pastes, the pointer in SGR form, and keys. */
-  hear(data, on) {
+  hear(input, on) {
+    const data = this.half + input;
+    this.half = "";
+    if (data.includes("\x1b[200~") && !data.includes("\x1b[201~")) {
+      this.half = data;
+      return;
+    }
     const pasted = /\x1b\[200~([\s\S]*?)\x1b\[201~/.exec(data);
     if (pasted) return on({ kind: "paste", text: pasted[1] });
     const keys = data.replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (_, code, col, row, end) => {

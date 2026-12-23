@@ -297,6 +297,23 @@ test("a change too long to show whole is left to the person", async () => {
   assert.match(await w.board.review("1"), /The rest is too long to show here\. Do not approve/);
 });
 
+test("what is spent counts the main agent and the runs that failed", async () => {
+  const w = world("Cart");
+  const lead = new Lead({ agentrun: w.agentrun, batch: "b1" });
+  const spend = (id, usd) => Object.assign(w.agentrun.runsById.get(id), { cost: { usd } });
+  spend(await lead.open(), 1);
+  await w.board.start();
+  await w.tick();
+  assert.equal(w.board.view().usd, 1, "a run with no cost yet");
+  spend(w.card("1").run, 2);
+  w.run("1").status = "failed";
+  await w.tick();
+  await w.board.start(["1"]);
+  spend(w.card("1").run, 4);
+  await w.tick();
+  assert.equal(w.board.view().usd, 7);
+});
+
 test("two fixes approved together are merged one at a time, the second with the first in it", async () => {
   const w = world("Cart", "Export");
   await w.board.start();
@@ -980,4 +997,7 @@ test("the screen sends a tile once, and what is under the pointer moves with it"
   const heard = [];
   screen.hear("\x1b[<0;5;6M\x1b[<0;5;6m\x1b[<65;1;1Mj", (event) => heard.push(event.kind));
   assert.deepEqual(heard, ["press", "wheel", "key"]);
+  const pasted = [];
+  for (const part of ["\x1b[200~one ", "two\x1b[201~"]) screen.hear(part, (event) => pasted.push(event.text));
+  assert.deepEqual(pasted, ["one two"]);
 });

@@ -22,7 +22,11 @@ export class Lead {
       return this.run;
     }
     const once = `${this.batch}-lead-${this.starts}`;
-    this.run = await this.agentrun.start("backlog-lead", HELLO, { mcpAuth: this.mcpAuth, once });
+    this.run = await this.agentrun.start("backlog-lead", HELLO, {
+      mcpAuth: this.mcpAuth,
+      labels: { board: this.batch },
+      once,
+    });
     this.starts++;
     return this.run;
   }

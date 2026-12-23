@@ -38,6 +38,7 @@ export class Board {
     this.cards = [];
     this.news = []; // for the main agent
     this.paused = false;
+    this.usd = 0;
     this.issuesAt = 0;
     this.inTurn = queue();
   }
@@ -48,6 +49,7 @@ export class Board {
     return {
       repo: this.github.repo,
       started_at: this.startedAt,
+      usd: this.usd,
       lead: this.lead.status,
       posts: this.timeline.posts,
       cards: this.cards.map((card) => this.viewCard(card)),
@@ -204,7 +206,7 @@ export class Board {
     }
     if (by === "You") {
       this.timeline.post("you", { text: text.slice(0, 280) }).to = card.who.handle;
-      this.news.push(`The person told #${card.id} on its card: ${text}`);
+      this.news.push(`The person told #${card.id} on its card: ${text.slice(0, 1000)}`);
     }
     return `Sent to #${card.id}.`;
   }
@@ -344,6 +346,7 @@ export class Board {
   /** Reads every run, and moves the cards whose agents have got further. */
   async tick() {
     const runs = await this.agentrun.runs(`board:${this.batch}`);
+    this.usd = [...runs.values()].reduce((total, run) => total + (run.cost?.usd ?? 0), 0);
     await Promise.all(
       this.cards.map(async (card) => {
         const run = runs.get(card.run);
