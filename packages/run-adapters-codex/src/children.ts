@@ -350,8 +350,12 @@ export class Children {
     } else if (n.method === 'turn/completed') {
       this.turns.delete(id);
       // An interrupted one has no answer, and wakes nothing.
-      if (p.turn?.status === 'interrupted') this.interrupted.add(String(p.turn.id));
-      else this.unread.add(id);
+      if (p.turn?.status === 'interrupted') {
+        this.interrupted.add(String(p.turn.id));
+        // Its calls end in the log now (Codex wrote them as aborted): a restart runs none of them. A read that fails has
+        // stopped the drive already (synced).
+        void this.saved().then(() => this.deps.journal.flush()).catch(() => {});
+      } else this.unread.add(id);
       this.sayState(id, 'idle');
       this.deps.changed();
     } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));

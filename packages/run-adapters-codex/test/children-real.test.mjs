@@ -425,6 +425,33 @@ for (const model of [CODE, CLASSIC]) {
   });
 }
 
+test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
+  // The rollouts are not read by themselves (every 2 s): what the log holds at the crash is what the interrupt put there.
+  const every = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 2000 ? () => {} : work, ms, ...args));
+  let calling;
+  const called = new Promise((resolve) => (calling = resolve));
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (w.crashed) return [words('done')];
+    if (who !== ROOT) return [lookupBy(CLASSIC, 'x'), lookupBy(CLASSIC, 'y')];
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : new Promise(() => {});
+  }, { replay: 'safe', call: (_args, { signal }) => (w.crashed ? 'again' : (calling(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })))) });
+  const stop = new AbortController();
+  const a = await w.open_(stop.signal);
+  await a.send('go');
+  await until(() => w.children().get('child_a')?.state === 'idle');
+  await until(async () => (await w.store.read('s1')).some((r) => /_call_output.*aborted/.test(JSON.stringify(r))), 5_000).catch(() => undefined);
+  w.crashed = true;
+  stop.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  const b = await w.open_();
+  await b.recover();
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.equal(w.ran.length, 1, 'the one that ran before the crash');
+  await b.close();
+});
+
 test("a sub-agent's web search is kept as it ends, while an earlier one is still being written", { skip, timeout: 60_000 }, async (t) => {
   let release;
   const held = new Promise((resolve) => (release = resolve));
