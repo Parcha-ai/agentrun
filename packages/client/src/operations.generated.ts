@@ -976,6 +976,11 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  folder_sync_failed?: {
+    reason: "timeout" | "computer_gone" | "failed";
+    message: string;
+    at: string | null;
+  };
   refused_messages?: Array<{
     message_id: string;
     reason: string;

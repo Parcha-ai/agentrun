@@ -5,8 +5,9 @@
 //
 // The store holds everything the servers share. What a server keeps on its own disk or in its own process is refused
 // here instead, since a caller's next request may reach another server: runs of a runner beside it (their files are on
-// its disk), the console's sign-ins and the token it makes for itself (its own secrets), paired computers' connections, and uploads
-// kept in its data directory (refuseLocalUploads). Migrations are applied before the start (AGENTRUN_MIGRATE=off): a server that applied its
+// its disk), the console's sign-ins and the token it makes for itself (its own secrets), and uploads kept in its
+// data directory (refuseLocalUploads). A paired computer's socket is one server's, and the store says whose
+// (workspace/paired-presence.ts). Migrations are applied before the start (AGENTRUN_MIGRATE=off): a server that applied its
 // own would change the schema under the others.
 import { SHARED_STORE_ENV } from "./env-switch.js";
 import { unsupported } from "./errors.js";
@@ -20,8 +21,6 @@ export type SharedStart = {
   readonly tokenGiven: boolean;
   /** Whether AGENTRUN_SEAL_KEY was handed to it. */
   readonly sealKeyGiven: boolean;
-  /** Whether paired computers are taken here (AGENTRUN_EMBEDDED_GRANT or AGENTRUN_EMBEDDED_GRANTS, on an API-only server). */
-  readonly pairedDevices: boolean;
 };
 
 /** Why a server started as `start` may not share its store, in words; undefined when it may. */
@@ -33,7 +32,6 @@ export function sharedStoreProblem(start: SharedStart): string | undefined {
     ...(start.runnerApart ? [] : ["--no-runner, with the runners started apart: a run beside a server keeps its files on that server's disk"]),
     ...(start.tokenGiven ? [] : ["AGENTRUN_TOKEN or AGENTRUN_TOKENS, the same on each: a token a server makes is its own"]),
     ...(start.sealKeyGiven ? [] : ["AGENTRUN_SEAL_KEY, the same on each: a key a server makes is in its own data directory, and the others cannot open the store's secrets"]),
-    ...(start.pairedDevices ? ["AGENTRUN_EMBEDDED_GRANT and AGENTRUN_EMBEDDED_GRANTS unset: a paired computer's connection is known only to the server that holds it, and the others would drop its runs"] : []),
   ];
   return needs.length === 0 ? undefined : `${SHARED_STORE_ENV}=1 (several servers on one store) needs ${needs.join("; and ")}.`;
 }

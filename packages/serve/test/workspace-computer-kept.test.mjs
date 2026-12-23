@@ -2912,7 +2912,92 @@ test("a park after a final sync that landed keeps the computer as before", async
   one.account.computer.plant.file("/workspace/kept.log", "x");
   assert.equal((await a.finalSync.sync()).ok, true);
   assert.equal(await a.park("approval"), true, "kept");
+  assert.equal(await a.finalSync.lostAtKeep(), undefined, "its copy landed");
   assert.equal((await readKept(one.store.settings, "run-1")).folder, "sync");
+});
+
+test("a park's keep whose own copy fails after the final sync landed answers why, and logs one alertable line without the provider's words; a keep refused for another reason answers no lost copy and logs none", async () => {
+  const lost = await syncedServer();
+  const lines = [];
+  const a = await lost.claim(3, { log: (line) => void lines.push(line) });
+  assert.equal((await a.finalSync.sync()).ok, true, "the final sync landed");
+  assert.equal(await a.finalSync.lostAtKeep(), undefined, "no keep asked yet");
+  lost.account.computer.plant.file("/workspace/after-final.log", "x");
+  lost.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  assert.equal(await a.keepRow(), false);
+  assert.equal(typeof (await a.finalSync.lostAtKeep())?.code, "string");
+  assert.equal(await a.park("approval"), false);
+  const alerts = lines.filter((line) => line.includes("event=final_sync_failed"));
+  assert.equal(alerts.length, 1, "said once, by the keep the park reuses");
+  assert.match(alerts[0], / run=run-1 provider=daytona level=error code=\w+ /);
+  assert.doesNotMatch(alerts[0], /the disk is away|after-final/);
+  assert.deepEqual(deletes(lost.account), ["c1"], "the computer went");
+
+  // The claim is another runner's by the keep's write: the row is refused, the folder had landed.
+  const other = await syncedServer();
+  const quiet = [];
+  const b = await other.claim(3, { log: (line) => void quiet.push(line) });
+  assert.equal((await b.finalSync.sync()).ok, true);
+  other.store.runs.take("run-1", 6);
+  assert.equal(await b.keepRow(), false);
+  assert.equal(await b.finalSync.lostAtKeep(), undefined);
+  assert.deepEqual(quiet.filter((line) => line.includes("event=final_sync_failed")), []);
+
+  // The final sync itself failed: that is said already, and the keep makes no copy of its own.
+  const first = await syncedServer();
+  const c = await first.claim(3);
+  first.account.computer.plant.file("/workspace/late.log", "x");
+  first.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  assert.equal((await c.finalSync.sync()).ok, false);
+  assert.equal(await c.keepRow(), false);
+  assert.equal(await c.finalSync.lostAtKeep(), undefined);
+});
+
+test("a synced folder is copied while its computer stays in use, before the final sync, which still lands what comes after; once the computer was let go there is nothing to copy", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(4);
+  one.account.computer.plant.file("/workspace/answer.txt", "the job's\n");
+  assert.equal((await a.finalSync.copy()).ok, true);
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/answer.txt`)), "the job's\n");
+  one.account.computer.plant.file("/workspace/after.txt", "the look-back's\n");
+  assert.equal((await a.finalSync.sync()).ok, true);
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/after.txt`)), "the look-back's\n");
+  await a.release();
+  assert.equal(await a.finalSync.copy(), undefined);
+});
+
+test("a call that changes the folder while the copy before the look-back runs waits for it and answers its own result; once the copy is past its deadline, it fails at once", async (t) => {
+  const { FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
+  const one = await syncedServer();
+  const a = await one.claim(4);
+  const client = a.computer.computer.client;
+  one.account.computer.plant.file("/workspace/answer.txt", "the job's\n");
+  const put = one.disk.putObject;
+  let go;
+  one.disk.putObject = (...args) => new Promise((resolve) => (go = () => resolve(put.apply(one.disk, args))));
+  const copied = a.finalSync.copy();
+  await until(() => go, "the copy waits on the disk");
+  const made = client.call("files.mkdir", { path: "/workspace/during" });
+  one.disk.putObject = put;
+  go();
+  assert.equal((await copied).ok, true);
+  assert.equal((await made).ok, true, "its own answer, not a refusal");
+
+  one.account.computer.plant.file("/workspace/late.txt", "x");
+  let asked = false;
+  one.disk.putObject = () => ((asked = true), new Promise(() => {}));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    void a.finalSync.copy();
+    for (let turn = 0; turn < 200 && !asked; turn++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(asked, true, "the copy waits on the disk");
+    t.mock.timers.tick(FINAL_SYNC_MS);
+    const late = await client.call("files.mkdir", { path: "/workspace/after" });
+    assert.equal(late.ok, false);
+    assert.match(late.error.message, /ran, but the run's folder could not be made durable/);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test("a park after a final sync that landed, whose keep's own sync never answers, keeps nothing once the final sync's bound passes: the computer goes as at the run's end, the park never held", async (t) => {
@@ -2943,6 +3028,7 @@ test("a park after a final sync that landed, whose keep's own sync never answers
     t.mock.timers.reset();
   }
   assert.deepEqual(parked, { kept: false }, "the park answered at the bound, keeping nothing");
+  assert.deepEqual(await a.finalSync.lostAtKeep(), { code: "timeout" }, "why, for the loop's park to say on the run");
   assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no row");
   assert.deepEqual(deletes(one.account), ["c1"], "the computer went");
 });
