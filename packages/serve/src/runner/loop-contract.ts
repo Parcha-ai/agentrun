@@ -282,6 +282,9 @@ export interface Loop {
   start(claim: Claim): Promise<LoopEnd>;
   /** steer, approve, deny, raise. Never stop: that comes as stop(). */
   command(command: Command): Promise<CommandOutcome>;
+  /** Whether the claim's session is open. Until it is, command() may answer only once it is or the claim is over, so the
+   *  dispatch holds the run's rows itself and a stop behind one still reaches the loop. Absent: always. */
+  opened?(): boolean;
   /** Aborts the in-flight turn; resolves once the loop will write nothing more. */
   stop(reason: StopReason): Promise<void>;
   /** Whether a person's stop `reason` ends only the agent, the run keeping its computer for its owner (a held computer,
