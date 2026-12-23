@@ -25,6 +25,7 @@ import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
 import { raw } from "./store-target.mjs";
 import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
 const { modelAccessOf, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
@@ -146,7 +147,7 @@ async function relayed(t, { hook = true } = {}) {
   const data = join(dir, "server");
   const runnerData = join(dir, "runner");
   mkdirSync(runnerData);
-  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...(host ? { launchHook: { url: host.url, secret } } : {}) });
+  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...PRIVATE_OK, ...(host ? { launchHook: { url: host.url, secret } } : {}) });
   const store = await openSqliteStore({ dataDir: data, role: "runner" });
   const rows = [];
   const poll = setInterval(() => void store.settings.all({ prefix: LEARNING_ASK_PREFIX }).then((all) => rows.push(...all.map((row) => JSON.stringify(row.value))), () => {}), 5);
@@ -611,6 +612,30 @@ test("a plan limit on a run's first request stops its turn: a follow-up while it
   for (const words of ["Do the task.", "The limit has reset."]) assert.ok(said.includes(words), words);
   absent(storeText(run.data), "the store", [run.markers.a]);
 });
+
+for (const [code, what, options] of [
+  ["model_login_plan_limit", "its plan's limit", LIMITED],
+  ["model_login_token_refused", "its refused token", {}],
+]) {
+  test(`a run stopped by ${what}, whose follow-up its host then refuses before the turn starts, reads failed for that refusal, not for the stop before it`, { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+    const hook = await receiver(t);
+    const run = await refusedRun(t, "conn-lost", ["a"], options);
+    await stoppedByLogin(run, run.view, code);
+    assert.equal((await run.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+    const view = await run.send("Go on.");
+    assert.equal(run.host.asks.at(-1).answered, "revoked", "positive control");
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, /^model_login_refused: .*connection_revoked/);
+    assert.deepEqual(view.error.details, { reason: "harness_signin" });
+    assert.equal(view.refused_messages.length, 1, "the message its turn never took");
+    // The timeline keeps the stopped turn's error, where it happened, and has none of its own for a turn that never began.
+    const { rows } = (await run.api("GET", `/runs/${run.runId}/timeline`)).body;
+    assert.deepEqual(rows.filter((row) => row.kind === "error").map((row) => row.text.split(":")[0]), [code]);
+    // The webhook says that it failed, never why.
+    const [told] = ofType(await hook.when((got) => ofType(got, "run.ended").length > 0), "run.ended");
+    assert.deepEqual([JSON.parse(told.body).data.status, /model_login_/.test(told.body)], ["failed", false]);
+  });
+}
 
 test("a plan limit after a finished tool call: the follow-up after the reset has the call's result and does not make the call again", { timeout: 240_000, skip: noPinnedCli }, async (t) => {
   const refuses = [];

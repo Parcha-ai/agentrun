@@ -102,11 +102,20 @@ export function showsCapAnswer(
 /** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
 const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 
-/** Ignore child errors and errors from a turn the run has since continued. A person's own command's row (`source`
- *  user_shell) is neither the model's nor a message: it continues no turn. */
-export function rootModelError(rows: readonly TimelineEvent[]): TimelineEvent | undefined {
+/** The journal entry of the newest end the run went on from: a failed end is final, so any other its journal holds is one a
+ *  message opened the run again after. Undefined for a run that never did. */
+export const wentOnFrom = (entries: readonly EntryRecord[]): number | undefined => {
+  const end = entries.findLast((entry) => entry.kind === KINDS.end && (entry.data as EndData | undefined)?.state !== "failed");
+  return end && Number(end.id);
+};
+
+/** Ignore child errors and errors from a turn the run has since continued: one before a later message, or before the end
+ *  the run went on from (`after`, wentOnFrom), whose next turn may have failed before it took its message. A person's own
+ *  command's row (`source` user_shell) is neither the model's nor a message: it continues no turn. A timeline row's id
+ *  starts with its conversation and journal entry. */
+export function rootModelError(rows: readonly TimelineEvent[], after?: number): TimelineEvent | undefined {
   const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && r.source !== "user_shell" && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
-  return last?.kind === "error" ? last : undefined;
+  return last?.kind === "error" && !(after !== undefined && Number(last.id.split(":")[1]) < after) ? last : undefined;
 }
 
 type RowError = ReturnType<typeof errorOfRow>;
