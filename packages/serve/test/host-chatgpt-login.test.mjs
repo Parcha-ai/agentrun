@@ -17,6 +17,7 @@ import { MODEL_KEYS } from "../dist/model.js";
 import { modelAccessOf, MODEL_LOGIN_FAILURES as F } from "../dist/model-access.js";
 import { sealModelLogin, tokenFingerprint } from "../dist/model-login-envelope.js";
 import { hostModelLogin, hostPlanOf } from "../dist/runner/host-model-login.js";
+import { SECRETS_LEN_ENV } from "../dist/secrets.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { absent, filesText, relayed, standInHelper, storeText } from "./host-login-support.mjs";
 import { agent, client, follow, startInProcessRunner, whenFree, withEnv } from "./support.mjs";
@@ -64,7 +65,8 @@ async function fakeOpenAI(t, { refuses = [], replies = [{ text: "Forty-two." }] 
 /** A server apart from its runner, with a host and a Codex agent, its runner's runs users of their own. `env`: the
  *  server's and the runner's own settings (a key, a gateway). `plan`: the server is signed in to ChatGPT itself.
  *  `start(connection)` starts a run on the host's login; `end(runId)` waits for its end and reads it. `codexSaw()`: every
- *  environment, argument and config file Codex was started with, and every frame it was sent. */
+ *  environment, argument and config file Codex was started with, and every frame it was sent. `handed()`: the keys the
+ *  runner handed each run's process over its secrets pipe. */
 async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition = {} } = {}) {
   withEnv(t, { AGENTRUN_CODEX_STANDIN: "1", ...env }, [...MODEL_VARS.filter((name) => !(name in env)), "AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const made = await relayed(t);
@@ -74,12 +76,16 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
   writeFileSync(codex, `#!/bin/sh\n{ env; echo "$@"; cat "$CODEX_HOME/config.toml"; } >> ${JSON.stringify(started)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CODEX_FAKE)} "$@"\n`, { mode: 0o755 });
   withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
   if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
+  // The helper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
+  const keys = join(dir, "handed-keys");
+  const helper = join(dir, "keeps-handed-keys");
+  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
   const openai = await fakeOpenAI(t, fake);
   const api = client(server.baseUrl, server.token);
   const lines = [];
   const saved = await whenFree(() => api("POST", "/agents", agent("coder", { harness: "codex", model: MODEL, ...definition })));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: openai.url, log: (line) => void lines.push(line) } });
+  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, testModelLoginBaseUrl: openai.url, log: (line) => void lines.push(line) } });
   t.after(() => close());
   const { CHATGPT_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
   /** This checkout's version is the last release's, which a server reads as a build before the login: say one after it. */
@@ -105,7 +111,8 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
     return { view: (await api("GET", `/runs/${runId}`)).body, timeline };
   };
   const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
-  return { ...made, api, openai, lines, post, start, end, close, codexSaw };
+  const handed = () => readFileSync(keys, "utf8");
+  return { ...made, api, openai, lines, post, start, end, close, codexSaw, handed };
 }
 
 /** What the host was asked, one line per ask: what it answered, and the refused token named. */
@@ -249,6 +256,25 @@ for (const [why, options] of [
     assert.deepEqual(askedOf(host, markers), [["sealed A", undefined]]);
   });
 }
+
+test("beside a gateway saved in Settings, the run's process is never handed the gateway's key; a run on the gateway is", { timeout: 120_000 }, async (t) => {
+  const { api, start, end, openai, handed } = await chatgptServer(t);
+  const key = `not-a-secret-gateway-${randomBytes(8).toString("hex")}`;
+  const saved = await api("PUT", "/settings/model-gateway", { base_url: `${openai.url}/v1`, api_key: key, models: { default: "gpt-6.1-sol" } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  const { view } = await end(await start("conn-ok"));
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(openai.tokens(), ["a"]);
+  absent(handed(), "what the run's process was handed", [key]);
+
+  const other = await api("POST", "/agents", agent("gateway", { harness: "codex", model: "agent-model/gpt-6.1-sol" }));
+  assert.equal(other.status, 201, JSON.stringify(other.body));
+  const run = await whenFree(() => api("POST", "/agents/gateway/runs", { input: { content: "Do the task." } }));
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  assert.equal((await end(run.body.run_id)).view.status, "completed");
+  assert.deepEqual(openai.tokens(), ["a", `Bearer ${key}`]);
+  assert.ok(handed().includes(key), "positive control: a run on the gateway is handed its key");
+});
 
 test("a start on a ChatGPT login is refused by its code for another harness, another model or none; and a Claude login on Codex as before; nothing is asked or written", { timeout: 120_000 }, async (t) => {
   const { api, post, host, openai } = await chatgptServer(t, { env: { OPENAI_API_KEY: "not-a-secret", ANTHROPIC_API_KEY: "not-a-secret" } });

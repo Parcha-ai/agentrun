@@ -84,7 +84,7 @@ import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
-import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, onHostPlan, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
 import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from "./operator-github.js";
@@ -2683,8 +2683,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
         // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
-        // a faux-pinned one).
-        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        // a faux-pinned one) or goes on its host's ChatGPT login (onHostPlan).
+        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) && !onHostPlan(launch) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
         const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const handedKeys = SECRET_NAMES.flatMap((name) => {
           const value = handed(name);
