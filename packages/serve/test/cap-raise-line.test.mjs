@@ -1,6 +1,6 @@
-// A run paused at its cap goes on with one line of the server's ("... continue the task.") only when nothing else tells it
-// what to do: after a person's stop, or beside a person's message, that message is the only instruction. The gateway is a
-// loopback stand-in; each row counts the model requests made after the message and what the run was charged.
+// A run paused at its cap and raised goes on with one line of the server's ("... continue the task."), except after a
+// person's stop or an end of the run, until a later pause: there the person's message is the only instruction. The gateway
+// is a loopback stand-in; the rows count the model requests made after the message and what the run was charged.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
@@ -20,10 +20,12 @@ async function paused(t, harness, during) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, ["AGENTRUN_SERVE_HARNESSES"]);
   let gate;
+  /** The model requests, counted from 1, answered with a call to a tool no one has. */
+  const calls = new Set([1]);
   const gw = await startFauxGateway({
     text: "Answered.",
     usage: { input: 19_900, output: 10 },
-    call: () => (posts().length === 1 ? { name: "nothing_here", input: {} } : undefined),
+    call: () => (calls.has(posts().length) ? { name: "nothing_here", input: {} } : undefined),
     wait: () => {
       const held = gate;
       if (!held) return;
@@ -112,7 +114,7 @@ async function paused(t, harness, during) {
   const first = await read();
   assert.equal(first.status, "input_required", JSON.stringify(first));
   return {
-    harness, runId, posts, read, state, until, settle, up, down, upToDie,
+    calls, harness, runId, posts, read, state, until, settle, up, down, upToDie,
     spent: first.cost.usd,
     asked: posts().length,
     hold() {
@@ -135,6 +137,13 @@ async function paused(t, harness, during) {
     },
     /** How many times the server's line is in the history the last request carried. */
     lines: () => posts().at(-1)?.raw.match(LINE)?.length ?? 0,
+    /** The last request carries `words` and the server's line. The line comes after them, except that Claude Code may
+     *  show a message sent mid-turn inside the turn the line starts, so its order is not pinned. */
+    lineFollows(words) {
+      const raw = posts().at(-1).raw;
+      const [said, line] = [raw.indexOf(words), raw.search(LINE)];
+      assert.ok(said >= 0 && line >= 0 && (harness === "claude-agent" || said < line), raw);
+    },
   };
 }
 
@@ -185,17 +194,34 @@ const rows = {
     await at.up();
     await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
   },
-  "c: a message to a run paused at its cap is refused, before a raise and until the raise is taken": async (at) => {
+  "c: cannot happen, a message to a run paused at its cap is 409 budget_reached until the raise is taken": async (at) => {
     await at.down();
-    assert.equal((await at.message("Call it off.")).status, 409);
+    const refusal = async () => {
+      const sent = await at.message("Call it off.");
+      return [sent.status, sent.body.error?.code];
+    };
+    assert.deepEqual(await refusal(), [409, "budget_reached"]);
     assert.equal((await at.raise()).status, 200);
-    assert.equal((await at.message("Call it off.")).status, 409);
+    assert.deepEqual(await refusal(), [409, "budget_reached"]);
   },
-  "e: a message sent while the run worked, before the pause: it is the instruction": async (at) => {
+  "e: a message the run took while it worked, then the pause, then a raise: the line follows it": async (at) => {
     assert.equal((await at.raise()).status, 200);
     const run = await at.settle(at.asked + 1);
-    assert.match(at.posts().at(-1).raw, /Call it off\./);
-    assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 1, 0], JSON.stringify(run));
+    assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 1, 1], JSON.stringify(run));
+    at.lineFollows("Call it off.");
+  },
+  "a message's own turn pauses again, then a raise: the line follows it": async (at) => {
+    await at.stop();
+    await at.send("Call it off.");
+    await at.until(async () => (await at.read()).pending?.kind === "budget" && (await at.state()) !== "queued", "waiting for a raise again");
+    at.calls.add(at.asked + 1);
+    assert.equal((await at.raise(0.4)).status, 200);
+    await at.until(async () => at.posts().length === at.asked + 1 && (await at.read()).pending?.kind === "budget", "paused in the message's turn");
+    assert.equal(at.lines(), 0);
+    assert.equal((await at.raise()).status, 200);
+    const run = await at.settle(at.asked + 2);
+    assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 2, 1], JSON.stringify(run));
+    at.lineFollows("Call it off.");
   },
   "g: two raises and one message: one wake, no line": async (at) => {
     await at.stop();
@@ -245,6 +271,6 @@ const rows = {
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
   for (const [name, row] of Object.entries(rows)) {
-    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv, todo: name.startsWith("e:") && "the line still drives a turn whose message the session already holds" }, async (t) => row(await paused(t, harness, name.startsWith("e:") ? "Call it off." : undefined)));
+    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, name.startsWith("e:") ? "Call it off." : undefined)));
   }
 }
