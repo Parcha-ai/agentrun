@@ -148,7 +148,7 @@ export class Children<T> {
       });
     }
     const child = this.known.get(id);
-    if (!child) throw new Error('The harness did not say it started the sub-agent this is from');
+    if (!child || (working && child.state !== 'running')) throw new Error('The harness did not say it started the sub-agent this is from');
     return child.talk;
   }
 

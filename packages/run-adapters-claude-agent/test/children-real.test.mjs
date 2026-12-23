@@ -298,6 +298,18 @@ test('a call is held to the run it came in: a stop since, new work since, and a 
   assert.deepEqual(own(), [true, true, false, false]);
 });
 
+test('a request of a sub-agent goes to the model only once its work now is said to have started', async () => {
+  const children = new Children({ ctx: { live: () => {} }, journal: { records: () => [], append: () => {}, flush: async () => {} }, store: { notified: () => false }, open: () => 'talk', waitMs: 200 });
+  const start = (run_id) => children.observe({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'a', run_id });
+  start('r1');
+  await children.recorded('a');
+  children.observe({ type: 'system', subtype: 'task_notification', task_id: 'a', run_id: 'r1', status: 'stopped' });
+  await assert.rejects(children.recorded('a'), /did not say it started/, 'its new work was never said to start');
+  const again = children.recorded('a');
+  start('r2');
+  await again;
+});
+
 test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (who, k) => {
     if (who === MAIN && k === 0) return { tools: [spawn('a'), spawn('b')] };
