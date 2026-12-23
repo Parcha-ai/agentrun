@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 
 const { AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: token, BACKLOG_WORK: work, BACKLOG_CLI: cli = "agentrun" } = process.env, id = process.argv[2];
 const { url } = JSON.parse(readFileSync(join(work, "board.json"), "utf8"));
@@ -30,6 +31,15 @@ async function ask(card, question) {
   for (let i = 0; i < 30 && (await read(card.run)).status === "input_required"; i++) await pause(500);
 }
 
+/** The transcript of a run that is over. A message can open the run again, so this ends when it asks the person something: true then. */
+async function transcript(run) {
+  const shown = spawn(process.execPath, [fileURLToPath(new URL("follow.mjs", import.meta.url)), run], { stdio: "inherit" }), over = new Promise((done) => shown.on("exit", done).on("error", done));
+  let asked = false;
+  const watch = setInterval(async () => { const now = await read(run).catch(() => undefined); if (now?.status === "input_required" && now.pending?.question) { asked = true; shown.kill(); } }, 1000);
+  await over; clearInterval(watch);
+  return asked;
+}
+
 /** The pane takes its ticket's name once there is one. */
 const name = (label) => { const { BACKLOG_REX: rex = "rex", BACKLOG_SESSION: session_id, REX_BLOCK: block_id } = process.env; if (session_id && block_id) execFile(rex, ["api", "call", "session.set_block_label", JSON.stringify({ session_id, block_id, label })], () => {}); };
 
@@ -47,7 +57,7 @@ for (;;) {
   process.stdout.write(`\x1b[0m\x1b[2J\x1b[H\n\x1b[2m  ${card.who.name} is on #${id} ${card.title}\x1b[0m\n\n`);
   if (status === "input_required" && pending?.question) { await ask(card, pending.question); continue; }
   // A run that is over takes no terminal: its transcript stands in.
-  if (["completed", "failed", "cancelled"].includes(status)) { process.argv[2] = card.run; await import("./follow.mjs"); break; }
+  if (["completed", "failed", "cancelled"].includes(status)) { if (await transcript(card.run)) continue; break; }
   await new Promise((done) => spawn(cli, [card.agent, "--run", card.run], { stdio: "inherit" }).on("exit", done).on("error", (error) => { console.error(error.message); done(); }));
   if ((await read(card.run)).status !== "input_required") break; // you left it, or it is over
 }

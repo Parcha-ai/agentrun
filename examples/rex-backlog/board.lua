@@ -64,9 +64,20 @@ local function places(c, W, H)
       l.h = math.max(1, math.min(tall(l), l.name == "blocked" and 8 or l.whole and 11 or l.name == "backlog" and 3 or 2))
       l.w = l.across * (w + GAP) - GAP
       l.most = math.max(1, math.floor((room + 1) / (l.h + 1))) * l.across
+      -- A lane longer than the view scrolls by whole rows, and keeps the selected card in it.
+      local first = c.first[l.name] or 0
       for i, card in ipairs(c.lanes[l.name]) do
-        if i <= l.most then
-          at[card.id] = { x = x + ((i - 1) % l.across) * (w + GAP), y = TOP + math.floor((i - 1) / l.across) * (l.h + 1), w = w, h = l.h }
+        if card.id == c.sel then
+          if i <= first then first = math.floor((i - 1) / l.across) * l.across
+          elseif i > first + l.most then first = math.ceil((i - l.most) / l.across) * l.across end
+        end
+      end
+      l.first = math.max(0, math.min(first, math.ceil((l.n - l.most) / l.across) * l.across))
+      c.first[l.name] = l.first
+      for i, card in ipairs(c.lanes[l.name]) do
+        local n = i - l.first
+        if n >= 1 and n <= l.most then
+          at[card.id] = { x = x + ((n - 1) % l.across) * (w + GAP), y = TOP + math.floor((n - 1) / l.across) * (l.h + 1), w = w, h = l.h }
         end
       end
     end
@@ -139,8 +150,18 @@ local function find(c, id) for _, card in ipairs(c.board.cards) do if card.id ==
 -- Whether a card has an agent at work to take a message.
 local function hears(card) return card.run and cards.WHOLE[card.column] end
 
--- The nearest card in a direction, wherever its lane put it.
+-- The next card in a direction: up and down its own lane, also past what is in view, or the nearest one beside it.
 local function move(c, dx, dy)
+  for _, l in ipairs(dy ~= 0 and c.laid or {}) do
+    local lane = c.lanes[l.name]
+    for i, card in ipairs(lane) do
+      if card.id == c.sel then
+        local to = lane[i + dy * l.across] or dy > 0 and math.ceil(i / l.across) < math.ceil(#lane / l.across) and lane[#lane]
+        if to then c.sel = to.id end
+        return
+      end
+    end
+  end
   local from, best, near = c.at[c.sel], nil, nil
   for _, card in ipairs(c.board.cards) do
     local to = c.at[card.id]
@@ -159,6 +180,10 @@ local function act(b, what, id)
   local card = id and find(c, id) or find(c, c.sel)
   c.note = nil
   if what == "filter" then c.filter = id == c.filter and "all" or id; return settle(b) end
+  if what == "more" then
+    for _, l in ipairs(c.laid) do if l.name == id then c.sel = (c.lanes[id][l.first + l.most + 1] or c.lanes[id][1]).id end end
+    return settle(b)
+  end
   if what == "lead" then c.issue = nil; return cards.lead(b.options.session, c.plan.node) end
   if what == "close" then c.issue = nil
   elseif card then
@@ -256,7 +281,10 @@ local function header(c, f, hit)
     local k = lane.n > 0 and C[lane.name] or FAINT
     f:print(lane.x, 8, ink(k, nil, lane.n > 0)(cards.fit(NAMES[lane.name], lane.w)))
     if lane.n > 0 then
-      local more = lane.n > lane.most and "  " .. lane.n - lane.most .. " more below" or ""
+      local below = lane.n - lane.first - lane.most
+      local more = below > 0 and "  " .. below .. " more below" or lane.first > 0 and "  " .. lane.first .. " more above" or ""
+      if more ~= "" and #NAMES[lane.name] + 1 + #tostring(lane.n) + #more > lane.w then more = below > 0 and " ↓" .. below or " ↑" .. lane.first end
+      if more ~= "" then hit(lane.x, 8, lane.w, 1, "more", lane.name) end
       f:print(lane.x + #NAMES[lane.name] + 1, 8, ink(DIM)(tostring(lane.n) .. more))
     end
   end
@@ -338,7 +366,7 @@ rex.block_type{
   options = { session = "string" },
   create = function(b)
     local c = b.cache
-    c.plan, c.moves, c.steps, c.pulse, c.hits, c.filter = cards.plan(), {}, {}, {}, {}, "all"
+    c.plan, c.moves, c.steps, c.pulse, c.hits, c.first, c.filter = cards.plan(), {}, {}, {}, {}, {}, "all"
     b.state.layers = b.state.layers or {}
     c.board = cards.http(c.plan, "/board") or { cards = {} }
     c.sel = c.board.cards[1] and c.board.cards[1].id
@@ -350,21 +378,21 @@ rex.block_type{
     local c, k = b.cache, e.key
     c.note = nil
     if c.typing then return type_on(b, k) end
-  if KEYS[k] then return act(b, KEYS[k]) end
+    if KEYS[k] then return act(b, KEYS[k]) end
     if k == "n" then return act(b, "filter", "blocked") end
     if k == "tab" then
       for i, tab in ipairs(FILTERS) do if tab[1] == c.filter then return act(b, "filter", FILTERS[i % #FILTERS + 1][1]) end end
     end
     if k == "left" then move(c, -1, 0) elseif k == "right" then move(c, 1, 0) elseif k == "up" then move(c, 0, -1) elseif k == "down" then move(c, 0, 1) end
     if c.issue then c.issue = c.sel end
-    b:redraw()
+    settle(b)
   end,
   on = {
     mouse = function(b, e) if e.kind == "press" and e.button == "left" then press(b, e.x, e.y) end end,
     paste = function(b, e) if b.cache.typing and e.text then b.cache.typing.text = b.cache.typing.text .. e.text:gsub("%s+", " "); b:redraw() end end,
   },
   methods = {
-    select = { description = "Select a card.", args = { id = "string" }, run = function(b, a) b.cache.sel = a.id; b:redraw(); return {} end },
+    select = { description = "Select a card.", args = { id = "string" }, run = function(b, a) b.cache.sel = a.id; settle(b); return {} end },
     press = { description = "Click a cell.", args = { x = "integer", y = "integer" }, run = function(b, a) press(b, a.x, a.y); return {} end },
     board = { description = "What the board shows, and where.", args = {}, run = function(b) return { selected = b.cache.sel, filter = b.cache.filter, issue = b.cache.issue, at = b.cache.at, cards = rex.json.array(b.cache.board.cards) } end },
   },

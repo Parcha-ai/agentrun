@@ -12,11 +12,14 @@ const signed = ["-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-
 const PULL = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
   number url title body state mergeable createdAt mergedAt baseRefName headRefName headRefOid
   commits(last:30){nodes{commit{abbreviatedOid messageHeadline author{name}}}}
-  last:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}
+  last:commits(last:1){nodes{commit{checkSuites(first:100){nodes{status workflowRun{databaseId}}} statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}
   comments(last:30){nodes{author{login} body createdAt}}}}}`;
 
 /** What a person reads of a text on GitHub: its hidden comments, and the buttons other apps add, left out. */
 const plain = (text) => (text ?? "").replace(/<!--[^]*?-->/g, "").replace(/<(a|picture|details|sup)\b[^]*?<\/\1>/g, "").replace(/<[^>\n]*>/g, "").replace(/(\n\s*-{3,}\s*)+$/, "").trim();
+
+/** Whether GitHub Actions is through with a commit: "done", "running", or undefined before it starts. A job it has yet to list is in none of the commit's checks, but its workflow is not complete. */
+const acted = (commit) => { const runs = (commit?.checkSuites?.nodes ?? []).filter((s) => s.workflowRun); return runs.length ? runs.every((s) => s.status === "COMPLETED") ? "done" : "running" : undefined; };
 
 /** A check, or a commit status, as a view shows it. */
 const checked = (c) => c.__typename === "StatusContext" ? { name: c.context, state: c.state === "SUCCESS" ? "pass" : ["PENDING", "EXPECTED"].includes(c.state) ? "running" : "fail", url: c.targetUrl } : ({ name: c.name, state: c.status !== "COMPLETED" ? "running" : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion) ? "pass" : "fail", seconds: c.completedAt && Math.max(0, Math.round((Date.parse(c.completedAt) - Date.parse(c.startedAt)) / 1000)), url: c.detailsUrl });
@@ -33,6 +36,7 @@ export function openGitHub(shop, repo) {
     return {
       number, sha: p.headRefOid, url: p.url, title: p.title, body: plain(p.body), state: p.state.toLowerCase(), clash: p.mergeable === "CONFLICTING", at: Date.parse(p.createdAt), merged_at: p.mergedAt && Date.parse(p.mergedAt), base: p.baseRefName, branch: p.headRefName, files,
       commits: p.commits.nodes.map(({ commit: c }) => ({ sha: c.abbreviatedOid, by: c.author?.name, title: c.messageHeadline })),
+      actions: acted(p.last.nodes[0]?.commit),
       checks: (p.last.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(checked),
       comments: p.comments.nodes.map((c) => ({ by: c.author?.login ?? "ghost", text: plain(c.body), at: Date.parse(c.createdAt) })),
     };

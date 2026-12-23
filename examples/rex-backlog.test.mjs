@@ -343,7 +343,7 @@ test("two panes that ask for the main agent at once get one run", async () => {
 const PASS = [{ name: "test", state: "pass" }], RUNNING = [{ name: "test", state: "running" }];
 const hub = (over = {}) => (shop) => {
   const at = { opened: [], merged: [], said: [], bodies: [], checks: PASS, state: "open", filed: [] };
-  const pull = async () => ({ number: 7, url: "u", state: at.state, sha: at.sha ?? git(shop, "rev-parse", "ticket-8").trim(), checks: at.checks, commits: [] });
+  const pull = async () => ({ number: 7, url: "u", state: at.state, sha: at.sha ?? git(shop, "rev-parse", "ticket-8").trim(), checks: at.checks, actions: "actions" in at ? at.actions : "done", commits: [] });
   return { at, repo: "you/shop", pull, open: async (card) => { at.opened.push(card.id); at.bodies.push(card.body_pr); return pull(); }, comment: async (card, text) => { at.said.push(text); }, sync: async () => {}, issues: async () => at.filed,
     merge: async (card) => { at.merged.push(card.pr.number); at.state = "merged"; merge(shop, card); }, ...over };
 };
@@ -414,6 +414,21 @@ test("a repository that has no workflow has no check to wait for", async (t) => 
   assert.match(w.told.join(), /ready for review/);
   await w.board.approve("8");
   assert.deepEqual(w.github.at.merged, [7]);
+});
+
+test("another app's status does not stand in for the project's own workflow", async (t) => {
+  const w = await handed(t, { step: 1000 }), { at } = w.github, seen = async () => { w.board.cards[0].looked = 0; await w.board.tick(); return w.board.view().cards[0].pr.checks; };
+  at.checks = [{ name: "deploy", state: "pass" }];
+  for (const actions of [undefined, "running"]) {
+    at.actions = actions;
+    assert.equal(await seen(), "running");
+    await assert.rejects(w.board.approve("8"), /still running/);
+  }
+  at.actions = "done";
+  assert.equal(await seen(), "pass");
+  at.actions = undefined; // a project whose checks are all another app's
+  w.wait(300_000);
+  assert.equal(await seen(), "pass");
 });
 
 test("whoever was refused a merge for its checks hears when they are through", async (t) => {
@@ -529,12 +544,13 @@ test("a fix goes to its agent's branch and one pull request, and what other apps
   const shop = shopCopy(t);
   assert.throws(() => openGitHub(shop, "you/shop/x"), /OWNER\/REPOSITORY/);
   const pull = { number: 12, url: "https://github.com/you/shop/pull/12", title: "Links", body: "Links work.<!-- app -->\n<sup>An app</sup>", state: "OPEN", mergeable: "MERGEABLE", createdAt: "2027-01-04T10:00:00Z", baseRefName: "main", headRefName: "slug/issue-8", headRefOid: "abc", commits: { nodes: [] }, comments: { nodes: [] },
-    last: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2027-01-04T10:00:09Z", completedAt: "2027-01-04T10:00:08Z" }, ...["SUCCESS", "PENDING", "EXPECTED", "FAILURE", "ERROR"].map((state) => ({ __typename: "StatusContext", context: `ci/${state}`, state, targetUrl: "https://ci.example" }))] } } } }] } };
+    last: { nodes: [{ commit: { checkSuites: { nodes: [{ status: "QUEUED", workflowRun: null }, { status: "COMPLETED", workflowRun: { databaseId: 1 } }, { status: "IN_PROGRESS", workflowRun: { databaseId: 2 } }] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2027-01-04T10:00:09Z", completedAt: "2027-01-04T10:00:08Z" }, ...["SUCCESS", "PENDING", "EXPECTED", "FAILURE", "ERROR"].map((state) => ({ __typename: "StatusContext", context: `ci/${state}`, state, targetUrl: "https://ci.example" }))] } } } }] } };
   const calls = fakes(t, { git: "", gh: `case "$*" in *graphql*) cat <<'E'\n${JSON.stringify({ data: { repository: { pullRequest: pull } } })}\nE\n;; *"-X POST"*) echo '{"number":12}';; *"-X PUT"*) echo '{}';; *) echo '[]';; esac` });
   const github = openGitHub(shop, "you/shop"), card = { ...slug, body_pr: "Links work.", head: "abc" };
   card.pr = await github.open(card);
   assert.deepEqual([card.pr.number, card.pr.sha, card.pr.body, card.pr.state], [12, "abc", "Links work.", "open"]);
   assert.deepEqual(card.pr.checks.map(({ name, state, seconds }) => ({ name, state, seconds })), [{ name: "test", state: "pass", seconds: 0 }, ...[["SUCCESS", "pass"], ["PENDING", "running"], ["EXPECTED", "running"], ["FAILURE", "fail"], ["ERROR", "fail"]].map(([name, state]) => ({ name: `ci/${name}`, state, seconds: undefined }))], "a status counts like a check");
+  assert.equal(card.pr.actions, "running", "one of its two workflows is not through");
   await github.open(card);
   await github.merge(card);
   assert.deepEqual(calls("git").filter((l) => / push /.test(l)).map((l) => l.split(" ").pop()), ["ticket-8:refs/heads/slug/issue-8", "ticket-8:refs/heads/slug/issue-8"]);
@@ -866,4 +882,26 @@ test("an agent's pane takes your answer, then opens its terminal", async (t) => 
   await new Promise((r) => pane.on("close", r));
   assert.deepEqual(told, [{ ticket: "4", text: "they keep $9" }]);
   assert.match(shown, /Maybe is waiting on you[\s\S]*Which \[2J price\?[\s\S]*opened claude --run run-4/);
+});
+
+test("a transcript goes back to the question when its run is opened again and asks one", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-backlog-pane-")), told = [];
+  let status = "completed";
+  const server = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    if (req.url === "/message") { told.push(JSON.parse(text)); status = "working"; }
+    if (req.url.includes("/timeline")) return res.end(JSON.stringify({ rows: [{ seq: 1, kind: "final_answer", text: "All done." }], next_after: 1, final: true }));
+    res.end(JSON.stringify(req.url === "/board" ? { cards: [{ id: "4", run: "run-4", agent: "claude", who: { name: "Maybe" } }] } : { status, ...(status === "input_required" && { pending: { question: "Which price?" } }) }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const url = `http://127.0.0.1:${server.address().port}`, cli = join(dir, "agentrun");
+  writeFileSync(join(dir, "board.json"), JSON.stringify({ url })); writeFileSync(join(dir, "header"), "Authorization: Bearer x\n");
+  writeFileSync(cli, '#!/bin/sh\necho "opened $*"\n', { mode: 0o755 });
+  const pane = spawn(process.execPath, [fileURLToPath(new URL("agent.mjs", at)), "4"], { env: { ...process.env, AGENTRUN_BASE_URL: url, AGENTRUN_API_KEY: "x", BACKLOG_WORK: dir, BACKLOG_CLI: cli }, timeout: 20_000 });
+  let shown = "";
+  pane.stdout.setEncoding("utf8").on("data", (d) => { if (d.includes("All done.")) status = "input_required"; if (!shown.includes("❯") && (shown + d).includes("❯")) pane.stdin.write("they keep $9\n"); shown += d; });
+  await new Promise((r) => pane.on("close", r));
+  assert.deepEqual(told, [{ ticket: "4", text: "they keep $9" }]);
+  assert.match(shown, /All done\.[\s\S]*Which price\?[\s\S]*opened claude --run run-4/);
 });

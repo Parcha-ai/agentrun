@@ -68,6 +68,8 @@ export class Board {
     if (!card.pr) return undefined;
     const known = verdict(card.pr.checks), settling = this.now() - card.pushed < CHECKS_MS;
     if (card.pr.state !== "merged" && (card.pr.sha !== card.head || (!known && card.checked))) return "running";
+    // Another app's status can be there before the project's own workflow is, and says nothing about that.
+    if (known === "pass" && card.checked && (card.pr.actions === "running" || (!card.pr.actions && settling))) return "running";
     return known ?? (settling ? "running" : undefined);
   }
   /** Why checks that should be here by now are not, if they are not. */
