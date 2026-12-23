@@ -15,6 +15,9 @@ const { agentEntriesOf } = await import("../dist/runner/loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { asksOf } = await import("../dist/run-view.js");
+const { childrenOf, inLogOrder, piShaped } = await import("../dist/store-reads/journal.js");
+const { groupTimeline, timelineOf } = await import("../dist/timeline/index.js");
+const { traceSpans } = await import("../dist/run-trace.js");
 const { STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
 
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
@@ -121,6 +124,32 @@ test("each child is kept on its own conversation, with its facts, its words and 
     assert.deepEqual(of(id), [`${id} looks.`, `start call-${id}`, `done call-${id}`, `${id} ends.`]);
   }
   assert.equal(counted.filter((entry) => entry.kind === KINDS.callStart).length, 3, "their calls count among the run's (its tool quotas, its metrics)");
+});
+
+test("the Timeline nests each child's rows under a call of its own, says it as pi's are said, and answers in the run's words alone", async (t) => {
+  let running;
+  const { records } = await runOf(t, { gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"), during: async (server, view) => {
+    running = view.records.entries;
+    await sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-child-b" } });
+  } });
+  const rowsOf = (entries) => timelineOf(piShaped(inLogOrder(entries)), { settled: false });
+  const rows = rowsOf(records.entries);
+  for (const id of CHILDREN) {
+    const conv = childrenOf(records.entries).get(id).facts.conversation;
+    const own = rows.filter((row) => row.conversation_id === conv);
+    assert.ok(own.length >= 4 && own.every((row) => row.parent_tool_use_id === id), JSON.stringify(own));
+    const call = groupTimeline(rows).flatMap((group) => (group.type === "calls" ? group.calls : [])).find((one) => one.use.tool_use_id === id);
+    assert.equal(call.use.tool_name, "subagent");
+    assert.equal(call.result.tool_status, "success");
+    assert.match(call.result.text ?? call.result.tool_result_preview, new RegExp(`${id} ends`));
+    assert.ok(call.inner.length > 0);
+  }
+  const waiting = rowsOf(running);
+  assert.ok(!waiting.some((row) => row.kind === "tool_result" && row.tool_use_id === "child-b"), "one still at work has no result");
+  assert.equal(rows.findLast((row) => row.kind === "final_answer" && !row.parent_tool_use_id).text, "Main answers.");
+  const asked = (turn, conversation) => [{ kind: "runner.request", conversationId: 9, id: 900 + turn, data: { turn, model: "m-1", at: "2026-01-01T00:00:00.000Z", ...(conversation ? { conversation } : {}) } }, { kind: "runner.turn", conversationId: 9, id: 950 + turn, data: { turn, usd: 0.5, at: "2026-01-01T00:00:01.000Z" } }];
+  const { spans } = traceSpans(rows, [...inLogOrder(records.entries), ...asked(1), ...asked(2, "child-a")]);
+  assert.deepEqual(spans.filter((span) => span.kind === "model").map((span) => [span.parent_id, span.usd]), [[null, 0.5], ["t:1:child-a", 0.5]], "a child's requests are under its call");
 });
 
 test("the permission check is asked about every child's call; a deny refuses that child's alone", async (t) => {

@@ -101,6 +101,7 @@ for (const background of [true, false]) {
     assert.ok(last.text.includes('answer of CHILD-a 1') && last.text.includes('found'), 'with its history');
     assert.ok(w.bodies.filter((one) => one.who === MAIN).at(-1).text.includes('answer of CHILD-a 2'), 'its new answer is read');
     assert.equal(w.ran.length, 2, 'nothing ran again');
+    assert.ok(!w.events.some((e) => e.type === 'text' && e.conversation === undefined && e.delta.includes('CHILD')), 'its words are never the run\'s');
     assert.ok(!w.bodies.some((one) => system(one).includes(CUT)), 'nothing was cut, so nothing is said to be');
     await b.close();
   });
@@ -196,6 +197,26 @@ test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, 
   await completed(a);
   const last = w.bodies.at(-1);
   for (const name of ['a', 'b']) assert.ok(system(last).includes(w.children().get(name).id), `${name} is named`);
+  await a.close();
+});
+
+test('a message that comes while the main conversation rests reaches it, and the turn ends after its sub-agent', { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = await world(t, async (who, k, { text }) => {
+    if (who !== MAIN) return await work, { text: 'child done' };
+    if (k === 0) return { tools: [spawn('a')] };
+    if (text.includes('child done')) return { text: 'all in' };
+    return text.includes('hurry') ? (finish(), { text: 'told it' }) : { text: 'waiting' };
+  });
+  const a = await w.open();
+  await a.send('go');
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  await new Promise((r) => setTimeout(r, 300));
+  await a.steer('hurry');
+  await completed(a);
+  assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);
+  assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
   await a.close();
 });
 

@@ -61,7 +61,7 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
     <section aria-label="Approval required" className={cn("min-w-0 border border-warning/50 bg-warning/5", compact ? "p-4" : "p-4 md:p-5")}>
       {heading}
       <p className={cn("caps flex items-center gap-2 text-label text-warning-text", heading && "mt-2")}><ShieldQuestion className="size-3.5" aria-hidden /> Approval required</p>
-      <p className="mt-2 text-prose leading-snug">The agent wants to run <span className="break-all font-mono text-lead">{pending.tool}</span>.{destructive && <> <Chip tone="error" title="Its server marks this tool destructive: it may delete or overwrite.">Destructive</Chip></>}</p>
+      <p className="mt-2 text-prose leading-snug">{pending.child ? <>The sub-agent <span className="break-words font-medium">{pending.child}</span></> : "The agent"} wants to run <span className="break-all font-mono text-lead">{pending.tool}</span>.{destructive && <> <Chip tone="error" title="Its server marks this tool destructive: it may delete or overwrite.">Destructive</Chip></>}</p>
       {pending.asks_because && <p className="mt-2 text-prose leading-snug">Asks because {pending.asks_because}.</p>}
       {pending.summary && <pre aria-label={`${pending.tool} does`} className={cn("mt-2 overflow-auto whitespace-pre-wrap break-all font-mono text-small leading-[1.6] text-foreground", compact ? "max-h-28" : "max-h-64")}>{pending.summary}</pre>}
       {args && <pre aria-label={`${pending.tool} arguments`} title={pending.args_preview} className={cn("mt-2 overflow-auto whitespace-pre-wrap break-all border bg-card p-3 font-mono text-small leading-[1.6]", compact ? "max-h-28" : "max-h-64")}>{args}</pre>}

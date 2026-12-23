@@ -115,6 +115,11 @@ export class Children {
     return this.turns.size > 0;
   }
 
+  /** Every sub-agent's thread, and whether its turn runs now. */
+  threads(): Map<string, boolean> {
+    return new Map([...this.known.keys(), ...this.facts.keys(), ...this.turns.keys()].map((id) => [id, this.turns.has(id)]));
+  }
+
   /** Whether a sub-agent's answer still waits for its parent to read it. */
   get waking(): boolean {
     return this.unread.size > 0;

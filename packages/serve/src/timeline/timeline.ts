@@ -115,7 +115,7 @@ export type MediaJobRow = {
 };
 
 /** A pi conversation entry as stored: `pi.assistant`, `pi.tool-result`, a host's own kind. */
-export type EntryLike = { kind: string; id?: number; conversationId?: number; model?: readonly Obj[]; data?: unknown; /** A call the loop's record kept, shaped as a model's answer (store-reads/journal.ts piShaped): shown as one, never a model request. */ recordedCall?: true; /** The call of the harness's own a recorded call ran inside (CallStartData.parent: Codex's code-mode `exec`). */ parentCall?: string };
+export type EntryLike = { kind: string; id?: number; conversationId?: number; model?: readonly Obj[]; data?: unknown; /** A call the loop's record kept, shaped as a model's answer (store-reads/journal.ts piShaped): shown as one, never a model request. */ recordedCall?: true; /** The call of the harness's own a recorded call ran inside (CallStartData.parent: Codex's code-mode `exec`). */ parentCall?: string; /** A recorded call that started a sub-agent: its conversation, whose rows are under the call from its start. */ spawns?: number };
 /** The call a nested call (the kernel's NestedCalls: a script's, tools_call's) was made in, read off its id
  *  (`<callId>/<key>`); undefined for a call the model made itself. */
 export const nestingCallOf = (callId: string): string | undefined => {
@@ -1323,6 +1323,7 @@ function createProjector(options: TimelineOptions) {
           calls.set(`${conv}:${id}`, opened);
           if (BROWSER_STEPS.has(name)) browserCalls.set(conv, opened);
           add(use);
+          if (entry.spawns !== undefined) for (const row of adopt(conv, entry.spawns, id, args, name)) touch(row);
           const script = nesting ? scriptCalled(conv, nesting, name) : undefined;
           if (script) touch(script);
           // Its result came first: it is this call's, so it reads with the call's label and sits right after it.

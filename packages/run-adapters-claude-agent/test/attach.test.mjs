@@ -392,6 +392,20 @@ test('prompts a stop left unread, said again in one message: the clients that dr
   }
 });
 
+test('the list of tasks holds each sub-agent while it works, beside the commands, and none past the turn', async () => {
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
+  const seen = [];
+  hub.join({ send: (frame) => frame.message && seen.push(frame.message.tasks.map((one) => [one.task_type, one.description])) }, { submit: async () => {}, interrupt: async () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  hub.background([{ task_id: 'b', description: 'npm test' }]);
+  hub.child({ id: 'c1', title: 'Look', state: 'running' });
+  hub.child({ id: 'c2', title: 'Read', state: 'running' });
+  hub.child({ id: 'c1', title: 'Look', state: 'idle' });
+  hub.turnEnded();
+  const bash = ['local_bash', 'npm test'];
+  assert.deepEqual(seen, [[], [bash], [bash, ['local_agent', 'Look']], [bash, ['local_agent', 'Look'], ['local_agent', 'Read']], [bash, ['local_agent', 'Read']], [bash]]);
+});
+
 test('a sub-agent\'s message is not sent live, as the history leaves it out', async () => {
   const hub = hubOn();
   const one = client();

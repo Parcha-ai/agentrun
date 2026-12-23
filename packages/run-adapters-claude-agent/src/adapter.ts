@@ -602,7 +602,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown; conversation?: unknown };
         // Whose it is, when it is a sub-agent's (children.ts).
         const whose = typeof e?.conversation === "string" ? { conversation: e.conversation } : {};
-        if (e?.type === "child") io.onEvent(event as ChildEvent);
+        if (e?.type === "child") {
+          io.onEvent(event as ChildEvent);
+          hub?.child(event as ChildEvent);
+        }
         if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta, ...whose });
         // A call of the CLI's own (BuiltinCalls says so), its intent in the session's records: on the host's record at its
         // start, under the host's name for it, after what the model said before it, and ended with its end and what it

@@ -38,7 +38,8 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
   (the CLI does not echo it, so the harness tells the hub as it sends it), the model's blocks, tool results, and each
   turn's result with no cost of the CLI's own (the run is billed by its own meter). Never a stream event, never a
-  system message (it names the runner's folders and config), never a sub-agent's message. A turn that ends with no
+  system message (it names the runner's folders and config), never a sub-agent's message: the sub-agents
+  at work are in the list of tasks, beside the background commands. A turn that ends with no
   result from the CLI (a stop, a CLI that could not be started again, a turn that failed before its first message)
   ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,

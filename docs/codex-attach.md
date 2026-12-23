@@ -34,9 +34,10 @@ app-server.
    and an intent for every effect, exactly as for a console turn.
 3. **One run, one thread.** `thread/start` and `thread/fork` are refused ("a new conversation is a new run").
    `thread/resume` and `thread/read` name the run's thread, whatever id the client sent. `thread/list` answers that
-   thread whatever the client filters on, so `codex resume --last` finds it, and a list of sub-agents is empty (a TUI
-   that finds its own thread among its sub-agents stops sending prompts). `turn/interrupt` is the host's interrupt of
-   the run's turn (the console's stop-turn). A `turn/steer` or `turn/interrupt` naming a turn that is not running is
+   thread whatever the client filters on, so `codex resume --last` finds it. A list of sub-agents holds the
+   run's sub-agents and never the run's own thread (a TUI that finds its own thread there stops sending prompts); a
+   client can read and follow a sub-agent's thread, and a turn, correction or stop sent to one is refused.
+   `turn/interrupt` is the host's interrupt of the run's turn (the console's stop-turn). A `turn/steer` or `turn/interrupt` naming a turn that is not running is
    refused, so a late correction never starts work of its own. `hooks/list` and `plugin/installed` are answered with none, since the
    run's hooks and plugins are the session's. A short list of read-only methods (models, config, account, skills)
    passes. Every other method is refused.

@@ -20,7 +20,7 @@ const ROOT = '/root';
 
 /** A session's world: `script(who, asked, body)` gives each answer's items, `who` the sub-agent's path and `asked` how many
  *  requests of its the model had before this one. */
-function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 } } = {}) {
+function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 }, attach } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-children-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = { asked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
@@ -31,6 +31,7 @@ function world(t, model, script, { gate = async () => 'allow', call = async () =
     price: () => 0,
     sessionsDir: join(dir, 'sessions'),
     ...(subagents ? { subagents } : {}),
+    ...(attach ? { attach } : {}),
     fetch: async (_url, init) => {
       const body = JSON.parse(init.body);
       const who = body.input.findLast((item) => item.type === 'agent_message' && item.recipient !== ROOT)?.recipient ?? ROOT;
@@ -256,6 +257,41 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);
   assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
   assert.equal(w.events.at(-1).type, 'turn_end');
+  await a.close();
+});
+
+test('an attached terminal lists the sub-agents, follows and reads each, and can send them nothing', { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    return k === 0 ? [spawn('child_a')] : [words(JSON.stringify(body.input).includes('child done') ? 'all in' : 'waiting')];
+  }, { attach: { graceMs: 200 } });
+  const a = await w.open_();
+  const got = [];
+  const answers = new Map();
+  let n = 0, stops = 0;
+  const tui = a.attach({ send: (m) => (got.push(m), answers.get(m.id)?.(m)) }, { submit: (text, id) => a.send(text, { id }), interrupt: async () => { stops += 1; } });
+  const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
+  const root = (await ask('thread/resume')).result.thread.id;
+  await ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  const { id } = w.children().get('child_a');
+  for (const filter of [{ ancestorThreadId: root }, { parentThreadId: root }, { sourceKinds: ['subAgentThreadSpawn'] }]) assert.deepEqual((await ask('thread/list', filter)).result.data.map((one) => one.id), [id]);
+  assert.deepEqual((await ask('thread/list', { parentThreadId: id })).result.data, []);
+  assert.equal((await ask('thread/resume', { threadId: id })).result.thread.id, id);
+  const input = [{ type: 'text', text: 'for the child' }];
+  for (const [method, params] of [['turn/start', { input }], ['turn/steer', { input }], ['turn/interrupt', {}]]) assert.match((await ask(method, { ...params, threadId: id })).error.message, /sub-agent takes its work/);
+  await ask('thread/unsubscribe', { threadId: id });
+  finish();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.equal(stops, 0);
+  await until(() => got.some((m) => m.method === 'item/completed' && m.params.threadId === id && m.params.item.text === 'child done'));
+  await until(() => got.some((m) => m.method === 'item/completed' && m.params.threadId === root && m.params.item.text === 'all in'));
+  assert.match((await ask('thread/resume', { threadId: id })).error.message, /not working now/);
+  assert.ok(JSON.stringify((await ask('thread/read', { threadId: id, includeTurns: true })).result.thread.turns).includes('child done'));
+  assert.ok(!JSON.stringify(w.bodies.map((b) => b.body)).includes('for the child'));
+  tui.close();
   await a.close();
 });
 

@@ -1660,7 +1660,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const child = children?.of(n.params);
           if (children && child !== undefined) {
             heard(n.method);
-            return children.note(child, n);
+            children.note(child, n);
+            return options.attach?.notify(n, true);
           }
           heardNote(n);
           onNotification(n);
@@ -1753,7 +1754,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
         // item Codex keeps out of the model's input.
         if (!resume && ctx.pending().length === 0) await guard(rpc.request('thread/inject_items', { threadId, items: [{ type: 'other' }] }));
-        linked = { init, threadId, request: (method, params) => guard(rpc.request(method, params)) };
+        linked = { init, threadId, children: () => children?.threads() ?? new Map(), request: (method, params) => guard(rpc.request(method, params)) };
         options.attach.link(linked);
       }
 
