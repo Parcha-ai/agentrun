@@ -261,6 +261,8 @@ export const LAGGING_RESULT = "Not run: the session's log had not caught up with
 /** What a script's nested call is answered with when its script ended before the call's turn to run came (code-mode.ts
  *  endedScript): nothing reads it, as Codex has answered the script already. */
 export const SCRIPT_ENDED_TEXT = "Not run: the script that made this call had ended before the call's turn to run came. Nothing happened.";
+/** The outcome of a sub-agent's call that still waited to run when the sub-agent was interrupted. */
+const CUT_CALL_TEXT = "Not run: the sub-agent that made this call was interrupted before the call's turn to run came. Nothing happened.";
 /** How many of a code-mode script's replay-safe calls run at once. One at a time, a script's 300 workspace reads took
  *  minutes (each about 0.45 s), and the model ended the script before they were done. */
 export const NESTED_SLOTS = 8;
@@ -910,7 +912,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         changed: () => rested(),
         hostFailed: (text) => hostFailed(text),
         ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}),
-        searched: (item, conversation) => record({ id: String(item.id), input: webSearchInput(item), conversation }),
+        searched: (item, conversation) => {
+          const search = { id: String(item.id), input: webSearchInput(item), conversation };
+          journal.append(WEB_SEARCH_STREAM, search);
+          return () => journal.flush().then(() => record(search, true));
+        },
         log,
       }) : undefined;
       kept = children;
@@ -1515,15 +1521,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       /** A nested call of a script that ended before the call's turn in the tool slot came (code-mode.ts endedScript): its
        *  outcome recorded as failed, saying it was not run, by a step that runs nothing of the tool's; the timeline shows
        *  it ended so, never as a call cut short that may have taken effect. */
-      const notRun = async (callId: string, name: string, args: unknown): Promise<ToolResult> => {
+      const notRun = async (callId: string, name: string, args: unknown, why = SCRIPT_ENDED_TEXT): Promise<ToolResult> => {
         try {
           await ctx.effect(toolKey(callId), { name: `tool.${name}`, replay: 'safe', input: args as Record<string, unknown> }, async () => {
-            throw new Error(SCRIPT_ENDED_TEXT);
+            throw new Error(why);
           });
         } catch (err) {
           if (!(err instanceof EffectFailure)) throw err;
         }
-        return { text: SCRIPT_ENDED_TEXT, isError: true };
+        return { text: why, isError: true };
       };
 
       /** A thread's own way through hostCall: its bridge (`fan`: unserialized), its scripts, its one tool slot, its barrier. */
@@ -1534,6 +1540,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         slot: Mutex;
         barrier(callId: string): Promise<boolean>;
         read(): void;
+        /** Whether the turn that made the call was interrupted: a call still waiting for its slot is not run. */
+        cut?(turn: unknown): boolean;
         /** The call is about to go in: the model's words before it are kept with it. */
         before?(callId: string, name: string): void;
       }
@@ -1559,7 +1567,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // A script's replay-safe call runs beside its siblings, a few at a time; every other call takes the one app tool slot.
         const fans = NESTED_CALL.test(callId) && tool?.replay === 'safe';
         // A nested call of a script that ended while the call waited for its slot is not run (code-mode.ts endedScript).
-        const call = (via: typeof bridge) => (lane.code.endedScript(callId) ? notRun(callId, String(p.tool), p.arguments ?? {}) : via.call(String(p.tool), p.arguments ?? {}, callId));
+        const call = (via: typeof bridge) => (lane.cut?.(p.turnId) ? notRun(callId, String(p.tool), p.arguments ?? {}, CUT_CALL_TEXT) : lane.code.endedScript(callId) ? notRun(callId, String(p.tool), p.arguments ?? {}) : via.call(String(p.tool), p.arguments ?? {}, callId));
         // The call's transcript entry is in the log before its intent, as the one slot's calls have it: a recovery reads which
         // turn's script made a call from that order. Calls arriving together share the commit.
         const run = fans
@@ -1670,7 +1678,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        *  built-ins are off, so nothing of its own is approved). */
       const childAnswer = async (from: Children, id: string, req: RpcServerRequest): Promise<unknown> => {
         const child = await guard(from.ready(id));
-        const lane: Lane = { bridge: child.bridge, fan: child.bridge, code: child.code, slot: child.slot, barrier: (callId) => from.barrier(child, callId), read: () => mirrorChildren() };
+        const lane: Lane = { bridge: child.bridge, fan: child.bridge, code: child.code, slot: child.slot, barrier: (callId) => from.barrier(child, callId), read: () => mirrorChildren(), cut: (turn) => from.cut(turn) };
         return child.code.request((r: RpcServerRequest) => (r.method === 'item/tool/call' ? hostCall(r.params ?? {}, lane) : onRequest(r)))(req);
       };
       const handlers: AppServerOptions = {

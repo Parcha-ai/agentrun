@@ -408,6 +408,37 @@ test("a sub-agent the main thread interrupts in a script fails nothing", { skip,
   await a.close();
 });
 
+for (const model of [CODE, CLASSIC]) {
+  test(`${model}: a call of a sub-agent still waiting to run when it is interrupted is not run`, { skip, timeout: 60_000 }, async (t) => {
+    let calling;
+    const called = new Promise((resolve) => (calling = resolve));
+    const w = world(t, model, async (who, k) => {
+      if (who !== ROOT) return model === CODE ? [{ type: 'custom_tool_call', name: 'exec', input: 'await Promise.all([tools.lookup({ q: "x" }), tools.lookup({ q: "y" })])' }] : [lookupBy(model, 'x'), lookupBy(model, 'y')];
+      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+    }, { call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await until(async () => (await w.store.read('s1')).some((r) => JSON.stringify(r).includes("before the call's turn to run came")));
+    assert.equal(w.ran.length, 1, 'the one that ran when it was interrupted');
+    await a.close();
+  });
+}
+
+test("a sub-agent's web search is kept as it ends, while an earlier one is still being written", { skip, timeout: 60_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const ownCalls = { opened: () => held, nestedIn: () => {}, ended: async () => {} };
+  const search = (query) => ({ type: 'web_search_call', status: 'completed', action: { type: 'search', query } });
+  const w = world(t, CLASSIC, async (who, k) => (who === ROOT ? (k === 0 ? [spawn('child_a')] : [words('main')]) : [search('first'), search('second'), words('found')]), { more: { webSearch: 'live' }, ownCalls });
+  const a = await w.open_();
+  await a.send('go');
+  await until(async () => (await w.store.read('s1')).map((r) => JSON.stringify(r)).some((r) => r.includes('codex.web_search') && r.includes('second')), 10_000);
+  release();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+});
+
 test("a sub-agent's own web search is a call of its own, on the live events and the host's record", { skip, timeout: 60_000 }, async (t) => {
   const rows = [];
   const ownCalls = { opened: async (...row) => void rows.push(row), nestedIn: () => {}, ended: async (id) => void rows.push([id, 'ended']) };

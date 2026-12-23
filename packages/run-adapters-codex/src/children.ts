@@ -75,8 +75,9 @@ export interface ChildrenDeps {
   hostFailed(text: string): void;
   /** The host's record of a script, as the sub-agent's own. */
   ownCalls?: OwnCalls;
-  /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item). */
-  searched(item: Record<string, any>, conversation: string): Promise<void>;
+  /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item): kept at once, and its call
+   *  and row written by what this returns. */
+  searched(item: Record<string, any>, conversation: string): () => Promise<void>;
   log(message: string, fields?: Record<string, unknown>): void;
 }
 
@@ -111,6 +112,8 @@ export class Children {
   private readonly known = new Map<string, Child>();
   /** Each thread's turn that runs now. */
   private readonly turns = new Map<string, string>();
+  /** The turns that were interrupted: a call of one still waiting to run is not run. */
+  private readonly interrupted = new Set<string>();
   /** What Codex says a thread was started by, and on: said in the thread's events. */
   private readonly facts = new Map<string, { callId?: string; model?: string; effort?: string }>();
   /** Each thread's events, in order, once the thread is known. */
@@ -347,13 +350,19 @@ export class Children {
     } else if (n.method === 'turn/completed') {
       this.turns.delete(id);
       // An interrupted one has no answer, and wakes nothing.
-      if (p.turn?.status !== 'interrupted') this.unread.add(id);
+      if (p.turn?.status === 'interrupted') this.interrupted.add(String(p.turn.id));
+      else this.unread.add(id);
       this.sayState(id, 'idle');
       this.deps.changed();
     } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));
     else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') void this.say(id, () => ({ type: 'text_end', conversation: id }));
-    else if (n.method === 'item/completed' && p.item?.type === 'webSearch' && p.item.id) void this.after(id, () => this.deps.searched(p.item, id));
+    else if (n.method === 'item/completed' && p.item?.type === 'webSearch' && p.item.id) void this.after(id, this.deps.searched(p.item, id));
     this.started(n);
+  }
+
+  /** Whether a sub-agent's turn was interrupted. */
+  cut(turn: unknown): boolean {
+    return this.interrupted.has(String(turn));
   }
 
   /** The thread's calls wait here until it is known and what it said before them is out. */
