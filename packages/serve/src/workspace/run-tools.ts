@@ -15,8 +15,8 @@
 // The shell's environment is fixed (hands.ts shellEnv): never a variable of this server's. Under a bash policy
 // (`bashPolicy`, the revision's tool_settings.bash.policy) it adds the policy's (bash-read-only.ts policyEnv): git's
 // config locked down, and a prelude that runs git only where git holds the whole lock-down (policyPrelude). On Archil's
-// serverless exec (Mode 2, no computer) each of its commands runs with no network (ExecOptions.network "deny"), or, where
-// the owner's Archil plan takes no network policy, with it open and a line saying so (archil.ts). Only the shell's
+// serverless exec (Mode 2, no computer) each command requires no network (ExecOptions.network "deny"). If Archil
+// refuses the network policy, the command fails (archil.ts). This applies only to the shell's
 // commands: the server's own execs on the folder (a checkout's fetch) keep theirs. TMPDIR is .agentrun/tmp in
 // the run's folder, and bash's full output goes to .agentrun/output/<id> there; the run's end sweeps both.
 // A run started with `github: "operator"` (`commandEnv`, runner/operator-github.ts) adds the run's GitHub token to each

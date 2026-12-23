@@ -117,13 +117,13 @@ test("a provider that offers images by name lists them for the kind, its default
   assert.equal("images" in providerOf(view, "desktop", "e2b"), false);
 });
 
-test("under AGENTRUN_BOX_ALLOW=none a computer that needs a network is not ready, and a kind only such computers serve is not offered, in words; a host list leaves them as they are", async (t) => {
+test("under AGENTRUN_BOX_ALLOW=none a computer that needs a network is not ready, and a kind only such computers serve is not offered, in words; a host list excludes only open-only networks", async (t) => {
   const keys = { PHONE_HARNESS_API_KEY: "fake", BROWSERBASE_API_KEY: "fake", BROWSERBASE_PROJECT_ID: "project", KERNEL_API_KEY: "fake" };
   const none = await (await setup(t, { env: { ...keys, AGENTRUN_BOX_ALLOW: "none" } })).routes.view();
   for (const [kind, id, label] of [["phone", "phone-harness", "Phone harness"], ["browser", "browserbase", "Browserbase"], ["browser", "kernel", "Kernel"]]) {
     const provider = providerOf(none, kind, id);
     assert.equal(provider.ready, false, `${id} is never usable on a server with no network`);
-    assert.equal(provider.why, `${label} needs a network, and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network, or restart the server with AGENTRUN_BOX_ALLOW set to a host list`);
+    assert.equal(provider.why, `${label} needs a network, and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network`);
     assert.equal(provider.network, "needs a network, which this server refuses: its AGENTRUN_BOX_ALLOW is none");
   }
   for (const kind of ["phone", "browser"]) {
@@ -132,9 +132,16 @@ test("under AGENTRUN_BOX_ALLOW=none a computer that needs a network is not ready
   }
   // A computer with no network of its own, or one that takes the list, is as it was.
   assert.deepEqual([kindOf(none, "sandbox").offered, providerOf(none, "sandbox", "docker").ready, providerOf(none, "desktop", "orgo").network], [true, true, "no network, so this server's allow-list isn't offered"]);
-  // A host list: the vendor's own network runs, and Settings says the list doesn't reach it.
   const listed = await (await setup(t, { env: { ...keys, AGENTRUN_BOX_ALLOW: "pypi.org" } })).routes.view();
-  assert.deepEqual([providerOf(listed, "phone", "phone-harness").ready, kindOf(listed, "phone").offered, providerOf(listed, "phone", "phone-harness").network], [true, true, "the vendor's own network; this server's allow-list doesn't apply"]);
+  for (const [kind, id] of [["phone", "phone-harness"], ["browser", "browserbase"], ["browser", "kernel"]]) {
+    const provider = providerOf(listed, kind, id);
+    assert.equal(provider.ready, false, id);
+    assert.match(provider.why, /cannot enforce.*AGENTRUN_BOX_ALLOW/);
+    assert.match(provider.network, /cannot enforce/);
+  }
+  assert.equal(kindOf(listed, "phone").offered, false);
+  assert.match(kindOf(listed, "phone").why, /AGENTRUN_BOX_ALLOW/);
+  assert.equal(kindOf(listed, "browser").offered, true);
 });
 
 test("Mode 2: a provider that takes the Archil mount and prepares no image holds a synced folder instead; one that takes neither is refused for its sandbox, saying why, and never for its desktop", () => {

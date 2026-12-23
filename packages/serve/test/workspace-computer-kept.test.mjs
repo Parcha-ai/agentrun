@@ -1571,6 +1571,18 @@ test("the park's hold words and the timeout words name the kind and the 10 minut
   assert.equal(KEEP_MS, 600_000);
 });
 
+for (const end of ["park", "leave"]) test(`a newly required host list refuses a phone before attach after ${end}`, async () => {
+  const { computerSpecOf } = await import("../dist/workspace/computer-deps.js");
+  const one = await server({ setting: { kind: "phone", provider: "phone-harness" }, groups: PHONE_GROUPS, machine: "android", keys: { PHONE_HARNESS_API_KEY: "fake-test-key" } });
+  const launch = { boxAllow: ["pypi.org"], holder: RUNNER_A };
+  const first = await one.claim(3, { spec: computerSpecOf({}) }, launch);
+  assert.equal(await first[end](), true);
+  const before = one.account.calls.length;
+  await assert.rejects(one.claim(5, { spec: computerSpecOf({ AGENTRUN_BOX_ALLOW: "example.org" }) }, launch),
+    { code: "computer_unavailable", message: /AGENTRUN_BOX_ALLOW/ });
+  assert.deepEqual(one.account.calls.slice(before).filter(([op]) => ["attach", "create", "connect"].includes(op)), []);
+});
+
 test("a phone is kept and attached again within 10 minutes, as a desktop is", async () => {
   const one = await server({ setting: { kind: "phone", provider: "phone-harness" }, groups: PHONE_GROUPS, machine: "android", keys: { PHONE_HARNESS_API_KEY: "fake-test-key" } });
   const first = await one.claim(3);

@@ -1854,7 +1854,8 @@ test("network visibility follows the claim decision and distinguishes the vendor
   assert.deepEqual(networkPolicy("desktop", entry, hosts, true), allow);
   assert.deepEqual(networkPolicy("sandbox", { network: ["none"] }, hosts, true), { mode: "none", managed_by: "server" });
   assert.deepEqual(networkPolicy("sandbox", entry, "none", true), { mode: "none", managed_by: "server" });
-  assert.deepEqual(networkPolicy("phone", { network: ["open"] }, hosts, true), { mode: "open", managed_by: "vendor" });
+  assert.deepEqual(networkPolicy("phone", { network: ["open"] }, hosts, true), { mode: "unknown" });
+  assert.deepEqual(networkPolicy("phone", { network: ["open"] }, hosts, false), { mode: "open", managed_by: "vendor" });
   assert.deepEqual(networkPolicy("sandbox", entry, undefined, true), { mode: "unknown" });
   assert.deepEqual(networkPolicy("sandbox", undefined, hosts, true), { mode: "unknown" });
   assert.deepEqual(networkPolicy("sandbox", {}, hosts, true), allow);
