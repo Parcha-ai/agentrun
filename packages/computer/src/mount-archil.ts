@@ -724,7 +724,8 @@ export function mountDrift(expected: MountReadBack, read: MountReadBack | undefi
  * What a computer holds at /workspace, read back through its computerd, under `epoch`, the computer's label, each call
  * bounded by timeoutMs and the signal: its mount table first. For a recorded synced folder, nothing may be mounted
  * there, and /workspace must be a directory (never a link) of the computer's user, the owner of its home (WORK); else
- * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive).
+ * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive). A sync
+ * with no answer within the bound says nothing of the hold, so it is never read as one: it fails, code not_ready.
  */
 export async function readMount(
 	client: ComputerClient,
@@ -752,7 +753,11 @@ export async function readMount(
 	}
 	const synced = await client.call("mount.sync", {}, { signal: bounded() });
 	if (signal?.aborted) return fail("aborted", `the sync in ${name} was aborted`);
-	return ok(archilReadBack({ mounts, epoch, served: synced.ok && synced.value.exitCode === 0, ...(mount === undefined ? {} : { recorded: mount }) }));
+	const read = archilReadBack({ mounts, epoch, served: synced.ok && synced.value.exitCode === 0, ...(mount === undefined ? {} : { recorded: mount }) });
+	// Anything else mounted there, or nothing, is what it is, whatever the sync did.
+	const unanswered = !synced.ok && (synced.error.code === "aborted" || synced.error.code === "timeout");
+	if (unanswered && read !== undefined && !("other" in read)) return fail("not_ready", `the folder's helper in ${name} did not answer a sync within ${timeoutMs / 1000}s`);
+	return ok(read);
 }
 
 /** The claim epoch of labels check() has held to it (archilRefusals): a caller's mistake otherwise, so it throws. */

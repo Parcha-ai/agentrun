@@ -1027,10 +1027,12 @@ export const pushRequestId = (claim: ClaimIdentity) => `${claimRequestId(claim)}
 
 /** Whether a launch's failure `error` is its provider not reached: no answer within its bound (code timeout), a vendor not
  *  reached (unreachable), or the vendor's own failure that reads as down (a 5xx, a connection refused or reset;
- *  provider-error-words.ts). Never a refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
+ *  provider-error-words.ts); or its machine made and not ready in time (not_ready). Never a
+ *  refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
 export function launchUnreached(error: ComputerError): boolean {
   // A machine the try made and could not delete (left) was reached: another try would run beside it.
   if (error.left === true) return false;
+  if (error.code === "not_ready") return true;
   return (error.code === "timeout" || error.code === "unreachable" || error.code === "vendor") && providerErrorClass(error) === "down";
 }
 
@@ -1167,7 +1169,7 @@ async function providerLaunch(
       if ((await left((wait) => roomMs(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
-      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, ${downAnswered(error) ? "was answered with its server's error" : "was not reached"} (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, ${error.code === "not_ready" ? "was not ready in time" : downAnswered(error) ? "was answered with its server's error" : "was not reached"} (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
       await launchPause(pauseMs, signal);
       return !aborted() && inBounds(0);
     };
@@ -1577,7 +1579,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, onParking?: () => void): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, { ...(signal ? { signal } : {}), ...(onParking ? { onParking } : {}) });
-  if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" ? { refused: found.error.message } : undefined;
+  if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" || found.error.code === "not_ready" ? { refused: found.error.message } : undefined;
   const connected = await provider.connect(ref);
   if (!connected.ok) {
     const released = await provider.release(ref, "delete").catch(() => undefined);
