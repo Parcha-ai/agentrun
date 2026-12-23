@@ -12,6 +12,9 @@
 //    names the kept name or spells a name with `\u` escapes (an agent may read comments or trailing commas) counts as
 //    declaring it: the name is never kept on a guess. The
 //    file is never edited: what is in it is the run's.
+//  - Under Grok's and Muse's recipes the list is a second line. What protects the name there is that HOME and the work
+//    directory are emptied at each start before the check, and only the agent's sessions folder comes back: a recipe
+//    whose state held a config or a plugin folder, or whose work were not "fresh", would need every such file listed.
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { START_SERVER } from "./calls.js";

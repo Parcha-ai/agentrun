@@ -33,6 +33,6 @@ test("Grok's own store is never kept between starts", () => {
   assert.deepEqual(recipeFile('grok').state, ['.grok/agent-host/sessions']);
 });
 
-test('the run keeps one name for our server, checked against every config Grok could read a server from', () => {
+test("the run keeps one name for our server, checked against the MCP configs Grok's own guide names", () => {
   assert.deepEqual(recipeFile('grok').mcpConfigs, ['~/.grok/config.toml', '.grok/config.toml', '.mcp.json', '~/.claude.json', '~/.cursor/mcp.json', '.cursor/mcp.json']);
 });
