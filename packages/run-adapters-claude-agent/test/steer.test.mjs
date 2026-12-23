@@ -276,3 +276,59 @@ test('a session opened after the steer\'s turn ended (a runner lost before it re
   assert.equal(events.filter((e) => e.type === 'turn_end').length, 0, 'no turn started');
   assert.equal(first.seen.filter((m) => m.text === 'check the totals').length, 1, 'the CLI was handed it once');
 });
+
+// The CLI hands the messages that wait together for a turn to the model as one user message, under the last one's id.
+for (const [what, texts, inTurn] of [
+  ['two messages sent quickly at a turn\'s start', ['one', 'two'], false],
+  ['three messages that wait for the turn in flight, which has no step left to take them', ['one', 'two', 'three'], true],
+]) {
+  test(`${what}: the session says the model took each, in order, and each placed again by the next runner starts nothing`, async (t) => {
+    const key = `step:joined-${texts.length}`;
+    const store = memorySessionStore();
+    const seen = [];
+    const answering = Promise.withResolvers();
+    const letGo = Promise.withResolvers();
+    const quick = { name: 'quick', description: 'Quick.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => ({ text: 'done' }) };
+    const open = async () => {
+      // `go` makes its one call, then says its answer in pieces: held at the first, with no step to come.
+      let naps = 0;
+      const sdk = fakeSdk({
+        mirrorLagMs: 10,
+        script: (text) => (text.endsWith('go') ? 'batch {"n":1,"gapMs":0,"tool":"quick","args":{},"then":{"n":2,"gapMs":0}}' : undefined),
+        sleep: async () => { if (++naps === 2) { answering.resolve(); await letGo.promise; } },
+        onMessage: (m) => seen.push(m.text),
+      });
+      const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: 'https://faux.invalid', credential: () => 'not-a-secret' }, price: () => 0, sessionsDir: join(ROOT, `s${n++}`), standIn: { command: process.execPath }, sdk });
+      const events = [];
+      const s = await adapter.open({ key, label: 'joined', system: [], tools: [quick], context: 'fresh' }, { store, writer: await store.open(key), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+      t.after(() => s.close());
+      return { s, taken: () => events.filter((e) => e.type === 'message_taken').flatMap((e) => e.ids).filter((id) => texts.includes(id)), turns: () => events.filter((e) => e.type === 'turn_end').length };
+    };
+    const first = await open();
+    if (inTurn) {
+      await first.s.send('go');
+      await answering.promise;
+    }
+    const placed = texts.map((text) => first.s.steer(text, text));
+    await Promise.all(placed);
+    letGo.resolve();
+    for (let end = await first.s.turnEnd(); ; ) {
+      assert.equal(end.status, 'completed');
+      const next = await first.s.turnEnd();
+      if (next === end) break;
+      end = next;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.deepEqual(first.taken(), texts);
+    if (inTurn) {
+      assert.ok(JSON.stringify(await store.read(key)).includes(JSON.stringify(texts.join('\n'))), 'they went to the model as one');
+    }
+    await first.s.close();
+
+    const next = await open();
+    for (const text of texts) await next.s.steer(text, text);
+    assert.deepEqual(next.taken(), texts, 'the next runner is told the model has each');
+    assert.equal(next.turns(), 0);
+    assert.deepEqual(seen.filter((text) => texts.includes(text)), texts, 'the CLI was handed each once');
+  });
+}

@@ -342,6 +342,24 @@ test('a message taken mid-turn is in the history as the user message it was, und
   assert.deepEqual(one.frames[0].history, [{ type: 'user', message: { role: 'user', content: 'also check the docs' }, uuid: submission, session_id: 's', parent_tool_use_id: null }]);
 });
 
+test('messages the CLI joined into one are in the history once: a client that joins later is not sent the earlier ones again after it', async () => {
+  const typed = '88888888-8888-4888-8888-888888888888';
+  const ids = submissionsByUuid([typed, 'host-1', 'host-2']);
+  const sent = [typed, 'host-1', 'host-2'].map(uuidFrom);
+  const line = { type: 'user', uuid: sent[2], mergedSendUuids: sent.slice(0, 2), sessionId: 's', message: { role: 'user', content: 'one\ntwo\nthree' } };
+  const hub = hubOn({ history: async () => ({ lines: [line], submissionOf: (uuid) => ids.get(uuid) }) });
+  const live = client();
+  hub.join(live, door());
+  await tick();
+  ['one', 'two', 'three'].forEach((content, i) => hub.message({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, uuid: sent[i], session_id: 's' }, ids.get(sent[i])));
+  assert.deepEqual(live.frames.slice(1).map((f) => f.message.message.content), ['one', 'two', 'three'], 'a client that was there drew each');
+  const later = client();
+  hub.join(later, door());
+  await tick();
+  assert.deepEqual(later.frames[0].history.map((m) => m.message.content), ['one\ntwo\nthree']);
+  assert.equal(later.frames.length, 1, 'none is sent again after the history');
+});
+
 test('a prompt a recovery message carried is under its submission\'s id in the history and live alike: sent once', async () => {
   const submission = '55555555-5555-4555-8555-555555555555';
   const ids = submissionsByUuid([submission, 'host-id']);

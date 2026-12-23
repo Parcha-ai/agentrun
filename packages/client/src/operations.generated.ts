@@ -639,6 +639,14 @@ export type RunSummary = {
     expires_at: string;
   } | {
     kind: "stopped";
+    reason?: string;
+    message?: string;
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -935,6 +943,17 @@ export type Run = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
+  web_ranking?: {
+    enabled: false;
+    reason: "host_login";
+    message: string;
+  };
+  plan_limit?: {
+    limit?: string;
+    status: "allowed" | "allowed_warning" | "rejected";
+    used_percent?: number;
+    resets_at?: string;
+  };
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
@@ -950,6 +969,11 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  folder_sync_failed?: {
+    reason: "timeout" | "computer_gone" | "failed";
+    message: string;
+    at: string | null;
+  };
   refused_messages?: Array<{
     message_id: string;
     reason: string;
@@ -1069,6 +1093,14 @@ export type Run = {
     expires_at: string;
   } | {
     kind: "stopped";
+    reason?: string;
+    message?: string;
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";

@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, endBelow, groupsSeen, keptIn, launchSeen, ownProcesses, strayOf, watchedLook } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenTold, endBelow, groupsSeen, keptIn, launchSeen, ownProcesses, pacedLook, strayOf, watchedLook } from "./host/own-processes.js";
 import { helpersAmong, resolveHelpers, type ResolvedHelper } from "./host/own-helpers.js";
 
 /** Notes a call's kind (`kind`, when an update names one). A kind with effects (NATIVE_EFFECT_KINDS, OWN_EFFECTS) stays:
@@ -1003,6 +1003,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       })());
     ctx.signal.addEventListener("abort", () => void rt.dispose(), { once: true });
     try {
+      // Linux alone: elsewhere (a person's own Mac) there is no /proc to watch by, and the run goes on without the watch.
+      const told = childrenTold();
+      if (recipe.ownTools === "refused" && process.platform === "linux" && !told) throw new Error(`acp: this host's /proc does not tell a process's children, so what ${recipe.label ?? recipe.id} starts could not be watched: it is not started`);
       if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command, { home, work: root, signal }), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
@@ -1054,7 +1057,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // one process it is meant to start, for a recipe on MCP over stdio) and the recipe's helpers means something of its
       // own ran.
       if (recipe.ownTools === "refused" && agent.pid !== undefined) {
-        if (!childrenListed()) log("acp: this host's /proc does not list a process's children, so the agent's own processes are not watched; its own tools are still refused");
+        if (!told) log("acp: this host's /proc does not tell a process's children, so the agent's own processes are not watched; its own tools are still refused");
         else {
           const pid = agent.pid;
           // Kept apart from `proxy`, which its close clears while the last looks are still taken.
@@ -1151,7 +1154,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             wait = Math.min(wait * 2, OWN_END_MOST_MS);
             return held;
           };
-          const watch = setInterval(look, OWN_WATCH_MS);
+          const watch = setInterval(told === "parents" ? pacedLook(look) : look, OWN_WATCH_MS);
           watch.unref();
           // The agent's end, or the drive's: what it started goes with it, in whatever group (an abort's kill ran the
           // last look already, before it killed).

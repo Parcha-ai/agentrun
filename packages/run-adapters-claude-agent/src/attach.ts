@@ -13,7 +13,7 @@
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
-import type { TranscriptLine } from './store.js';
+import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
 
 export type Frame = Record<string, unknown>;
@@ -361,7 +361,8 @@ export class ClaudeAttachHub implements AttachTap {
       let bytes = 0;
       let from = messages.length;
       while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(messages[from - 1])) + 1) <= HISTORY_MAX) from -= 1;
-      return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set(messages.map((one) => one.uuid)) };
+      const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
+      return { frame: { history: messages.slice(from), open, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
     } catch (error) {
       this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return { frame: { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" }, had: new Set() };

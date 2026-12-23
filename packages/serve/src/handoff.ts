@@ -142,7 +142,7 @@ export class HttpDrain {
 
   /** Drains `server` for its handoff (the module's comment): once. Answers when the requests it accepted are answered, or
    *  at the drain's bound; the stop that follows closes what is left, and lets the owner lock go. `say` hears each step. */
-  async drain({ server, store, settings, say }: { server: Server; store: DrainStore | undefined; settings: HandoffSettings; say: (line: string) => void }): Promise<void> {
+  async drain({ server, store, shared = false, settings, say }: { server: Server; store: DrainStore | undefined; shared?: boolean; settings: HandoffSettings; say: (line: string) => void }): Promise<void> {
     if (this.#phase !== "serving") return;
     this.#phase = "lingering";
     await store?.markDraining();
@@ -154,7 +154,7 @@ export class HttpDrain {
       await sleep(STANDBY_POLL_MS);
       standby = (await store?.standbyWaiting()) ?? false;
     }
-    say(standby ? "draining: a standby waits; handing over" : `draining: no standby waited within ${Math.round(settings.standbyWaitMs / 1000)} s; stopping`);
+    say(standby ? (shared ? "draining: another server serves the store; stopping" : "draining: a standby waits; handing over") : `draining: no ${shared ? "other server" : "standby"} waited within ${Math.round(settings.standbyWaitMs / 1000)} s; stopping`);
     this.#phase = "closing";
     server.close();
     server.closeIdleConnections();

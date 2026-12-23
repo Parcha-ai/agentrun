@@ -1,8 +1,8 @@
 // The agents this server holds, over the one store (store.agents); the body check is store/agent-body.ts. An agent is a
 // row with revisions written once; a definition is one revision; an edit commits the next and makes it current. A
 // revision's body is checked by store/agent-body.ts before anything is written; its skill texts ride on the revision's row.
-// The one server per store (the owner lock) is the sole writer of agents and revisions, so a read-then-write here is not
-// racing another writer; the store's own transactions make each write atomic.
+// The API's writes to an agent go one at a time across the servers on a store (agent-turn.ts). A source checkpoint a runner
+// publishes takes no turn: it commits only while the revision it was built on is current. Each write is one store transaction.
 //
 // The run counts an agent view shows (runs.count, runs.live) are E3's run reads, not this module's; agentView takes them.
 import { subagentsSettingOf } from "./subagents-setting.js";

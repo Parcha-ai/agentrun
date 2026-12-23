@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, FOLDER_SYNC_FAILED, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -57,6 +57,22 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
     groups.set(key, group);
   }
   return [...groups.values()];
+}
+
+/** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
+export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null };
+
+/** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
+ *  its root says; undefined when every one landed. A later copy that lands takes none back: a park whose copy failed
+ *  keeps no computer, so what only that computer held is gone. An entry in the end-of-run turn's range counts too: that
+ *  range runs to the run's end, where the last copy is made, and the folder is the run's. A copy is made before that turn
+ *  too, so a run read as ended while it looks back names one that failed (final-sync.ts registerComputerRelease). `at`: when,
+ *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
+ *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
+export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
+  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; words?: unknown; at?: unknown } | null | undefined;
+  if (typeof data?.words !== "string") return undefined;
+  return { reason: data.code === "timeout" ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
 }
 
 /** The run's newest usage row, which carries its cost. */
@@ -560,7 +576,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
@@ -667,6 +683,8 @@ export interface RunMoment {
   readonly terminal: boolean;
   /** Which last state, for the refusal's words (completed, failed or cancelled). */
   readonly terminalKind?: TerminalStatus;
+  /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
+  readonly loginStopped?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;

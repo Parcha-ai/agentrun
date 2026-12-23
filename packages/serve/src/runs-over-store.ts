@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
@@ -44,7 +45,6 @@ import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js"
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
 import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
-import { webModelSpends } from "./decisions.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
@@ -1342,39 +1342,48 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  `origin`, a key that already started a run gets that run, as startRun's. */
 export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless" | "workspace"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
-  // A reference's first starts that overlap in this server share one agent id: each prepares its launch, and in Mode 2
-  // places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's transaction
-  // writes it (createInline writes the agent once per reference and reads it back). They run at once; none waits on
-  // another. (One server writes a store: its owner lock.)
+  // A reference's first starts that overlap, on any server of the store, share one agent id: each prepares its launch, and
+  // in Mode 2 places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's
+  // transaction writes it (createInline writes the agent once per reference and reads it back). They run at once; none
+  // waits on another.
   // A reference whose folder an import already copied (workspace/disk-import.ts) is made under the id it copied to.
   const imported = await importedAgentId(store.settings, ref, options.agentless ? null : options.workspace);
-  let tentative = tentativeAgents.get(ref);
-  if (!tentative) tentativeAgents.set(ref, (tentative = { id: imported ?? uuidv7(), starts: 0 }));
-  tentative.starts += 1;
+  const agentWorkspace = options.agentless ? null : options.workspace;
+  const key = firstAgentKey(ref, agentWorkspace);
+  const fresh = { agentId: imported ?? uuidv7() };
+  let taken: Json | undefined;
+  /** The agent's id when the store has none for the reference: undefined once another start has written the agent. */
+  const firstId = async (): Promise<string | undefined> => {
+    if (imported) return imported;
+    taken = await store.settings.putIfAbsent(key, fresh) as Json;
+    // A start that wrote the agent lets the id go after it, so an id taken since is told by the agent there.
+    return (await inlineAgentOf(store, ref, agentWorkspace)) ? undefined : String(taken.agentId);
+  };
   let written = false;
   try {
-    const row = await startInlineOnce(store, deps, inline, body, options, tentative.id);
+    const row = await startInlineOnce(store, deps, inline, body, options, firstId);
     written = true;
     return row;
   } finally {
-    tentative.starts -= 1;
     // A first start that failed keeps the id for its reference: what it made under it (in Mode 2, the agent's disk, made
     // before the agent is written) is found again by the next start, never made anew. Once a start is written, the
     // reference maps to its agent and the id is let go.
-    if (tentative.starts === 0 && written && tentativeAgents.get(ref) === tentative) tentativeAgents.delete(ref);
+    if (taken && written) await store.settings.removeIf(key, taken).catch(() => undefined);
   }
 }
 
-/** The agent id each reference's first starts in progress share, and a failed first start's kept (startInline). */
-const tentativeAgents = new Map<string, { readonly id: string; starts: number }>();
+/** The setting that holds the agent id the first starts of reference `ref` in `workspace` share (startInline). */
+export const firstAgentKey = (ref: string, workspace: string | null | undefined): string => `inline.agent.${createHash("sha256").update(JSON.stringify([ref, workspace ?? null])).digest("hex")}`;
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace">, newAgentId: string): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
   if (storedRevision && canonical(storedRevision.body) !== canonical(revision.body)) throw bodyConflict(external);
   const agentWorkspace = agentless ? null : workspace;
-  const mapped = await inlineAgentOf(store, ref, agentWorkspace);
+  let mapped = await inlineAgentOf(store, ref, agentWorkspace);
+  const newAgentId = mapped ? undefined : await firstId();
+  if (!mapped && newAgentId === undefined) mapped = await inlineAgentOf(store, ref, agentWorkspace);
   const stored = mapped ? await getAgent(store, mapped.id) : null;
   // Another system's agent is archived only by its delete (its archive route is refused): it starts nothing more, before
   // anything is prepared. The store refuses it again in the run's own transaction (AgentDeleting), for a delete since.
@@ -1386,7 +1395,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const entry: AgentEntry = stored
     ? firstOfVersion ? { ...stored, agent: { ...stored.agent, name: inline.name, description: inline.description } } : stored
     : {
-        agent: { id: newAgentId, name: inline.name, description: inline.description, currentRevision: null, createdAt: Date.now(), archivedAt: null, externalRef: ref, purgedAt: null },
+        agent: { id: newAgentId!, name: inline.name, description: inline.description, currentRevision: null, createdAt: Date.now(), archivedAt: null, externalRef: ref, purgedAt: null },
         revision: null, version: 0, revisions: 0, sizes: new Map(),
       };
   // A store revision is the revision the run path reads as a pi Revision (its body is the revision body), as pinnedOf hands
@@ -1602,7 +1611,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const leftOut = [...(defaults?.leftOut ?? []), ...(checked?.leftOut ?? [])];
   const granted = revision.kind === "agentic" && (defaults?.granted.length || leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults?.granted ?? [], toolsLeftOut: leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
-  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
+  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true, hostLogin: body.model_access !== undefined }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
@@ -1660,7 +1669,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const modelAccess = modelAccessOf(body.model_access);
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
-    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [], webSpends: webModelSpends(planeEnv, plane.jev === "off") }, MODEL_PROVIDER);
+    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);
     if (accessIssues.length) throw invalid(accessIssues);
   }
   const pinnedModel = modelAccess ? hostLoginModel(model, MODEL_PROVIDER) : model;

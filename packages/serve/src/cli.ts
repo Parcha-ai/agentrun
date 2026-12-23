@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -733,6 +733,7 @@ if (process.argv[2] === "eval-template") {
   let noCostWords: boolean;
   // --share-host, or AGENTRUN_SHARE_HOST=1: shares under /r/ alone (share-host.ts), with no runner beside the server.
   let shareHost: boolean;
+  let sharedStore: boolean;
   let apiOnlyMcpOrigins: string[];
   // AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1: a workspace's per_run MCP server at any public https origin, read with
   // AGENTRUN_API_ONLY alone.
@@ -741,6 +742,7 @@ if (process.argv[2] === "eval-template") {
   const workspaceTokens = workspaceTokenIds(process.env[WORKSPACE_TOKENS_ENV]);
   try {
     handoff = handoffSettingsOf(process.env);
+    sharedStore = switchFrom(SHARED_STORE_ENV);
     apiOnly = switchFrom(API_ONLY_ENV);
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
@@ -851,7 +853,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(handoff ? { handoff } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(handoff ? { handoff } : {}), ...(sharedStore ? { sharedStore } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),

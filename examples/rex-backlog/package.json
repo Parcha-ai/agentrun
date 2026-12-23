@@ -1,0 +1,16 @@
+{
+  "name": "rex-backlog",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.22.3" },
+  "scripts": {
+    "start": "node start.mjs",
+    "seed": "node seed.mjs"
+  },
+  "dependencies": {
+    "@fontsource/libre-franklin": "5.3.1",
+    "@napi-rs/canvas": "1.2.1",
+    "@parcha/agentrun": "0.4.1169",
+    "lucide-static": "1.95.0"
+  }
+}

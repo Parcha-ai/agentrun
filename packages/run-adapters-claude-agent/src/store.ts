@@ -18,9 +18,9 @@ import type { JournalRecord, NativeJournal, TranscriptEntry } from './host/proce
  * The entries are opaque: their shape is CLI-internal. Two things are read
  * from them: an assistant entry's `tool_use` ids (for the barrier below), and
  * the `uuid` of a user message the drive sent (to tell whether a placed
- * prompt reached the transcript): a user entry's own `uuid`, or, for a
- * message the CLI took in mid-turn (a steer), the `source_uuid` of the
- * `queued_command` attachment it became.
+ * prompt reached the transcript): a user entry's own `uuid`, one the CLI
+ * joined into it (`joinedUuids`), or, for a message the CLI took in mid-turn
+ * (a steer), the `source_uuid` of the `queued_command` attachment it became.
  */
 
 /** The SDK's `SessionKey` (structurally; the SDK is a peer dependency). */
@@ -44,6 +44,13 @@ export const subStream = (subpath: string) => `${CLAUDE_STREAM}/${subpath}`;
 /** The transcript of the CLI's sub-agent `id` (children.ts); the main one's with none. */
 const streamFor = (id?: string) => (id === undefined ? CLAUDE_STREAM : subStream(`subagents/agent-${id}`));
 const streamOf = (key: SessionKey) => (key.subpath ? subStream(key.subpath) : CLAUDE_STREAM);
+
+/** The messages a user entry holds beside the one it is named after: those that wait together for a turn the CLI hands the
+ *  model as one message, under the last one's `uuid`, with the others' here, in the order they were sent. */
+export function joinedUuids(entry: TranscriptLine): string[] {
+  const joined = entry.type === 'user' ? entry.mergedSendUuids : undefined;
+  return Array.isArray(joined) ? joined.filter((uuid): uuid is string => typeof uuid === 'string') : [];
+}
 
 /** The `tool_use` ids an assistant entry carries. */
 export function toolUseIds(entry: TranscriptLine | undefined): string[] {
@@ -178,8 +185,9 @@ export class JournalSessionStore {
 
   /**
    * Whether the user message sent with this `uuid` is in the transcript (the
-   * log's, or appended since): as its own user entry, or as the
-   * `queued_command` attachment a mid-turn message becomes.
+   * log's, or appended since): as its own user entry, in the entry it was
+   * joined into, or as the `queued_command` attachment a mid-turn message
+   * becomes.
    */
   hasUser(uuid: string): boolean {
     return this.users.has(uuid);
@@ -358,6 +366,7 @@ export class JournalSessionStore {
   }
 
   private note(entry: TranscriptLine): void {
+    for (const uuid of joinedUuids(entry)) this.user(uuid);
     if (entry.type === 'user' && entry.uuid) this.user(entry.uuid);
     const attachment = entry.type === 'attachment' ? (entry.attachment as { type?: unknown; source_uuid?: unknown; origin?: unknown } | undefined) : undefined;
     const run = ((entry.type === 'user' ? entry.origin : attachment?.origin) as { runId?: unknown } | undefined)?.runId;

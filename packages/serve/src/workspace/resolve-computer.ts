@@ -407,6 +407,9 @@ export type StartedComputer = {
    *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
    *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
   readonly final?: () => Promise<Result<void>>;
+  /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked while it runs waits for
+   *  it, and fails once it is past that bound (finalGuarded). `final` is still to come. */
+  readonly copy?: () => Promise<Result<void>>;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -776,12 +779,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
         if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
-        // A provider not reached past the launch's tries (its class down): computer_unavailable, retryable, in the same
+        // A provider not reached past the launch's tries (its class down), or its computer not ready in time (unready): computer_unavailable, retryable, in the same
         // sentence (computer-capacity.ts unreachedEnd), so no reader takes it for the run's own failure.
         // Any other: computer_unavailable too, reason start_refused (computer-capacity.ts startRefusedEnd), in serve's words.
         if (!isOwnWords(error)) {
           const said = providerFailed(error, { provider: entry.label, kind, site: "claim" }, told);
-          return unavailable(said.class === "down" ? unreachedEnd(entry.label, kind, said.words) : startRefusedEnd(entry.label, kind, said.words));
+          return unavailable(said.class === "down" || said.class === "unready" ? unreachedEnd(entry.label, kind, said.words) : startRefusedEnd(entry.label, kind, said.words));
         }
         return unavailable(startRefusedEnd(entry.label, kind, error.message));
       };
@@ -849,7 +852,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
-      // answered fails at once, never queued behind one its hook left at its deadline.
+      // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.
       const guarded = sync ? finalGuarded(sync) : undefined;
       sync = guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
@@ -893,6 +896,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         computer,
         sync: guarded.sync,
         final: guarded.final,
+        copy: guarded.copy,
         async release() {
           if (guarded.made()) return launched.release();
           const synced = await guarded.final();
