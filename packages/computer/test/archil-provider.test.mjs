@@ -20,6 +20,8 @@ const load = () => import("../dist/archil.js");
 const descriptors = () => import("../dist/descriptors/index.js");
 const sandboxModule = () => import("../dist/conformance/archil-sandbox.js");
 const { ownerFilter, runLabels } = await import("../dist/labels.js");
+const { DEADLINE_LABEL } = await import("../dist/drift.js");
+const { packLabels, unpackLabels } = await import("../dist/hosted/values.js");
 const { releaseOlder } = await import("../dist/janitor.js");
 
 const dir = mkdtempSync(join(tmpdir(), "computer-archil-"));
@@ -192,6 +194,60 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	made(await provider.release(computer, "delete"));
 	assert.ok(vendor.fake.rootRuns.some(({ verb }) => verb === "checkin"), "release let the folder go: checkin as root");
 	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a folder's helper that never answers a sync fails the create as not_ready, the sandbox deleted: never exclusive, never told as not exclusive", async () => {
+	const { vendor, provider } = await setup({ timeouts: { ...TIMEOUTS, helloMs: 200 } }, { host: { box: { reached: [], syncSilent: true } } });
+	const refused = await create(provider, archilSpec());
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "not_ready");
+	assert.match(refused.error.message, /the folder's helper in \S+ did not answer a sync within 0\.2s/);
+	assert.doesNotMatch(refused.error.message, /exclusive/);
+	assert.notEqual(refused.error.left, true, "nothing was left");
+	assert.ok(vendor.records.size > 0);
+	for (const record of vendor.records.values()) assert.equal(record.status, "deleted", "the sandbox was deleted before the failure was told");
+});
+
+test("a kept sandbox whose helper never answers a sync is not taken back, code not_ready; one whose helper answers no, or is gone, is refused as not exclusive", async () => {
+	const { vendor, provider } = await setup({ timeouts: { ...TIMEOUTS, helloMs: 200 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	const { box } = vendor.machineOf(computer.id);
+	box.syncSilent = true;
+	const silent = await provider.attach({ id: computer.id });
+	assert.equal(silent.ok, false);
+	assert.equal(silent.error.code, "not_ready");
+	box.syncSilent = false;
+	for (const change of [{ syncExit: 1 }, { syncExit: 0, served: false }]) {
+		Object.assign(box, change);
+		const said = await provider.attach({ id: computer.id });
+		assert.equal(said.ok, false, JSON.stringify(change));
+		assert.equal(said.error.code, "refused", JSON.stringify(change));
+		assert.match(said.error.message, /not exclusive/);
+	}
+	// A deadline label that reads as no time is told as it is, though the helper is silent too.
+	const get = provider.host.get.bind(provider.host);
+	Object.assign(box, { served: true, syncSilent: true });
+	provider.host.get = async (...args) => {
+		const read = await get(...args);
+		return { ...read, ...packLabels({ ...unpackLabels(read.labels), [DEADLINE_LABEL]: "soon" }, computer.name, provider.host.facts.labels) };
+	};
+	const undated = await provider.attach({ id: computer.id });
+	provider.host.get = get;
+	assert.equal(undated.ok, false);
+	assert.equal(undated.error.code, "refused", "a wrong label is a mismatch, not a slow helper");
+	assert.match(undated.error.message, /deadline: the label/);
+	// What is mounted there is told as it is, whatever the helper does.
+	Object.assign(box, { served: true, syncSilent: true, mounted: { ...box.mounted, folder: "another/folder" } });
+	const elsewhere = await provider.attach({ id: computer.id });
+	assert.equal(elsewhere.ok, false);
+	assert.equal(elsewhere.error.code, "refused", "another folder is a mismatch, not a slow helper");
+	assert.match(elsewhere.error.message, /another\/folder/);
+	assert.doesNotMatch(elsewhere.error.message, /not exclusive/);
+	assert.match(elsewhere.error.message, /read back [^;]*whether exclusive not answered/, "its hold is not told as read");
+	box.mounted = undefined;
+	const bare = await provider.attach({ id: computer.id });
+	assert.equal(bare.ok, false);
+	assert.equal(bare.error.code, "refused", "nothing mounted is a refusal, not a slow helper");
 });
 
 test("the wire: the real SDK's create sends no mounts, Archil's egress deny for network none, and labels Archil takes", async (t) => {

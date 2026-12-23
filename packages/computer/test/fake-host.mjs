@@ -353,6 +353,8 @@ export function fakeHost({
 		if (method === "files.read" && params.path === "/proc/self/mounts") return result({ data: Buffer.from(mountsOf(m.box)).toString("base64"), size: 0, eof: true });
 		if (method === "mount.sync") {
 			fake.syncs.push(m.id);
+			// A helper that is up and never answers, as one on a slow machine: says nothing of the hold.
+			if (m.box.syncSilent) return undefined;
 			if (!m.box.served) return error("not_found", "no Archil sync server at /run/agentrun-archil/archil.sock");
 			return result({ exitCode: m.box.syncExit ?? 0 });
 		}

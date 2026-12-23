@@ -1845,10 +1845,10 @@ tried again at the next tool call, under the same request, and does not count. I
 credential, and the lost one's credential is removed. The run's folder is kept; what was on the lost sandbox outside it
 (its processes, `/tmp`) is gone. The timeline says `Its computer was lost; started a new one (<name>).` A claim starts
 at most 2 new sandboxes. The loss after that fails the run at once, whichever call finds it with error code `computer_unavailable`, in serve's
-words. A provider's failure reaches a person only as one of seven sentences (its key refused, its account out of quota
+words. A provider's failure reaches a person only as one of eight sentences (its key refused, its account out of quota
 or credit, the provider not reached, the machine refused or gone, this server's computerd build missing, this server's
-parts on different releases, anything else), each saying what to do, and each but the build's and the releases' naming
-the provider (the build is this server's: the provider's code `no_daemon` says so, and its log line says how to build
+parts on different releases, the computer not ready in time, anything else), each saying what to do, and each but the build's,
+the releases' and the one not ready naming the provider (the build is this server's: the provider's code `no_daemon` says so, and its log line says how to build
 or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mismatch`, said as no retry helps until
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
@@ -3559,12 +3559,15 @@ The check runs on the server's TypeSafe key, or the operator's on a hosted servi
 such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
 `gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
 
-A run on a host's own model login (`model_access`) with Jev off has its reads checked on the server's key where the page
-guard is on (`shadow` is the default). That key is never handed to the run: the runner makes its checks, and with the
+On a run on a host's own model login (`model_access`), Jev never ranks search results or picks passages, whatever its
+agent's tool settings say: the run is taken with `web_search`, `web_fetch` and `browser`, and its read (`GET /runs/{id}`)
+says so under `web_ranking`. Its reads are still checked on the server's key where the page guard is on (`shadow` is the
+default). That key is never handed to the run: the runner makes its checks, and with the
 page guard on holds its page and MCP result checks to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run, on TypeSafe's key too. On
 TypeSafe's key with the page guard off, its MCP results are not held to that ceiling: a key saved on the server checks
 them without one, and with the key in the server's environment alone Jev does not check them (the host's own result check
-still runs). With Jev on, such a run with web tools is refused on a server that would rank on its own key, as before.
+still runs). A runner of a release from before the check was separated from ranking makes no page check for such a run:
+under `gate` it withholds the page, and under `shadow` and `warn` it delivers it unchecked.
 
 The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.

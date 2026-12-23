@@ -45,7 +45,6 @@ import { redacted, redactedOutput, redactedOutputWhole } from "./key-refusal.js"
 import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARNING_USE, type Seed, type Shown } from "./learning.js";
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
 import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
-import { webModelSpends } from "./decisions.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
@@ -1612,7 +1611,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const leftOut = [...(defaults?.leftOut ?? []), ...(checked?.leftOut ?? [])];
   const granted = revision.kind === "agentic" && (defaults?.granted.length || leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults?.granted ?? [], toolsLeftOut: leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
-  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
+  const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true, hostLogin: body.model_access !== undefined }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
@@ -1670,7 +1669,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const modelAccess = modelAccessOf(body.model_access);
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
-    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [], webSpends: webModelSpends(planeEnv, plane.jev === "off") }, MODEL_PROVIDER);
+    const accessIssues = modelAccessRunIssues({ kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);
     if (accessIssues.length) throw invalid(accessIssues);
   }
   const pinnedModel = modelAccess ? hostLoginModel(model, MODEL_PROVIDER) : model;

@@ -2198,7 +2198,8 @@ export class HostedProvider implements ComputerProvider {
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
 		ended("inside.mount");
-		if (!mount.ok) return mount;
+		// What the rest of the check found stands, whether or not the folder's helper answered in time.
+		if (!mount.ok) return mount.error.code === "not_ready" && drift.length > 0 ? this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`) : mount;
 		drift.push(...mountDrift(folder.expected, mount.value));
 		const read = mount.value === undefined ? {} : { mount: mount.value };
 		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
@@ -2888,7 +2889,8 @@ export class HostedProvider implements ComputerProvider {
 				const runsAs = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };
 				const want = { ...runsAs, ...(daemonVersion === undefined ? {} : { daemonVersion }) };
 				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
-				if (!inside.ok && inside.error.code !== "refused") return inside;
+				// What was found before stands, whether or not the folder's helper answered in time.
+				if (!inside.ok && inside.error.code !== "refused" && !(inside.error.code === "not_ready" && found.length > 0)) return inside;
 				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
 				else {
 					notes = inside.value;

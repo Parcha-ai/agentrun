@@ -934,6 +934,11 @@ export type Run = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
+  web_ranking?: {
+    enabled: false;
+    reason: "host_login";
+    message: string;
+  };
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
@@ -949,6 +954,11 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  folder_sync_failed?: {
+    reason: "timeout" | "computer_gone" | "failed";
+    message: string;
+    at: string | null;
+  };
   refused_messages?: Array<{
     message_id: string;
     reason: string;
