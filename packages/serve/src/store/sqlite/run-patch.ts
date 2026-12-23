@@ -287,6 +287,12 @@ async function recordEach(connection: Pick<StoreConnection, "all" | "dialect" | 
   if (mark) await connection.transaction((tx) => tx.run(`UPDATE store_meta SET ${mark} = 1 WHERE singleton = 1`).then(() => undefined));
 }
 
+/** The raise fence of a run whose cap a message lowered: the message id of its newest steer marked `cap_fence`. */
+export async function fenceOf(tx: Pick<SqliteExecutor, "get">, runId: string): Promise<unknown> {
+  const row = await tx.get<{ body: string }>(`SELECT body FROM commands WHERE run_id = ? AND kind = 'steer' AND body LIKE '%"cap_fence":true%' ORDER BY id DESC LIMIT 1`, runId);
+  return row && (JSON.parse(row.body) as { message_id?: unknown }).message_id;
+}
+
 /** The one reopen a run that ended may take (runs.reopen, and a run's end with a person's message waiting): back to running
  *  with no runner (released: a runner claims it at once), its end's own fields cleared, its epoch, journal, cost and
  *  metrics kept. `where` holds only for an agentic run that ended completed or that a person stopped (state 'stopped',
@@ -347,6 +353,11 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, r
       runId,
     );
     if (reopened) {
+      // A message opens this turn too: on a lowered run, the newest one waiting takes over the raise fence.
+      if (await fenceOf(tx, runId) !== undefined) {
+        const opening = await tx.get<{ id: number; body: string }>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer' AND ${dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["reopens"])} ORDER BY id DESC LIMIT 1`, runId);
+        if (opening) await tx.run("UPDATE commands SET body = ? WHERE id = ?", JSON.stringify({ ...JSON.parse(opening.body), cap_fence: true }), opening.id);
+      }
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       return;
     }

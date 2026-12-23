@@ -276,3 +276,22 @@ test("a lowering entry drops the older raise's ceiling and key figure, and an ea
   await assert.rejects(refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1199")), { code: "unavailable" });
   await refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1300"));
 });
+
+test("a message that lands while the run is ending takes over the fence with the turn it opens", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  await at.closeRunner();
+  const second = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(second.status, 202, JSON.stringify(second.body));
+  // The lowered turn is claimed and takes its message; a third one is written before its end.
+  const claim = await at.store.claim(runId, "a-runner", { leaseMs: 60_000 });
+  const rows = await at.store.commands(runId, 0);
+  for (const row of rows.filter((each) => each.takenAt === null)) await at.store.take(claim, row.id);
+  const third = await at.send(runId, {});
+  assert.equal(third.status, 202, JSON.stringify(third.body));
+  await at.store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done" });
+  assert.equal((await at.store.runs.get(runId)).state, "running", "the end opened the run again for the third message");
+  const late = await at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
+  assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
+  assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: third.body.message_id })).status, 200);
+});
