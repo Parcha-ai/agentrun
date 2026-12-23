@@ -90,7 +90,7 @@ export interface ComputerRoutesOptions {
   readonly answers?: (provider: string) => Promise<DockerDaemon>;
   /** The person's own computers paired with this server (computer-attach.ts): the store's rows and each one's view, with
    *  its runs_refused as this module reads it. Each is one more provider of its kind (attached-computers.ts pairedEntry),
-   *  ready while it is attached. Absent: none. */
+   *  ready while attached if the server permits its network. Absent: none. */
   readonly paired?: { rows(): Promise<readonly PairedComputerRow[]>; viewOf(row: PairedComputerRow, serves: readonly ComputerSettingKind[], runsRefused: string | null): Promise<PairedView> };
   /** No runner in this server's process (ServeOptions.runnerApart): while no runner relays (`relayed`), no run here can
    *  use a computer whose socket the server's attach hub takes, a paired computer's or a dial provider's machine's. Each
@@ -249,11 +249,24 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   async function view({ scoped = false }: { scoped?: boolean } = {}): Promise<{ kinds: KindView[]; paired: PairedView[] }> {
     const mode = await modeNow();
     const settings = await settingsNow();
+    const allow = boxAllowOf(env as NodeJS.ProcessEnv);
+    const explicit = boxAllowSetIn(env as NodeJS.ProcessEnv);
+    const blocked = (provider: ProviderEntry): boolean => networkConflict(provider.network, allow, explicit);
+    const networkWhy = (kind: ComputerKind, provider: ProviderEntry): string | undefined => {
+      if (!blocked(provider)) return undefined;
+      return allow === "none" ? noNetworkWhy(provider) : networkRefusal(provider.label, kind, allow);
+    };
     // The paired computers, each one more provider of its kind; one not attached now is not ready, saying so.
     const rows = options.paired && !scoped ? await options.paired.rows() : [];
     const listed = withPaired(options.kinds, rows);
     const relays = await relaysNow();
-    const paired = await Promise.all(rows.map((row) => options.paired!.viewOf(row, listed.PROVIDERS.find((provider) => provider.id === row.id)?.kinds ?? [], runsRefused({ id: row.id, label: row.name }, relays, settings, true))));
+    // Settings shows the paired card in place of its provider row. A live socket can still be unusable for runs.
+    const paired = await Promise.all(rows.map((row) => {
+      const provider = listed.PROVIDERS.find((one) => one.id === row.id)!;
+      const kind = provider.kinds[0];
+      const refusal = kind && networkWhy(kind, provider);
+      return options.paired!.viewOf(row, provider.kinds, refusal ?? runsRefused(provider, relays, settings, true));
+    }));
     const offline = new Map(rows.flatMap((row, at) => (paired[at]!.online ? [] : [[row.id, `${row.name} is not attached now: open its driver on that computer, which dials this server`] as const])));
     const pairedIds = new Set(rows.map((row) => row.id));
     // Every provider's keys in one read: each a SecretMeta named for its provider, set by the environment or the store row
@@ -271,14 +284,8 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const choice = (setting: ComputerSetting): ShellChoice => shellChoiceOf(setting, mode === "disk" ? 2 : 1, kinds, noExec);
     // The run's folder a computer of this choice holds, by the rule the claim picks it by, over the same providers.
     const folderOf = (setting: ComputerSetting): MountKind | null => runFolderOf(setting, mode === "disk" ? 2 : 1, kinds) ?? null;
-    const allow = boxAllowOf(env as NodeJS.ProcessEnv);
-    const explicit = boxAllowSetIn(env as NodeJS.ProcessEnv);
-    const blocked = (provider: ProviderEntry): boolean => networkConflict(provider.network, allow, explicit);
-    const unusable = (kind: ComputerKind, provider: ProviderEntry): string | undefined => {
-      const reason = modeRefusal(kind, provider, mode);
-      if (reason || !blocked(provider)) return reason;
-      return allow === "none" ? noNetworkWhy(provider) : networkRefusal(provider.label, kind, allow);
-    };
+    const unusable = (kind: ComputerKind, provider: ProviderEntry): string | undefined =>
+      modeRefusal(kind, provider, mode) ?? networkWhy(kind, provider);
     // Each provider that binds a folder of this machine asked once for the view: its daemon answers, or why not.
     const daemons = new Map(await Promise.all(kinds.PROVIDERS.filter(local).map(async (provider) => [provider.id, await answers(provider.id)] as const)));
     // Each provider's last start beside its `ready`, which says only that it is set up here: a provider whose starts fail

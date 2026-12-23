@@ -10906,7 +10906,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "On a server whose runner runs in a process of its own (`--no-runner`; the image's default `server-and-runner`), why no run here can use a paired computer, and the fix: give the runner AGENTRUN_PUBLIC_URL (this server's public address), so the server relays a paired computer's socket to the runner whose run holds it, or start the image with the server options alone, without `server-and-runner`. Said only while no runner relays; null once one does. A computer still pairs and attaches. Null where this server's runs can use it."
+                            "description": "Why runs cannot use this paired computer even when it is online. Its own network cannot enforce an explicit AGENTRUN_BOX_ALLOW host list or none. A separate runner also needs a relay to reach its socket. Null when neither restriction applies."
                           },
                           "os": {
                             "type": "string",
