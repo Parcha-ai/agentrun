@@ -85,6 +85,22 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
   });
 }
 
+test("a learning agent's spent-key wait asks nothing more and learns nothing of the unfinished job", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", { definition: { learning: { draft_after: 1, serve_after: 1 } } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.deepEqual([waiting.status, waiting.pending?.kind], ["input_required", "model_key_spent"], JSON.stringify(waiting));
+  assert.equal(at.posts().length, 1, "no end-of-run turn is asked with the spent key");
+  assert.equal(waiting.learning?.state, "seeded", "nothing is learned of a job not finished");
+
+  at.state.refusal = undefined;
+  const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+});
+
 test("a finished step is kept and not run again, on a new computer, and the second part is booked beside the first", { timeout: 200_000 }, async (t) => {
   await fakeDocker(t);
   let computer = sandboxForClaim();

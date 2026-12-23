@@ -4116,7 +4116,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // A stop or cancel the runner handed on as the turn was failing (it hands rows on as they are written) is taken by
         // this end, which is the stop's own: with the turn's failure the end, its row would be handed on and never taken.
-        const failingStop = data.state === "failed" ? (loopStop.snapshot.reason as StopReason | undefined) : undefined;
+        const spentWait = data.state === "stopped" && data.modelKeySpent !== undefined;
+        const failingStop = data.state === "failed" || spentWait ? (loopStop.snapshot.reason as StopReason | undefined) : undefined;
         if (failingStop?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(failingStop.cancel), [failingStop.commandId], await cutRows(claim, spec, "stopped"));
         // The turn is complete. Leave its answer in place while this run collects outstanding files.
         if (delivering && falDelivery.outstanding && !loopStop.snapshot.reason) {
@@ -4141,6 +4142,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             return { state: "parked", wakeAt, again: true };
           }
         }
+        // A run waiting on a spent key is not over: no end-of-run step, which would ask with that key and learn from a job
+        // it has not finished.
+        if (spentWait) return withModelError(await writeEnd(harness, root, gate, data, [], [], failedWith), modelError);
         // The end-of-run step, once, before the end: its rows ride in the end commit. A stop or a lost claim during it
         // writes no end of the job's (a person's stop ends the run stopped; a lost claim leaves it for the next claim).
         // The run's status is how its job's own turn ended (`data`), whatever the step spends after it: learning spend that
