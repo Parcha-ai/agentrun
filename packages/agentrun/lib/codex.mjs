@@ -27,7 +27,7 @@ import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, RUN_PAUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
@@ -289,12 +289,13 @@ const REFUSED_CLOSES = new Set([1008, 4401, 4403]);
  *  end (RUN_ENDED), and `onRefused(reason, unattached)` at one refusing the attach (REFUSED_CLOSES), its reason as the
  *  server gave it, `unattached` when the close came before any message of the session's on that connection; and
  *  `onHeard()` at each message of the session's. Bytes that are not WebSocket end the reading, and nothing is said. */
-export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}, onPaused = () => {}) {
+export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}, onPaused = () => {}, onPing = () => {}) {
   let heard = false;
   return textMessages(() => {}, {
     handshake: true,
     wanted: () => ((heard = true), onHeard(), false),
     lost: () => {},
+    onPing: () => onPing(),
     onClose: (code, reason) => {
       if (code === RUN_ENDED.code && reason === RUN_ENDED.reason) onEnd();
       else if (code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) onPaused();
@@ -427,7 +428,7 @@ function sessionDial({ cli, target, io, runId, path, onRefused, onCap }) {
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What the server sends is
  *  read for the run's end (runEndTap: `onEnd`), never changed. While the run's session is away the TUI's connection is
  *  held (codex-gap.mjs `gaps`). */
-function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gaps) {
+function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gaps, silentMs) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -443,7 +444,15 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
       remote.once(ready, () => {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
-        remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused));
+        // Bytes from the server alone (our own writes say nothing of the line). Once it has pinged, silence for `silentMs` (a
+        // sleep's clock jump counts) is a lost line: destroyed, which is the drop of any other (link.dropped, redialed).
+        let heard = Date.now();
+        let pinged = false;
+        remote.on("data", () => (heard = Date.now()));
+        remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused, () => (pinged = true)));
+        // Not read because the TUI reads slowly (codex-gap.mjs pass pauses `remote` till the TUI drains): the line is not quiet.
+        const watch = setInterval(() => (remote.isPaused() ? (heard = Date.now()) : pinged && Date.now() - heard >= silentMs && remote.destroy()), Math.max(1, silentMs / 4)).unref();
+        remote.once("close", () => clearInterval(watch));
         remote.on("data", link.fromServer);
         local.on("data", link.fromClient);
         local.resume();
@@ -556,7 +565,7 @@ export const CODEX = {
       dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onCap: (run) => end(undefined, run) }),
       over: serversClose,
     });
-    const server = await relay(sock, base, path, target.token, () => end(), onRefused, () => void (heardOnce = true), () => pause(), gaps);
+    const server = await relay(sock, base, path, target.token, () => end(), onRefused, () => void (heardOnce = true), () => pause(), gaps, silentMsOf(env));
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });

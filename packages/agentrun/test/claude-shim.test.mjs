@@ -43,8 +43,10 @@ function standIn(history = { history: fixture("history.jsonl"), open: false }) {
     setImmediate(() => hub.history && hub.send(hub.history));
     return ws;
   };
-  hub.send = (frame) => hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+  hub.bytes = (ws = hub.sockets.at(-1)) => ws.dispatchEvent(new Event("data"));
+  hub.send = (frame) => (hub.bytes(), hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) })));
   hub.drop = (code) => hub.sockets.at(-1).close(code, "");
+  hub.ping = (ws = hub.sockets.at(-1)) => (hub.bytes(ws), ws.dispatchEvent(new Event("ping")));
   return hub;
 }
 
@@ -385,6 +387,73 @@ test("a lost connection: the shim dials again and serves only what it had not se
   await until(() => slow.sockets.length === 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
+});
+
+// A line that dies without a word sends no close for many minutes. The server pings; the shim leaves a socket
+// that has pinged and then said nothing for `silentMs`, and the stand-in here never closes it.
+const quietly = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const said = async (events) => (await events("sort_order=asc&cursor=6")).data.map((event) => event.payload.content ?? (event.payload.type === "result" ? "result" : event.payload.uuid));
+
+test("a line that pings and then goes silent without closing: the shim dials again within the limit, and the run's words after it are shown once", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub, { silentMs: 200 });
+  const extra = { type: "assistant", uuid: "u-silent", message: { id: "msg_silent", role: "assistant", content: [{ type: "text", text: "said after the line died" }] } };
+  hub.history = { history: [...fixture("history.jsonl"), extra], open: false };
+  hub.ping();
+  await until(() => hub.sockets.length === 2, 1_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await said(events), ["u-silent", "result"]);
+});
+
+test("a server that never pings is never cut, however quiet", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 100 });
+  await quietly(600);
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("pings and nothing else keep a line: it is not cut", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 200 });
+  for (let n = 0; n < 12; n++) (hub.ping(), await quietly(50));
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("a long message still coming in is no silence, though no ping gets past it", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  for (let n = 0; n < 12; n++) (hub.bytes(), await quietly(50));
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("a message in flight when the line dies silently is answered with the connection-lost words, not left waiting", async (t) => {
+  const hub = standIn();
+  const { post } = await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  const answered = post({ type: "user", uuid: "u-silent-line", message: { role: "user", content: "in flight" } });
+  await until(() => hub.got.length === 1);
+  const answer = await answered;
+  assert.equal(answer.status, 422);
+  assert.match(answer.json.error.message, /connection to the run was lost/);
+});
+
+test("a frame or a close from the socket that was left does nothing", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  await until(() => hub.sockets.length === 2, 1_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [old, fresh] = hub.sockets;
+  old.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify({ message: { type: "assistant", uuid: "u-late", message: { id: "msg_late", role: "assistant", content: [{ type: "text", text: "late" }] } } }) }));
+  old.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "" }));
+  await quietly(100);
+  assert.equal(hub.sockets.length, 2, "no third dial");
+  assert.equal(fresh.readyState, 1);
+  assert.deepEqual(await said(events), []);
 });
 
 test("a turn whose answer the lost connection took is not called refused: the run may have it", async (t) => {
