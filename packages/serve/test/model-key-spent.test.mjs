@@ -3,25 +3,34 @@
 // continues the same run. Without the option, and for every other refusal, the run ends as before. The gateway is a loopback
 // stand-in (fixtures/faux-gateway.mjs) refusing in LiteLLM's words.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
+import { attachMessage } from "../dist/runner/codex-run-front.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { hookServer, until } from "./trigger-support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 import { sandboxForClaim } from "./workspace-fake-processes.mjs";
 
+const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 const KEY_ONE = `not-a-secret-${"spent-key-one"}-5c1e`;
 const KEY_TWO = `not-a-secret-${"spent-key-two"}-7a90`;
 const SPENT = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
 const BLOCKED = { status: 401, type: "auth_error", message: "Authentication Error, Team=team-a is blocked. Update via `/team/unblock` if your admin." };
+/** A server that holds a model key of its own, and whether a request went out on it. */
+const OWN_KEY = { env: { AGENT_MODEL_API_KEY: "not-a-secret" } };
+const onOwnKey = (post) => [post.headers.authorization, post.headers["x-api-key"]].some((sent) => sent === OWN_KEY.env.AGENT_MODEL_API_KEY || sent === `Bearer ${OWN_KEY.env.AGENT_MODEL_API_KEY}`);
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 
 /** A stand-in Docker (fixtures/fake-docker.mjs) on PATH, so an agent may name a sandbox computer. */
@@ -88,7 +97,7 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
 }
 
 test("a run waiting on a spent key never goes on on the server's own key: a message brings the next one", { timeout: 200_000 }, async (t) => {
-  const at = await behindGateway(t, "pi", { env: { AGENT_MODEL_API_KEY: "not-a-secret-server-own-key" } });
+  const at = await behindGateway(t, "pi", OWN_KEY);
   at.state.refusal = SPENT;
   const runId = await at.start({ on_model_key_spent: "wait" });
   await at.settle(runId);
@@ -100,7 +109,108 @@ test("a run waiting on a spent key never goes on on the server's own key: a mess
   assert.deepEqual([(await at.settle(runId)).pending?.kind, at.posts().length], ["model_key_spent", 1], "it keeps waiting");
   assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
   await at.settle(runId, () => at.posts().length === 2);
-  assert.ok(at.posts().every((post) => !JSON.stringify(post.headers).includes("server-own-key")));
+  assert.ok(!at.posts().some(onOwnKey), "never the server's own");
+});
+
+// The doors besides POST /messages that open a run again, on a server that holds a key of its own.
+const NEEDS_KEY = /spends only its caller's model keys/;
+
+for (const wait of [true, false]) {
+  test(`a grade's feedback round, the run started ${wait ? "to wait: the grade is kept and no round opens" : "without the option: the round opens as before"}`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t, "pi", { ...OWN_KEY, definition: { learning: { draft_after: 1, serve_after: 1 } } });
+    const runId = await at.start(wait ? { on_model_key_spent: "wait" } : {});
+    await at.settle(runId);
+    await follow(at.api, runId, ["completed"], { done: async () => (await at.api("GET", `/runs/${runId}`)).body.learning?.state === "merged" });
+    const before = (await at.store.commands(runId, 0)).length;
+    const asked = at.posts().length;
+    const graded = await at.api("PUT", `/runs/${runId}/grade`, { correct: false, label: "Review: the word was egret." });
+    assert.equal(graded.status, 200, JSON.stringify(graded.body));
+    assert.equal(graded.body.correct, false, "the grade is kept");
+    if (!wait) {
+      assert.equal(graded.body.feedback, "correction", JSON.stringify(graded.body));
+      assert.equal((await at.store.commands(runId, 0)).length, before + 1);
+      return;
+    }
+    assert.equal(graded.body.feedback, null, JSON.stringify(graded.body));
+    assert.equal((await at.store.commands(runId, 0)).length, before, "no round is written");
+    assert.equal((await at.api("GET", `/runs/${runId}`)).body.status, "completed");
+    assert.equal(at.posts().length, asked, "nothing is asked, on any key");
+    assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on." })).body.error?.code, "model_key_required", "the run still waits for its caller's key");
+  });
+}
+
+test("a completed run started to wait takes no message without a model_key: 422 before anything is written", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", OWN_KEY);
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  const before = (await at.store.commands(runId, 0)).length;
+  const run = await at.store.runs.get(runId);
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+  assert.deepEqual([refused.status, refused.body.error?.code], [422, "model_key_required"], JSON.stringify(refused.body));
+  assert.equal((await at.store.commands(runId, 0)).length, before, "no command row");
+  assert.deepEqual(await at.store.runs.get(runId), run, "the run is not reopened");
+  assert.equal(at.posts().length, 1);
+});
+
+test("an attached client's message never opens a run started to wait on the server's key", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", OWN_KEY);
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  const before = (await at.store.commands(runId, 0)).length;
+  await assert.rejects(attachMessage(at.store, at.sealKey, runId, "Go on.", "tui-1", async () => {}, undefined, at.data), (error) => error.code === "model_key_required" && NEEDS_KEY.test(error.message));
+  assert.equal((await at.store.commands(runId, 0)).length, before, "nothing is written");
+  assert.deepEqual([(await at.api("GET", `/runs/${runId}`)).body.status, at.posts().length], ["completed", 1]);
+});
+
+test("a conversation trigger's next event never opens a run started to wait on the server's key: skipped once, in words", { timeout: 200_000 }, async (t) => {
+  let api;
+  const signing = mintSecret();
+  const hook = await hookServer(t, async (res, sent) => {
+    const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 1, model_key: KEY_ONE, on_model_key_spent: "wait", trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+    res.writeHead(run.status < 300 ? 202 : 500, { "content-type": "application/json" }).end("{}");
+  });
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const dir = await scratch(t);
+  const data = join(dir, "agents");
+  // The host starts the conversation's run; the server then serves without its hook and delivers the next event itself.
+  const at = await behindGateway(t, "pi", { ...OWN_KEY, server: { data, launchHook: { url: hook.url, secret: signing } } });
+  api = at.api;
+  const created = await api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "spender", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: secret } = created.body;
+  const event = async (server, text) => {
+    const body = JSON.stringify({ conversation: "T01:C02:1", text });
+    const [msg, stamp] = [`msg_${randomBytes(8).toString("hex")}`, Math.floor(Date.now() / 1000)];
+    const res = await fetch(`${server.baseUrl}/hooks/${id}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": msg, "webhook-timestamp": String(stamp), "webhook-signature": new Webhook(secret).sign(msg, new Date(stamp * 1000), body) }, body });
+    const { key } = await res.json();
+    return until(async () => {
+      const firing = (await server.api("GET", `/triggers/${id}/firings/${key}`)).body;
+      return firing.status !== "due" && firing;
+    }, 30_000, "the firing settled");
+  };
+  const opened = await event(at, "First.");
+  assert.equal(opened.status, "started", JSON.stringify(opened));
+  await at.settle(opened.run_id);
+  await at.close();
+  const next = await serve(t, { data, faux: undefined });
+  const before = (await next.store.commands(opened.run_id, 0)).length;
+  const fired = await event(next, "Second.");
+  assert.equal(fired.status, "skipped", JSON.stringify(fired));
+  assert.match(fired.reason, NEEDS_KEY);
+  assert.equal((await next.store.commands(opened.run_id, 0)).length, before, "nothing is written");
+  assert.deepEqual([(await next.api("GET", `/runs/${opened.run_id}`)).body.status, at.posts().length], ["completed", 1]);
+});
+
+test("a run started to wait asks its person: the answer brings no model_key and goes on on the key the run holds", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", { ...OWN_KEY, definition: { tools: ["ask_person"] }, gateway: { call: () => (at.posts().length === 1 ? { name: "ask_person", input: { question: "Which bird?" } } : undefined) } });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const asking = await at.settle(runId);
+  assert.deepEqual([asking.status, asking.state], ["input_required", "waiting"], JSON.stringify(asking));
+  const answered = await at.api("POST", `/runs/${runId}/messages`, { content: "A heron." });
+  assert.equal(answered.status, 202, JSON.stringify(answered.body));
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  assert.ok(at.posts().length === 2 && at.posts().every((post) => post.headers.authorization === `Bearer ${KEY_ONE}`), "the run's own key, both turns");
 });
 
 test("a learning agent's spent-key wait asks nothing more and learns nothing of the unfinished job", { timeout: 200_000 }, async (t) => {
@@ -256,10 +366,9 @@ test("while a runner that would fail a waiting run is there, a start that asks t
 });
 
 test("a waiting run opened by a raise, a resume or a new runner sends nothing on the server's own key", { timeout: 200_000 }, async (t) => {
-  const own = "not-a-secret-server-own-key";
   let release;
   const held = new Promise((resolve) => (release = resolve));
-  const at = await behindGateway(t, "pi", { env: { AGENT_MODEL_API_KEY: own }, gateway: { wait: () => held } });
+  const at = await behindGateway(t, "pi", { env: OWN_KEY.env, gateway: { wait: () => held } });
   at.state.refusal = SPENT;
   const runId = await at.start({ on_model_key_spent: "wait" });
   for (let tries = 0; at.posts().length < 1 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
@@ -279,7 +388,7 @@ test("a waiting run opened by a raise, a resume or a new runner sends nothing on
   assert.deepEqual([await waits(again.api), at.posts().length], ["model_key_spent", asked]);
   const refused = await again.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
   assert.equal(refused.body.error?.code, "model_key_required", JSON.stringify(refused.body));
-  assert.ok(at.posts().every((post) => !JSON.stringify(post.headers).includes(own)), "never the server's key");
+  assert.ok(!at.posts().some(onOwnKey), "never the server's key");
 });
 
 test("on_model_key_spent is \"wait\" or \"fail\", and capabilities say it is served", async (t) => {
