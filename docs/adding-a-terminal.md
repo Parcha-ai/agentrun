@@ -161,8 +161,8 @@ background shell off: it would run on the wrong machine and end with the turn.
 
 ## Upgrade the tool, and go back
 
-The tool's version is part of AgentRun. The command runs a copy of exactly that version, unless the
-person names another one with a flag. The pinned copy never updates itself.
+The tool's version is part of AgentRun. The command runs exactly that version, unless the person names
+another copy (`--codex PATH`, `CODEX_BIN`) or their platform has no pinned one. The pinned copy never updates itself.
 
 1. Change the version and the checksum of every platform, in the command and in the server together.
 2. Record the tool's messages again and compare them with the last version's. Look for new messages, new commands and
