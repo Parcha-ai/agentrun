@@ -68,7 +68,8 @@ export type FalBatchItem = {
   /** Held at an estimated length (Priced.estimated): what its units are priced within (estimatedUnitsUsd). */
   limits?: EstimatedLimits;
   estimate: boolean;
-  result(item: unknown): McpOpenJob;
+  /** `heldUsd`: the share of the call's room the job was actually held at (fal-batch.ts sharesOf). */
+  result(item: unknown, heldUsd?: number): McpOpenJob;
 };
 
 /** One job a call submits: its endpoint and input as the call gives them, and its index in a submit_jobs call. */
@@ -186,6 +187,12 @@ export function estimatedEntryCost(entry: Record<string, unknown>, unitUsd: numb
 /** An estimated job fal's answer left at its estimate (EstimateKept): counted, never with its input or fal's words. */
 export function logEstimateKept(run: string | undefined, route: "gateway" | "direct" | "mcp", why: EstimateKept): void {
   errLine(logLine("fal_estimate_kept", { run: run ?? "unknown", route, why }), "info", run);
+}
+
+/** A job with no price of its own whose billed units at its rate came to more than the hold it actually had (heldJobCost):
+ *  left unknown and absorbed. Counted, never with its input or fal's words. */
+export function logUnpricedOverHold(run: string | undefined, route: "gateway" | "direct" | "mcp"): void {
+  errLine(logLine("fal_unpriced_over_hold", { run: run ?? "unknown", route }), "info", run);
 }
 
 /** The top-level settings of one job, shared by the MCP and built-in fal tools. Keep the original input
@@ -3015,11 +3022,24 @@ const running = (item: Record<string, unknown>): boolean => typeof item.request_
  *  result-read fee is a unit rate. Never infer a charge from a malformed report. */
 export function reportedFalCost(result: unknown, units: unknown, unitUsd?: number): number | undefined {
   if (!isObject(result)) return;
-  if (isObject(result.usage) && "cost" in result.usage) return unitsAfter(TOKEN_UNIT, result);
+  if (statesCost(result)) return unitsAfter(TOKEN_UNIT, result);
   if (positive(unitUsd) && positive(units)) {
     const usd = micro(units * unitUsd);
     if (Number.isFinite(usd)) return usd;
   }
+}
+const statesCost = (result: Record<string, unknown>): boolean => isObject(result.usage) && "cost" in result.usage;
+
+/** What a job with no price of its own (no quote, or held at an estimate of its settings: never Priced.estimated) charges
+ *  by fal's word on it, within the hold it actually had (`heldUsd`, provider dollars: the cap's admission of it, a reduced
+ *  room's or a batch share's included): a cost fal states as fal states it ($0 included, reportedFalCost); else its billed
+ *  units at its rate up to and including that hold; above it, null, told to `over`: it stays unknown and is absorbed,
+ *  never booked. Undefined when fal states neither. */
+export function heldJobCost(result: unknown, units: unknown, unitUsd: number | undefined, heldUsd: number, over?: () => void): number | null | undefined {
+  const usd = reportedFalCost(result, units, unitUsd);
+  if (usd === undefined || (isObject(result) && statesCost(result)) || !(usd > micro(heldUsd))) return usd;
+  over?.();
+  return null;
 }
 
 /** What a job charged `ceilingUsd` at its quote costs at the units fal billed it (`units`: a whole number, 1 or more, as
@@ -3096,8 +3116,11 @@ export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number)
  *  the ledger books its voice's length, read before the call, not a length fal reports. One held at an estimated length
  *  (Priced.estimated) is booked by estimatedJobCharge, before any fractional-units judgment. `onKept`: told why a job's
  *  fractional units left it at its charge. `unpriced`: told why an estimated job's units priced nothing. */
-function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void): number | null {
+function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: FalFractionKept) => void, unpriced?: (why: EstimateKept) => void, heldUsd?: number, over?: () => void): number | null {
   if ("holdUsd" in quote && quote.estimated) return estimatedJobCharge(quote, item, unpriced);
+  // A job with no price of its own (no quote, or held at an estimate of its settings) is charged within the hold it
+  // actually had, where its step knows it (heldJobCost): its units at its rate up to that hold, above it unknown.
+  const ceiling = heldUsd !== undefined && (!("holdUsd" in quote) || quote.admissionOnly) ? heldUsd : undefined;
   const hold = atHoldOf(quote);
   if (!isObject(item)) return hold;
   if (item.submission_replayed === true) return 0;
@@ -3119,7 +3142,7 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: 
       if (judged && "usd" in judged) return judged.usd;
       if (judged) onKept?.(judged.kept);
     }
-    const cost = reportedJobCost(item, quote.unitUsd);
+    const cost = ceiling === undefined ? reportedJobCost(item, quote.unitUsd) : heldJobCost(item.result, item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined), quote.unitUsd, ceiling, over);
     if (cost !== undefined) return cost;
   }
   // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
@@ -3127,7 +3150,10 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown, onKept?: (reason: 
     if (item.status !== "completed") return null;
     if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return null;
     const units = unitsAfter(quote.unit, item.result);
-    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
+    const usd = positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
+    if (usd === null || ceiling === undefined || !(usd > micro(ceiling))) return usd;
+    over?.();
+    return null;
   }
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
@@ -3940,6 +3966,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   const kept = (reason: FalFractionKept) => logFalFractionKept(run, "mcp", reason);
   // An estimated job fal's answer left at its estimate on the MCP route: counted.
   const unpricedUnits = (why: EstimateKept) => logEstimateKept(run, "mcp", why);
+  const overHold = () => logUnpricedOverHold(run, "mcp");
   /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
    *  and a price fal comes to state is used from then on. */
   type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string };
@@ -4100,12 +4127,13 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         const items = lists[0];
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
-      const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
-        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept, unpricedUnits) };
+      // `heldUsd`: what the cap actually held for the job, where its step knows it (chargeOfJob).
+      const jobResult = (quote: Priced | Unpriced, item: unknown, heldUsd?: number): McpOpenJob => {
+        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept, unpricedUnits, heldUsd, overHold) };
         return {
           requestId: item.request_id as string,
           atHoldUsd: atHoldOf(quote),
-          chargeOf: (entry) => chargeOfJob(quote, entry, kept, unpricedUnits),
+          chargeOf: (entry) => chargeOfJob(quote, entry, kept, unpricedUnits, heldUsd, overHold),
         };
       };
       return {
@@ -4117,7 +4145,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
             ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }),
             ...("limits" in quote && quote.limits ? { limits: quote.limits } : {}),
             estimate: "admissionOnly" in quote && !!quote.admissionOnly,
-            result: (item) => jobResult(quote, item),
+            result: (item, heldUsd) => jobResult(quote, item, heldUsd),
           })),
         } : {}),
         holdUsd,
@@ -4136,7 +4164,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         ...(estimatedLengths ? { estimatedLengths } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
-        chargeOf(reply) {
+        chargeOf(reply, heldUsd) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price or was
           // held at an estimate of its settings; one held at a length no one read is at its hold, its estimate.
           if (!reply) return unpriced || estimates ? null : atHold;
@@ -4144,7 +4172,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
           if (!items) return unpriced || estimates ? null : atHold;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
-            const charge = chargeOfJob(quote, items[at], kept, unpricedUnits);
+            const charge = chargeOfJob(quote, items[at], kept, unpricedUnits, quotes.length === 1 ? heldUsd : undefined, overHold);
             if (charge === null) return null;
             total += charge;
           }
@@ -4155,10 +4183,10 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         // can leave one open.
         ...(tool === "submit_job" || tool === "submit_jobs"
           ? {
-              openOf(reply): McpOpenJob[] | undefined {
+              openOf(reply, heldUsd): McpOpenJob[] | undefined {
                 const items = reply ? itemsOf(reply) : undefined;
                 if (!items || !items.some((item) => isObject(item) && running(item))) return undefined;
-                return quotes.map((quote, at) => jobResult(quote, items[at]));
+                return quotes.map((quote, at) => jobResult(quote, items[at], quotes.length === 1 ? heldUsd : undefined));
               },
             }
           : {}),

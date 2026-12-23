@@ -38,7 +38,7 @@ import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, heldJobCost, logUnpricedOverHold, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalMeterName, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -112,13 +112,14 @@ export type McpQuote = {
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
   args?: Record<string, unknown>;
-  chargeOf(reply: Record<string, unknown> | undefined): number | null;
+  /** `heldUsd`: what the cap actually held for the call's one job, a job with no price of its own then charged within it. */
+  chargeOf(reply: Record<string, unknown> | undefined, heldUsd?: number): number | null;
   /** The jobs its reply says the server accepted and left running (fal's submit_job and submit_jobs): none (undefined)
    *  when none is, and the call is settled at chargeOf its reply. Else each of the call's jobs, in order: one that ended
    *  in the reply with its `charge`, one left running by its `requestId`, `chargeOf` the entry that later says how it
    *  ended (McpMeter.ended) and `atHoldUsd`, what it is booked at if none does (null: unknown). A call that leaves one
    *  running is admitted pending and its step left open until each of its jobs has a charge. */
-  openOf?(reply: Record<string, unknown> | undefined): McpOpenJob[] | undefined;
+  openOf?(reply: Record<string, unknown> | undefined, heldUsd?: number): McpOpenJob[] | undefined;
 };
 /** One job of a call whose step is left open (McpQuote.openOf). */
 export type McpOpenJob = { charge: number | null } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): number | null };
@@ -991,7 +992,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // goes with that hold as its ceiling, so a later answer lowers it once, never raises it. One an answer already
     // lowered keeps none.
     const only = step.jobs.length === 1 ? step.jobs[0] : undefined;
-    const atEstimate = total !== null && total > 0 && step.receipt?.limitUsd !== undefined && only !== undefined && "requestId" in only && only.atHoldUsd === total;
+    const atEstimate = total !== null && total > 0 && step.receipt?.unitLimit !== undefined && only !== undefined && "requestId" in only && only.atHoldUsd === total;
     const receipt = total === null && step.receipt ? step.receipt : atEstimate ? { ...step.receipt!, ceilingUsd: total } : undefined;
     step.settling = step.paid.settle(step.id, total, receipt ? { awaitingCharge: receipt } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
@@ -1023,9 +1024,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
             countedKept.add(key);
             logFalFractionKept(options.run, "mcp", "no_evidence");
           }
-          // A receipt naming limits is an estimated job's (ReceiptLimits): its billed units priced within them, or none.
+          // A receipt naming a unit bound is an estimated job's (ReceiptLimits): its billed units priced within its limits, or
+          // none. One naming only the hold its job actually had is a job's with no price of its own: within that hold
+          // (heldJobCost). One naming neither (written before receipts kept that hold) is booked at fal's word.
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, _ceiling, _evidence, limits) =>
-            limits ? estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why)) : entry.status === "completed" ? reportedJobCost(entry, unit) : undefined);
+            limits?.unitLimit !== undefined ? estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why))
+              : entry.status !== "completed" ? undefined
+                : limits?.limitUsd !== undefined ? heldJobCost(entry.result, entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined), unit, limits.limitUsd, () => logUnpricedOverHold(options.run, "mcp")) ?? undefined
+                  : reportedJobCost(entry, unit));
         }
         continue;
       }
@@ -1044,7 +1050,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // A job held at an estimate (its receipt names its limits) is cut at that hold on a claim change; its receipt, kept
     // with that hold as its ceiling, lets a later claim's answer lower it once, never raise it.
     const only = jobs.length === 1 ? jobs[0] : undefined;
-    const estimated = only && "requestId" in only && only.atHoldUsd !== null && receipt?.limitUsd !== undefined ? only.atHoldUsd : undefined;
+    const estimated = only && "requestId" in only && only.atHoldUsd !== null && receipt?.unitLimit !== undefined ? only.atHoldUsd : undefined;
     const kept = receipt && jobs.some((job) => "requestId" in job && job.atHoldUsd === null) ? receipt : receipt && estimated !== undefined ? { ...receipt, ceilingUsd: estimated } : undefined;
     if (kept) {
       const remember = async () => paid.rememberCharge?.(id, kept);
@@ -1229,27 +1235,36 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           leaving = args;
           return call(count, project);
         },
-        async book(id, item, reply) {
+        async book(id, item, reply, heldUsd) {
           const request = reply?.request_id;
+          // A job with no price of its own is charged within its share of the call's room (heldJobCost), its receipt too.
+          const held = !item.limits && (item.holdUsd === null || item.estimate) ? heldUsd : undefined;
           const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
-            ? { key: receiptKey(server, request), ...receiptRates(item.limits, item.unitUsd) }
+            ? { key: receiptKey(server, request), ...receiptRates(item.limits, item.unitUsd), ...(held === undefined ? {} : { limitUsd: held }) }
             : undefined;
-          await keepOpen(server, id, metered, [item.result(reply)], awaiting, confirmed);
+          await keepOpen(server, id, metered, [item.result(reply, held)], awaiting, confirmed);
         },
       });
       return "refused" in result ? said(result.refused, true) : result;
     }
+    // What the cap actually held for the call (its fee, or less in a reduced room; paidStep's admittedUsd): a lone job with
+    // no price of its own (no quote, or held at an estimate of its settings, never at an estimated length) is charged
+    // within it, its receipt too (heldJobCost). None on a run with no cap, which holds nothing: booked at fal's word.
+    let held: number | undefined;
     // A single submit has its own receipt. The batch marker groups members
     // sharing a call id, which would merge independent single submissions.
     const single = quote.openOf && (tool === "submit_job" ||
       (tool === "submit_jobs" && Array.isArray(leaving.requests) && leaving.requests.length === 1));
     const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by,
-      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, () => call(unknown), () => {
+      ...(single && { tool: `fal.${tool}.single` }), awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const, ...(unknown ? { pendingEstimate: true as const } : {}) } : {}) }, (_heldUsd: number, admittedUsd?: number) => {
+      held = unknown === 1 && !quote.limits ? admittedUsd : undefined;
+      return call(unknown);
+    }, () => {
       if (!went) return 0;
       const request = quote.requestOf?.(raw);
-      if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd) };
-      jobs = quote.openOf?.(raw);
-      return jobs ? LEFT_OPEN : quote.chargeOf(raw);
+      if (request) receipt = { key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd), ...(held === undefined ? {} : { limitUsd: held }) };
+      jobs = quote.openOf?.(raw, held);
+      return jobs ? LEFT_OPEN : quote.chargeOf(raw, held);
     });
     if ("refused" in stepped) return said(stepped.refused, true);
     // Read before this call's own step is kept open, so a submit's reply never settles the step it leaves open.

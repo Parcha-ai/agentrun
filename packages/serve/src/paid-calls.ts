@@ -260,7 +260,10 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
 
 /** One paid step on the run's one ledger `paid`, under call `call`: admitted at `holdUsd` (refused unsent: the cap's words,
  *  or why its hold could not be kept; with a `least`, held at what the cap has left when that holds the least), then
- *  `run`, told what was held, then settled at `chargeOf` its outcome (null: at its hold; GIVEN_BACK:
+ *  `run`, told what it may be sent for (`heldUsd`: its price, or what a reduced room held below it) and what the cap
+ *  actually holds for it (`admittedUsd`, the admission's heldUsd, $0 included: none on a run with no cap, which holds
+ *  nothing (Admission.uncapped), for a ref booked already, or from a ledger that says none), then settled at `chargeOf`
+ *  its outcome (null: at its hold; GIVEN_BACK:
  *  given back, nothing charged, as a hold-only step's: a request its provider refused unrun leaves no charge row;
  *  LEFT_OPEN, for a step admitted `pending`: not settled here, its id answered as `open` for its caller to settle). One refused
  *  for room pauses the run through `pause`, else through the ledger of the call it runs in (bookedIn's), as main's
@@ -269,7 +272,7 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  the agent's own refused for room pauses nothing, answers in unraisedRefusal's words, and is told to `refused` (the
  *  caller's, else the call's ledger's, Ledger.refused); an owed one pauses as ever. A
  *  settle that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T, charge: number | null) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { awaitingCharge?: (result: T, charge: number | null) => AwaitingCharge | undefined; name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number, admittedUsd?: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises, refused: Ledger["refused"] = ledgers.getStore()?.refused): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
@@ -283,9 +286,13 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
   // A run with no cap holds nothing and says no fit: sent at its price.
   const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;
   const heldUsd = typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, fee.holdUsd) : fee.holdUsd;
+  const { heldUsd: held, uncapped } = (admitted ?? {}) as { heldUsd?: unknown; uncapped?: unknown };
+  // What the step was actually held at: the run's cap's hold, or less where a ledger before it held less and said so (the
+  // claim's runner ledger answers the run's hold beside its own smaller one as `fitUsd`, runner-ledger.ts admit).
+  const admittedUsd = uncapped !== true && typeof held === "number" && Number.isFinite(held) && held >= 0 ? Math.min(held, heldUsd) : undefined;
   let outcome: { result: T } | { thrown: unknown };
   try {
-    outcome = { result: await run(heldUsd) };
+    outcome = { result: await run(heldUsd, admittedUsd) };
   } catch (thrown) {
     outcome = { thrown };
   }

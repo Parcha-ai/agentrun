@@ -113,7 +113,7 @@ export interface McpForClaimOptions {
   readonly fetch?: typeof fetch;
   readonly callBounds?: { callMs?: number; connectMs?: number };
   readonly githubTimer?: GithubTimer;
-  /** Whether the run has a spend cap, for unpriced admission holds. */
+  /** Whether a limit admits the run's spend (its cap figure, or a turn guard), for unpriced admission holds. */
   readonly capped?: boolean;
   /** Where a metered job's input media are read from, through the guard web_save downloads by: an eval's web fake `web`,
    *  else the faux module or the public network by `env`, in web_save's `slots`. None: such a job can't be priced. */
@@ -137,7 +137,8 @@ export interface McpForClaimOptions {
 }
 
 /** What a spec builder gives a claim's MCP for its metered jobs (`capped` and `media`), the same for every builder:
- *  whether its launch has a cap, and where a job's input media are read from: the run's eval web fake (`web`, as its
+ *  whether a limit admits its launch's spend (a cap figure, or a turn guard: turn_budget_v1, which always has one), so an
+ *  unpriced job is held at its real ceiling in that limit's room, and where a job's input media are read from: the run's eval web fake (`web`, as its
  *  builder read the run's fakes, once), else the builder's `env`, in web_save's slots. */
 export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "settings" | "commands">; readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots; readonly mcpTools?: McpToolsFor },
   web: WebFake | undefined, launch: Pick<RunLaunch, "features" | "hostScope" | "maxCostUsd" | "turnRates">):
@@ -151,7 +152,7 @@ export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "set
     const { protectedLedger } = await import("./runner-ledger.js");
     return { ...tools, runner: protectedLedger(deps.store, claim, launch) };
   };
-  return { data: deps.data, capped: launch.maxCostUsd !== undefined, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
+  return { data: deps.data, capped: launch.maxCostUsd !== undefined || launch.features?.turn_budget_v1 === true, ...(launch.features?.tool_admission_v1 ? { protectedMcp } : {}),
     media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
 }
 
