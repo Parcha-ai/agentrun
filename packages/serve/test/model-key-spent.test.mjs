@@ -7,7 +7,8 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -334,4 +335,69 @@ test("a claim lost after the refusal asks again, and with room on the key the ru
   assert.equal(at.posts().length, 3, "the refused request is the one asked again");
   const rows = (await at.api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.equal(rows.filter((row) => row.kind === "tool_use").length, 1, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
+});
+
+/** A paid fal job sent behind the gateway, its result not ready: the run's next model request meets a spent key.
+ *  `charge`: what the submit says it charged the key, none for a job whose cost is not known. */
+async function paidJobAndSpentKey(t, charge) {
+  mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  const fal = { ready: false, submits: 0, reads: [] };
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname } = new URL(url instanceof Request ? url.url : url);
+    if (!pathname.includes("/fal-")) return original(url, init);
+    if (pathname.endsWith("/fal-models")) return Response.json({ models: [{ id: "demo/edit" }] });
+    if (pathname.endsWith("/fal-submit/demo/edit")) {
+      fal.submits += 1;
+      return Response.json({ request_id: "request-1" }, { headers: charge === undefined ? {} : { "x-litellm-response-cost": String(charge) } });
+    }
+    if (pathname.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+    if (!pathname.endsWith("/requests/request-1")) return new Response(null, { status: 404 });
+    fal.reads.push(new Headers(init?.headers).get("authorization"));
+    return fal.ready ? Response.json({ text: "the job's answer" }) : Response.json({ status: "IN_PROGRESS" }, { status: 202 });
+  });
+  const calls = [{ name: "fal", input: { model: "demo/edit", input: { prompt: "first" } } }, undefined, { name: "fal", input: { model: "demo/edit", request_id: "request-1" } }];
+  const state = { refusal: undefined };
+  let at;
+  at = await behindGateway(t, "pi", { definition: { tools: ["fal"], tool_settings: { fal: { models: ["demo/edit"] } } }, env: charge === undefined ? {} : { AGENT_FAL_PRICES: JSON.stringify({ "demo/edit": 0.125 }) },
+    gateway: { call: () => calls[at.posts().length - 1], refuse: () => (at.posts().length === 2 ? SPENT : undefined) } });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.deepEqual([waiting.pending?.kind, fal.submits], ["model_key_spent", 1], JSON.stringify(waiting));
+  return { at, fal, runId, waiting };
+}
+
+const falLines = async (api, runId) => (await api("GET", `/runs/${runId}/usage`)).body.lines.filter((line) => line.meter === "tools").map((line) => [line.quantity, line.usd]);
+
+for (const restarted of [false, true]) {
+  test(`a paid fal job due when the key is spent: booked once, collected by its id under the new key, not bought again${restarted ? ", over a restart" : ""}`, { timeout: 200_000 }, async (t) => {
+    const { at, fal, runId, waiting } = await paidJobAndSpentKey(t, 0.1);
+    assert.deepEqual(await falLines(at.api, runId), [[1, 0.1]]);
+    let api = at.api;
+    if (restarted) {
+      await at.stop();
+      api = (await serve(t, { faux: undefined, data: at.data })).api;
+    }
+    fal.ready = true;
+    const send = (max_cost_usd) => api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO, max_cost_usd });
+    assert.equal((await send(waiting.cost.usd - 0.01)).status, 422, "no cap under what is booked");
+    const sent = await send(waiting.cost.usd + 1);
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await follow(api, runId, ["completed", "failed"], { deadlineMs: 150_000, done: () => at.posts().length === 4 });
+    assert.match(at.posts()[3].raw, /the job's answer/, "the model has the result");
+    assert.equal(fal.submits, 1, "not bought again");
+    assert.equal(fal.reads.at(-1), `Bearer ${KEY_TWO}`);
+    assert.deepEqual(await falLines(api, runId), [[1, 0.1]], "booked once");
+  });
+}
+
+test("a paid fal job of unknown cost, due when the key is spent: the cost never reads as $0 and no lower cap is taken", { timeout: 200_000 }, async (t) => {
+  const { at, waiting, runId } = await paidJobAndSpentKey(t, undefined);
+  assert.ok(waiting.cost.unknown || waiting.cost.unpriced || waiting.cost.usd === null, JSON.stringify(waiting.cost));
+  const rows = (await at.store.commands(runId, 0)).length;
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO, max_cost_usd: 4 });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal((await at.store.commands(runId, 0)).length, rows);
 });

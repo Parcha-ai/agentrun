@@ -954,7 +954,7 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
-  raise_after_message_id?: string;
+  after_message_id?: string | null;
   refused_messages?: Array<{
     message_id: string;
     reason: string;
@@ -1355,6 +1355,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   max_cost_usd?: number;
+  after_message_id?: string | null;
   question_asked_at?: string;
   follow_up_after?: string;
   resolve_only?: true;
@@ -1893,7 +1894,6 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
-  message_lowers_cap?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
@@ -7149,7 +7149,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
-  after_message_id?: string;
+  after_message_id?: string | null;
   ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {

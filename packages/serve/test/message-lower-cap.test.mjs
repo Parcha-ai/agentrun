@@ -59,14 +59,13 @@ async function behindGateway(t, { definition = {}, server: options = {}, gateway
 
 test("a message lowers the cap, the read and the answer say it, and a replay changes nothing", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t);
-  assert.equal((await at.api("GET", "/capabilities")).body.features.message_lowers_cap, true);
   const { runId } = await at.waiting();
   const headers = { "idempotency-key": "lower-1" };
   const sent = await at.send(runId, { max_cost_usd: 2 }, headers);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.equal(sent.body.max_cost_usd, 2);
   assert.equal((await at.read(runId)).cost.cap_usd, 2);
-  assert.equal((await at.read(runId)).raise_after_message_id, sent.body.message_id);
+  assert.equal((await at.read(runId)).after_message_id, sent.body.message_id);
   const done = await at.settle(runId, () => at.posts().length === 3);
   assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
   const replay = await at.send(runId, { max_cost_usd: 2 }, headers);
@@ -353,7 +352,7 @@ test("a message that lands while the run is ending takes over the fence with the
   assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: third.body.message_id })).status, 200);
 });
 
-test("a raise sent while the end that opens the run again is uncommitted is superseded", { timeout: 200_000, ...postgresOnly("row locks") }, async (t) => {
+test("a raise sent while a newer message's write is uncommitted is superseded", { timeout: 200_000, ...postgresOnly("row locks") }, async (t) => {
   const at = await behindGateway(t);
   const { runId } = await at.waiting();
   await at.closeRunner();
@@ -361,14 +360,11 @@ test("a raise sent while the end that opens the run again is uncommitted is supe
   assert.equal(second.status, 202, JSON.stringify(second.body));
   const claim = await at.store.claim(runId, "a-runner", { leaseMs: 60_000 });
   for (const row of (await at.store.commands(runId, 0)).filter((each) => each.takenAt === null)) await at.store.take(claim, row.id);
-  const third = await at.send(runId, {});
-  assert.equal(third.status, 202, JSON.stringify(third.body));
-  const opening = (await at.store.commands(runId, 0)).find((each) => each.takenAt === null && each.kind === "steer");
-  // The third message's row held by another session: the end takes the run row, then waits to move the fence onto it.
+  // The run's row held by another session: a third message queues on it, then a raise that read the second.
   const holder = await client(process.env.AGENTRUN_STORE_SCHEMA);
   t.after(() => holder.end());
   await holder.query("BEGIN");
-  await holder.query("SELECT 1 FROM commands WHERE id = $1 FOR UPDATE", [opening.id]);
+  await holder.query("SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", [runId]);
   const blocked = async (count) => {
     for (const until = Date.now() + 20_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
       const { rows } = await holder.query("SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND split_part(application_name, ':', 2) = $1", [process.env.AGENTRUN_STORE_SCHEMA]);
@@ -376,12 +372,13 @@ test("a raise sent while the end that opens the run again is uncommitted is supe
       assert.ok(Date.now() < until, `${rows[0].n} sessions wait on a lock, not ${count}`);
     }
   };
-  const ending = at.store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done" });
+  const third = at.send(runId, {});
   await blocked(1);
   const raising = at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
   await blocked(2);
   await holder.query("COMMIT");
-  await ending;
+  const joined = await third;
+  assert.equal(joined.status, 202, JSON.stringify(joined.body));
   const late = await raising;
   assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
   assert.equal((await at.store.commands(runId, 0)).filter((each) => each.kind === "raise").length, 0);
@@ -477,3 +474,68 @@ for (const harness of ["codex"]) {
     assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
   });
 }
+
+test("a message names the stop it answers: after a 503 and another caller's turn it is refused, never applied to the later stop", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  assert.equal((await at.read(runId)).after_message_id, null, "the start opened the stopped turn");
+  const headers = { "idempotency-key": "answers-stop-1" };
+  const body = { max_cost_usd: 4, after_message_id: null };
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 0 };
+  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1205" });
+  assert.equal((await at.send(runId, body, headers)).status, 503);
+  await at.store.runners.put({ ...runner, version: "0.1.0-beta.1210" });
+  at.state.refusal = SPENT;
+  const other = await at.send(runId, {});
+  assert.equal(other.status, 202, JSON.stringify(other.body));
+  const stopped = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([stopped.pending?.kind, stopped.after_message_id], ["model_key_spent", other.body.message_id], JSON.stringify(stopped));
+  at.state.refusal = undefined;
+  const rows = (await at.store.commands(runId, 0)).length;
+  const late = await at.send(runId, body, headers);
+  assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
+  const run = await at.read(runId);
+  assert.deepEqual([run.pending?.kind, run.cost.cap_usd, at.posts().length, (await at.store.commands(runId, 0)).length], ["model_key_spent", 5, 3, rows]);
+});
+
+for (const end of ["spent key", "cancel"]) {
+  test(`a repeat of an accepted message gets its first answer after a later ${end}, and starts nothing`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const { runId } = await at.waiting();
+    const headers = { "idempotency-key": "accepted-once" };
+    const body = { max_cost_usd: 4, after_message_id: null };
+    at.state.refusal = SPENT;
+    const [first, twin] = await Promise.all([at.send(runId, body, headers), at.send(runId, body, headers)]);
+    const accepted = [first, twin].find((answer) => answer.status === 202);
+    assert.ok(accepted, JSON.stringify([first.body, twin.body]));
+    await at.settle(runId, () => at.posts().length === 3);
+    assert.equal((await at.store.commands(runId, 0)).filter((row) => row.kind === "steer").length, 1, "two sends at once are one message");
+    if (end === "cancel") assert.ok((await at.api("POST", `/runs/${runId}/cancel`, {})).status < 300);
+    const before = await at.settle(runId);
+    const rows = (await at.store.commands(runId, 0)).length;
+    const again = await at.send(runId, body, headers);
+    assert.deepEqual([again.status, again.body], [202, accepted.body]);
+    const after = await at.read(runId);
+    assert.deepEqual([after.status, after.cost.cap_usd, at.posts().length, (await at.store.commands(runId, 0)).length], [before.status, 4, 3, rows]);
+  });
+}
+
+test("a repeat of an accepted message after a raise leaves the raised cap", { timeout: 200_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  const at = await behindGateway(t, { gateway: { wait: (request) => (request.method === "POST" && at.posts().length === 3 ? held : undefined) } });
+  const { runId } = await at.waiting();
+  const headers = { "idempotency-key": "before-the-raise" };
+  const body = { max_cost_usd: 2, after_message_id: null };
+  const sent = await at.send(runId, body, headers);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  for (let tries = 0; at.posts().length < 3 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  const stale = await at.raise(runId, { max_cost_usd: 3, after_message_id: null });
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: sent.body.message_id })).status, 200);
+  release();
+  await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual((await at.send(runId, body, headers)).body, sent.body);
+  assert.equal((await at.read(runId)).cost.cap_usd, 3);
+});

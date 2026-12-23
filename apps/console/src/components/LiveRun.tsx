@@ -153,7 +153,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     await completeReadback("restart-after-read");
     return answer;
   };
-  const raiseCap = (usd: number) => thenReread(() => v2.raiseCap(runId, usd, run?.raise_after_message_id));
+  const raiseCap = (usd: number) => thenReread(() => v2.raiseCap(runId, usd, run?.after_message_id));
   // A grade's answer goes back to the Grade control (what round it opened, or the refusal it throws); the run and its
   // timeline are read again after it, since a round opens the run again.
   const grade = (body: GradeBody) => thenReread(() => v2.gradeRun(runId, body));

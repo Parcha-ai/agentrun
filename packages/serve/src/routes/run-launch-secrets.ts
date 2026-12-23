@@ -39,6 +39,8 @@ interface LaunchSecretDeps {
   refuseRunOnePassword?(): Promise<void>;
 }
 
+const NEEDS_KEY = "This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn.";
+
 export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv, refuseRunOnePassword }: LaunchSecretDeps) {
   /** A run body's launch secrets taken out of it, before anything else reads the body: `mcp_auth`, the credentials a run's
    *  caller hands its per_run MCP servers for this run alone (mcp-probe.ts mcpAuthOf), and `model_key`, the run's own model
@@ -174,7 +176,7 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const keys = handed.keys ?? held.keys;
       // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on.
       const onepassword = handed.onepassword ?? held.onepassword;
-      if (!model && ownKeyOnly) throw waits ? new ApiError("model_key_required", "This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn.") : new ApiError("learning_needs_cap", RUN_LEARNING_FOLLOW_UP_NEEDS_KEY);
+      if (!model && ownKeyOnly) throw waits ? new ApiError("model_key_required", NEEDS_KEY, { fields: [{ field: "model_key", reason: "missing", message: NEEDS_KEY }] }) : new ApiError("learning_needs_cap", RUN_LEARNING_FOLLOW_UP_NEEDS_KEY);
       if (!model && needsKey) throw modelKeyRequired(true, getEnv());
       const unpaid = owed.length && revision ? keysOwed(revision, getEnv(), Object.keys(keys ?? {})) : [];
       if (unpaid.length) throw keysOwedRefusal(unpaid);

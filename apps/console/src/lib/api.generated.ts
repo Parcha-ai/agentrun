@@ -746,7 +746,6 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
-    message_lowers_cap?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -975,6 +974,7 @@ export interface components {
   MessageCreate: {
     content: string;
     max_cost_usd?: number;
+    after_message_id?: string | null;
     question_asked_at?: string;
     follow_up_after?: string;
     resolve_only?: true;
@@ -1217,7 +1217,7 @@ export interface components {
       allowance: "none" | "short" | null;
       calls: number;
     }[];
-    raise_after_message_id?: string;
+    after_message_id?: string | null;
     refused_messages?: {
       message_id: string;
       reason: string;
@@ -8175,7 +8175,7 @@ export interface operations {
   };
   raiseRunCap: {
     body: {
-      after_message_id?: string;
+      after_message_id?: string | null;
       ceiling_usd?: number;
       max_cost_usd?: number;
       limits?: {

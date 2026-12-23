@@ -7933,7 +7933,7 @@ class Run(_RunRequired, total=False):
     idle_paused: Literal[True]
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
-    raise_after_message_id: str
+    after_message_id: str | None
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -10826,6 +10826,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
+    after_message_id: str | None
     question_asked_at: str
     follow_up_after: str
     resolve_only: Literal[True]
@@ -10871,7 +10872,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
-    after_message_id: str
+    after_message_id: str | None
     ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
@@ -11701,7 +11702,6 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
-    message_lowers_cap: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool

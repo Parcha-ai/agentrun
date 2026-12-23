@@ -541,6 +541,8 @@ export interface CommandWrite extends LaunchSealedWrite {
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
   readonly wakesParked?: true;
   readonly after?: CommandAfter | readonly CommandAfter[];
+  /** What a message names as `after_message_id` (lastMessageId), checked in the write (CapFenced). */
+  readonly afterMessageId?: string | null;
 }
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.
@@ -1638,7 +1640,7 @@ export interface Runs {
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -2894,9 +2896,16 @@ export interface StoreSchemaState {
   readonly known: number;
 }
 
-/** A raise of a run whose cap a message lowered, which does not name (`after_message_id`) the message that opened the
- *  run's newest turn: written before the lower cap, or for an earlier turn. Nothing is written. */
+/** A raise or a message whose `after_message_id` is not the run's newest message (lastMessageId), or a raise without it
+ *  once a message lowered the run's cap: the run has gone on since its sender read it. Nothing is written. */
 export class CapFenced extends Error {}
+
+/** The run's `after_message_id`: the id of its newest message (its newest steer that names one and was not refused), and
+ *  null while the start alone has opened its turns. */
+export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
+  const row = commands.findLast((command) => command.kind === "steer" && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
+}
 
 /** A command written on the newest command of its kind its writer read (CommandWrite `after`), when another of that kind
  *  has landed since: nothing is written, and the writer reads again. */
