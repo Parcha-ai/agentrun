@@ -178,11 +178,11 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
 
 /** Strip the run's payment callback and log usage on the server. A missing guard cannot borrow a ranking key. */
 function operatorGuard(guard?: WebDecider["guard"]): WebDecider["guard"] {
-  return async (url, status, text, { signal, deadlineMs, source }) => {
+  return async (url, status, text, { signal, deadlineMs }) => {
     if (!guard) throw Object.assign(new Error("No operator page judge available"), { code: "unavailable" });
     const fields = { payer: "operator", provider: "jev", model: JEV_MODEL };
     try {
-      const answer = await guard(url, status, text, { signal, deadlineMs, ...(source && { source }) });
+      const answer = await guard(url, status, text, { signal, deadlineMs });
       errLine(logLine("page_guard_usage", {
         ...fields, input_tokens: answer.tokens?.in ?? "unknown", output_tokens: answer.tokens?.out ?? "unknown",
         cost_usd: answer.cost.usd ?? "unknown", basis: answer.cost.basis,

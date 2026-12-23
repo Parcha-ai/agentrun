@@ -702,8 +702,21 @@ test("startRun inserts a queued run and its launch body with the run's cap", asy
   assert.deepEqual(launch.model, { provider: "anthropic", modelId: "claude" });
 });
 
+test("a fixed-level harness accepts legacy requests without forcing its highest level or a saved override", async () => {
+  const revision = revisionOf({ harness: "agy", model: "gemini-4-neon", thinking: "high" });
+  const deps = startDeps({
+    pinnedOf: async () => ({ revision, version: 1 }),
+    modelOf: () => ({ provider: "agent-model", modelId: "gemini-4-neon" }),
+  });
+  for (const effort of ["low", "medium", "high"]) {
+    const store = await freshStore();
+    const run = await startRun(store, deps, { ...entryOf(), revision }, { input: { content: "hi" }, effort });
+    assert.equal(readLaunchBody((await store.runs.launch(run.id)).body).effort, effort === "high" ? "high" : undefined);
+  }
+});
+
 // A run's effort is its own (the start body's), else its revision's thinking, else the host's AGENT_THINKING: the level its
-// harness thinks at, its guidance and its metrics name. A saved setting is never dropped; nothing saved, no effort.
+// harness thinks at. Missing catalog metadata alone does not invalidate a saved revision or host setting.
 test("startRun's effort: the run's own, else its revision's thinking, else the host's AGENT_THINKING; none of them, none", async () => {
   const effortOf = async (body, { thinking, env = {} } = {}) => {
     const store = await freshStore();
@@ -714,6 +727,7 @@ test("startRun's effort: the run's own, else its revision's thinking, else the h
   };
   assert.equal(await effortOf({ effort: "low" }, { thinking: "high", env: { AGENT_THINKING: "max" } }), "low", "the run's own wins");
   assert.equal(await effortOf({}, { thinking: "high", env: { AGENT_THINKING: "max" } }), "high", "else its revision's thinking");
+  assert.equal(await effortOf({}, { thinking: "max", env: { AGENT_THINKING: "low" } }), "max", "a model missing from the catalog keeps the revision setting");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: "xhigh" } }), "xhigh", "else the host's AGENT_THINKING");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: " high " } }), undefined, "a host setting that names no level exactly is no effort");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: "off" } }), undefined, "nor is off: thinking is never off");

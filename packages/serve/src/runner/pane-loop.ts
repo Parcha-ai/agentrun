@@ -545,7 +545,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const archilSettings = await loadArchilSettings(host.store, host.env);
             const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
             // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
-            // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
+            // is there, with the disk's desk/ and repos/ read-only at /ws beside it, in place of the agent's own disk.
             const regional = archilRegionsEnabled(host.env);
             const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId, archilSettings.region, regional);
             const missing = archilSettings && panePlacementRefusal(paneDisk, host.env);
@@ -807,7 +807,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), paneLedger, paneUnder),
               gate: paneGated,
               ...(servers.length ? { servers: bookedServers(servers, paneLedger, paneUnder) } : {}),
-              // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is
+              // On a workspace disk, desk_write: the server writes desk/ and the agent's own AGENTS.md for the pane, whose /ws is
               // read-only (workspace/desk-write.ts).
               ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),
               journal: (kind, data) => append(kind, data),
@@ -1083,8 +1083,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env }),
                   carry: (values) => deps.redact.carry(claim.runId, values),
                   audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
-                  // On a workspace's disk the pane reads every agent's workspace at /ws: a value another agent's command
-                  // saved there is cut from this pane's views too.
+                  // On a workspace's disk the pane reads desk/ at /ws, which every agent's pane writes: a value another agent's
+                  // pane wrote there is cut from this pane's views too.
                   ...(paneDisk !== undefined ? { seesOtherAgents: true } : {}),
                 })
               : undefined;

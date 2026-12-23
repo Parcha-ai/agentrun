@@ -146,8 +146,8 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
   }
   const guard: WebDecider["guard"] | undefined = binding?.guard && (async (url, status, text, ctx) => {
     const signal = combined(ctx.signal);
-    const ask = pageGuardRequest(url, status, text, ctx.source);
-    return send(jevHoldUsd(ask), isMcpName(url) ? "mcp" : "page", signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000, ...(ctx.source && { source: ctx.source }) }), r => r.cost.usd);
+    const ask = pageGuardRequest(url, status, text);
+    return send(jevHoldUsd(ask), isMcpName(url) ? "mcp" : "page", signal, () => binding.guard!(url, status, text, { signal, deadlineMs: 30_000 }), r => r.cost.usd);
   });
   return {
     child: binding && { route: binding.route, base: binding.base, ...(provider && { provider, ranking }) },
@@ -160,11 +160,11 @@ export function heldJev(binding: HostedJev | undefined, store: Store, claim: Cla
       signal.throwIfAborted();
       if (text === "") {
         log(`event=guard_skipped_empty run_id=${claim.runId}`);
-        return { injection: 0, wall: null };
+        return { injection: 0, disclosure: 0, wall: null };
       }
-      const { injection, wall, cost, tokens } = await guard("about:blank", 200, text, { signal, deadlineMs: 30_000 });
+      const { injection, disclosure, wall, cost, tokens } = await guard("about:blank", 200, text, { signal, deadlineMs: 30_000 });
       log(`event=page_guard_usage run_id=${claim.runId} payer=operator provider=jev model=${JEV_MODEL} input_tokens=${tokens?.in ?? "unknown"} output_tokens=${tokens?.out ?? "unknown"} cost_usd=${cost.usd ?? "unknown"} basis=${cost.basis}`);
-      return { injection, wall };
+      return { injection, disclosure, wall };
     },
   };
 }

@@ -13,7 +13,7 @@ import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 //
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
-// with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
+// with what the agent learned and its skills), the first message, the end's metrics and the release.
 import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -30,16 +30,14 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
-import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
-import { openRunFront } from "./run-front-open.js";
+import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { claimSubagents, harnessSubagents } from "../subagents-setting.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
-import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
 import { environmentLine, runZone } from "../environment.js";
 import { factsOf, type HarnessEntry, harnessOf, planRecipeOf } from "../harness-table.js";
@@ -617,8 +615,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const runner = name === undefined ? undefined : resolveHarness(name, deps.env);
   if (!name || !entry?.facts || !entry.adapter || !runner) throw new Error(`run ${claim.runId}: ${JSON.stringify(name)} is not a CLI harness this runner runs`);
   const facts = entry.facts;
-  // The level the harness thinks at: the run's effort, else above its highest (codex stops at xhigh) its highest. The
-  // run's metrics name this level, the one it ran at, never a level the harness has not.
+  // The exact native reasoning level, when set; never silently promote an old unsupported setting.
   const thinking = launch.effort ? thinkingFor(facts, launch.effort) : undefined;
 
   // A harness that installs on first use (claude-agent, codex) and is not installed whole in this server's data: the claim
@@ -865,7 +862,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // the instructions with the agent's own skills through systemOf with the harness's own check (a harness that loads
   // skills itself keeps in the prompt only those it would refuse, and is handed the rest), the output schema it answers in
   // (answer-json.ts outputContract, as the pi spec gives it), what the agent learned (learning.ts learnedBlock, from the
-  // launch's learning start, so the runner reads no learning rows), then the effort guidance.
+  // launch's learning start, so the runner reads no learning rows).
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it). The
   // section is the one the launch hook's host kept (`served`, below, once learnedFirst has chosen).
   const seeded = (served: { readonly section: string | undefined } | undefined) => (start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined);
@@ -875,7 +872,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const skills = browserListed({ ledger: run.ledger, browserComputer: computer.computer?.kind === "browser" ? computer.computer.browser : undefined }, granted) ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
   const { system: baseInstructions, native } = systemOf(withDeviceSkill((body.instructions ?? "").trim(), computer.computer), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
-  const guidance = effortGuidance(launch.effort);
 
   // The run's model (the launch's, pinned at start, else the revision's) and its adapter, as main builds them, on the
   // environment main's server gives its runs: the server's data directory named (DATA_ENV), so the CLI's install is
@@ -993,21 +989,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   let front: RunFront | undefined;
   const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
   let frontSession: AttachableSession | undefined;
-  // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
-  // in it: such a run stays held (idle-pause.ts).
-  const pauses = body.checkout !== "pull_request";
-  const woken = runRow.summary === IDLE_PAUSED_WORDS;
-  // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
-  // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
-  // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
-  const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
-  // An earlier claim that died before it opened the run's conversation left none to read, and no pause.
-  const pausedSinceEnd = async () => {
-    const journal = deps.journal(claim);
-    if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return false;
-    return (await entriesOf(journal, ROOT_CONVERSATION_ID, context)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
-  };
-  const pausedOnce = woken || (attachCli !== undefined && pauses && claim.epoch > 1 && (await pausedSinceEnd()));
+  const { woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
   const attached = attachCli
     ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
@@ -1054,8 +1036,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
         alive: () => backgroundWatched(tools.hands),
         ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
-        ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
-        ...(pausedOnce ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
+        ...pauseBounds(bounds),
         notice: computerLine.notice,
         ...(run.clientsAttached ? { onClients: run.clientsAttached } : {}),
       },
@@ -1337,7 +1318,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served) }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.

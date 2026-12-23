@@ -598,6 +598,7 @@ diff goes with its save. The next save starts a new history.
 A run on a disk its launch named learns nothing (`learning-of.ts`): its start reads no seed (`other_disk`), the runner
 drops any seed and workflow from its launch, and with no seed it stops before its compile. So the agent's records are
 its own, and every learning read of its runs reads only runs on no named disk (`runs.disk` null).
+The request's own workspace disk is not such a disk: a start that names it is kept as one on the workspace disk, and learns.
 
 A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
 named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with

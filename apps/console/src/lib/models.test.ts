@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextSize, freeRequestsNote, harnessDefault, harnessFree, modelLabel } from "./models";
+import { contextSize, freeRequestsNote, harnessDefault, harnessFree, modelLabel, nativeEffortChoices } from "./models";
 
 describe("model labels", () => {
   it("takes off exactly the routing prefix the server names (models.route_prefix); the full id is the title", () => {
@@ -63,4 +63,16 @@ describe("free models", () => {
     const harnesses = [{ id: "pi", free_models: [{ id: "ollama/synth-tools:2b", context_window: 65_536 }] }];
     expect(freeRequestsNote("ollama/synth-tools:2b", "pi", harnesses, 60)).toBeNull();
   });
+});
+
+it("uses the model effort list in preference to the harness or legacy list", () => {
+  const offers = [{ id: "codex", default_model: "openai/astra", effort_levels: ["high", "xhigh"], model_effort_levels: {
+    "openai/astra": ["low", "high", "xhigh"], "openai/no-reasoning": [],
+  } }];
+  expect(nativeEffortChoices(offers, "codex", "openai/astra", ["medium"])).toEqual(["low", "high", "xhigh"]);
+  expect(nativeEffortChoices(offers, "codex", "openai/no-reasoning", ["medium"])).toEqual([]);
+  expect(nativeEffortChoices(offers, "codex", "openai/unknown", ["medium"])).toEqual([]);
+  expect(nativeEffortChoices(offers, "missing", undefined, ["medium"])).toEqual([]);
+  expect(nativeEffortChoices([{ id: "codex" }], "codex", "openai/astra", ["medium"])).toEqual(["medium"]);
+  expect(nativeEffortChoices(offers, "codex", undefined)).toEqual(["high", "xhigh"]);
 });

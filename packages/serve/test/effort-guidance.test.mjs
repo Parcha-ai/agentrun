@@ -1,14 +1,11 @@
-// A run's effort adds a short note on how to work, right after the agent's instructions, and the run's first model
-// request carries it: on pi (its gateway client), on claude-agent (the pinned Agent SDK and Claude CLI), on codex (the
-// pinned Codex) and on opencode (the pinned OpenCode), each against a loopback gateway that records every request
-// (fixtures/faux-gateway.mjs). A run with no effort gets none of the three notes. No key, no network.
+// Changing native reasoning must not add work instructions to model requests.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
-/** The three notes, verbatim. */
+/** The removed work notes, verbatim. None may reach a request. */
 const NOTES = {
   low: "Answer directly and keep it short. If you need a fact you don't have, or one that may have changed since your training, search once and use what you find. Cite the sources you use. Don't make a plan, don't write extra files, and don't explore past the question. Stop as soon as the question is answered.",
   medium: "Start with a short plan of two to four steps. When you need facts, run your searches in parallel, prefer recent primary sources, and check each key claim against a second, independent source. Cite what you use. Do the work the plan calls for and no more. Write the answer, then check it once against the question: does it answer every part, and is each claim supported? Fix what's missing, then finish.",
@@ -48,8 +45,8 @@ async function firstRequests(api, gateway, id, deadlineMs) {
   return seen;
 }
 
-/** Each effort's own note after the instructions, and no other; none for a run with no effort. */
-const WANTED = { low: { instructions: true, after: ["low"], anywhere: ["low"] }, medium: { instructions: true, after: ["medium"], anywhere: ["medium"] }, high: { instructions: true, after: ["high"], anywhere: ["high"] }, none: { instructions: true, after: [], anywhere: [] } };
+/** Every effort and the default keep the agent instructions, with none of the old work notes. */
+const WANTED = Object.fromEntries(EFFORTS.map((level) => [level ?? "none", { instructions: true, after: [], anywhere: [] }]));
 
 const KEY = (name) => `not-a-secret-${name}`;
 /** The model variables each test sets, cleared first (as gateway-effort.test.mjs has them). */
@@ -62,7 +59,7 @@ async function gatewayFor(t) {
   return gateway;
 }
 
-test("pi: each effort's note follows the instructions in the run's first model request, and a run with no effort has none", { timeout: 180_000 }, async (t) => {
+test("pi: reasoning selection adds no work instructions to the first model request", { timeout: 180_000 }, async (t) => {
   const gateway = await gatewayFor(t);
   withEnv(t, { AGENT_MODEL_BASE_URL: `${gateway.url}/v1`, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-6.1-sol" }, NAMES);
   const { api } = await serve(t, { faux: undefined });
@@ -71,7 +68,7 @@ test("pi: each effort's note follows the instructions in the run's first model r
 });
 
 // codex on its pinned binary, through its proxy (the stand-in sends no developer instructions to its model).
-test("codex, on its pinned binary: each effort's note follows the instructions in the run's first model request, and a run with no effort has none", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+test("codex, on its pinned binary: reasoning selection adds no work instructions to the first model request", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const gateway = await gatewayFor(t);
   withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-6.1-sol" }, NAMES);
   const { api } = await serve(t, { faux: undefined });
@@ -79,7 +76,7 @@ test("codex, on its pinned binary: each effort's note follows the instructions i
   assert.deepEqual(await firstRequests(api, gateway, "codex-effort", 90_000), WANTED);
 });
 
-test("claude-agent, on its pinned CLI: each effort's note follows the instructions in the run's first model request, and a run with no effort has none", { timeout: 500_000, skip: noSetpriv }, async (t) => {
+test("claude-agent, on its pinned CLI: reasoning selection adds no work instructions to the first model request", { timeout: 500_000, skip: noSetpriv }, async (t) => {
   const gateway = await gatewayFor(t);
   withEnv(t, { ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_API_KEY: KEY("anthropic"), AGENT_MODEL: "anthropic/claude-sonnet-5.5" }, NAMES);
   const { api } = await serve(t, { faux: undefined });
@@ -88,7 +85,7 @@ test("claude-agent, on its pinned CLI: each effort's note follows the instructio
 });
 
 // opencode on its pinned binary, through its proxy: the note is in OpenCode's own system prompt, its agent's prompt.
-test("opencode, on its pinned binary: each effort's note follows the instructions in the run's first model request, and a run with no effort has none", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+test("opencode, on its pinned binary: reasoning selection adds no work instructions to the first model request", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const gateway = await gatewayFor(t);
   withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL_API_KEY: KEY("gateway"), AGENT_MODEL: "openai/gpt-6.1-sol" }, NAMES);
   const { api } = await serve(t, { faux: undefined });

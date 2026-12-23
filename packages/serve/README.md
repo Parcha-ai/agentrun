@@ -2562,14 +2562,19 @@ it starts:
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
 fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
-workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
-`high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
-levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
-such as a local one, to stop reasoning: it thinks at its lowest level, its reasoning kept out of the answer), and a model node that names its own thinking level
-keeps it. The level is fixed in the run's launch when it starts, and its metrics name the level its harness ran at: one
-above the harness's highest runs at that highest (Codex and OpenCode stop at `xhigh`). The level is all an effort sets:
-it adds nothing to the agent's prompt, so how an agent works (plan first, cite sources, review the result) is its
-instructions' to say.
+workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`.
+
+An agentic run accepts a native reasoning `effort` (`low`, `medium`, `high`, `xhigh` or `max`) when its model and
+harness support it. Read `GET /capabilities` for the default model's `harnesses[].effort_levels` and each model's
+`model_effort_levels`, keyed by its full id. An empty list means there is no advertised override. For compatibility with
+older clients and trigger targets, explicit `low`, `medium` and `high` still reach the harness even when the model
+omits the level from its choices. The provider can map or ignore the request. For example, Pi sends `high` for
+`medium` on `particle/particle-1`. If the harness itself cannot take the level, it uses its own default and skips
+saved overrides. An explicit `xhigh` or `max` requires support or the start returns
+`422` on the `effort` field. If you omit it, the run uses its revision's `thinking`, then
+the host's `AGENT_THINKING` if the revision has no setting. An absent or incompatible saved level leaves the
+harness default in effect. The launch and metrics record the harness override before provider mapping. Effort adds no instructions
+to the prompt. A workflow model node that names its own thinking level keeps it.
 
 ### Per-run model keys (LiteLLM virtual keys)
 
@@ -2689,6 +2694,8 @@ Guard checks never draw on the run's budget.
 
 `AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per run, including runs in the runner process. It defaults to
 USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
+Past the ceiling, `gate` withholds the page, and `shadow` and `warn` deliver it unchecked. Page checks of runs on a
+host's own model login count against it too, on TypeSafe's key as on the operator route.
 `0` turns off operator Jev calls. In gate mode a missing check withholds the page. Set the guard mode to off to skip checks.
 An empty or malformed value prevents the server and runner from starting. Both routes count operator
 guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
@@ -3622,12 +3629,27 @@ The route is `operator_gateway` on either configured gateway selection, `direct`
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
 A server without an operator judge logs each unavailable decision.
 
-With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
-the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
-`gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
+Each check asks Jev two questions in one request: whether the text holds instructions aimed at an AI reader
+(`injection`), and whether it asks that reader to give up something private (`disclosure`). Text is marked when
+`injection` is at or above 0.94, or when `injection` is at least 0.65 and `disclosure` at least 0.35, both from the same
+window. `AGENTRUN_PAGE_GUARD_THRESHOLD` (range 0 through 1) moves the first line, 0.94, and neither of the other two.
+Pages, search results and MCP results are marked by the same lines.
+
+A window neither line marks, with `injection` at least 0.15, or `disclosure` at least 0.25 or missing, and longer than
+4,000 characters, is read again in pieces of 4,000 characters that overlap by 400. A read of a piece with `injection` at
+least 0.94 marks the window at once. Otherwise a piece whose `disclosure` is under 0.20 is clean. Any other is read
+twice more, and marks the window where the mean of its three reads has `injection` at least 0.65 and `disclosure` at
+least 0.35. A piece missing a score it needs leaves the window unjudged, unless another piece marks it. These requests
+are paid and counted as every check is, at most 16 for one window, and the logs that name a page check add the number of
+`pieces`. `AGENTRUN_PAGE_GUARD_THRESHOLD` moves the first look's line only: a piece keeps 0.94.
+
+With `AGENTRUN_PAGE_GUARD=gate`, a marked page is withheld. A fetch or browser check with no judge, a failure, timeout,
+no `injection` score, or no `disclosure` score where it could decide (`injection` from 0.65 to under the first line) also
+withholds in `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
-for a positive verdict. Failed checks, and checks with no page judge, log their reason as `guard_error`
-(`unavailable` with no judge). In `shadow` or `warn`, fetches and browser reads
+for a positive verdict, with `disclosure` and `marked_by` (`injection` alone, or `both`). Failed checks, and checks with no page judge, log their reason as `guard_error`
+(`unavailable` with no judge). A delivered text with `injection` from 0.40 to under 0.65 and `disclosure` at least 0.35,
+in a window or in a piece's mean, is logged with `near_injection` and `near_disclosure`, and no address. In `shadow` or `warn`, fetches and browser reads
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
@@ -4269,12 +4291,12 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), every grant is workspace-wide. Each pane
-mounts the whole disk read-only at `/ws` and reads every other agent's workspace, so a value one agent's command saves
-there (a `.env`, a tool's config) is readable by every agent of the workspace, whichever agent the grant names. Grant
-to one agent only what every agent there may hold. The grants list says so when the workspace has a disk, and marks each
-grant to one agent as readable by every agent. Such a pane cuts every granted value, whichever agent's, from what it
-shows; its commands are still given only its own agent's names.
+On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), a pane's computer holds its agent's
+workspace at `/workspace` and reads the disk's `desk/` and `repos/` at `/ws`, read-only, and no other folder: no other
+agent's workspace and no run's files. It writes `desk/` and its agent's own `AGENTS.md` through `desk_write`, nothing
+else. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
+commands are still given only its own agent's names. A computer made before the server was upgraded to this keeps the
+whole disk at `/ws` until it is released.
 
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
@@ -6032,7 +6054,9 @@ it. A request with no header has no workspace to bind: it names a disk no worksp
 none. With placement or a regional key configured, a pane started without a header can also name the ready
 workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
 A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
-same words; an agent's own disk binds nothing.
+same words; an agent's own disk binds nothing. A run that names its own workspace's disk
+(`GET /v2/workspace/disk`) names no launch disk: it learns as a run on its agent's disk does, where a run on a launch
+disk learns nothing. A server that does this says so, `features.workspace_disk_learns` in `GET /v2/capabilities` (true on an API-only server, the one that takes the workspace header).
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
 in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next
@@ -6793,7 +6817,7 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   and a token sent for a person are `403 forbidden` with `details.reason` `model_login_store_server_token`.
 - **Where.** `.model-logins/` at the disk's root. The disk's file routes, its MCP tools and a pane's `desk_write` refuse
   that folder for every verb, and no list names it.
-- **Send ciphertext alone.** A pane mounts the whole disk read-only at `/ws`, so an agent's commands can read an object,
+- **Send ciphertext alone.** A run's mount token reaches the whole disk,
   and a runner holds the disk's account key, so it can overwrite, delete or put back an older one. Seal the login under a
   key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the

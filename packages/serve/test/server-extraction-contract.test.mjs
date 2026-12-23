@@ -263,6 +263,13 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.deepEqual(items.properties.profile.enum, ["board.v1", "thermometer.v1"]);
   assert.deepEqual(items.properties.status.enum, ["unpaired", "online", "offline", "retired", "unavailable"]);
 
+  const harnesses = schemas.Capabilities.properties.harnesses;
+  assert.equal(harnesses["x-agentrun-serve"], "harness/7");
+  assert.equal(schemas.Effort["x-agentrun-serve"], "effort/2");
+  assert.deepEqual(schemas.Effort.enum, ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(harnesses.items.properties.effort_levels.items.$ref, "#/components/schemas/Effort");
+  assert.equal(harnesses.items.properties.model_effort_levels.additionalProperties.items.$ref, "#/components/schemas/Effort");
+
   const reserved = paths["/embedded-device/events"].post;
   const paired = paths["/computers/events"].post;
   const events = reserved.requestBody.content["application/json"].schema.oneOf;
