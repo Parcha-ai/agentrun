@@ -37,6 +37,10 @@ export function endedReason(state: FinalRunState): string {
   return `the run ${how} before this command was taken`;
 }
 
+/** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
+ *  and the person may send it again. */
+export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
+
 /** A runner's hold on a run: the epoch every write it makes for the run carries, until `until` (ms) unless renewed. `from`:
  *  the run's state before this claim (queued; parked: woken by a command or its wake_at; running: released, or its last
  *  claim lapsed). */
