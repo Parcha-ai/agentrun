@@ -182,6 +182,7 @@ overrides:
 
 patchedDependencies:
   '@earendil-works/pi-coding-agent@1.8.0': 00b098a7ab250c21af32e524b66ab8e04615bee374f43bb6d5c16302b470f042
+  '@earendil-works/pi-durable@1.8.0': 937ba88ff4fb94a919765e302bf4724fc5aa51542040b1f148a1334707022f4f
 
 importers:
 
@@ -382,7 +383,7 @@ importers:
         version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)
       '@earendil-works/pi-durable':
         specifier: 1.8.0
-        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(esbuild@0.28.2)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)
+        version: 1.8.0(patch_hash=937ba88ff4fb94a919765e302bf4724fc5aa51542040b1f148a1334707022f4f)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(esbuild@0.28.2)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)
 
   packages/run-adapters:
     dependencies:
@@ -589,7 +590,7 @@ importers:
         version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)
       '@earendil-works/pi-durable':
         specifier: 1.8.0
-        version: 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(esbuild@0.28.2)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)
+        version: 1.8.0(patch_hash=937ba88ff4fb94a919765e302bf4724fc5aa51542040b1f148a1334707022f4f)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(esbuild@0.28.2)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)
       '@pydantic/monty':
         specifier: 1.6.0
         version: 1.6.0
@@ -4467,7 +4468,7 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-durable@1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(esbuild@0.28.2)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)':
+  '@earendil-works/pi-durable@1.8.0(patch_hash=937ba88ff4fb94a919765e302bf4724fc5aa51542040b1f148a1334707022f4f)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(esbuild@0.28.2)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)':
     dependencies:
       '@earendil-works/chord': 1.8.0(esbuild@0.28.2)(ws@8.23.1)
       '@earendil-works/pi-ai': 1.8.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.6))(@smithy/signature-v4@5.7.3)(google-auth-library@10.9.1)(undici@8.14.0)(ws@8.23.1)(zod@4.6.6)

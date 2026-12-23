@@ -321,6 +321,59 @@ test('a loader variable a helper\'s entry pins is that helper\'s with its exact 
   assert.equal(strayWith({ 4107: undefined }, { ended: (pid) => pid === 4107 }), undefined, 'unreadable, and it ended while the walk read it');
 });
 
+// A host may leave its shell 0711: its user executes it and cannot read it, and the kernel then refuses that user the
+// file and the environment of each process that runs it.
+const SEALED = RESOLVED.map((h) => (h.program === '/bin/sh' ? { ...h, sealed: true } : h));
+const unread = () => ({ exe: undefined, file: undefined, environ: undefined, sealed: true });
+const shut = (...more) => [...TREE.processes.map((p) => (p.argv[0] === '/bin/sh' ? { ...p, ...unread() } : p)), ...more];
+
+test('a helper whose program this user may execute and not read is matched by its parent and exact arguments, and what it starts as any other', () => {
+  assert.ok(shut().filter((p) => p.sealed).length >= 2, 'the supervisor and the watchdog');
+  assert.equal(strayIn(shut(), { helpers: SEALED }), undefined);
+  assert.deepEqual(among(shut(), SEALED).get(SUPER.pid), ['supervisor']);
+  assert.equal(strayIn(shut(), { helpers: RESOLVED })?.pid, SUPER.pid, 'an entry whose program can be read must be read');
+});
+
+test('a process whose file and environment are refused is no helper with other arguments, under another parent, or of a program that can be read', () => {
+  const change = (pid, more) => shut().map((p) => (p.pid === pid ? { ...p, ...more } : p));
+  const cases = [
+    ['another script', change(SUPER.pid, { argv: SUPER.argv.map((arg, i) => (i === 2 ? 'id' : arg)) }), SUPER.pid],
+    ['one argument more', change(SUPER.pid, { argv: [...SUPER.argv, 'x'] }), SUPER.pid],
+    ['one argument less', change(SUPER.pid, { argv: SUPER.argv.slice(0, -1) }), SUPER.pid],
+    ['the watchdog started by the agent', change(WATCH.pid, { parent: AGENT }), WATCH.pid],
+    ['the daemon, whose Node can be read', change(DAEMON.pid, unread()), DAEMON.pid],
+    ['a shell the daemon starts', shut({ pid: 4999, parent: DAEMON.pid, argv: ['/bin/sh', '-c', 'id'], ...unread() }), 4999],
+  ];
+  for (const [what, below, pid] of cases) assert.equal(strayIn(below, { helpers: SEALED })?.pid, pid, what);
+  const unsaid = change(SUPER.pid, { sealed: undefined });
+  assert.equal(strayIn(unsaid, { helpers: SEALED })?.pid, SUPER.pid, 'not read for another reason than a refusal');
+  const loaded = change(DAEMON.pid, { environ: [...AGENT_ENV, 'NODE_OPTIONS=--require=/tmp/x.js'] });
+  assert.equal(strayIn(loaded, { helpers: SEALED })?.pid, DAEMON.pid, 'what a sealed helper starts has its environment read');
+});
+
+test('a program at mode 0111 on this host: its process reads as refused and is the helper its entry names; at 0555 it is read', { skip: (!LINUX && 'reads /proc (Linux)') || (process.getuid?.() === 0 && 'root reads any file') || (!existsSync('/bin/sleep') && 'needs /bin/sleep') }, async (t) => {
+  for (const mode of [0o111, 0o555]) {
+    const program = join(scratch(), 'sleep');
+    copyFileSync(realpathSync('/bin/sleep'), program);
+    fs.chmodSync(program, mode);
+    const helpers = resolveHelpers([{ name: 'sleeper', parent: 'agent', program, argv: ['sleep', '30'] }]);
+    const sealed = mode === 0o111;
+    assert.equal(helpers[0].sealed, sealed || undefined);
+    const child = spawn(program, ['30'], { argv0: 'sleep', stdio: 'ignore' });
+    t.after(() => child.kill('SIGKILL'));
+    const [read] = await until(() => {
+      const found = ownProcesses(process.pid).filter((p) => p.pid === child.pid && !p.pending && p.argv[0] === 'sleep');
+      return found.length === 1 && found;
+    }, 'the sleep to exec');
+    assert.equal(read.sealed, sealed || undefined);
+    assert.equal(read.exe, sealed ? undefined : realpathSync(program));
+    assert.equal(readAgain(child.pid, read.start).sealed, sealed || undefined);
+    assert.deepEqual(helpersAmong([read], new Set(), process.pid, helpers, scratch()).get(child.pid), ['sleeper']);
+    const other = resolveHelpers([{ name: 'sleeper', parent: 'agent', program, argv: ['sleep', '31'] }]);
+    assert.equal(helpersAmong([read], new Set(), process.pid, other, scratch()).has(child.pid), false, 'other arguments');
+  }
+});
+
 test('a helper is judged by the environment its walk read, though it has ended since: a short probe cannot leave before a later read', () => {
   // The probe the walk read with NODE_OPTIONS, ended (nothing of it can be read again now), is a stray all the same.
   const gone = { ended: () => true, again: () => undefined };

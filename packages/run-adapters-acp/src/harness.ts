@@ -218,8 +218,10 @@ export interface AcpHarnessOptions {
    *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
   proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
-   *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. */
-  beforeStart?: (command: string) => Promise<void>;
+   *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
+   *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
+   *  another start may have the same HOME, so nothing is written there after. */
+  beforeStart?: (command: string, start: { readonly home: string; readonly work: string; readonly signal: AbortSignal }) => Promise<void>;
   callIdWaitMs?: number;
   startMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
@@ -384,7 +386,11 @@ function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
 
 /** `promise`, or the signal's reason once it aborts. */
 function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) {
+    // Nobody waits for it any more: its own refusal is heard here, or it would end the process as unhandled.
+    promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
   return new Promise<T>((resolve, reject) => {
     const stop = () => reject(signal.reason);
     signal.addEventListener("abort", stop, { once: true });
@@ -1021,7 +1027,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       })());
     ctx.signal.addEventListener("abort", () => void rt.dispose(), { once: true });
     try {
-      if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command), signal);
+      if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command, { home, work: root, signal }), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
         const halt = (reason: unknown) => {

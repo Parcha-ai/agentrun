@@ -111,10 +111,14 @@ export interface ProviderPolicy {
    *  over the bound is refused 413 as it is. A policy with one reads a body up to MAX_READ_FITTED bytes. */
   fit?(body: Record<string, unknown>, max: number): { body: Record<string, unknown>; report?: FitReport } | undefined;
   /** The usage a completed response reports, if it reports one: from its whole text, or, for a long one, its first and
-   *  last 64 KiB (a provider may report input tokens as a stream starts and output tokens as it ends). `body`: the body
+   *  last 64 KiB (`usageWindow` keeps more of the end; a provider may report input
+   *  tokens as a stream starts and output tokens as it ends). `body`: the body
    *  its request was sent with (`apply`'s), so what the request offered (a hosted tool it did not offer never ran) is
    *  read from the request, never guessed from the answer's words. */
   usageOf(text: string, body?: Record<string, unknown>): ProxyUsage | undefined;
+  /** How many characters of an answer's end the proxy keeps for `usageOf`, `filtered` and `cut`: for a policy that reads
+   *  its terminal event whole, where a provider repeats the request's instructions and tools in it. Default 64 KiB. */
+  usageWindow?: number;
   /** Whether the provider stopped a completed answer on its content filter (a refusal), read from its text as `usageOf`
    *  reads it, never by matching its words, and from `lineStarts`, the start of each of its last whole lines (16 KiB of
    *  each, for a line longer than the text kept). Absent: the policy cannot tell, and no answer is read as stopped. */
@@ -2733,10 +2737,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (finish.filter.kind !== "draining") controller.abort();
     });
     let head = "";
-    /** At least the answer's last USAGE_WINDOW characters, at most twice that: cut back only once it doubles, so keeping
+    /** How much of the answer's end is kept (policy.usageWindow), and the longest line and event read whole. */
+    const window = policy.usageWindow ?? USAGE_WINDOW;
+    /** At least the answer's last `window` characters, at most twice that: cut back only once it doubles, so keeping
      *  it costs each piece its own length, never a copy of the window (`lastOf` reads the window from it). */
     let tail = "";
-    const lastOf = (text: string): string => (text.length > USAGE_WINDOW ? text.slice(-USAGE_WINDOW) : text);
+    const lastOf = (text: string): string => (text.length > window ? text.slice(-window) : text);
     let length = 0;
     /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
     let outputUntold = hooks.began !== undefined;
@@ -2824,7 +2830,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       tellCut(text);
     };
     /** The answer's events, whole, at most a window of each: what tellEvent reads. */
-    const events = eventReader(USAGE_WINDOW);
+    const events = eventReader(window);
     /** One whole event of a successful answer: whether it is the provider's error, read by streamErrorOf as the booking
      *  reads the answer's end, so the two never disagree on an event, and whether this proxy had aborted then. And when its
      *  data came on several lines, its stops, from its data on one `data:` line (a space where the format joins with a
@@ -3003,12 +3009,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
             const part = lines[at]!;
             if (lineStart.length < LINE_START) lineStart += part.slice(0, LINE_START - lineStart.length);
             lineLength += part.length;
-            line = lineLength <= USAGE_WINDOW ? line + part : "";
+            line = lineLength <= window ? line + part : "";
             if (at < lines.length - 1) {
-              if (turnSpan && upstream.ok && lineLength <= USAGE_WINDOW) toolCalls += toolCallsIn(line);
+              if (turnSpan && upstream.ok && lineLength <= window) toolCalls += toolCallsIn(line);
               starts.push(lineStart);
               if (starts.length > LINE_STARTS) starts.shift();
-              if (upstream.ok && lineLength > 0) tellStops(lineLength > USAGE_WINDOW ? lastOf(tail + text) : line);
+              if (upstream.ok && lineLength > 0) tellStops(lineLength > window ? lastOf(tail + text) : line);
               lineStart = "";
               lineLength = 0;
               line = "";
@@ -3031,7 +3037,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // A whole JSON body (no event stream) may be printed across lines, so no one line holds its stop: while it fits the
           // window, it is read whole at each piece that may close it (ends in "}"), which is a few pieces, never one each.
           if (wholeBody === undefined && text.trimStart() !== "") wholeBody = (tail + text).trimStart().startsWith("{");
-          if (upstream.ok && wholeBody && length + text.length <= USAGE_WINDOW && text.trimEnd().endsWith("}")) tellStops(tail + text);
+          if (upstream.ok && wholeBody && length + text.length <= window && text.trimEnd().endsWith("}")) tellStops(tail + text);
           // A client gone after the stop was told is written nothing more: the answer is read on for its usage alone.
           const out = relay.push(text);
           await downstream.write(out);
@@ -3041,7 +3047,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           sentOf.push(out);
           if (head.length < USAGE_WINDOW) head += text.slice(0, USAGE_WINDOW - head.length);
           tail += text;
-          if (tail.length > 2 * USAGE_WINDOW) tail = tail.slice(-USAGE_WINDOW);
+          if (tail.length > 2 * window) tail = tail.slice(-window);
         }
         if (downstream.stalled) throw controller.signal.reason;
         downstream.holdStall();
@@ -3128,11 +3134,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (!seen?.ok) {
       ({ usage, usd, own, tableUsd, erredIn } = readEarlyBooking(
         seen?.status, failedCode, answeredErrorRead, asked, policy, options,
-        () => length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`, wordsOf, say,
+        () => length <= window ? tail : `${head}\n${lastOf(tail)}`, wordsOf, say,
       ));
     } else {
       let unread = false;
-      const kept = length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`;
+      const kept = length <= window ? tail : `${head}\n${lastOf(tail)}`;
       try {
         usage = policy.usageOf(kept, body);
       } catch (error) {
@@ -3182,7 +3188,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // The turn's facts, from an answer that reached its client whole: its input as billed (else the request's bound, the
       // provider's or the local count), its output, and its calls (a whole JSON body's read from it whole).
       if (turnSpan && answered?.ok && failed === undefined && translated === undefined && refusedIn === undefined) {
-        const calls = wholeBody ? (length <= USAGE_WINDOW ? toolCallsInBody(tail) : undefined) : toolCalls;
+        const calls = wholeBody ? (length <= window ? toolCallsInBody(tail) : undefined) : toolCalls;
         const read = !unread && Number.isSafeInteger(billedInput) && billedInput > 0;
         turnSpan.open({ ...(read ? { inputTokens: billedInput, outputTokens: usage.output } : inputTokensMax === undefined ? {} : { inputTokens: inputTokensMax }), ...(calls === undefined ? {} : { calls }) });
       }
@@ -3231,7 +3237,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       let stoppedCachedInput: number | undefined;
       if (stoppedByClient && usd === null) {
         try {
-          stopInput = routeInput ?? inputReadOf(policy.inputReadOf?.(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`));
+          stopInput = routeInput ?? inputReadOf(policy.inputReadOf?.(length <= window ? tail : `${head}\n${lastOf(tail)}`));
         } catch (error) {
           say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -3269,7 +3275,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       say(`model proxy (${policy.id}): afterRequest threw; the request was answered and not booked`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     }
     // An answer whose stop no piece showed before it ended (a whole JSON body): read whole once it is booked.
-    if (seen?.ok) tellStops(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`);
+    if (seen?.ok) tellStops(length <= window ? tail : `${head}\n${lastOf(tail)}`);
     settled();
   };
 

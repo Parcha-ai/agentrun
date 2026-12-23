@@ -7,6 +7,7 @@ import { format, workflowLabels } from "../labels";
 
 import { type EditResult, locate, schemaUsers, setField, setSchema, type WorkflowDocument } from "@dsl/edit";
 import { workflowGraph } from "@dsl/graph";
+import { mcpCallTool } from "./mcpTool";
 import { type NodeField, nodeAt } from "./nodeFields";
 
 /** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (apps/console/src/lib/v2.ts) is one, so
@@ -17,8 +18,9 @@ export type NodeFormCapabilities = {
   /** The server's tools: whether each runs here and why not, what it does, whether a call node calls it, and whether it
    *  is a host tool over the run's own (`meta`), which nothing names; `output_schema`, the JSON Schema of what a call
    *  node gets back from it, and `input_schema`, of the args a call node gives it, where the tool declares them
-   *  (pdf_pages, llm). */
-  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean; output_schema?: Record<string, unknown>; input_schema?: Record<string, unknown> }[];
+   *  (pdf_pages, llm). A host adds the tools of the apps it connects (`mcp:<server>/<tool>`), each with the `title` it
+   *  reads by in place of its name. */
+  tools?: readonly { name: string; title?: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean; output_schema?: Record<string, unknown>; input_schema?: Record<string, unknown> }[];
   workflows?: {
     /** The tools a workflow's model node may name. */
     node_tools?: readonly string[];
@@ -128,13 +130,15 @@ export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeFie
   if (field.name === "tools" && nodeTools.length) {
     const named = Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
     const offers = nodeTools.map((name) => tools.find((tool) => tool.name === name) ?? { name, available: true });
-    return { ...keepAll(named, offers.map((offer) => toolChoice(offer, named.includes(offer.name), words)), words.unsupportedTool), none: words.noTools };
+    const options = offers.map((offer) => toolChoice(offer, named.includes(offer.name), words));
+    return { ...keepAll(named, [...options, ...mcpChoices(named, options, words)], words.unsupportedTool), none: words.noTools };
   }
   // A call node calls a host's tool by its address: one the server lists, or another it binds (an MCP tool a revision
   // grants), so one off the list may be typed.
   const calls = tools.filter((tool) => tool.calls && !tool.meta);
   if (field.name === "tool" && calls.length) {
-    return { ...keep(value, calls.map((tool) => toolChoice(tool, tool.name === value, words)), words.unsupportedCall), other: words.anotherTool };
+    const options = calls.map((tool) => toolChoice(tool, tool.name === value, words));
+    return { ...keep(value, [...options, ...mcpChoices(typeof value === "string" ? [value] : [], options, words)], words.unsupportedCall), other: words.anotherTool };
   }
   // A decision node's model among those its provider lists here, its provider being the default where it names none. A
   // closed list keeps a model off it as the document names it; another's opens one off it under the choice to type one.
@@ -175,10 +179,17 @@ export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeFie
 type ToolOffer = NonNullable<NodeFormCapabilities["tools"]>[number];
 /** A tool as a choice: what it does, or why it does not run here, and shut then unless the node names it already. */
 const toolChoice = (tool: ToolOffer, named: boolean, words: typeof workflowLabels): Choice => ({
-  value: tool.name, label: tool.name,
+  value: tool.name, label: tool.title ?? tool.name,
   ...(tool.available
     ? (tool.blurb ?? tool.summary ? { description: tool.blurb ?? tool.summary } : {})
     : { description: tool.reason ?? words.unavailable, ...(named ? {} : { disabled: true }) }),
+});
+
+/** The MCP tools among `named` that `options` lack, each by its own name with its server's under it: a node may name any
+ *  tool of a server the agent reaches, so none reads as one the server refuses. */
+const mcpChoices = (named: readonly string[], options: readonly Choice[], words: typeof workflowLabels): Choice[] => named.flatMap((name) => {
+  const mcp = options.some((option) => option.value === name) ? null : mcpCallTool(name);
+  return mcp ? [{ value: name, label: mcp.tool, description: format(words.mcpTool, mcp) }] : [];
 });
 
 /** `options`, with the document's value added when they lack it. */

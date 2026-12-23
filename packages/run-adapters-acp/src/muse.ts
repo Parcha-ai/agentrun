@@ -17,7 +17,9 @@
 //  - its sandbox probe pointed at a path that does not exist (TBH_LINUX_SANDBOX_EXE), so it starts no process of its
 //    own, and every request it would send through HTTP(S)_PROXY to a dead loopback port, loopback exempt; its own update
 //    off (MUSE_NO_AUTO_UPDATE);
-//  - its sessions in `$XDG_DATA_HOME/muse/sessions`, mirrored so another runner's Muse loads them (session/load).
+//  - its sessions in `$XDG_DATA_HOME/muse/sessions`, mirrored so another runner's Muse loads them (session/load),
+//    our MCP server under one name across a run's starts (mcpConfigs, server-name.ts): a resumed session's model may
+//    call our tools as its history spells them, and any other name ends the run.
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
 import { MCP_SERVER } from "./calls.js";

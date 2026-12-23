@@ -27,6 +27,9 @@ export type GraphMarks = {
   selected?: { path: string; item?: number | null } | null;
   /** What a run's model nodes ran on, by path: the model, and the tier the node asked for when it named one. */
   ran?: Record<string, { model: string; tier?: string }>;
+  /** What a person reads for an MCP tool, by the name a call node gives it (`mcp:<server>/<tool>`); one not here reads by
+   *  its own name. */
+  toolTitles?: Record<string, string>;
 };
 
 const NS = "http://www.w3.org/2000/svg";
@@ -136,10 +139,16 @@ function look(ctx: Ctx, path: string) {
 }
 
 /** A node's group holds its own shapes only, so a state's class never reaches the nodes drawn inside it. */
+/** The MCP tool a call node names: its server, and its title where the marks have one. */
+function mcpOf(ctx: Ctx, name: string | undefined) {
+  const mcp = name ? mcpCallTool(name) : null;
+  return mcp && { ...mcp, tool: ctx.marks.toolTitles?.[name!] ?? mcp.tool };
+}
+
 function group(ctx: Ctx, node: Node, shape: string) {
   const l = look(ctx, node.path);
   const meta = ctx.marks.meta?.[node.path];
-  const mcp = meta?.tool ? mcpCallTool(meta.tool) : null;
+  const mcp = mcpOf(ctx, meta?.tool);
   const ran = ctx.marks.ran?.[node.path];
   const shownModel = meta?.decision ? (ran?.model ?? meta.model) : meta?.model;
   let title = `${node.label} (${kindLabel(ctx.words, node.kind).toLowerCase()}${mcp ? `: ${format(ctx.words.onServer, mcp)}, ${ctx.words.mcpHint.charAt(0).toLowerCase() + ctx.words.mcpHint.slice(1)}` : node.via ? ` ${ctx.words.viaLabel} ${node.via}` : ""}${meta?.provider ? `, ${meta.provider}${shownModel ? ` ${shownModel}` : ""}` : ""}${ran && !meta?.decision ? `, ${ranOnWords(ran, ctx.words)}` : ""})`;
@@ -181,7 +190,7 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
   const nq = meta?.questions?.length ?? 0;
   // An MCP server's tool (`mcp:<server>/<tool>`) reads as "<tool> on <server>", with an MCP badge; any other by its name.
   // A model node a run ran names its tier and the model it ran on; a decision's model is on its chip row.
-  const mcp = meta?.tool ? mcpCallTool(meta.tool) : null;
+  const mcp = mcpOf(ctx, meta?.tool);
   const ran = ctx.marks.ran?.[node.path];
   const name = kindLabel(ctx.words, node.kind).toLowerCase();
   const kind = (ran && !meta?.decision ? kindWithModel(name, ran, ctx.words) : name) + (mcp ? ` · ${format(ctx.words.onServer, mcp)}` : meta?.tool ? ` · ${meta.tool}` : node.via ? ` · ${node.via}` : "") + (meta?.decision && nq ? ` · ${nq} ${nq === 1 ? ctx.words.question : ctx.words.questions}` : "");
