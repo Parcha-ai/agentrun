@@ -406,6 +406,8 @@ export interface AdapterRunSpec {
    *  row opens it from the run's launch again before the command reaches the session, so a message's key (a replacement,
    *  or a run's first) is the one its next request carries. Absent: no gateway here, and the routes read the server's keys. */
   readonly modelKey?: { fresh(): Promise<void>; everHeld(): boolean };
+  /** The run's start asked to wait, not end, when the gateway refuses its own model key (RunCreate `on_model_key_spent`). */
+  readonly waitsOnSpentKey?: true;
   /** The JSON Schema the run's final answer's last json block meets (its revision's definition.output_schema). An answer
    *  that misses it is asked again once, in the same session under the same cap (the output contract's retry); absent:
    *  the run's answer is never checked here. */
@@ -2061,6 +2063,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let refusedOwn = false;
         /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
         let pendingPause: Refusal | undefined;
+        /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
+        let spentKey: { said: string; at: string } | undefined;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
          *  booked spend summed, as the cap reads it; the bound, its model session's requests' since the cost last fit, so a
          *  cache miss within that bound pauses the run at its next request instead. Undefined while it fits, with no cap, or
@@ -2492,6 +2496,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),
+          // The gateway refused the run's own key on a run that waits for it: the turn's end below says so. A run that
+          // holds no key of its own spends the server's, and its refusal ends it as before.
+          ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said: string) => void (spentKey = { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
           // A request that took it and left before its admission gives it back: the next request may take it at once.
           noteReturned: (note) => {
             if (carried?.turn === undefined && carried?.words === note) carried = undefined;
@@ -2944,6 +2951,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(port.note ? { note: port.note.bind(port) } : {}),
           ...(port.noteReturned ? { noteReturned: port.noteReturned.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
+          ...(port.keySpent ? { keySpent: port.keySpent.bind(port) } : {}),
         };
         // What the request that just answered cost, once the session's requests are booked (bookingOfAnswer): its own
         // booking's figure, null when unknown; a side request's is given and never read. A refused request's record is its $0.
@@ -3754,6 +3762,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           askCut.done();
           // What the model said last, on the record before the run's end.
           await record?.flushText();
+          // The gateway's refusal of the run's key, told while this turn ran; a turn that completed all the same (a side
+          // call's refusal) is not waiting on it.
+          const keyRefused = outcome.status === "completed" ? undefined : spentKey;
+          spentKey = undefined;
           // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
           // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live
           // claim alone: an unattached run whose harness interrupted its turn holds for no one, and its loop ends it. On
@@ -3802,6 +3814,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
           else if (over) data = { state: "failed", summary: over, cause: "limit" };
           else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: stoppedBy.ends === "platform" ? "platform" : "refused" };
+          else if (keyRefused && !refused && !loopStop.snapshot.reason) {
+            // The turn is over and the run is not, as after a person's stop: the next message, with its new key, goes on.
+            data = { state: "stopped", outcome: "stopped", summary: "the gateway refused the run's model key: its budget is spent or it is blocked", modelKeySpent: keyRefused };
+          }
           else if (outcome.status !== "completed" && staleReads && !refused) {
             // A client can also give up before the retry limit. This pause
             // needs fresh usage, so it must not ask for a cap raise.

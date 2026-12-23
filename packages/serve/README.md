@@ -2614,6 +2614,17 @@ Custody, as for a per_run MCP server's `mcp_auth`:
   keeps failing, the message waits untaken and is delivered again, never run on the key held before it or the
   server's. A stop or cancel sent after it still reaches the run. A message without one keeps the key the run holds.
 
+**Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
+refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
+turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
+and `at`). The refused request costs nothing and is not asked again. A message with a new `model_key` starts the next
+turn of the same run, its conversation, files and finished steps kept; a tool call or sub-agent still in flight is cut
+as a stop cuts it. A cancel ends the waiting run; a stop changes nothing, as on any stopped run. The default, `fail`,
+fails the run, as does every other refusal: a provider's 402 or rate limit, a revoked key, the run's own cap. It acts
+on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media
+program, a backend SDK run and cursor fail as before. `capabilities.features.model_key_spent_wait` says the server
+takes it.
+
 **The revoke contract: `learning_work`.** The write that ends a run's turn erases its key from the store. Every model
 request tied to the turn finishes before then: the job, its subagents, its learned workflows' nodes, its end-of-run
 compile turn. A run that learns also starts learning work on its key at its end: a learned workflow's check (replay

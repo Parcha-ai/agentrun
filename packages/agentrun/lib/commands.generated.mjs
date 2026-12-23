@@ -4123,6 +4123,16 @@ export const COMMANDS = [
         "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. While the ceiling is above the cap, a model request the cap or that key would send with less output than it asks is not sent: the run parks for a raise to the least cap that sends it whole (`pending.least_cap_usd`), where without a ceiling, or with one below that least cap, it is sent with that less output and an answer it cuts fails the run (`cap_cut`). Requests sized to an output share (agy) are still sent cut under a ceiling, without parking. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
       },
       {
+        "name": "on_model_key_spent",
+        "type": "string",
+        "enum": [
+          "wait",
+          "fail"
+        ],
+        "required": false,
+        "description": "What the run does when the model gateway refuses a request on its own `model_key` because the key's budget is spent, or the key or its team is blocked, before any provider was called. `fail`, the default: the run fails, as before. `wait`: the turn ends and the run waits, status input_required, state idle, `pending.kind` model_key_spent; the next message (with its new `model_key`) starts the next turn of the same run, its conversation, files and finished steps kept. Holds for the whole run. It acts on a run with a `model_key` of its own, on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media program, a backend SDK run and cursor (billed to its own plan) fail as before. An upstream provider's refusal (a 402, a rate limit), a revoked key and the run's own cap end the run as before. A server whose `capabilities.features.model_key_spent_wait` is not true refuses the field (422)."
+      },
+      {
         "name": "raises",
         "type": "string",
         "enum": [
@@ -5006,6 +5016,16 @@ export const COMMANDS = [
         "type": "number",
         "required": false,
         "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. While the ceiling is above the cap, a model request the cap or that key would send with less output than it asks is not sent: the run parks for a raise to the least cap that sends it whole (`pending.least_cap_usd`), where without a ceiling, or with one below that least cap, it is sent with that less output and an answer it cuts fails the run (`cap_cut`). Requests sized to an output share (agy) are still sent cut under a ceiling, without parking. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "on_model_key_spent",
+        "type": "string",
+        "enum": [
+          "wait",
+          "fail"
+        ],
+        "required": false,
+        "description": "What the run does when the model gateway refuses a request on its own `model_key` because the key's budget is spent, or the key or its team is blocked, before any provider was called. `fail`, the default: the run fails, as before. `wait`: the turn ends and the run waits, status input_required, state idle, `pending.kind` model_key_spent; the next message (with its new `model_key`) starts the next turn of the same run, its conversation, files and finished steps kept. Holds for the whole run. It acts on a run with a `model_key` of its own, on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media program, a backend SDK run and cursor (billed to its own plan) fail as before. An upstream provider's refusal (a 402, a rate limit), a revoked key and the run's own cap end the run as before. A server whose `capabilities.features.model_key_spent_wait` is not true refuses the field (422)."
       },
       {
         "name": "raises",

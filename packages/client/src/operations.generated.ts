@@ -638,6 +638,10 @@ export type RunSummary = {
     expires_at: string;
   } | {
     kind: "stopped";
+  } | {
+    kind: "model_key_spent";
+    said: string;
+    at: string;
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -1067,6 +1071,10 @@ export type Run = {
     expires_at: string;
   } | {
     kind: "stopped";
+  } | {
+    kind: "model_key_spent";
+    said: string;
+    at: string;
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -1281,6 +1289,7 @@ export type RunCreateInline = {
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
+  on_model_key_spent?: "wait" | "fail";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1414,6 +1423,7 @@ export type RunCreate = {
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
+  on_model_key_spent?: "wait" | "fail";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1879,6 +1889,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
   run_tool_denies?: boolean;

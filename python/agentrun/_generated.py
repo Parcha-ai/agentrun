@@ -1361,6 +1361,7 @@ __all__ = [
     "RunPending4",
     "RunPending5",
     "RunPending6",
+    "RunPending7",
     "RunPlace1",
     "RunPlace2",
     "RunRecordingsItem",
@@ -1404,6 +1405,7 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending7",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -3976,7 +3978,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     error: RunError | None
     learning: RunSummaryLearning | None
     review: RunSummaryReview | None
-    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | None
+    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | RunSummaryPending7 | None
     imported_from: RunSummaryImportedFrom | None
     trigger: RunSummaryTrigger | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
@@ -4390,6 +4392,12 @@ class RunSummaryPending5(TypedDict):
 
 class RunSummaryPending6(TypedDict):
     kind: Literal["stopped"]
+
+
+class RunSummaryPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class RunSummaryImportedFrom(TypedDict):
@@ -7935,7 +7943,7 @@ class Run(_RunRequired, total=False):
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
-    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | None
+    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | RunPending7 | None
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
@@ -8314,6 +8322,12 @@ class RunPending5(TypedDict):
 
 class RunPending6(TypedDict):
     kind: Literal["stopped"]
+
+
+class RunPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class RunImportedFrom(TypedDict):
@@ -10244,6 +10258,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
+    on_model_key_spent: Literal["wait", "fail"]
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -10938,6 +10953,7 @@ class RunCreate(_RunCreateRequired, total=False):
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
+    on_model_key_spent: Literal["wait", "fail"]
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -11677,6 +11693,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
     run_tool_denies: bool

@@ -531,6 +531,9 @@ export interface EndData {
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;
   readonly summary?: string;
+  /** A stopped end that waits on the run's model key: the gateway refused it for a spent budget or a block, in these
+   *  words, at this time. The run reads `pending` kind model_key_spent until a message continues it. */
+  readonly modelKeySpent?: { readonly said: string; readonly at: string };
   /** A failed end's class (failure-cause.ts FailureCause): which part of the run failed, beside its words (`summary`).
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
