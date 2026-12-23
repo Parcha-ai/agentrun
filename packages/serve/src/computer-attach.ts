@@ -975,8 +975,6 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
     if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
-    // Before the close, as the redial may reach another server at once.
-    await told(id, presence?.moving(id, PAIRED_BRING_MS));
     closeAttach(ws, ATTACH_CLOSE.going, why);
   };
 
