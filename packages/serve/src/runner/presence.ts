@@ -13,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
-import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
+import { HOST_LOGIN_PROVIDERS, type HostLoginProvider, isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 
@@ -422,10 +422,39 @@ export function knowsModelLogin(version: string | null, server: string = RUNNER_
   return knowsSince(MODEL_LOGIN_FLOOR, version, server);
 }
 
-/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
- *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
-export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+/** The first release whose runners run a run on a ChatGPT login its host supplies (`model_access` provider `chatgpt`). A
+ *  runner that knows the field and not the provider can't read the launch, and refuses every such claim. By
+ *  EXPECT_MODE_FLOOR's rule: past the newest release tag when this was written (v0.1.0-beta.1226), with room for the
+ *  releases cut before it lands; once it has shipped, the floor moves down to the first release tag that carries it. */
+export const CHATGPT_LOGIN_FLOOR = "0.1.0-beta.1250";
+
+/** Whether a runner whose row says `version` runs a run on its host's ChatGPT login (CHATGPT_LOGIN_FLOOR), by knowsLearn's
+ *  rule. */
+export function knowsChatGPTLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(CHATGPT_LOGIN_FLOOR, version, server);
+}
+
+/** The providers of `model_access` every runner seen within RUNNER_STALE_MS runs, or all of them with none there:
+ *  features.model_login_providers, where the server takes `model_access` at all. */
+export async function modelLoginProvidersKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<HostLoginProvider[]> {
+  const live = await runners.live(RUNNER_STALE_MS);
+  return HOST_LOGIN_PROVIDERS.filter((provider) => live.every((row) => (provider === "chatgpt" ? knowsChatGPTLogin : knowsModelLogin)(row.version, build)));
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin; a `chatgpt` login's,
+ *  knowsChatGPTLogin) is there: such a runner could claim the run and run it on a key, or fail it. 503 `unavailable`,
+ *  retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, provider: HostLoginProvider = "claude", build: string = RUNNER_VERSION): Promise<void> {
+  if (provider === "chatgpt") return refuseWhileEarlierRunner(runners, build, knowsChatGPTLogin, "model_access on a ChatGPT login", CHATGPT_LOGIN_FLOOR, "it could claim this run and can't run it on its host's ChatGPT login");
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Refuses what brings a run already started back to a claim (a message, a raise of its cap, an approval's answer, an
+ *  attach that wakes it), its launch on `login`'s provider, while a runner that can't read that launch is there: such a
+ *  runner could claim the turn and fail it. A ChatGPT login's alone: every runner a Claude login's run started among reads
+ *  its launch. 503 `unavailable`, retryable: called before anything is written. A stop or cancel never waits on it. */
+export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "live">, login: HostLoginProvider | undefined, build: string = RUNNER_VERSION): Promise<void> {
+  if (login === "chatgpt") await refuseModelLoginWhileEarlierRunner(runners, login, build);
 }
 
 /** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of

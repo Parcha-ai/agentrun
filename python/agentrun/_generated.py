@@ -10310,7 +10310,7 @@ class RunCreateInlineSubagents(TypedDict, total=False):
 
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -10999,7 +10999,7 @@ class RunCreateSubagents(TypedDict, total=False):
 
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude"]
+    provider: Literal["claude", "chatgpt"]
     connection_id: str
     generation: int
 
@@ -11689,6 +11689,7 @@ class Features(_FeaturesRequired, total=False):
     run_onepassword: bool
     github_operator: bool
     model_login: bool
+    model_login_providers: list[Literal["claude", "chatgpt"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool

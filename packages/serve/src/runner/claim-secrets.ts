@@ -89,6 +89,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
+  const hostPlan = onHostPlan(launch);
   const modelRefused = launch.hold?.refused !== undefined;
   // A run that sends no model key (sendsNoModelKey) lays none, so its claim reads none for the run: a key it never lays is
   // never read for it (the run's redactors still hold every sealed secret: store-secrets.ts holdStored). A run with
@@ -119,7 +120,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !((keyless || hostPlan) && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const browserComputer = revision.kind === "agentic" && revision.body.computer?.kind === "browser";
@@ -153,7 +154,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // a run that can reach a plan model: one pinned to a key's model (and its tiers on keys) never holds the sign-in, which
   // renews and spends the person's plan for any process that holds it.
   // With the loop's handBack, a renewal refused because the runner is closing hands the run back (handingBack).
-  const plan = keyless ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
+  const plan = keyless || hostPlan ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
   return plan && reachesPlan(withPlan({ ...working }, plan), scoped, revision) ? withPlan(env, plan) : env;
 }
 
@@ -164,6 +165,11 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
  *  has no model of its own to send a key for. Such a run is laid no model key (claimSecrets), and its own process is
  *  handed none, a saved gateway's neither (run-child-host.ts). */
 export const sendsNoModelKey = (launch: Pick<RunLaunch, "model" | "hold">, env: NodeJS.ProcessEnv): boolean => launch.hold?.refused !== undefined || Boolean(env[FAUX_ENV]) || launch.model?.provider === FAUX_PROVIDER;
+
+/** Whether a run is on its host's ChatGPT login (model-access.ts): it goes on that login alone, so its claim lays it no
+ *  model key, its process is handed none (a gateway's saved in Settings neither: run-child-host.ts), and this server's own
+ *  ChatGPT sign-in is never read for it. */
+export const onHostPlan = (launch: Pick<RunLaunch, "modelAccess">): boolean => launch.modelAccess?.provider === "chatgpt";
 
 const onPlan = (model: string | undefined): boolean => model?.startsWith(`${PLAN_PROVIDER}/`) === true;
 

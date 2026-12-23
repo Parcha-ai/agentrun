@@ -156,7 +156,7 @@ import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.
 import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
-import { harnessBehind, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, modelLoginKnown, offersRunnersRun, operatorSystemKnown, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { harnessBehind, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -189,7 +189,7 @@ import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
 import { defaultTools, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
-import { hostLoginAnswers, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
+import { hostLoginAnswers, type HostLoginProvider, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
 import { modelLoginCheck } from "./model-login-claim.js";
 import { modelLoginStore, SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { exportReadsOverStore } from "./run-export-store.js";
@@ -308,7 +308,7 @@ import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, TOOL_SETTINGS_KEY, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { followSettings, type SettingsFollower } from "./settings-follow.js";
-import { wakeAnsweredBySetting } from "./settings-wake.js";
+import { loginTurnReadable, wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { listedEffect, noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
@@ -1151,6 +1151,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
        *  capabilities route); false here. */
       model_login: false as boolean,
+      /** The providers whose logins `model_access` takes here (model-access.ts HOST_LOGIN_PROVIDERS): each one every live
+       *  runner runs (runner/presence.ts modelLoginProvidersKnown), and none while `model_login` is false. */
+      model_login_providers: [] as readonly HostLoginProvider[],
       /** A host keeps one sealed model login per connection at a reserved place on the workspace's own disk
        *  (modelloginstore/1, model-login-store.ts). Only while this server keeps workspace disks (Mode 2), which its answer
        *  says (the capabilities route); false here. */
@@ -2395,7 +2398,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, stopping, mcpServers, heldEmailPassword, heldCalendar,
     settings, recompose, log,
     readTools: () => loadToolSettings(store),
-    wake: (read, before) => wakeAnsweredBySetting(store, read, before),
+    wake: (read, before) => wakeAnsweredBySetting(store, read, before, (runId) => loginTurnReadable(store, runId)),
     grants: (request) => secretGrantsRoute(store.settings, request),
     email: (name, body) => emailRoute({ store, sealKey }, name, body),
     calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),
@@ -4359,6 +4362,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // then: queued for the runner that checks it.
       const apart = options.runnerApart ? await runnersIsolation(store.runners, store.settings).catch(() => ({ kind: "unsaid" as const })) : undefined;
       const kept = apart === undefined || apart.kind === "none" ? isolation : apart.kind === "uid" ? "uid" : "process";
+      const loginProviders = modelLoginServed({ launchHook: options.launchHook !== undefined, isolation: apart?.kind === "none" ? "uid" : kept }) ? await modelLoginProvidersKnown(store.runners).catch(() => []) : [];
       // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
       // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
@@ -4386,7 +4390,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
       // One read of the computers' view: the kinds offered (computers.ts computerCapabilities) and the providers ready here.
       const computerView = await computersOf().view({ scoped: workspaceNow() !== undefined });
-      const doc = { ...answer, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: modelLoginServed({ launchHook: options.launchHook !== undefined, isolation: apart?.kind === "none" ? "uid" : kept }) && (await modelLoginKnown(store.runners).catch(() => false)), model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
+      const doc = { ...answer, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginProviders.includes("claude"), model_login_providers: loginProviders, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

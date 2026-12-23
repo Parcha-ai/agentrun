@@ -1,11 +1,12 @@
 // A run on a model login its host supplies (RunCreate `model_access`, modellogin/1): the host names one of its own
-// connections to a person's Claude plan, `{ kind: "host_login", provider: "claude", connection_id, generation }`, and the
-// run's model requests go to Anthropic on that login, never on a model key. AgentRun keeps no credential for it: the
+// connections to a person's plan, `{ kind: "host_login", provider, connection_id, generation }`, and the run's model
+// requests go to the plan's vendor on that login, never on a model key: `claude`, a Claude plan, to Anthropic from the
+// claude-agent harness; `chatgpt`, a ChatGPT plan, to OpenAI from Codex. AgentRun keeps no credential for it: the
 // connection is the host's, named by an opaque id and the generation the host holds it at.
 //
 // Such a run spends nothing on any key, so everything that would spend on one is refused rather than paid in silence: a
-// model key beside it (which would otherwise win), a model other than Anthropic's own Claude, a harness other than
-// claude-agent, any other way of running (a workflow, a pane, a trigger's run, a held computer, a native, SDK or media
+// model key beside it (which would otherwise win), a model other than the login's own (Anthropic's Claude; a ChatGPT
+// plan's, `chatgpt/<model-id>`), a harness other than the login's, any other way of running (a workflow, a pane, a trigger's run, a held computer, a native, SDK or media
 // run), learning (its compile turn and its learned workflows' tiers), sub-agents, the fal tool, and web tools whose page
 // checks or ranking would spend a model on the server's key. Each refusal is a field issue at `model_access` with its own
 // `code`, before anything is written. A claim checks the same again (claimRefusal), since a launch outlives the server
@@ -14,9 +15,11 @@
 // Only a server token sets it (routes/run-create.ts), and only where the server has a launch hook (its host) and runs each
 // run as a user of its own (run isolation `uid`): capabilities.features.model_login. The login itself is asked of the
 // launch hook's host by the run's own process, sealed to a key pair it makes for its claim (runner/host-model-login.ts,
-// model-login-envelope.ts), and reaches the run's model routes through its own carrier on the claim's model env
-// (withHostModelLogin), never the local login's (claude-login.ts), so switching this machine's Claude Code login off never
-// touches it, and it never falls back to the local one.
+// model-login-envelope.ts), and reaches the run's model routes on the claim's model env: a Claude login through its own
+// carrier (withHostModelLogin), never the local login's (claude-login.ts), so switching this machine's Claude Code login
+// off never touches it, and it never falls back to the local one; a ChatGPT login as the env's plan reader
+// (chatgpt-plan.ts withPlan, runner/host-model-login.ts hostPlanOf), in the place of this server's own sign-in, which the
+// claim never reads (claim-secrets.ts).
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
 import type { InputIssue } from "./errors.js";
 import type { Json } from "./validate.js";
@@ -30,7 +33,19 @@ export const MODEL_ACCESS_FIELD = "model_access";
 /** Its one kind: a login the run's host supplies. */
 export const HOST_LOGIN = "host_login";
 /** The providers a host's login is taken for, and the harness that runs each. */
-export const HOST_LOGIN_HARNESSES: Readonly<Record<string, string>> = Object.freeze({ claude: "claude-agent" });
+export const HOST_LOGIN_HARNESSES = Object.freeze({ claude: "claude-agent", chatgpt: "codex" } as const);
+export type HostLoginProvider = keyof typeof HOST_LOGIN_HARNESSES;
+export const HOST_LOGIN_PROVIDERS = Object.freeze(Object.keys(HOST_LOGIN_HARNESSES)) as readonly HostLoginProvider[];
+const isProvider = (value: unknown): value is HostLoginProvider => (HOST_LOGIN_PROVIDERS as readonly unknown[]).includes(value);
+/** What each provider's login and models are called in a refusal's words. */
+const LOGIN_WORDS = Object.freeze({
+  claude: { login: "Claude", models: "Anthropic's own Claude models (anthropic/claude-...)", own: "Anthropic's own Claude model", name: "an anthropic/claude-... model" },
+  chatgpt: { login: "ChatGPT", models: "a ChatGPT plan's models (chatgpt/<model-id>)", own: "a ChatGPT plan's (chatgpt/<model-id>)", name: "a chatgpt/<model-id> model" },
+});
+/** chatgpt-plan.ts PLAN_PROVIDER, kept here for isObject's reason. */
+const CHATGPT_MODELS = "chatgpt";
+/** A model id as OpenAI names one: it goes to OpenAI as it is. */
+const CHATGPT_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** A connection id: opaque to AgentRun, a UUID or a host's own id. */
 /** A host's connection id, as a run (`connection_id`) and the sealed login kept for it (model-login-store.ts) name it. */
 export const CONNECTION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -43,7 +58,7 @@ export const modelLoginKeyOf = (runId: string): string => `model-login-key.${run
 /** A run's model access as its launch keeps it. */
 export interface ModelAccess {
   readonly kind: typeof HOST_LOGIN;
-  readonly provider: "claude";
+  readonly provider: HostLoginProvider;
   /** The host's connection, opaque here. */
   readonly connectionId: string;
   /** The generation the host holds the connection at: a later one replaces it, and the host refuses an earlier one. */
@@ -103,7 +118,7 @@ export const endedOnModelLogin = (error: string | undefined): boolean => error !
 export function modelAccessOf(value: unknown): ModelAccess | undefined {
   if (!isObject(value) || Object.keys(value).some((key) => !(ACCESS_KEYS as readonly string[]).includes(key))) return undefined;
   const { kind, provider, connection_id: id, generation } = value;
-  if (kind !== HOST_LOGIN || provider !== "claude") return undefined;
+  if (kind !== HOST_LOGIN || !isProvider(provider)) return undefined;
   if (typeof id !== "string" || !CONNECTION_ID.test(id)) return undefined;
   if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return undefined;
   return { kind, provider, connectionId: id, generation };
@@ -129,7 +144,7 @@ export function modelAccessBodyIssues(body: Record<string, unknown>, host: Model
   const value = body[MODEL_ACCESS_FIELD];
   if (value === undefined) return [];
   if (!modelAccessOf(value)) {
-    return [issue(MODEL_ACCESS_CODES.shape, `model_access is { "kind": "${HOST_LOGIN}", "provider": "claude", "connection_id": "<the host's connection id: 1 to 128 letters, digits, '.', '_', ':' or '-'>", "generation": <a whole number from 0> }.`, "wrong_type")];
+    return [issue(MODEL_ACCESS_CODES.shape, `model_access is { "kind": "${HOST_LOGIN}", "provider": ${HOST_LOGIN_PROVIDERS.map((one) => `"${one}"`).join(" or ")}, "connection_id": "<the host's connection id: 1 to 128 letters, digits, '.', '_', ':' or '-'>", "generation": <a whole number from 0> }.`, "wrong_type")];
   }
   const out: InputIssue[] = [];
   if (!host.launchHook) out.push(issue(MODEL_ACCESS_CODES.noHost, "model_access runs the run on a model login its host supplies, and this server has no host to supply one (no launch hook: AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET).", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
@@ -143,6 +158,8 @@ export function modelAccessBodyIssues(body: Record<string, unknown>, host: Model
 
 /** What a run's launch, as its start prepared it, must not be to run on its host's login. */
 export interface ModelAccessRun {
+  /** Whose login it is (absent: `claude`). */
+  readonly provider?: HostLoginProvider;
   readonly kind: string;
   readonly harness: string;
   readonly model?: { readonly provider: string; readonly modelId: string } | undefined;
@@ -180,17 +197,37 @@ export function hostLoginModel(model: { readonly provider: string; readonly mode
   return /^claude-[a-z0-9-]+$/.test(own) ? { provider: "anthropic", modelId: own } : undefined;
 }
 
+/** The model a run of `model` on its host's ChatGPT login runs: a ChatGPT plan's (`chatgpt/<model-id>`), as it is named.
+ *  Any other, OpenAI's own and a gateway's included, is undefined: the reference says who is billed, so no other is ever
+ *  read as one. */
+const hostPlanModel = (model: { readonly provider: string; readonly modelId: string } | undefined): { provider: string; modelId: string } | undefined =>
+  model?.provider === CHATGPT_MODELS && CHATGPT_MODEL_ID.test(model.modelId) ? { provider: model.provider, modelId: model.modelId } : undefined;
+
+/** The model a run of `model` on its host's `provider` login runs, or undefined where the login runs no such model. */
+export const hostLoginModelOf = (provider: HostLoginProvider, model: { readonly provider: string; readonly modelId: string } | undefined, gatewayProvider?: string): { provider: string; modelId: string } | undefined =>
+  provider === "chatgpt" ? hostPlanModel(model) : hostLoginModel(model, gatewayProvider);
+
+/** The model a revision's `model` names for a run on its host's ChatGPT login, read from the reference alone: this
+ *  server's own sign-in, keys and gateway choose nothing for it, and a server with none of them takes the run. A reference
+ *  with no provider, or none, names none. */
+export function planModelNamed(model: unknown): { provider: string; modelId: string } | undefined {
+  const slash = typeof model === "string" ? model.indexOf("/") : -1;
+  return slash > 0 ? { provider: (model as string).slice(0, slash), modelId: (model as string).slice(slash + 1) } : undefined;
+}
+
 /** What of `run` keeps it from its host's login, each as a field issue at `model_access`; empty where nothing does. */
 export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: string): InputIssue[] {
   const out: InputIssue[] = [];
   if (run.ownModelKey) out.push(issue(MODEL_ACCESS_CODES.modelKey, "A run on its host's model login takes no model_key: its model requests go on the login alone, never on a key.", "not_allowed", "Remove model_key, or model_access."));
   if (run.kind !== "agentic") out.push(issue(MODEL_ACCESS_CODES.mode, "A workflow run's model nodes go on a key: only an agent's run runs on its host's model login.", "not_allowed", "Remove model_access."));
   if (run.mode !== undefined) out.push(issue(MODEL_ACCESS_CODES.mode, `A ${run.mode} never runs on its host's model login.`, "not_allowed", "Remove model_access."));
-  const harness = HOST_LOGIN_HARNESSES.claude;
-  if (run.harness !== harness) out.push(issue(MODEL_ACCESS_CODES.harness, `A run on its host's Claude login runs on the ${harness} harness, and this agent's is ${run.harness}.`, "not_allowed", "Remove model_access, or start an agent on claude-agent."));
-  if (run.kind === "agentic" && !hostLoginModel(run.model, gatewayProvider)) {
+  const provider = run.provider ?? "claude";
+  const harness = HOST_LOGIN_HARNESSES[provider];
+  const words = LOGIN_WORDS[provider];
+  if (run.harness !== harness) out.push(issue(MODEL_ACCESS_CODES.harness, `A run on its host's ${words.login} login runs on the ${harness} harness, and this agent's is ${run.harness}.`, "not_allowed", `Remove model_access, or start an agent on ${harness}.`));
+  if (run.kind === "agentic" && !hostLoginModelOf(provider, run.model, gatewayProvider)) {
     const named = run.model ? `${run.model.provider}/${run.model.modelId}` : "none";
-    out.push(issue(MODEL_ACCESS_CODES.model, `A run on its host's Claude login runs Anthropic's own Claude models (anthropic/claude-...), and this run's model is ${named}.`, "not_allowed", "Name an anthropic/claude-... model on the agent, or remove model_access."));
+    out.push(issue(MODEL_ACCESS_CODES.model, `A run on its host's ${words.login} login runs ${words.models}, and this run's model is ${named}.`, "not_allowed", `Name ${words.name} on the agent, or remove model_access.`));
   }
   if (run.learns) out.push(issue(MODEL_ACCESS_CODES.learning, "This agent learns, and learning spends model requests on a key, never on its host's login.", "not_allowed", "Turn learning off for the agent, or remove model_access."));
   for (const tool of PAID_TOOLS) if (run.tools?.includes(tool)) out.push(issue(MODEL_ACCESS_CODES.paidTool, `The ${tool} tool spends on a key of the server's, never on its host's login.`, "not_allowed", `Remove ${tool} from the agent's tools, or model_access.`));
@@ -201,6 +238,8 @@ export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: strin
 
 /** What a claim of a run on its host's login knows of itself. */
 export interface ModelAccessClaim {
+  /** Whose login its launch names (absent: `claude`). */
+  readonly provider?: HostLoginProvider;
   readonly isolation: "uid" | "process";
   readonly harness: string;
   /** The run would stay in the runner's own process (an SDK, native, CLI-learning or pane run, or the learning harness). */
@@ -220,12 +259,14 @@ export interface ModelAccessClaim {
 export function claimRefusal(claim: ModelAccessClaim): { readonly code: string; readonly words: string } | undefined {
   const refuse = (code: string, words: string) => ({ code, words: `This run is on a model login its host supplies, and ${words}` });
   if (claim.isolation !== "uid") return refuse(MODEL_ACCESS_CODES.isolation, "this runner runs every run as its own user, where another run could read the login: it runs only where each run is a user of its own.");
-  if (claim.harness !== HOST_LOGIN_HARNESSES.claude || claim.inRunner) return refuse(MODEL_ACCESS_CODES.harness, `it runs only as a ${HOST_LOGIN_HARNESSES.claude} run in a process of its own.`);
+  const provider = claim.provider ?? "claude";
+  const harness = HOST_LOGIN_HARNESSES[provider];
+  if (claim.harness !== harness || claim.inRunner) return refuse(MODEL_ACCESS_CODES.harness, `it runs only as a ${harness} run in a process of its own.`);
   if (!claim.personStarted) return refuse(MODEL_ACCESS_CODES.mode, "a trigger's run or a learned workflow's never runs on it.");
   if (claim.modelKey) return refuse(MODEL_ACCESS_CODES.modelKey, "it holds a model key too: it never runs on a key in the login's place.");
   if (claim.learns) return refuse(MODEL_ACCESS_CODES.learning, "it learns, which spends on a key.");
   if (claim.subagents) return refuse(MODEL_ACCESS_CODES.subagents, "it starts sub-agents.");
-  if (!hostLoginModel(claim.model)) return refuse(MODEL_ACCESS_CODES.model, "its model is not Anthropic's own Claude model.");
+  if (!hostLoginModelOf(provider, claim.model)) return refuse(MODEL_ACCESS_CODES.model, `its model is not ${LOGIN_WORDS[provider].own}.`);
   if (!claim.source) return refuse(MODEL_ACCESS_CODES.noSource, "its server has no launch hook to fetch it from.");
   return undefined;
 }

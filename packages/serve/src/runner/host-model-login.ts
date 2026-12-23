@@ -17,7 +17,12 @@
 // native journals cut of it) before the CLI is handed it, never the runner's, which would keep it past the run. The
 // release (the spec's) drops it; the process ends with its claim. The runner never renews: a refusal is one new ask, and
 // the new token refused before the model answered on it ends the turn.
+//
+// A Claude login's token goes to the claude-agent CLI, which sends it itself. A ChatGPT login's (hostPlanOf) stays here:
+// the run's model proxy reads it for each request it sends OpenAI, and Codex holds the proxy's session key alone.
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
+import { CredentialUnavailable } from "@parcha/agentrun-kernel/host";
+import type { PlanReader } from "../chatgpt-plan.js";
 import { MIN_SECRET } from "../redact/secrets.js";
 import { holdSecret } from "../secrets.js";
 import { MODEL_LOGIN_FAILURES, type ModelAccess } from "../model-access.js";
@@ -59,7 +64,7 @@ export interface HostLoginClaim {
 export type HostLoginAsk = (ask: { readonly workerPublicKey: string; readonly refusedFingerprint?: string }) => Promise<ModelLoginAnswer>;
 
 /** The claim's login as its CLI reads it (the adapter's token mode), and its release. */
-export type HostModelLogin = ClaudeLoginToken & { release(): void };
+export type HostModelLogin = ClaudeLoginToken & Required<Pick<ClaudeLoginToken, "refused" | "refusedAgain">> & { release(): void };
 
 /** Each claim's key pair, for every login made for it: a session made again in one claim (after a fault) asks with the key
  *  the claim asked with before, the only one the server takes from it (model-login-claim.ts). */
@@ -139,6 +144,46 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
       held = undefined;
       refusedLast = undefined;
     },
+  };
+}
+
+/** A claim's ChatGPT `login` as its run's plan reader (chatgpt-plan.ts), for its one model `modelId`: the run's model proxy
+ *  asks it for a token at each request, as it asks this server's own sign-in on a run without one. A token near its end is
+ *  asked for again (token); one OpenAI answered 401 to is one new ask, whose token that same request goes again on; and a
+ *  second 401 ends the turn. Every refusal ends the turn in its typed words (CredentialUnavailable endsTurn), and is this
+ *  claim's last: a request still on its way is refused in the same words, and the host is asked nothing more. A login is
+ *  bound to one turn's claim, so the run's next message asks afresh. */
+export function hostPlanOf(login: HostModelLogin, modelId: string): PlanReader {
+  let ended: CredentialUnavailable | undefined;
+  /** Tokens OpenAI refused, told to the login once each: two requests out on one token are one refusal. */
+  const told = new Set<string>();
+  const endedIn = (error: unknown): never => {
+    if (error instanceof HostModelLoginRefused) ended ??= new CredentialUnavailable(error.message, { endsTurn: true });
+    throw ended ?? error;
+  };
+  const token = async (): Promise<string> => {
+    if (ended) throw ended;
+    const given = await login.token().catch(endedIn);
+    // Another request may have ended the turn while this one's ask was out.
+    if (ended) throw ended;
+    return given;
+  };
+  return {
+    state: "signed_in",
+    models: [modelId],
+    token,
+    refused: async (sent, refusal) => {
+      if (refusal?.again) return endedIn(login.refusedAgain());
+      const fingerprint = tokenFingerprint(sent);
+      if (!told.has(fingerprint)) {
+        told.add(fingerprint);
+        await login.refused(sent);
+      }
+      return token();
+    },
+    // Each token joins the claim's redactors before the login hands it (`hold`).
+    watch: () => {},
+    hostLogin: login.testBaseUrl === undefined ? {} : { testBaseUrl: login.testBaseUrl },
   };
 }
 

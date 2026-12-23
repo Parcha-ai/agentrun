@@ -6704,9 +6704,19 @@ once read; a background process's log) is not cut, and holds a token that stops 
 
 #### A run's model login from its host
 
-A host that supplies a model login (for example, a person's own Claude plan) starts a run with `model_access` (a server
-token's start alone; `features.model_login` says where it is taken). The run's model requests then go to Anthropic on a
-login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
+A host that supplies a model login (a person's own Claude or ChatGPT plan) starts a run with `model_access` (a server
+token's start alone; `features.model_login` says where it is taken). `model_access.provider` says whose login it is, and
+with it the run's one harness and its models; `features.model_login_providers` lists the ones taken here now:
+
+| `provider` | Harness | Model | The token goes to |
+|---|---|---|---|
+| `claude` | `claude-agent` | Anthropic's own Claude models | the run's Claude Code CLI |
+| `chatgpt` | `codex` | the agent's `chatgpt/<model id>` | the run's own model proxy, never Codex (item 8) |
+
+Any other harness is refused with `model_access_harness`, any other model with `model_access_model`. The items below hold
+for both; where one names Claude Code or Anthropic, item 8 says what a ChatGPT login does instead.
+
+The run's model requests then go to Anthropic or OpenAI on a login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
 the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
 The server, the store's relay and the runner carry ciphertext alone.
 
@@ -6796,6 +6806,16 @@ The server, the store's relay and the runner carry ciphertext alone.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
+8. **A ChatGPT login.** The ask, the binding and the envelope carry `provider` `chatgpt`, and the sealed token is an
+   OpenAI access token. The server needs no ChatGPT sign-in of its own; where it has one, or a model key or gateway, such
+   a run uses none of them.
+   - **Held.** The token stays in the worker, whose model proxy puts it on each request it sends to OpenAI. Codex gets the
+     proxy's address and a key for that session alone, so the token is in no environment, configuration, argument or file
+     of its own. Usage lines say `billing: "plan"` and carry no price.
+   - **During a turn.** The proxy asks the host for a new token before a request when the one it holds has under a minute
+     left, and once with the refused token's fingerprint when OpenAI answers HTTP 401. It sends the same request again on
+     the new token, and Codex runs on without a restart. A new token refused too ends the turn with
+     `model_login_token_refused`; a host that refuses or doesn't answer ends it with that item 5 code.
 
 #### A sealed model login kept on the workspace's disk
 

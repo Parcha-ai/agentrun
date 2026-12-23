@@ -23,6 +23,8 @@ import type { AttachCli, Claim, Store } from "./store/store.js";
 import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
 import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
+import { modelAccessOf } from "./model-access.js";
+import { refuseLoginTurnWhileEarlierRunner } from "./runner/presence.js";
 
 
 /** The run and CLI an attach's path names (`/v2/runs/<run>/attach/<cli>`, `[path, run, cli]` as a match is), or
@@ -89,8 +91,9 @@ export const WAKE_MS = 120_000;
 /** Run `runId`'s live session for `cli`, as readAgentAttach reads it; a pane run parked with none (nothing used it) woken
  *  (store.runs.wake, again at each look while it is parked), its session's hand-over waited for up to `waitMs`, or until
  *  the run ends or `signal` aborts.
- *  Undefined: no session, and none coming. */
-export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: boolean } = {}): Promise<AttachHandover | undefined> {
+ *  Undefined: no session, and none coming. A run on its host's ChatGPT login is not woken while a runner that can't read
+ *  its launch is there: thrown `unavailable` (503, retryable), the run left parked. */
+export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | "agents" | "runners">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal; readonly wake?: boolean } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
   const run = await store.runs.get(runId);
   // Paused idle (idle-pause.ts): only an attach that asks to wakes it, and the hand-over left by its last claim is no
@@ -102,11 +105,15 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.
   const harnessRun = await harnessAttach(store, runId, cli);
-  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
+  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; model_access?: unknown } | undefined;
   // A pane only of a CLI a pane still runs: a retired pane's run (Claude Code's) is never woken.
   if (!harnessRun && (body?.pane !== cli || !ATTACH_CLIS.includes(cli))) return undefined;
   if (harnessRun && run.state === "parked" && !paused) return undefined;
-  if (run.state === "parked") await store.runs.wake(runId);
+  const wake = async (): Promise<void> => {
+    await refuseLoginTurnWhileEarlierRunner(store.runners, modelAccessOf(body?.model_access)?.provider);
+    await store.runs.wake(runId);
+  };
+  if (run.state === "parked") await wake();
   for (const until = Date.now() + (opts.waitMs ?? WAKE_MS); Date.now() < until && !opts.signal?.aborted;) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     const handed = await readAgentAttach(store, sealKey, runId, cli);
@@ -117,7 +124,7 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
     if (later.state === "parked" && harnessRun && !idlePaused(later)) return undefined;
     // Still parked: woken again. A pane parks under its claim and lets the claim go after, and that release sets the
     // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone.
-    if (later.state === "parked") await store.runs.wake(runId);
+    if (later.state === "parked") await wake();
   }
   return undefined;
 }

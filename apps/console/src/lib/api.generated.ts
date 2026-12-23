@@ -756,6 +756,7 @@ export interface components {
     run_onepassword?: boolean;
     github_operator?: boolean;
     model_login?: boolean;
+    model_login_providers?: ("claude" | "chatgpt")[];
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
@@ -1503,7 +1504,7 @@ export interface components {
     egress?: "open";
     model_access?: {
       kind: "host_login";
-      provider: "claude";
+      provider: "claude" | "chatgpt";
       connection_id: string;
       generation: number;
     };
@@ -1607,7 +1608,7 @@ export interface components {
     egress?: "open";
     model_access?: {
       kind: "host_login";
-      provider: "claude";
+      provider: "claude" | "chatgpt";
       connection_id: string;
       generation: number;
     };

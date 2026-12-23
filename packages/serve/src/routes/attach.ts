@@ -4,6 +4,7 @@ import type { Duplex } from "node:stream";
 import type { AttachHandover, attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
 import { type AttachRoutes, denyAttach } from "../computer-attach.js";
+import { ApiError } from "../errors.js";
 import { abortOnClose } from "../http-reply.js";
 import { PANE_UNCHECKED } from "../message-check.js";
 import { openRunStatus } from "../runs-over-store.js";
@@ -116,7 +117,11 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         // LIVE_RECHECK_MS, the session's socket with it) and the run is not over.
         viewers.watch(socket, async () => bearer(req.headers.authorization, req) && !(await runOver(runId)));
         proxy(req, socket, head, handover, runId, () => { piping = true; });
-      })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
+      })().catch((error: unknown) => {
+        if (piping) return void socket.destroy();
+        // A wake refused for the runners that are there (paneAttach) is tried again later, as a request's 503 is.
+        deny(error instanceof ApiError && error.code === "unavailable" ? "503 Service Unavailable" : "500 Internal Server Error");
+      });
       return;
     },
 
