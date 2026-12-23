@@ -670,7 +670,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       stopping = false;
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.
       // With `origin` (a trigger's first input), the host's input entry carries it, as a trigger's steer's does.
-      const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
+      const entry = options?.origin ? inputEntry(options.origin, options.id) : {};
       input = await root.submit({ type: "input", content: text, requestId: options?.id ?? INPUT_REQUEST, ...entry } as never, context);
       state = "open_turn";
       watch(input);
@@ -711,11 +711,15 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     // commit that places it is the one that takes its row. `origin` (a trigger's message): its input is the host's user
     // entry (KINDS.input) with that origin, in the same submission, so the attribution lands with the message or not at all.
     async steer(text: string, id?: string, mode: "steer" | "followUp" = "steer", options?: { readonly origin?: { readonly [key: string]: unknown } }) {
-      const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
+      const entry = options?.origin ? inputEntry(options.origin, id) : {};
       await root.submit({ type: "input", content: text, whenBusy: mode, ...(id ? { requestId: id } : {}), ...entry } as never, context);
     },
   } satisfies AdapterSession;
 }
+
+/** The host's input entry for a message with an origin: its origin, and its request id when it has one, which says what a
+ *  server's text told (runner/loop/background-ended.ts backgroundIn). */
+const inputEntry = (origin: unknown, requestId: string | undefined) => ({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as JsonValue } });
 
 /** A refused call's words by call (the gate's deny, main's words), held from the refusal (beforeTool's block) to the
  *  call's result (afterTool): a blocked result becomes those words alone, an error, as main gives a refused call's

@@ -441,6 +441,37 @@ for (const [where, more] of MODES) {
   });
 }
 
+/** A pi run on a sandbox whose terminal's turn starts a command of `seconds` in the background, and leaves once answered. */
+async function watcherLeft(t, { more, bounds, seconds }) {
+  const served = await sandboxServe(t, { ...more, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(bounds) } });
+  const made = await served.api("POST", "/agents", agent("watcher", { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash", "bash_background", "bash_output"] }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const run = await served.api("POST", "/agents/watcher/runs", { input: { content: "" } });
+  const id = run.body.run_id;
+  await until(async () => (await served.store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
+  const tui = await attachPi(t, served.url, served.token, id);
+  tui.send({ event: { type: "prompt", message: `Start a watcher of ${seconds} seconds.` }, ack: "a1" });
+  await until(() => answered(tui, "Started."), "the command started", 120_000);
+  await tui.close();
+  return { ...served, id };
+}
+const answers = (rows) => rows.filter((row) => row.kind === "final_answer").map((row) => row.text);
+
+for (const [where, more] of MODES) {
+  test(`${where}: a background command holds a pi run past its terminal's grace; its end is one turn of the model's, then the run ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const { api, id } = await watcherLeft(t, { more, bounds: { attachGraceMs: 1_500 }, seconds: 10 });
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.equal(answers(rows).at(-1), "Saw it end.", JSON.stringify(rows.map((row) => [row.kind, row.text])));
+    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Start a watcher of 10 seconds."], "the word of its end is never the person's");
+  });
+}
+
+test("a background command holds a pi run no longer than its bound once the terminal left", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, id } = await watcherLeft(t, { more: {}, bounds: { attachGraceMs: 500, attachBackgroundMs: 3_000 }, seconds: 600 });
+  const { rows } = await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+  assert.equal(answers(rows).at(-1), "Started.");
+});
+
 test("a terminal joins a pi run the API started, mid-turn: it is sent the run's input as history, and its Esc stops that turn: a message sent through the API is the next", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const { api, url, token, store } = await sandboxServe(t);
   const run = await api("POST", "/agents/box/runs", { input: { content: "Take your time" } });

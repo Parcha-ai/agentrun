@@ -28,10 +28,16 @@ export function backgroundIn(entries: readonly Row[]): { told: Set<string>; star
   for (const entry of entries) {
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
     if (originOf(data?.origin)?.kind !== "server" || typeof data?.requestId !== "string" || !data.requestId.startsWith(REQUEST)) continue;
-    for (const key of data.requestId.slice(REQUEST.length).split("+")) told.add(key);
+    // A key holds no colon: what follows one marks a text pi was sent again (adapter-loop.ts tellBackground).
+    for (const key of data.requestId.slice(REQUEST.length).split(":")[0]!.split("+")) told.add(key);
   }
   const { ran } = toolCalls(entries, "bash_background");
   const promised = entries.slice(entries.findLastIndex((entry) => entry.kind === KINDS.end) + 1).some((entry) => {
+    // A CLI's answer is its call's end; pi's is its tool result (a call nested in a script's ends as a CLI's does).
+    if (entry.kind === "pi.tool-result") {
+      const result = (entry.model as { toolCallId?: unknown; content?: unknown }[] | undefined)?.[0];
+      return typeof result?.toolCallId === "string" && ran.has(result.toolCallId) && JSON.stringify(result.content ?? "").includes(PROMISE);
+    }
     const end = entry.kind === KINDS.callEnd ? (entry.data as CallEndData) : undefined;
     return end !== undefined && ran.has(end.callId) && String(end.output).includes(PROMISE);
   });

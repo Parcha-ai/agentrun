@@ -380,8 +380,8 @@ export interface AdapterRunSpec {
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
   };
-  /** The run's hands (a CLI's, record "loop"): the runner looks at the run's background processes through them while one
-   *  may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
+  /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal): the runner looks at the run's
+   *  background processes through them while one may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
   readonly hands?: Hands;
   /** For tests: how often that look is made (default BACKGROUND_LOOK_MS). */
   readonly backgroundLookMs?: number;
@@ -1419,11 +1419,41 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  as the answer to a question the run waits on, and not while the run is parking, ending or stopping. False: not placed,
    *  the next look tells it again. */
   const tellBackground = async (words: string, keys: readonly string[]): Promise<boolean> => {
-    if (!gate || !session || !cliRecord || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason || deps.signal.aborted) return false;
-    if (session.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate.journal, root.id, context)) as never) !== undefined) return false;
-    const requestId = backgroundRequest(keys);
-    if (session.steer && !holding) return "taken" in (await placed(steerCli(session, cliRecord, gate, undefined, words, requestId, BACKGROUND_ORIGIN)));
-    afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
+    const closed = (): boolean => !gate || !session || gate.sealed || askParking || turnsOver || session.state === "new" || claimPhase.reflecting || handingBack || loopStop.snapshot.reason !== undefined || deps.signal.aborted;
+    // A CLI's text goes on the loop's record; pi keeps its own.
+    if (closed() || (specNow?.record === "loop" && !cliRecord)) return false;
+    if (session!.state === "idle" && root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined) return false;
+    let requestId = backgroundRequest(keys);
+    if (cliRecord) {
+      if (session!.steer && !holding) return "taken" in (await placed(steerCli(session!, cliRecord, gate!, undefined, words, requestId, BACKGROUND_ORIGIN)));
+      afterTurn.push({ text: words, requestId, origin: BACKGROUND_ORIGIN });
+      return true;
+    }
+    if (!harness || !root) return false;
+    // pi places nothing twice under one id. A text a stop withdrew unread, its runner lost before it was sent again, goes
+    // under a new one; one still queued in pi is waited on as a steer is.
+    const [on, rootId] = [harness, root.id];
+    const read = () => on.commit((tx) => tx.submissionByRequest(rootId, requestId), context);
+    let sent = await read();
+    for (; sent?.status === "unanswered" && sent.entry === undefined; sent = await read()) requestId = `${requestId}:again`;
+    // Read past the narrowing TypeScript did before the reads.
+    if (closed()) return false;
+    const message = { text: words, requestId, origin: BACKGROUND_ORIGIN };
+    if (sent) {
+      if (sent.status === "queued" || sent.status === "placed") steeredPi(message);
+      return true;
+    }
+    // A steer of the turn in flight, tracked as a person's is (steeredPi). Behind what a stop held back, or between turns,
+    // the next turn: a steer of an idle session would start a turn no send tracks.
+    if (session!.steer && !holding && session!.state === "open_turn" && !afterTurn.some((one) => one.rowTaken)) {
+      try {
+        await placed(session!.steer(words, requestId, "steer", { origin: BACKGROUND_ORIGIN }).then(() => steeredPi(message)));
+      } catch {
+        return false;
+      }
+      return true;
+    }
+    afterTurn.push(message);
     return true;
   };
 
@@ -3611,7 +3641,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         else if (session!.state === "open_turn") await session!.recover();
         // Read before inputSent: from there to the hold for a first client nothing may wait, or a message placed between the
         // two is steered into a session with no turn, and the hold ends as if none had come.
-        const background = spec.hands && record ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
+        const background = spec.hands ? backgroundIn(await entriesOf(gate.journal, root.id, context)) : undefined;
         if (background?.promised) spec.attached?.promised?.();
         // A message handed over while the session was new is placed from here on, after what was just sent.
         inputSent();

@@ -476,5 +476,11 @@ function replyTo(context, faux) {
   if (gated) return results < 2 ? faux.message(faux.toolCall("web_fetch", { url: `http://public.example/hold?until=${encodeURIComponent(gated[results + 1])}` }), { stopReason: "toolUse" }) : faux.message("Fetched both.");
   if (first.includes("Fail")) return faux.message("", { stopReason: "error", errorMessage: "the faux model failed on purpose" });
   if (first.includes("as JSON")) return faux.message(first.includes("wrongly") ? '{"answer": "forty-two"}' : '```json\n{"answer": 42}\n```');
+  // "Start a watcher of <n> seconds.": a background command, an answer once it started, then one to the word of its end.
+  const watcher = /^Start a watcher of (\d+) seconds\.$/.exec(first)?.[1];
+  if (watcher) {
+    if (last.startsWith("Background process ")) return faux.message("Saw it end.");
+    return results === 0 ? faux.message(faux.toolCall("bash_background", { command: `sleep ${watcher}` }), { stopReason: "toolUse" }) : faux.message("Started.");
+  }
   return faux.message(`On ${last}: done.`);
 }
