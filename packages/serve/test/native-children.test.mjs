@@ -21,8 +21,9 @@ const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const CHILDREN = ["child-a", "child-b", "child-c"];
 
 /** A harness whose one turn starts three children at once, each making one call, and answers once all are done. Its own
- *  log keeps which calls it was handed a result for; a session opened again issues the others again under their ids. */
-function toolWithChildren(seen) {
+ *  log keeps which calls it was handed a result for; a session opened again issues the others again under their ids.
+ *  `late`: the child whose first call comes after the others'. */
+function toolWithChildren(seen, late) {
   return {
     id: "made-up",
     check: () => [],
@@ -30,13 +31,15 @@ function toolWithChildren(seen) {
       const log = await io.writer.read();
       const done = new Set(log.filter((record) => record.kind === "made-up.result").map((record) => record.data));
       let state = log.some((record) => record.kind === "made-up.sent") ? "open_turn" : "new";
-      let turn;
+      let [turn, again] = [undefined, false];
       const closing = new AbortController();
       const child = async (conversation) => {
         const callId = `call-${conversation}`;
         if (done.has(callId)) return;
         io.onEvent({ type: "child", id: conversation, callId: "spawn", title: `Task of ${conversation}`, model: "m-1", state: "running" });
         io.onEvent({ type: "text", delta: `${conversation} looks.`, conversation });
+        if (conversation === late && !again) await new Promise((resolve) => setTimeout(resolve, 300));
+        if (closing.signal.aborted) return;
         const answer = await io.gate({ callId, tool: "lookup", args: { q: conversation }, conversation });
         if (answer !== "allow" && !("deny" in answer)) return new Promise((resolve) => closing.signal.addEventListener("abort", resolve, { once: true }));
         const result = answer === "allow" ? await spec.tools[0].call({ q: conversation }, { callId, signal: io.signal }) : { text: answer.deny };
@@ -47,7 +50,9 @@ function toolWithChildren(seen) {
       };
       const run = async () => {
         io.onEvent({ type: "text", delta: "Main " });
-        await Promise.all(CHILDREN.map(child));
+        // A session opened again settles the cut calls one after another, as the CLIs' adapters do.
+        if (again) for (const id of CHILDREN) await child(id);
+        else await Promise.all(CHILDREN.map(child));
         if (closing.signal.aborted) return { status: "interrupted" };
         io.onEvent({ type: "text", delta: "answers." });
         io.onEvent({ type: "turn_end", status: "completed" });
@@ -60,7 +65,7 @@ function toolWithChildren(seen) {
           state = "idle";
           turn = run();
         },
-        async recover() { state = "idle"; turn = run(); },
+        async recover() { state = "idle"; again = true; turn = run(); },
         async settleOpenTurn() { state = "idle"; },
         turnEnd: () => turn,
         async interrupt() {},
@@ -71,13 +76,13 @@ function toolWithChildren(seen) {
 }
 
 /** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record. */
-async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, options } = {}) {
+async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, late, options } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const [ran, seen] = [[], []];
   const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }) => (ran.push(q), { text: `found ${q}` }) };
   const createLoop = createAdapterLoop(() => ({
-    adapter: toolWithChildren(seen),
+    adapter: toolWithChildren(seen, late),
     session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
     input: "Find them.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
@@ -143,6 +148,26 @@ test("an approval names the child that asks, and once allowed its call runs once
   assert.deepEqual(of("child-b").filter((line) => line.includes("call-")), ["start call-child-b", "done call-child-b"], "one start, one end");
   assert.equal(callsOf(records).length, 3);
   assert.equal(children.get("child-b").state, "idle");
+});
+
+test("an answer to one child's call is kept while the run waits on another's, asked before it on the resume; each runs once", async (t) => {
+  const { ran, records } = await runOf(t, {
+    late: "child-a",
+    gate: ({ args }) => (args.q === "child-c" ? "allow" : "ask"),
+    during: async (server) => {
+      const { id } = await sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-child-b" } });
+      await until(async () => (await server.commands("run-1", 0)).find((command) => command.id === id).takenAt !== null, "the answer taken", 10_000);
+      const parked = await until(async () => {
+        const now = await server.runs.get("run-1");
+        return now.state === "parked" && now.runner === null && now;
+      }, "the run parked on the other call", 10_000);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal((await server.runs.get("run-1")).epoch, parked.epoch, "nothing wakes it until the other is answered");
+      await sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-child-a" } });
+    },
+  });
+  assert.deepEqual(ran.filter((id) => id !== "child-c"), ["child-a", "child-b"]);
+  assert.equal(callsOf(records).length, 3);
 });
 
 test("a stop while a child waits withdraws its call on its own conversation; nothing of it runs", async (t) => {

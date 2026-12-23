@@ -56,20 +56,27 @@ export function createApprovalAnswers(live: {
       if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
       return "park";
     }
+    /** The person's answer to `callId` in the inbox, put on the record with its row taken. */
+    const landRow = async (callId: string, row: Command): Promise<AnswerData | "park"> => {
+      inbox.splice(inbox.indexOf(row), 1);
+      const approved = row.kind === "approve";
+      const data: AnswerData = { callId, approved, decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
+      return (await landEntry(conversation, KINDS.answer, data, { take: [row.id] }, on, theGate)) ? data : "park";
+    };
     for (;;) {
       const row = inboxAnswer(call.callId);
-      if (row) {
-        inbox.splice(inbox.indexOf(row), 1);
-        const approved = row.kind === "approve";
-        const data: AnswerData = { callId: call.callId, approved, decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
-        if (!(await landEntry(conversation, KINDS.answer, data, { take: [row.id] }, on, theGate))) return "park";
-        return data;
-      }
+      if (row) return await landRow(call.callId, row);
       if (live.reason) return "park";
       // No answer for this call came with the claim's first delivery (a steer woke the run, or the row that woke it named
       // no waiting call and was refused): the call is asked again and the run parks on it, so it never waits here
       // holding the claim while it reads running.
       if (live.delivered || live.refusals > 0) {
+        // An answer to another call that waits goes on the record first, for when the harness reaches that call: left in
+        // the inbox, it would wake the run at once, only for it to park here again.
+        for (const { callId } of entries.flatMap((entry) => (entry.kind === KINDS.ask ? [entry.data as unknown as AskData] : []))) {
+          const other = inboxAnswer(callId);
+          if (other) await landRow(callId, other);
+        }
         if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
         return "park";
       }
