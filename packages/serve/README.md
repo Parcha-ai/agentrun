@@ -886,6 +886,29 @@ refuses every call and its process exits. Set the platform's grace period above 
 throughout. The switch is refused on SQLite. What is checked only once the new server holds the store (a seal key that
 is not the store's, a migration `AGENTRUN_MIGRATE=auto` applies) can still fail after the old server has gone.
 
+### Several servers on one store (Postgres)
+
+With `AGENTRUN_SHARED_STORE=1` on each of them, several servers serve one Postgres store at once behind one address. A
+request may reach any of them: what one takes the others read, and an `Idempotency-Key` sent to two of them starts one
+run. One that stops or dies leaves the others serving.
+
+- **What it needs.** `AGENTRUN_API_ONLY=1`, `--no-runner` with the runners started apart, `AGENTRUN_TOKEN` or
+  `AGENTRUN_TOKENS` the same on each, and `AGENTRUN_MIGRATE=off` with the migrations applied before the start. A start
+  that lacks one is refused, and says which. Uploads need the Archil disk: with none, an upload is refused 501
+  `unsupported_here`, as `POST /v2/scripts` always is.
+- **Deploys.** Set `AGENTRUN_HANDOFF=1` too. A server sent SIGTERM drains as above, and counts another serving server as
+  the one its callers go to.
+- **Turning it on or off.** Each server holds the store's owner lock shared. One with the switch off, or a build from
+  before it, holds the lock alone: it waits for every sharing server to stop, and they wait for it, so the two kinds never
+  serve together. Turn it on with one server first, then add the second. To turn it off, or to go back to a build from
+  before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
+- **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
+  answered 409 `idempotency_in_progress`, and after that does the work.
+- **Paired computers.** Whether a paired computer is online is known only to the server it is connected to: the others
+  show it offline and refuse a run on it. Do not turn the switch on where runs use paired computers.
+- **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
+  database's limit.
+
 A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
 `AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
 `AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.

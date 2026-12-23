@@ -13,15 +13,17 @@
 // POST /v2/scripts/{id}/answers takes one call's answer, by its `n`; DELETE /v2/scripts/{id} kills the script, and so
 // does the stream's close: a script lives as long as its backend reads it.
 //
-// The scripts are held in this process, in memory: a script is one server's, so a deployment of more than one server
-// behind one address needs its requests for one script routed to the server that holds it (sticky by the id in the
-// path), or a stateless replay of the script, each round rerun with the answers so far, before it runs more than one.
+// The scripts are held in this process, in memory: a script is one server's, and its answers must reach that one. A
+// server that shares its store with others behind one address (AGENTRUN_SHARED_STORE) starts none: serving them there
+// needs a script's requests routed to the server that holds it (sticky by the id in the path), or a stateless replay of
+// the script, each round rerun with the answers so far.
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import type { SCRIPT_ROUTES } from "./api-only.js";
 import { BODY_FIELDS } from "./body-fields.js";
-import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { SHARED_STORE_ENV } from "./env-switch.js";
+import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS, META_TOOLS, runScript, type ScriptAnswer, type ScriptBinding } from "./runner/meta-tools.js";
 import { SCRIPT_JAIL_ENV, scriptJailOf } from "./runner/script-jail.js";
 import { freeScriptPlace, takeScriptPlace } from "./script-places.js";
@@ -71,6 +73,7 @@ function imageEntries(value: unknown): number {
 export const SCRIPT_JAIL_OFF = `This server runs a backend's script jailed or not at all, and its scripts are not jailed (${SCRIPT_JAIL_ENV} is not required): nothing was run. Its operator sets ${SCRIPT_JAIL_ENV}=required on a Linux server with agentrun-jail.`;
 const STOPPED = (id: string) => `The script was stopped (DELETE /v2/scripts/${id}): nothing more of it runs, and a call it made that is still out gets no use of its answer.`;
 const SCRIPT_BACKEND_ONLY = "A script is a backend's: it takes this server's own token (AGENTRUN_TOKENS), sent for no person (no AgentRun-Caller). A key made in the console and the console's session are refused.";
+const SHARED_NO_SCRIPTS = `This server shares its store with others (${SHARED_STORE_ENV}=1), and a script's answers could reach one that does not hold it: nothing was run.`;
 const GONE ="No script here has this id: it ended, or it was never started here.";
 const OVER_ANSWERS = `The script's answers passed ${ANSWERS_MAX} bytes in all, so it was stopped: nothing more of it runs, and the answer that passed it went to no call. A script that needs more asks for less in each call, or runs as more than one script.`;
 
@@ -260,6 +263,8 @@ function stopScript(id: string, workspace: string | undefined): void {
 interface ScriptRouteDeps {
   byHost(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage, max?: number): Promise<Json>;
+  /** Whether other servers serve this one's store beside it (shared-store.ts). */
+  readonly shared: boolean;
 }
 
 /** A backend's alone: its own token, sent for no person, in its user's workspace or in none. */
@@ -268,9 +273,10 @@ export async function scriptRoute(
   res: ServerResponse,
   name: (typeof SCRIPT_ROUTES)[number],
   id: string,
-  { byHost, bodyOf }: ScriptRouteDeps,
+  { byHost, bodyOf, shared }: ScriptRouteDeps,
 ): Promise<void> {
   if (!byHost(req)) throw new ApiError("forbidden", SCRIPT_BACKEND_ONLY);
+  if (shared && name === "startScript") throw unsupported("scripts", SHARED_NO_SCRIPTS);
   if (name === "startScript") return await startScript(await bodyOf(req), res, workspaceNow());
   if (name === "answerScript") {
     answerScript(id, await bodyOf(req, ANSWER_BODY_MAX), workspaceNow());

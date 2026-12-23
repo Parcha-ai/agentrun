@@ -64,6 +64,8 @@ export interface PostgresStoreOptions {
   /** A server's that hands over (AGENTRUN_HANDOFF): it waits for another server's owner lock as a standby
    *  (connection.ts waitAsStandby), and its store can say it drains and whether a standby waits (Store.handoff). */
   readonly handoff?: OwnerHandoff;
+  /** A server's that serves beside others (AGENTRUN_SHARED_STORE): PgConnectionOptions.shared. */
+  readonly shared?: boolean;
 }
 
 /** Opens the store in `schema` on the Postgres at `url`. As the server (the default): takes the owner lock (StoreOwned when
@@ -93,7 +95,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   const migrations = migrationsIn();
   const known = migrations.at(-1)!.version;
   const connection = await PgConnection.open({
-    url: options.url, schema, owner: role === "server", testClock: options.testClock !== undefined,
+    url: options.url, schema, owner: role === "server", shared: options.shared === true, testClock: options.testClock !== undefined,
     ...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
     ...(options.poolSize === undefined ? {} : { poolSize: options.poolSize }),
     ...(options.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.connectTimeoutMs }),
