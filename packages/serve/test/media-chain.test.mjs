@@ -17,7 +17,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
 import { storeOn } from "./store-helpers.mjs";
 import { mediaEffects } from "../dist/runner/media-effects.js";
-import { mediaFailureCause, mediaRunError } from "../dist/runner/media-failure.js";
+import { MEDIA_MAX_CALLS, mediaFailureCause, mediaRunError } from "../dist/runner/media-failure.js";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import web, { PNG } from "./fixtures/faux-web-files.mjs";
@@ -221,6 +221,47 @@ test("the VM budget survives a lost claim and a paid wait does not consume anoth
   // The last of its time runs out inside a pass, before that pass's script can end.
   f.history.push({ type: "script", remaining: 5, allowance });
   await assert.rejects(f.claim(chain, first.wakeAt), spentAt(answered + 1));
+});
+
+// Several paid jobs, each with its file saved, then plain calls up to the limit: the call past it is never made, and no
+// replay of the stopped program, from its end or from before its last pass, pays for a job again.
+test("a program with several paid jobs that passes the call limit keeps every file and one charge a job, resumed too", async () => {
+  const f = fixture();
+  const jobs = 4;
+  const code = `const file = await media.upload({file_id: "photo"})
+    for (let i = 1; i <= ${jobs}; i++) {
+      const made = await media.run({model: i === 1 ? "demo/edit" : "demo/upscale/v2", input: {frame: file}})
+      await media.save({file: made.files[0], path: "shot-" + i + ".png"})
+    }
+    for (let i = ${1 + 2 * jobs}; i <= ${MEDIA_MAX_CALLS}; i++) await media.list({})
+    return "done"`;
+  const atLimit = error => {
+    assert.deepEqual(error.reason, { kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: MEDIA_MAX_CALLS });
+    return true;
+  };
+  const stopped = async () => {
+    assert.equal(f.history.filter(e => e.type === "answer").length, MEDIA_MAX_CALLS);
+    assert.equal(f.submits.length, jobs);
+    const ids = f.bookings.filter(([action]) => action === "admit").map(([, id]) => id);
+    assert.equal(new Set(ids).size, jobs);
+    assert.deepEqual(f.bookings, ids.flatMap(id => [["admit", id], ["settle", id, 0.125]]));
+    for (let i = 1; i <= jobs; i++) assert.deepEqual(new Uint8Array(await f.work.read(`media/shot-${i}.png`)), PNG);
+  };
+  let at;
+  for (let i = 0; i < jobs; i++) {
+    const waiting = await f.claim(code, at);
+    assert.equal(waiting.state, "parked");
+    at = waiting.wakeAt;
+  }
+  await assert.rejects(f.claim(code, at), atLimit);
+  await stopped();
+  const sent = [f.queries.length, f.uploads.length, f.polls.length];
+  await assert.rejects(f.claim(code, at), atLimit);
+  // The claim was lost before its last pass was recorded.
+  f.history.splice(f.history.findLastIndex(e => e.type === "answer") + 1);
+  await assert.rejects(f.claim(code, at), atLimit);
+  await stopped();
+  assert.deepEqual([f.queries.length, f.uploads.length, f.polls.length], sent);
 });
 
 // A run started by a build that recorded no allowance, and allowed 32 calls in 90 s, resumes on this one: its answers

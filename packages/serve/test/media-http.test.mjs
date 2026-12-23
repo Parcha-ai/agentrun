@@ -313,9 +313,9 @@ for (const { name, kind, usd, private: secret, code, fal, ends, cause = "refused
 }
 
 // A program past the call limit ends as the caller's own, by the limit's name, with its count. What it made before stays:
-// the file it saved is served whole, and its one paid job is submitted and charged once. At the limit it completes.
+// the file it saved is served whole, and each of its paid jobs is submitted and charged once. At the limit it completes.
 for (const over of [0, 1]) {
-  test(`a paid, saving program ${over ? "one call over the limit ends by the limit's name" : "at the call limit completes"}, its file kept and its job charged once`, async (t) => {
+  test(`a paid, saving program ${over ? "one call over the limit ends by the limit's name" : "at the call limit completes"}, its file kept and each of its jobs charged once`, async (t) => {
     const original = globalThis.fetch;
     const submits = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
@@ -339,8 +339,8 @@ for (const over of [0, 1]) {
     const { run, end, rows, api, runId } = await start(t, `
       const file = await media.upload({file_id:"example"});
       const saved = await media.save({file, path:"media/kept.png"});
-      await media.run({model:"demo/edit",input:{prompt:"private"}});
-      for (let i = 3; i < ${MEDIA_MAX_CALLS + over}; i++) await media.list({});
+      for (let i = 0; i < 3; i++) await media.run({model:"demo/edit",input:{prompt:"private " + i}});
+      for (let i = 5; i < ${MEDIA_MAX_CALLS + over}; i++) await media.list({});
       return saved.path;
     `, {}, { status: over ? "failed" : "completed", deadlineMs: 180_000 }); // the whole script allowance: a pass per call
     if (over) {
@@ -354,9 +354,9 @@ for (const over of [0, 1]) {
     } else {
       assert.equal(run.result.output, "media/kept.png");
     }
-    assert.equal(submits.length, 1);
-    assert.equal(run.cost.usd, 0.125);
-    assert.deepEqual(rows.filter((row) => row.kind === "phase" && row.usage).map((row) => row.usage.usd), [0.125]);
+    assert.equal(submits.length, 3);
+    assert.equal(run.cost.usd, 0.375);
+    assert.deepEqual(rows.filter((row) => row.kind === "phase" && row.usage).map((row) => row.usage.usd), [0.125, 0.125, 0.125]);
     const { body: listed } = await answered(api("GET", `/runs/${runId}/files`), 200);
     assert.equal(listed.files.find((one) => one.path === "media/kept.png")?.size_bytes, PNG.length, JSON.stringify(listed));
     await answered(api("GET", `/runs/${runId}/files/media/kept.png`), 200);
