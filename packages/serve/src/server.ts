@@ -4729,10 +4729,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (extra.length) throw invalid(extra);
         // Check the new ceiling against the requested cap. A pane's existing ceiling also bounds both (raiseCap).
         const ceiling = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
+        const after = body.after_message_id;
+        if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id when sent" }]);
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
           const run = await needRun(id);
-          const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders);
+          const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders, after);
           const { status, state } = await runStatusState(run.id);
           return send(res, 200, { run_id: run.id, max_cost_usd: capUsd, limits: limitsBody(limits), resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
         }
@@ -4743,8 +4745,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const run = await needRun(id);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-        const after = body.after_message_id;
-        if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id when sent" }]);
         const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after);
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });

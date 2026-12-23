@@ -404,20 +404,20 @@ test("an unreadable timeline leaves the question for the next poll without waiti
   assert.deepEqual(deliveries, [["chat", "ask-1", firstNotice, { kind: "question" }]]);
 });
 
-test("a stop waits for the end time and keeps that marker across late timeline rows", async () => {
+for (const kind of ["stopped", "model_key_spent"]) test(`a ${kind} end waits for the end time and keeps that marker across late timeline rows`, async () => {
   const { waits, frame, listeners, deliveries } = watchClaim();
   listeners.add("hook");
-  frame.view = { ...question, state: "idle", pending: { kind: "stopped" } };
+  frame.view = { ...question, state: "idle", pending: { kind } };
   assert.equal(await waits.tell(heldRow), true);
   assert.deepEqual(deliveries, []);
   const stopped = { ...heldRow, state: "stopped", runner: null, endedAt: 1_000 };
   assert.equal(await waits.tell(stopped), true);
   frame.rows.push({ id: "late", kind: "tool_result" });
   assert.equal(await waits.tell({ ...stopped, summary: "Stopped" }), true);
-  const notice = { ...firstNotice, pending: { kind: "stopped" } };
+  const notice = { ...firstNotice, pending: { kind } };
   assert.deepEqual(deliveries, [
-    ["hook", "stopped:1970-01-01T00:00:01.000Z", notice, { kind: "stopped" }],
-    ["hook", "stopped:1970-01-01T00:00:01.000Z", notice, { kind: "stopped" }],
+    ["hook", "stopped:1970-01-01T00:00:01.000Z", notice, { kind }],
+    ["hook", "stopped:1970-01-01T00:00:01.000Z", notice, { kind }],
   ]);
 });
 

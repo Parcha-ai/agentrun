@@ -251,6 +251,24 @@ test("once lowered, a raise names the message that opened the newest turn", { ti
   assert.equal(raised.status, 200, JSON.stringify(raised.body));
 });
 
+test("a raise of budgets that names an older message is refused and raises nothing", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting({ limits: { time_usd: 0, other_usd: 2 } });
+  await at.closeRunner();
+  const sent = await at.send(runId, {});
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const rows = (await at.store.commands(runId, 0)).length;
+  for (const after_message_id of [null, "msg_other"]) {
+    const refused = await at.raise(runId, { limits: { other_usd: 3 }, after_message_id });
+    assert.deepEqual([refused.status, refused.body.error?.code], [409, "raise_superseded"], JSON.stringify(refused.body));
+  }
+  const wrong = await at.raise(runId, { limits: { other_usd: 3 }, after_message_id: 7 });
+  assert.equal(wrong.status, 422, JSON.stringify(wrong.body));
+  assert.equal((await at.store.commands(runId, 0)).length, rows, "nothing is written");
+  const raised = await at.raise(runId, { limits: { other_usd: 3 }, after_message_id: sent.body.message_id });
+  assert.deepEqual([raised.status, raised.body.max_cost_usd], [200, 3], JSON.stringify(raised.body));
+});
+
 test("a raise written after the message and before its claim lands on top of the lower cap", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t);
   const { runId } = await at.waiting();
