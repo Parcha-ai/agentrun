@@ -27,7 +27,7 @@ export async function openServerSecretsOverStore(
   env: NodeJS.ProcessEnv,
   adapters: readonly Pick<TriggerAdapter, "id" | "settings">[],
   say: (fields: Record<string, string>) => void = () => {},
-): Promise<{ secrets: ServerSecrets; settings: Map<string, SealedSettingsOverStore> }> {
+): Promise<{ secrets: ServerSecrets; settings: Map<string, SealedSettingsOverStore>; reload: () => Promise<void> }> {
   // The server always has its seal key (seal-key.ts bootSealKey, at its start): no setting is ever kept in the clear.
   const key = sealKeyIn(env[SEAL_KEY_ENV], "the server's own secrets");
   const secrets = besideTheStore(data);
@@ -54,7 +54,11 @@ export async function openServerSecretsOverStore(
     // A PEM key's lines, its short last one too, and the key whole: listed with no floor.
     secrets.add(`trigger-settings-pem:${adapter.id}`, () => adapterSettings.pemValues(), { whole: true });
   }
-  return { secrets, settings };
+  // What another server on the store saved, replaced or removed since: read into each (settings-follow.ts).
+  const reload = async () => {
+    for (const held of [webhookSettings, slackSettings, ...settings.values()]) await held.reload();
+  };
+  return { secrets, settings, reload };
 }
 
 /** Retain each value for this server's lifetime, including values replaced or deleted after startup. */

@@ -2,9 +2,10 @@
 // Each (scope, field) is a sealed row, bound to its adapter, scope and field by the store's documented AAD
 // trigger_settings|<adapter>|<scope>|<field>; the store holds base64 ciphertext and never opens it, and none is kept in
 // the clear (the server always has its seal key: seal-key.ts). The server awaits load() once: get()/values() are
-// synchronous off a snapshot the server (the one writer) loads once and keeps in step with every write; set/mint/remove
-// are durable before they resolve.
+// synchronous off a snapshot the server loads once, keeps in step with every write and reads again once another server on
+// the store wrote (reload); set/mint/remove are durable before they resolve.
 import { randomInt } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { seal, unseal } from "./sealing.js";
 import { invalid } from "./errors.js";
 import { keyBytes, MIN_KEY_BYTES, mintSecret, SECRET_PREFIX } from "./standard-webhooks.js";
@@ -79,6 +80,27 @@ class SealedSettingsOverStore {
         this.unopened.add(pair(row.scope, row.field));
         this.say({ condition: "trigger_setting_unopened", adapter: this.adapterId, scope: row.scope, field: row.field, effect: `it does not open under ${SEAL_KEY_ENV}: unset until it is set again`, level: "warn" });
       }
+    }
+  }
+
+  /** Reads every row again, another server on the store having written: a scope whose settings differ from those held here
+   *  is read in its turn (refresh), and what another server retired joins the redaction list. */
+  async reload(): Promise<void> {
+    const stored = new Map<string, Record<string, string>>();
+    for (const row of await this.store.triggerSettings.get(this.adapterId)) {
+      let value: string;
+      try {
+        value = unseal(this.key, Buffer.from(row.sealed, "base64"), aad(this.adapterId, row.scope, row.field)).toString("utf8");
+      } catch {
+        // Said at the start; one that stopped opening since is noted by its scope's read below.
+        if (!isRetired(row.scope) && !stored.has(row.scope)) stored.set(row.scope, {});
+        continue;
+      }
+      if (isRetired(row.scope)) this.remember(row.field, value);
+      else stored.set(row.scope, { ...stored.get(row.scope), [row.field]: value });
+    }
+    for (const scope of new Set([...stored.keys(), ...this.scopes()])) {
+      if (!isDeepStrictEqual(stored.get(scope), this.opened[scope])) await this.refresh(scope);
     }
   }
 
@@ -230,8 +252,9 @@ class SealedSettingsOverStore {
 
   /** `field`'s `value`, retired, in this process's redaction list: a PEM key by its lines (pemValues), else its secret. */
   private remember(field: string, value: string): void {
-    if (this.spec.fields[field]?.format === "pem") this.retiredPem.push(value);
-    else for (const secret of this.secretsOf(field, value)) this.retired.add(secret);
+    if (this.spec.fields[field]?.format === "pem") {
+      if (!this.retiredPem.includes(value)) this.retiredPem.push(value);
+    } else for (const secret of this.secretsOf(field, value)) this.retired.add(secret);
   }
 
 }
