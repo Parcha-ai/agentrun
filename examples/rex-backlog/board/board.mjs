@@ -491,9 +491,9 @@ export class Board {
     }
   }
 
-  /** Hands an agent what came for it. Never while it waits for the person, who alone answers its question. */
+  /** Hands an agent what came for it, once it can hear: not while it waits for the person, who alone answers. */
   async deliver(card, run) {
-    if (this.paused || !card.mail.length || card.question) return;
+    if (this.paused || !card.mail.length) return;
     const resting = card.column === "review" || card.column === "done";
     const canHear = isBusy(run) ? card.column !== "blocked" : resting && isOver(run);
     if (!canHear) return;

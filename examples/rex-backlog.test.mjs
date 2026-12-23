@@ -167,6 +167,9 @@ test("a fix gets a pull request, and merging that ends its ticket", async () => 
   assert.match(await w.board.cancel(), /^#2 cancelled/);
   assert.deepEqual(w.columns(), ["done", "cancelled"]);
   assert.equal(w.run("2").status, "cancelled");
+  assert.match(await w.board.cancel(["1"]), /it is already/);
+  assert.equal(w.github.pulls.get(101).state, "merged");
+  assert.deepEqual(w.columns(), ["done", "cancelled"]);
 });
 
 test("nothing is merged before its checks have passed, and the main agent hears when they have", async () => {
@@ -242,7 +245,10 @@ test("an answer is never taken for a later question, and its poll stays open", a
   const w = world("Club");
   await w.board.start();
   await w.ask("1");
+  const before = structuredClone(w.run("1"));
   w.run("1").pending = { kind: "question", question: "And for new members?", asked_at: "10:05" };
+  await assert.rejects(w.board.vote("p1", 1), /moved on as you wrote, so it was not sent/);
+  w.agentrun.run = async () => before; // it moves on after the board has looked
   await assert.rejects(w.board.vote("p1", 1), /moved on as you wrote, so it was not sent/);
   assert.equal(w.run("1").heard.length, 1);
   assert.equal(w.timeline.find("p1").poll.closed_at, undefined);
