@@ -5936,6 +5936,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       "x-agentrun-serve": "paidrefused/1",
     },
+    folder_sync_failed: {
+      ...closed({
+        reason: { enum: ["timeout", "computer_gone", "failed"], description: "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason." },
+        message: { type: "string", description: "The same in words, to print." },
+        at: { type: ["string", "null"], format: "date-time", description: "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it." },
+      }),
+      description: "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed. Trust its absence once `ended_at` is set: a copy is made before then. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
+      "x-agentrun-serve": "foldersync/1",
+    },
     refused_messages: {
       type: "array",
       description: "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
