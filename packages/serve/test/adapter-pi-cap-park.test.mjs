@@ -8,6 +8,8 @@ import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-
 import { capRun, quiet, rootEntries, SONNET, specCap } from "./adapter-pi-cap-support.mjs";
 import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
 import { keepOf } from "../dist/runner/final-sync.js";
+import { StoreDeadline } from "../dist/store/store.js";
+import { stores } from "./runner-support.mjs";
 
 after(closeOpenSessions);
 const ROOM = "spend_cap_reached (out of budget): ";
@@ -95,6 +97,39 @@ test("a park whose keep's own copy of the folder failed or ran out of time says 
   assert.deepEqual(await parked("unavailable"), [["unavailable", false]]);
   assert.deepEqual(await parked("timeout"), [["timeout", true]]);
   assert.deepEqual(await parked(undefined), []);
+});
+
+test("a park whose keep's own copy failed says so though the store could not take that note at once: written again before the computer goes", async (t) => {
+  const script = [{ say: "never sent" }];
+  const order = [];
+  let faults = 0;
+  const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => ({ code: "unavailable" }) } });
+  const specOf = (sent) => {
+    const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
+    return async (claim, run) => {
+      const spec = await base(claim, run);
+      return { ...spec, keptWords: () => "The sandbox is kept for 10 minutes while you decide.", keep, release: async (how) => { order.push("released"); await spec.release?.(how); } };
+    };
+  };
+  const bound = (target, key, swap) => {
+    const value = Reflect.get(target, key, target);
+    return swap[key] ?? (typeof value === "function" ? value.bind(target) : value);
+  };
+  const storesOf = async () => {
+    const opened = await stores({ runners: 1 });
+    const journalOf = (journal) => new Proxy(journal, { get: (target, key) => bound(target, key, { commit: async (batches, ...rest) => {
+      if (!batches.flat().some((write) => write.value?.kind === FOLDER_SYNC_FAILED)) return target.commit(batches, ...rest);
+      if (faults++ < 2) throw new StoreDeadline(10_000);
+      const result = await target.commit(batches, ...rest);
+      order.push("said");
+      return result;
+    } }) });
+    return { server: { agents: { create: async () => {} }, runs: opened.server.runs }, store: new Proxy(opened.runners[0], { get: (target, key) => bound(target, key, { journal: (claim) => journalOf(target.journal(claim)) }) }) };
+  };
+  const { row, store } = await capRun(t, { script, specOf, storesOf, cap: specCap(CAP), runCap: ({ capUsd: () => CAP, modelOf: () => SONNET }) });
+  assert.equal(row.state, "parked", JSON.stringify(row));
+  assert.deepEqual(order, ["said", "released"]);
+  assert.deepEqual((await rootEntries(store, FOLDER_SYNC_FAILED)).map((data) => data.code), ["unavailable"], "said once");
 });
 
 test("a park for having nothing to do says its computer is kept, and asks no one to decide", async (t) => {

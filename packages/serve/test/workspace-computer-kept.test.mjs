@@ -2966,16 +2966,38 @@ test("a synced folder is copied while its computer stays in use, before the fina
   assert.equal(await a.finalSync.copy(), undefined);
 });
 
-test("a copy before the look-back that the disk never answers leaves the computer's calls answering: one that changes the folder fails at once, not queued behind the copy", async () => {
+test("a call that changes the folder while the copy before the look-back runs waits for it and answers its own result; once the copy is past its deadline, it fails at once", async (t) => {
+  const { FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
   const one = await syncedServer();
   const a = await one.claim(4);
+  const client = a.computer.computer.client;
   one.account.computer.plant.file("/workspace/answer.txt", "the job's\n");
+  const put = one.disk.putObject;
+  let go;
+  one.disk.putObject = (...args) => new Promise((resolve) => (go = () => resolve(put.apply(one.disk, args))));
+  const copied = a.finalSync.copy();
+  await until(() => go, "the copy waits on the disk");
+  const made = client.call("files.mkdir", { path: "/workspace/during" });
+  one.disk.putObject = put;
+  go();
+  assert.equal((await copied).ok, true);
+  assert.equal((await made).ok, true, "its own answer, not a refusal");
+
+  one.account.computer.plant.file("/workspace/late.txt", "x");
   let asked = false;
   one.disk.putObject = () => ((asked = true), new Promise(() => {}));
-  void a.finalSync.copy();
-  const { until } = await import("./runner-support.mjs");
-  await until(() => asked, "the copy waits on the disk");
-  await assert.rejects(a.syncProject(), /could not be durably synchronized/);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    void a.finalSync.copy();
+    for (let turn = 0; turn < 200 && !asked; turn++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(asked, true, "the copy waits on the disk");
+    t.mock.timers.tick(FINAL_SYNC_MS);
+    const late = await client.call("files.mkdir", { path: "/workspace/after" });
+    assert.equal(late.ok, false);
+    assert.match(late.error.message, /ran, but the run's folder could not be made durable/);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test("a park after a final sync that landed, whose keep's own sync never answers, keeps nothing once the final sync's bound passes: the computer goes as at the run's end, the park never held", async (t) => {

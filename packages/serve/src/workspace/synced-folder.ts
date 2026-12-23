@@ -436,17 +436,30 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
  *  waiting behind it in the queue: its hook returns at its deadline, so a sync asked after that is asked behind one left
  *  there, and would wait as long as it does (a park's keep, a moved project's capture at the run's end: its settle's
  *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
- *  run. `copy`: one made before the run's look-back, its hook bounded the same way, so a look-back's call that asks a
- *  sync while it has not answered fails at once too; the final one still waits behind it, to its own deadline. `made`:
- *  whether the final one was made, so the release after it makes none. */
+ *  run. `copy`: one made before the run's look-back, the computer still in use: a sync asked while it runs waits for it,
+ *  as for any sync, and fails once the copy is past its hook's deadline (FINAL_SYNC_MS), at once from then until it
+ *  answers; the final one still waits behind it, to its own deadline. `made`: whether the final one was made, so the
+ *  release after it makes none. */
 export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
   let made: Promise<Result<void>> | undefined;
-  let unanswered = 0;
-  const bounded = () => (unanswered++, sync().finally(() => void unanswered--));
+  let answered = false;
+  /** The last copy made: whether it answered, and, once it did or its deadline passed, whether it was late. */
+  let copied: { answered: boolean; readonly late: Promise<boolean> } | undefined;
   return {
-    sync: async (asked) => (unanswered > 0 ? fail("refused", "the last copy of the run's folder has not answered, so a sync after it would wait behind it") : sync(asked)),
-    copy: bounded,
-    final: () => (made ??= bounded()),
+    sync: async (asked) => {
+      const copy = copied;
+      if (copy && !copy.answered && (await copy.late)) return fail("refused", "the last copy of the run's folder has not answered, so a sync after it would wait behind it");
+      return made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : sync(asked);
+    },
+    copy: () => {
+      const run = sync();
+      const asked: { answered: boolean; readonly late: Promise<boolean> } = { answered: false, late: lostWithin(() => run, FINAL_SYNC_MS).then((lost) => lost?.code === LATE && !asked.answered) };
+      const over = () => void (asked.answered = true);
+      run.then(over, over);
+      copied = asked;
+      return run;
+    },
+    final: () => (made ??= sync().finally(() => void (answered = true))),
     made: () => made !== undefined,
   };
 }
@@ -461,6 +474,9 @@ export const FINAL_SYNC_MS = 15_000;
 export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
   logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
 
+/** The code of a copy that had not answered in time. */
+const LATE = "timeout";
+
 /** A copy of the run's folder that did not land: the code of why, `timeout` for one that had not answered in time. */
 export type LostCopy = { readonly code: string };
 
@@ -470,7 +486,7 @@ export type LostCopy = { readonly code: string };
 export async function lostWithin(sync: () => Promise<Result<void>>, ms: number): Promise<LostCopy | undefined> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<LostCopy>((resolve) => {
-    timer = setTimeout(() => resolve({ code: "timeout" }), ms);
+    timer = setTimeout(() => resolve({ code: LATE }), ms);
     timer.unref?.();
   });
   try {

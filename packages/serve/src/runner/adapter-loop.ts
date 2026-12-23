@@ -4188,15 +4188,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // takes the run past its cap is the learning's (askEndOfRun reads overCap after each of its turns), never the run's.
         // That end is kept before the step's first ask, so a claim that finds its turn open ends the run on it (jobEndKept).
         // Kept with its time: from then on every reader serves it, and the run's end is written at it (writeEnd `keptAt`).
-        // The folder is copied before that, so a reader told the run ended is told too of a copy that failed. A note of that
-        // failure the store could not take now (a fault a retry can mend) hands the run back, its end not kept yet: the
-        // next claim copies again. A stop taken during the copy ends the run stopped, as during the waits above.
+        // The folder is copied before that, so a reader told the run ended is told too of a copy that failed. A stop taken
+        // during the copy ends the run stopped, as during the waits above.
         if (!lookingBack && !feedbackNow && spec.endOfRun) {
           for (const copy of spec.lifecycle?.beforeJobEnd ?? [])
-            await Promise.resolve(copy(harness)).catch((error: unknown) => {
-              if (storeFault(error) === "transient") throw error;
-              console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`);
-            });
+            await Promise.resolve(copy(harness)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
