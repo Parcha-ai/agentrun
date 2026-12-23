@@ -668,8 +668,15 @@ export const CODEX = {
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
-      const status = ended.status ?? endOf((await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
+      const read = ended.status ? undefined : (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
+      const status = ended.status ?? endOf(read);
       if (capLine) io.stderr.write(`${capLine}\n`);
+      // Stopped at its cap, it waits there: its session is closed as at a run's end.
+      const waits = atCap(read, runId, targetFlags(values));
+      if (waits) {
+        io.stderr.write(`agentrun codex: run ${runId} ${waits}\n  To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
+        return 1;
+      }
       io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it${goOn(status, runId, targetFlags(values))}\n`);
       return 0;
     }

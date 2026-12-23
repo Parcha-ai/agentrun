@@ -259,11 +259,13 @@ test("a run over, gone, at its cap or refused while its session is away: the TUI
 });
 
 test("the server's close for the run's end, or a refusal, closes the TUI as it did: it is never said to be reconnecting", { timeout: 60_000 }, async (t) => {
-  for (const [name, drop, code, said] of [
+  const atCap = { status: 200, body: { run_id: "run-7", status: "input_required", pending: { kind: "budget", cap_usd: 1, suggested_cap_usd: 5 } } };
+  for (const [name, drop, code, said, readAway] of [
     ["run ended", { code: 1000, reason: "the run ended" }, 0, /agentrun codex: run run-7 ended/],
+    ["stopped at its cap", { code: 1000, reason: "the run ended" }, 1, /agentrun codex: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun codex --run run-7/, atCap],
     ["refused", { code: 4403, reason: "Only the run's owner can attach to it." }, 1, /agentrun codex: Only the run's owner can attach to it\./],
   ]) {
-    const { out, notices } = await attach(t, `close-${name.replaceAll(" ", "-")}`, { drop, awayMs: 60_000 });
+    const { out, notices } = await attach(t, `close-${name.replaceAll(" ", "-")}`, { drop, readAway, awayMs: 60_000 });
     assert.equal(out.code, code, `${name}: ${out.err}`);
     assert.match(out.err, said, name);
     assert.deepEqual(notices, [], name);

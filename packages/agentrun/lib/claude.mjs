@@ -265,10 +265,11 @@ export const CLAUDE = {
     if (signal) terminal?.restore();
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
-    // A session closed for good: the run's end when its read says so (read for its words alone, END_READ_MS), or the
-    // server's close said it; else a run that waits at its cap.
+    // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
+    // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
     const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
-    if (closed) {
+    const waits = atCap(read, runId, targetFlags(values));
+    if (closed && !waits) {
       const status = endOf(read);
       if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };
     }
@@ -277,7 +278,6 @@ export const CLAUDE = {
       return 0;
     }
     if (closed) {
-      const waits = atCap(read, runId, targetFlags(values));
       io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }
