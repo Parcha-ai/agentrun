@@ -692,7 +692,8 @@ describe('live', { concurrency: true }, () => {
   const quietStandIn = (mode) => ({ sh: `STAND_IN_QUIET="$QUIET" exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}`, script: QUICK_YIELD_JS, quiet: true });
   /** The adapter's words for the host's silence: 61 s on its clock, the yield and HOST_SILENCE_MS. */
   const SILENT = new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((1_000 + HOST_SILENCE_MS) / 1000)} s$`);
-  /** A host Codex itself gives up on, on its own clock (real time, which no clock of the adapter's moves): its row waits it out. */
+  /** A host Codex itself gives up on, on its own clock (real time, which no clock of the adapter's moves): its row waits it out,
+   *  with the adapter's clock standing still, so its bound, about as long, never ends the turn first. */
   const codexTimesOut = (host) => ({ ...host, waits: 'codex' });
   const BROKEN = [
     // The host does not start.
@@ -759,9 +760,9 @@ describe('live', { concurrency: true }, () => {
         const name = `broken-${++dirs}`;
         const marker = join(ROOT, name, 'quiet');
         const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host')).replaceAll('$QUIET', marker);
-        const clock = host?.quiet ? manualClock() : undefined;
+        const clock = host?.quiet || host?.waits ? manualClock() : undefined;
         const ending = turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: { ...binDir(name, body), ...(clock ? { clock } : {}) }, ...(host?.waitOn ? { waitOn: host.waitOn } : {}) });
-        if (clock) {
+        if (host?.quiet) {
           // Once the stand-in has gone quiet and the adapter times its silence, the clock moves past the check's bound.
           const settled = ending.then(() => true, () => true);
           while (!existsSync(marker) && !(await Promise.race([settled, new Promise((r) => setTimeout(r, 50, false))])));
@@ -769,7 +770,7 @@ describe('live', { concurrency: true }, () => {
           clock.advance(1_000 + HOST_SILENCE_MS);
         }
         const r = await ending;
-        if (clock) assert.ok(existsSync(marker), 'setup: the stand-in went quiet before the turn ended');
+        if (host?.quiet) assert.ok(existsSync(marker), 'setup: the stand-in went quiet before the turn ended');
         failedForTheHost(r, why, host?.ran);
       });
     }
@@ -777,10 +778,12 @@ describe('live', { concurrency: true }, () => {
 
   const STAND_IN = { standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses' } } };
 
+  /** A guard against a hang alone: these rows share one event loop with every live row, each of which checks its own copy of Codex. */
+  const STAND_IN_LIMIT_MS = 150_000;
   describe('the stand-in app-server', { concurrency: true }, () => {
     // The adapter's own bound on a quiet host, on a clock the test moves: an exec Codex never answers fails the turn when
     // the clock reaches HOST_SILENCE_MS past the script's yield, and not a millisecond before.
-    test("an exec Codex leaves unanswered fails the turn once the adapter's clock is HOST_SILENCE_MS past its yield, never before", { timeout: 30_000 }, async () => {
+    test("an exec Codex leaves unanswered fails the turn once the adapter's clock is HOST_SILENCE_MS past its yield, never before", { timeout: STAND_IN_LIMIT_MS }, async () => {
       const clock = manualClock();
       const yieldMs = 1_000;
       const ending = turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`, run: { ...STAND_IN, clock } });
@@ -794,7 +797,7 @@ describe('live', { concurrency: true }, () => {
 
     // A script out with the host is work out of Codex's hands: Codex's own quiet bound (CODEX_IDLE_MS, on its own clock the
     // test moves with the host's) leaves it to the host's bound, even with the script's yield past Codex's.
-    test("a script out with the host past Codex's own quiet bound is left to the host's bound: the turn fails naming the host, not Codex", { timeout: 30_000 }, async () => {
+    test("a script out with the host past Codex's own quiet bound is left to the host's bound: the turn fails naming the host, not Codex", { timeout: STAND_IN_LIMIT_MS }, async () => {
       const clock = manualClock();
       const idleClock = manualClock();
       const yieldMs = CODEX_IDLE_MS;
@@ -808,17 +811,17 @@ describe('live', { concurrency: true }, () => {
       failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((yieldMs + HOST_SILENCE_MS) / 1000)} s$`));
     });
 
-    test('the code-mode host turned off: the exec Codex answers "code-mode host is disabled" fails the turn, naming the host', { timeout: 60_000 }, async () => {
+    test('the code-mode host turned off: the exec Codex answers "code-mode host is disabled" fails the turn, naming the host', { timeout: STAND_IN_LIMIT_MS }, async () => {
       failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN }), /code-mode host is disabled/);
     });
 
-    test('an answer with no script status to an exec whose nested call ran: the script lost its host part way, and the turn fails', { timeout: 60_000 }, async () => {
+    test('an answer with no script status to an exec whose nested call ran: the script lost its host part way, and the turn fails', { timeout: STAND_IN_LIMIT_MS }, async () => {
       failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'ran' } }, { answer: 'code-mode host closed its stdout' }]), run: STAND_IN }), /code-mode host closed its stdout/, ['ran']);
     });
 
     // A steer Codex refuses (its turn ended first) runs as one more Codex turn of the same session turn. That turn completing
     // does not end the session turn completed: its earlier script never ran.
-    test('a steer Codex refused, carried into a Codex turn that completes after the unrun script: the turn still fails, naming the host', { timeout: 60_000 }, async () => {
+    test('a steer Codex refused, carried into a Codex turn that completes after the unrun script: the turn still fails, naming the host', { timeout: STAND_IN_LIMIT_MS }, async () => {
       const r = await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: { standIn: { ...STAND_IN.standIn, env: { ...STAND_IN.standIn.env, FAKE_CODEX_STEER: 'reject' } } }, steer: 'and one more thing' });
       assert.ok(r.asked.slice(1).some((body) => body.includes('and one more thing')), 'setup: the refused steer ran as a Codex turn of its own');
       failedForTheHost(r, /code-mode host is disabled/);
@@ -828,7 +831,7 @@ describe('live', { concurrency: true }, () => {
     // model again under an interrupt). The rollout then holds the unrun exec and Codex's task_complete, synced to the log
     // before the turn's failed end is written. A crash between the two leaves the next process a turn Codex finished, whose
     // end only is missing: its recovery must end it failed, as the live turn would have, never completed.
-    test("a crash after Codex ended the turn of an unrun script, before its failed end was written: the recovery ends it failed", { timeout: 60_000 }, async () => {
+    test("a crash after Codex ended the turn of an unrun script, before its failed end was written: the recovery ends it failed", { timeout: STAND_IN_LIMIT_MS }, async () => {
       const r = await crashAfterCodexEnded({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN });
       assert.equal(r.state, 'open_turn', 'setup: the crash left the turn open in the log');
       assert.equal(r.status, 'failed', `the recovery ended the turn "${r.status}" though the code-mode host ran no script of it`);
@@ -837,13 +840,13 @@ describe('live', { concurrency: true }, () => {
     });
 
     // The control: a script the host ran, and the same crash. Codex's end is the turn's.
-    test("the same crash after a script the host ran: the recovery ends the turn completed", { timeout: 60_000 }, async () => {
+    test("the same crash after a script the host ran: the recovery ends the turn completed", { timeout: STAND_IN_LIMIT_MS }, async () => {
       const r = await crashAfterCodexEnded({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'x' } }]), run: STAND_IN });
       assert.equal(r.state, 'open_turn', 'setup: the crash left the turn open in the log');
       completed(r);
     });
 
-    test("a nested call that runs past the host's allowed silence is the script at work, not the host gone quiet: the turn completes", { timeout: 60_000 }, async () => {
+    test("a nested call that runs past the host's allowed silence is the script at work, not the host gone quiet: the turn completes", { timeout: STAND_IN_LIMIT_MS }, async () => {
       const r = await turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": 0}\n${JSON.stringify([{ tool: 'lookup', args: { q: 'slow' } }])}`, run: { ...STAND_IN, clock: manualClock() } });
       assert.deepEqual(r.ran, ['slow'], 'the nested call ran');
       completed(r);
