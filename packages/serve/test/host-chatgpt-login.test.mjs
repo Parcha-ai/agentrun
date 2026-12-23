@@ -17,9 +17,8 @@ import { MODEL_KEYS } from "../dist/model.js";
 import { modelAccessOf, MODEL_LOGIN_FAILURES as F } from "../dist/model-access.js";
 import { sealModelLogin, tokenFingerprint } from "../dist/model-login-envelope.js";
 import { hostModelLogin, hostPlanOf } from "../dist/runner/host-model-login.js";
-import { SECRETS_LEN_ENV } from "../dist/secrets.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { absent, filesText, relayed, standInHelper, storeText } from "./host-login-support.mjs";
+import { absent, filesText, keepingHelper, relayed, storeText } from "./host-login-support.mjs";
 import { agent, client, follow, startInProcessRunner, whenFree, withEnv } from "./support.mjs";
 
 const CODEX_FAKE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
@@ -76,10 +75,7 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
   writeFileSync(codex, `#!/bin/sh\n{ env; echo "$@"; cat "$CODEX_HOME/config.toml"; } >> ${JSON.stringify(started)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CODEX_FAKE)} "$@"\n`, { mode: 0o755 });
   withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
   if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
-  // The helper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
-  const keys = join(dir, "handed-keys");
-  const helper = join(dir, "keeps-handed-keys");
-  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
+  const { helper, handed } = keepingHelper(dir);
   const openai = await fakeOpenAI(t, fake);
   const api = client(server.baseUrl, server.token);
   const lines = [];
@@ -111,7 +107,6 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
     return { view: (await api("GET", `/runs/${runId}`)).body, timeline };
   };
   const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
-  const handed = () => readFileSync(keys, "utf8");
   return { ...made, api, openai, lines, known, post, start, end, close, codexSaw, handed };
 }
 

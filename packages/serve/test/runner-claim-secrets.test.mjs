@@ -41,6 +41,20 @@ test("a run gets the keys its tools unlock, read from the store", async (t) => {
   assert.equal(env.PARALLEL_API_KEY, PARALLEL_DUMMY, "a web run whose plane resolves to Parallel gets the Parallel key");
 });
 
+test("a run on a model login its host supplies is laid no model key, the server's environment's or the store's, and its tools' keys all the same", async (t) => {
+  const store = await storeWith(t, { ANTHROPIC_API_KEY: STORE_DUMMY, OPENAI_API_KEY: STORE_DUMMY, PARALLEL_API_KEY: PARALLEL_DUMMY });
+  for (const [provider, harness, model] of [["claude", "claude-agent", { provider: "anthropic", modelId: "claude-sonnet-5-5" }], ["chatgpt", "codex", { provider: "chatgpt", modelId: "gpt-6.1-sol" }]]) {
+    const revision = { kind: "agentic", body: { harness, model: `${model.provider}/${model.modelId}`, tools: ["web_search"] } };
+    for (const env of [{}, { ANTHROPIC_API_KEY: ENV_DUMMY, OPENAI_API_KEY: ENV_DUMMY }]) {
+      const laid = (launch) => claimSecrets({ store, sealKey: KEY, env }, revision, { ...WEB_ON_PARALLEL, model, ...launch });
+      const onLogin = await laid({ modelAccess: { kind: "host_login", provider, connectionId: "conn-1", generation: 1 } });
+      assert.deepEqual(MODEL_KEY_NAMES.filter((name) => onLogin[name] !== undefined), [], provider);
+      assert.equal(onLogin.PARALLEL_API_KEY, PARALLEL_DUMMY);
+      if (provider === "claude") assert.equal((await laid({})).ANTHROPIC_API_KEY, env.ANTHROPIC_API_KEY ?? STORE_DUMMY, "positive control: a run on the server's key is laid it");
+    }
+  }
+});
+
 test("two runs on one runner get their own keys and never each other's", async (t) => {
   const store = await storeWith(t, { MONID_API_KEY: MONID_DUMMY, PARALLEL_API_KEY: PARALLEL_DUMMY });
   const a = await claimSecrets({ store, sealKey: KEY, env: {} }, rev(["monid:faux/person/enrich"]), {});

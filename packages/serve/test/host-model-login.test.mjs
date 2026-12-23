@@ -21,7 +21,7 @@ import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
-import { absent, filesText, relayed, spellings, standInHelper, storeText } from "./host-login-support.mjs";
+import { absent, filesText, keepingHelper, relayed, spellings, standInHelper, storeText } from "./host-login-support.mjs";
 import { agent, client, follow, linkHarnesses, startInProcessRunner, whenFree, withEnv } from "./support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
@@ -117,6 +117,58 @@ test("the worker opens only what is bound to its own claim and connection: an en
     const login = hostModelLogin({ claim, access, hold: () => {}, ask: async ({ workerPublicKey }) => ({ eventId: "e", login: { envelope: envelope.sealModelLogin(token2, { eventId: "e", runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt: expires }), expires_at: expires } }) });
     await assert.rejects(login.token(), (error) => error.code === code, what);
   }
+});
+
+/** A claim's login over a host that gives its asks these `answers` in order, each a token and when it ends, or a promise of
+ *  one. `asks`: the refused token each ask named. `pass(ms)` moves the clock the login reads. */
+function answering(answers) {
+  const claim = { runId: "run_worker3", epoch: 1, turn: 0 };
+  const access = accessOf("conn-ok");
+  const asks = [];
+  let clock = Date.now();
+  const login = hostModelLogin({
+    claim, access, hold: () => {}, now: () => clock,
+    ask: async ({ workerPublicKey, refusedFingerprint }) => {
+      const at = asks.push(refusedFingerprint);
+      const { token, endsIn = 3_600_000 } = await answers[at - 1];
+      const [eventId, expiresAt] = [`evt-${at}`, new Date(clock + endsIn).toISOString()];
+      return { eventId, login: { envelope: envelope.sealModelLogin(token, { eventId, ...claim, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt }), expires_at: expiresAt } };
+    },
+  });
+  return { login, asks, pass: (ms) => void (clock += ms) };
+}
+
+test("a token refused while the ask for its near end is out: the same token given again, its end moved later, is one ask more that names it, and every request goes on with what that brings", async () => {
+  const [one, two] = [marker("one"), marker("two")];
+  const renewed = Promise.withResolvers();
+  const { login, asks, pass } = answering([{ token: one }, renewed.promise, { token: two }]);
+  assert.equal(await login.token(), one);
+  pass(3_600_000 - HOST_LOGIN_MARGIN_MS);
+  // One request asks as the token nears its end. Another, sent on it before that, is refused while the ask is out.
+  const waiting = login.token();
+  await login.refused(one);
+  const again = login.token();
+  renewed.resolve({ token: one, endsIn: 7_200_000 });
+  assert.deepEqual(await Promise.all([waiting, again]), [two, two]);
+  assert.deepEqual(asks, [undefined, undefined, envelope.tokenFingerprint(one)]);
+  assert.equal(await login.token(), two);
+});
+
+test("a token refused while the ask for its near end is out: a new token answers every request with no ask more, and the refused one given again to the ask that names it ends the turn", async () => {
+  const [one, two] = [marker("one"), marker("two")];
+  const near = async (...answers) => {
+    const { login, asks, pass } = answering([{ token: one }, ...answers, { token: marker("never") }]);
+    await login.token();
+    pass(3_600_000 - HOST_LOGIN_MARGIN_MS);
+    const settled = await Promise.allSettled([login.token(), login.refused(one).then(() => login.token())]);
+    return { settled, asks };
+  };
+  const fresh = await near({ token: two });
+  assert.deepEqual(fresh.settled.map((one) => one.value), [two, two]);
+  assert.deepEqual(fresh.asks, [undefined, undefined]);
+  const same = await near({ token: one, endsIn: 7_200_000 }, { token: one, endsIn: 7_200_000 });
+  for (const { reason } of same.settled) assert.equal(reason?.code, F.tokenRefused, String(reason));
+  assert.deepEqual(same.asks, [undefined, undefined, envelope.tokenFingerprint(one)]);
 });
 
 test("over the relay with a host in its own process: the worker's token comes sealed to its key with the run, epoch, turn, connection and generation; a refused token is one new ask carrying its fingerprint alone; the relay rows, the runner's log and the store hold only ciphertext", { timeout: 120_000 }, async (t) => {
@@ -251,8 +303,8 @@ test("an answer the server did not seal for this ask (one written into the store
   assert.equal(answer.login, undefined);
 });
 
-async function loginRun(t, connection) {
-  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+async function loginRun(t, connection, key = "not-a-secret") {
+  withEnv(t, { ANTHROPIC_API_KEY: key }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
   const api = client(server.baseUrl, server.token);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
@@ -301,6 +353,23 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
     assert.deepEqual([line.billing, line.billable, line.usd, line.charged_by], ["plan", false, 0, null]);
     assert.ok(line.quantity > 0);
   }
+});
+
+test("beside a server's Anthropic key and a gateway saved in Settings, the process of a run on a Claude login is handed neither key, and the run goes to its end on the login", { timeout: 240_000, skip: !claudeAgentExecutable() && "no pinned Claude CLI here" }, async (t) => {
+  const [own, gateway] = [marker("server-key"), marker("gateway-key")];
+  const { api, runId, data, runnerData, dir } = await loginRun(t, "conn-ok", own);
+  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+  t.after(() => fake.close());
+  const saved = await api("PUT", "/settings/model-gateway", { base_url: `${fake.url}/v1`, api_key: gateway, models: { default: "claude-haiku-5-5" } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const { helper, handed } = keepingHelper(dir);
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
+  t.after(() => close());
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  absent(handed(), "what the run's process was handed", [own, gateway]);
 });
 
 /** A server with no runner of its own, its host and an agent; `start` starts a run on the host's login over the API, once

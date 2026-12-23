@@ -91,6 +91,7 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
   const askOnce = async (): Promise<string> => {
     if (claim.turn === undefined) refuse(MODEL_LOGIN_FAILURES.noTurn, "its claim names no turn, which the login is bound to");
     const after = refusedLast;
+    const refusedBefore = new Set(refusedOnes);
     let answer: ModelLoginAnswer;
     try {
       answer = await options.ask({ workerPublicKey: keys.publicKey, ...(after !== undefined ? { refusedFingerprint: after } : {}) });
@@ -115,7 +116,11 @@ export function hostModelLogin(options: { readonly ask: HostLoginAsk; readonly c
     // Held before anything else can see it, even one refused below: a word that names it is cut either way.
     holdSecret(token);
     options.hold([token]);
-    if (refusedOnes.has(tokenFingerprint(token))) return refuse(MODEL_LOGIN_FAILURES.tokenRefused, "its host answered with the very token the model's provider refused");
+    const fingerprint = tokenFingerprint(token);
+    // Refused while this ask was out (one for the token's near end): the host was not told, and may have given the same
+    // token a later end. It is told once, by an ask that names the token.
+    if (refusedOnes.has(fingerprint) && !refusedBefore.has(fingerprint)) return askOnce();
+    if (refusedOnes.has(fingerprint)) return refuse(MODEL_LOGIN_FAILURES.tokenRefused, "its host answered with the very token the model's provider refused");
     const expiresAt = Date.parse(login.expires_at);
     if (!Number.isFinite(expiresAt) || expiresAt - now() <= HOST_LOGIN_MARGIN_MS) return refuse(MODEL_LOGIN_FAILURES.expired, "its host's answer has expired, or expires within a minute");
     if (released) return refuse(MODEL_LOGIN_FAILURES.unanswered, "its claim was let go before the answer came");
