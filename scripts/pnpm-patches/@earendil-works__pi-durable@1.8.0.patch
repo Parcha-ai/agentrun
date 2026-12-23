@@ -1,0 +1,92 @@
+diff --git a/dist/documents.js b/dist/documents.js
+index 2317166..9d246ef 100644
+--- a/dist/documents.js
++++ b/dist/documents.js
+@@ -79,12 +79,16 @@ export function checkRecordScope(definition, record) {
+         throw new TypeError(`Document ${record.id} (${record.kind}) does not match the supplied definition semantics`);
+     }
+ }
+-/** Reject typed access to a stored version the supplied definition cannot use. */
++/**
++ * Reject typed access to a stored version the supplied definition cannot use. `readsVersion`: the newest stored version
++ * a definition reads, for one whose later versions only added fields; its `migrate` carries such a value back, and the
++ * next change stores it at the definition's own version.
++ */
+ export function checkRecordVersion(definition, record, version) {
+-    if (version > definition.version) {
++    if (version > (definition.readsVersion ?? definition.version)) {
+         throw new Error(`Document ${record.id} (${record.kind}) has newer version ${version} than ${definition.version}`);
+     }
+-    if (version < definition.version && definition.migrate === undefined) {
++    if (version !== definition.version && definition.migrate === undefined) {
+         throw new Error(`Document ${record.id} (${record.kind}) requires migration from version ${version}`);
+     }
+ }
+diff --git a/dist/harness/live.js b/dist/harness/live.js
+index a6044f5..64b0a07 100644
+--- a/dist/harness/live.js
++++ b/dist/harness/live.js
+@@ -3,6 +3,7 @@ import { convertPartial } from "./generation.js";
+ export const LiveDoc = defineDoc({
+     kind: "pi.live",
+     version: 3,
++    readsVersion: 4,
+     scope: "conversation",
+     history: "latest",
+     fork: "initial",
+diff --git a/dist/harness/scheduler.js b/dist/harness/scheduler.js
+index 64e6e6e..238ac1b 100644
+--- a/dist/harness/scheduler.js
++++ b/dist/harness/scheduler.js
+@@ -2003,7 +2003,7 @@ export class TaskScheduler {
+         const version = task.definition.version;
+         if (version === record.version)
+             return { kind: "fits", task, migrates: false };
+-        if (version < record.version)
++        if ((task.definition.readsVersion ?? version) < record.version)
+             return { kind: "blocked", reason: "task_too_old" };
+         const failed = this.#failedMigrations.get(record.id);
+         if (failed?.task === task)
+@@ -3011,7 +3011,7 @@ function outdatedReason(task, record) {
+ }
+ function canReserve(task, record) {
+     const definition = task.definition;
+-    return (definition.version === record.version || (definition.version > record.version && definition.migrate !== undefined));
++    return (definition.version === record.version || ((definition.readsVersion ?? definition.version) >= record.version && definition.migrate !== undefined));
+ }
+ /**
+  * A sleep's `until`, when set, is a time on the Harness clock; it waits for `until` or a non-empty `signals`, none of
+diff --git a/dist/harness/tool.js b/dist/harness/tool.js
+index 83571ac..ba7006d 100644
+--- a/dist/harness/tool.js
++++ b/dist/harness/tool.js
+@@ -46,6 +46,7 @@ export const NestedCallDoc = defineDocFamily({
+ export const ToolTask = defineTask({
+     name: "pi.tool",
+     version: 4,
++    readsVersion: 5,
+     initial: () => ({ phase: "call" }),
+     // Version 1 had only model-issued calls, without `kind`; version 3 added `unoffered`, absent in version 2 inputs;
+     // version 4 added `parked` and the optional fields of `execute`, absent in older checkpoints.
+diff --git a/dist/session/transaction.js b/dist/session/transaction.js
+index 9ce3e9f..5170dec 100644
+--- a/dist/session/transaction.js
++++ b/dist/session/transaction.js
+@@ -654,7 +654,7 @@ export class Transaction {
+                 else
+                     prepared.abort();
+                 if (loaded !== undefined) {
+-                    if (loaded.storedVersion < version)
++                    if (loaded.storedVersion !== version)
+                         loaded.storedVersion = version;
+                     if (plan.content?.type === "document.change") {
+                         if (plan.content.content.kind === "base")
+@@ -994,7 +994,7 @@ function planDocument(document) {
+             const version = definition.version;
+             const id = loaded.record.id;
+             // A version change stores a base even without operations; otherwise only a change stores a delta.
+-            const content = loaded.storedVersion < version
++            const content = loaded.storedVersion !== version
+                 ? { type: "document.change", id, content: { version, kind: "base", value: prepared.value } }
+                 : prepared.ops.length > 0
+                     ? { type: "document.change", id, content: { version, kind: "delta", ops: prepared.ops } }

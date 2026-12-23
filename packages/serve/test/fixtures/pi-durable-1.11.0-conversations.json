@@ -1,0 +1,122 @@
+{
+ "idle": {
+  "doc-2.jsonl": [
+   {"format":1,"type":"record","seq":5,"ordinal":0,"payload":{"type":"document","id":2,"content":{"version":4,"kind":"base","value":{}}}}
+  ],
+  "doc-3.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":1,"payload":{"type":"document","id":3,"content":{"version":1,"kind":"base","value":{"items":[]}}}}
+  ],
+  "doc-4.jsonl": [
+   {"format":1,"type":"record","seq":5,"ordinal":1,"payload":{"type":"document","id":4,"content":{"version":1,"kind":"base","value":{"models":{"faux/scripted":{"input":0,"output":3,"cacheRead":0,"cacheWrite":27,"totalTokens":30,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}},"tools":{}}}}}
+  ],
+  "doc-5.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":3,"payload":{"type":"document","id":5,"content":{"version":1,"kind":"base","value":{"sessionId":"01a2a039-76f8-754a-8a59-da1c01e56b50"}}}}
+  ],
+  "doc-6.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":4,"payload":{"type":"document","id":6,"content":{"version":1,"kind":"base","value":{"model":{"provider":"faux","modelId":"scripted"}}}}}
+  ],
+  "main.jsonl": [
+   {"format":1,"type":"commit","seq":1,"writes":[{"type":"conversation","value":{"id":1}},{"type":"document.create","record":{"id":2,"kind":"pi.live","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":0},{"type":"document.create","record":{"id":3,"kind":"pi.inbox","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":1},{"type":"document.create","record":{"id":4,"kind":"pi.usage","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":2},{"type":"document.create","record":{"id":5,"kind":"pi.provider","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":3},{"type":"document.create","record":{"id":6,"kind":"pi.agent","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf"},"ordinal":4}]},
+   {"format":1,"type":"commit","seq":2,"writes":[{"type":"entry","value":{"model":[{"role":"user","content":"hello","timestamp":1797984450314}],"kind":"pi.user","id":7,"conversationId":1}},{"type":"submission","value":{"conversationId":1,"requestId":"hello","type":"input","status":"placed","entry":7,"id":8}},{"type":"task.sidecar","id":9,"ordinal":0},{"type":"document.change","id":2,"ordinal":1}]},
+   {"format":1,"type":"commit","seq":3,"writes":[{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":4,"writes":[{"type":"entry","value":{"model":[{"role":"system","content":"","toolsAdded":[{"name":"slow","description":"slow","parameters":{"type":"object","properties":{}}}],"timestamp":1797984450332}],"kind":"pi.system","id":10,"conversationId":1,"byTaskId":9}},{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":5,"writes":[{"type":"entry","value":{"model":[{"role":"assistant","content":[{"type":"text","text":"answer hello"}],"api":"faux:1797984450281:ru2uihxf1tr","provider":"faux","model":"scripted","usage":{"input":0,"output":3,"cacheRead":0,"cacheWrite":27,"totalTokens":30,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797984450341,"durationMs":2,"thinkingLevel":"off"}],"kind":"pi.assistant","id":11,"conversationId":1,"byTaskId":9}},{"type":"submission","value":{"conversationId":1,"requestId":"hello","type":"input","status":"done","entry":7,"id":8,"answer":11}},{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":{"entryId":11}}},"startedAt":1797984450323,"endedAt":1797984450345}},{"type":"document.change","id":2,"ordinal":0},{"type":"document.change","id":4,"ordinal":1}]}
+  ]
+ },
+ "tool": {
+  "doc-2.jsonl": [
+   {"format":1,"type":"record","seq":5,"ordinal":2,"payload":{"type":"document","id":2,"content":{"version":4,"kind":"base","value":{"run":{"taskId":9,"inputs":[8],"turns":1,"first":7},"tools":[{"callId":"c1","name":"slow","taskId":12,"status":"pending"}]}}}}
+  ],
+  "doc-3.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":1,"payload":{"type":"document","id":3,"content":{"version":1,"kind":"base","value":{"items":[]}}}}
+  ],
+  "doc-4.jsonl": [
+   {"format":1,"type":"record","seq":5,"ordinal":3,"payload":{"type":"document","id":4,"content":{"version":1,"kind":"base","value":{"models":{"faux/scripted":{"input":0,"output":2,"cacheRead":0,"cacheWrite":29,"totalTokens":31,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}},"tools":{}}}}}
+  ],
+  "doc-5.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":3,"payload":{"type":"document","id":5,"content":{"version":1,"kind":"base","value":{"sessionId":"01a2a039-6e54-7687-bf06-3af00e33a30b"}}}}
+  ],
+  "doc-6.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":4,"payload":{"type":"document","id":6,"content":{"version":1,"kind":"base","value":{"model":{"provider":"faux","modelId":"scripted"}}}}}
+  ],
+  "main.jsonl": [
+   {"format":1,"type":"commit","seq":1,"writes":[{"type":"conversation","value":{"id":1}},{"type":"document.create","record":{"id":2,"kind":"pi.live","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":0},{"type":"document.create","record":{"id":3,"kind":"pi.inbox","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":1},{"type":"document.create","record":{"id":4,"kind":"pi.usage","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":2},{"type":"document.create","record":{"id":5,"kind":"pi.provider","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":3},{"type":"document.create","record":{"id":6,"kind":"pi.agent","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf"},"ordinal":4}]},
+   {"format":1,"type":"commit","seq":2,"writes":[{"type":"entry","value":{"model":[{"role":"user","content":"usetool-tool","timestamp":1797984448105}],"kind":"pi.user","id":7,"conversationId":1}},{"type":"submission","value":{"conversationId":1,"requestId":"usetool-tool","type":"input","status":"placed","entry":7,"id":8}},{"type":"task.sidecar","id":9,"ordinal":0},{"type":"document.change","id":2,"ordinal":1}]},
+   {"format":1,"type":"commit","seq":3,"writes":[{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":4,"writes":[{"type":"entry","value":{"model":[{"role":"system","content":"","toolsAdded":[{"name":"slow","description":"slow","parameters":{"type":"object","properties":{}}}],"timestamp":1797984448127}],"kind":"pi.system","id":10,"conversationId":1,"byTaskId":9}},{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":5,"writes":[{"type":"entry","value":{"model":[{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"slow","arguments":{}}],"api":"faux:1797984448042:5d02hyd7zk2","provider":"faux","model":"scripted","usage":{"input":0,"output":2,"cacheRead":0,"cacheWrite":29,"totalTokens":31,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":1797984448138,"durationMs":3,"thinkingLevel":"off"}],"kind":"pi.assistant","id":11,"conversationId":1,"byTaskId":9}},{"type":"task.sidecar","id":9,"ordinal":0},{"type":"task.sidecar","id":12,"ordinal":1},{"type":"document.change","id":2,"ordinal":2},{"type":"document.change","id":4,"ordinal":3}]},
+   {"format":1,"type":"commit","seq":6,"writes":[{"type":"task.sidecar","id":12,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":7,"writes":[{"type":"task.sidecar","id":12,"ordinal":0}]}
+  ],
+  "task-12.jsonl": [
+   {"format":1,"type":"record","seq":5,"ordinal":1,"payload":{"type":"task","value":{"id":12,"conversationId":1,"kind":"pi.tool","version":5,"input":{"kind":"model","assistant":11,"callId":"c1"},"owner":9,"background":false,"abortRequested":false,"state":{"status":"pending","checkpoint":{"phase":"call"}}}}},
+   {"format":1,"type":"record","seq":6,"ordinal":0,"payload":{"type":"task","value":{"id":12,"conversationId":1,"kind":"pi.tool","version":5,"input":{"kind":"model","assistant":11,"callId":"c1"},"owner":9,"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"call"}},"startedAt":1797984448149}}},
+   {"format":1,"type":"record","seq":7,"ordinal":0,"payload":{"type":"task","value":{"id":12,"conversationId":1,"kind":"pi.tool","version":5,"input":{"kind":"model","assistant":11,"callId":"c1"},"owner":9,"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"execute","arguments":{},"replay":"safe"}},"startedAt":1797984448149}}}
+  ],
+  "task-9.jsonl": [
+   {"format":1,"type":"record","seq":2,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"pending","checkpoint":{"phase":"prepare","attempt":1}}}}},
+   {"format":1,"type":"record","seq":3,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"prepare","attempt":1}},"startedAt":1797984448116}}},
+   {"format":1,"type":"record","seq":4,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"request","attempt":1,"model":{"provider":"faux","modelId":"scripted"},"thinkingLevel":"off","streamOptions":{},"cutoff":10}},"startedAt":1797984448116}}},
+   {"format":1,"type":"record","seq":5,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"waiting","checkpoint":{"phase":"tools","assistant":11,"tools":[12],"pending":[]},"on":[12],"policy":"allSettled"},"startedAt":1797984448116}}}
+  ]
+ },
+ "retry": {
+  "doc-2.jsonl": [
+   {"format":1,"type":"record","seq":2,"ordinal":1,"payload":{"type":"document","id":2,"content":{"version":4,"kind":"base","value":{"run":{"taskId":9,"inputs":[8],"turns":0,"first":7}}}}},
+   {"format":1,"type":"record","seq":5,"ordinal":1,"payload":{"type":"document","id":2,"content":{"version":4,"kind":"delta","ops":[["s",["generation"],{"attempt":1}],["s",["generation"],{"attempt":1,"retry":{"from":1797984448769,"at":1797984450769,"error":"503 overloaded"}}]]}}}
+  ],
+  "doc-3.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":1,"payload":{"type":"document","id":3,"content":{"version":1,"kind":"base","value":{"items":[]}}}}
+  ],
+  "doc-4.jsonl": [
+   {"format":1,"type":"record","seq":5,"ordinal":2,"payload":{"type":"document","id":4,"content":{"version":1,"kind":"base","value":{"models":{"faux/scripted":{"input":0,"output":0,"cacheRead":0,"cacheWrite":29,"totalTokens":29,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}},"tools":{}}}}}
+  ],
+  "doc-5.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":3,"payload":{"type":"document","id":5,"content":{"version":1,"kind":"base","value":{"sessionId":"01a2a039-70be-750f-9e74-9989ae0e1767"}}}}
+  ],
+  "doc-6.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":4,"payload":{"type":"document","id":6,"content":{"version":1,"kind":"base","value":{"model":{"provider":"faux","modelId":"scripted"}}}}}
+  ],
+  "main.jsonl": [
+   {"format":1,"type":"commit","seq":1,"writes":[{"type":"conversation","value":{"id":1}},{"type":"document.create","record":{"id":2,"kind":"pi.live","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":0},{"type":"document.create","record":{"id":3,"kind":"pi.inbox","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":1},{"type":"document.create","record":{"id":4,"kind":"pi.usage","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":2},{"type":"document.create","record":{"id":5,"kind":"pi.provider","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":3},{"type":"document.create","record":{"id":6,"kind":"pi.agent","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf"},"ordinal":4}]},
+   {"format":1,"type":"commit","seq":2,"writes":[{"type":"entry","value":{"model":[{"role":"user","content":"usetool-retry","timestamp":1797984448726}],"kind":"pi.user","id":7,"conversationId":1}},{"type":"submission","value":{"conversationId":1,"requestId":"usetool-retry","type":"input","status":"placed","entry":7,"id":8}},{"type":"task.sidecar","id":9,"ordinal":0},{"type":"document.change","id":2,"ordinal":1}]},
+   {"format":1,"type":"commit","seq":3,"writes":[{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":4,"writes":[{"type":"entry","value":{"model":[{"role":"system","content":"","toolsAdded":[{"name":"slow","description":"slow","parameters":{"type":"object","properties":{}}}],"timestamp":1797984448754}],"kind":"pi.system","id":10,"conversationId":1,"byTaskId":9}},{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":5,"writes":[{"type":"entry","value":{"model":[{"role":"assistant","content":[{"type":"text","text":""}],"api":"faux:1797984448675:v6rtjfmz8en","provider":"faux","model":"scripted","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":29,"totalTokens":29,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","errorMessage":"503 overloaded","timestamp":1797984448763,"durationMs":1,"thinkingLevel":"off"}],"kind":"pi.assistant","id":11,"conversationId":1,"byTaskId":9}},{"type":"task.sidecar","id":9,"ordinal":0},{"type":"document.change","id":2,"ordinal":1},{"type":"document.change","id":4,"ordinal":2}]}
+  ],
+  "task-9.jsonl": [
+   {"format":1,"type":"record","seq":2,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"pending","checkpoint":{"phase":"prepare","attempt":1}}}}},
+   {"format":1,"type":"record","seq":3,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"prepare","attempt":1}},"startedAt":1797984448745}}},
+   {"format":1,"type":"record","seq":4,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"request","attempt":1,"model":{"provider":"faux","modelId":"scripted"},"thinkingLevel":"off","streamOptions":{},"cutoff":10}},"startedAt":1797984448745}}},
+   {"format":1,"type":"record","seq":5,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"sleeping","checkpoint":{"phase":"retry","attempt":1,"until":1797984450769},"until":1797984450769},"startedAt":1797984448745}}}
+  ]
+ },
+ "stream": {
+  "doc-2.jsonl": [
+   {"format":1,"type":"record","seq":2,"ordinal":1,"payload":{"type":"document","id":2,"content":{"version":4,"kind":"base","value":{"run":{"taskId":9,"inputs":[8],"turns":0,"first":7}}}}}
+  ],
+  "doc-3.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":1,"payload":{"type":"document","id":3,"content":{"version":1,"kind":"base","value":{"items":[]}}}}
+  ],
+  "doc-4.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":2,"payload":{"type":"document","id":4,"content":{"version":1,"kind":"base","value":{"models":{},"tools":{}}}}}
+  ],
+  "doc-5.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":3,"payload":{"type":"document","id":5,"content":{"version":1,"kind":"base","value":{"sessionId":"01a2a039-7479-72cd-b73c-e39929301b98"}}}}
+  ],
+  "doc-6.jsonl": [
+   {"format":1,"type":"record","seq":1,"ordinal":4,"payload":{"type":"document","id":6,"content":{"version":1,"kind":"base","value":{"model":{"provider":"faux","modelId":"scripted"}}}}}
+  ],
+  "main.jsonl": [
+   {"format":1,"type":"commit","seq":1,"writes":[{"type":"conversation","value":{"id":1}},{"type":"document.create","record":{"id":2,"kind":"pi.live","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":0},{"type":"document.create","record":{"id":3,"kind":"pi.inbox","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":1},{"type":"document.create","record":{"id":4,"kind":"pi.usage","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":2},{"type":"document.create","record":{"id":5,"kind":"pi.provider","scope":{"kind":"conversation","conversationId":1},"history":"latest","fork":"initial"},"ordinal":3},{"type":"document.create","record":{"id":6,"kind":"pi.agent","scope":{"kind":"conversation","conversationId":1},"history":"rewindable","fork":"asOf"},"ordinal":4}]},
+   {"format":1,"type":"commit","seq":2,"writes":[{"type":"entry","value":{"model":[{"role":"user","content":"usetool-stream","timestamp":1797984449676}],"kind":"pi.user","id":7,"conversationId":1}},{"type":"submission","value":{"conversationId":1,"requestId":"usetool-stream","type":"input","status":"placed","entry":7,"id":8}},{"type":"task.sidecar","id":9,"ordinal":0},{"type":"document.change","id":2,"ordinal":1}]},
+   {"format":1,"type":"commit","seq":3,"writes":[{"type":"task.sidecar","id":9,"ordinal":0}]},
+   {"format":1,"type":"commit","seq":4,"writes":[{"type":"entry","value":{"model":[{"role":"system","content":"","toolsAdded":[{"name":"slow","description":"slow","parameters":{"type":"object","properties":{}}}],"timestamp":1797984449698}],"kind":"pi.system","id":10,"conversationId":1,"byTaskId":9}},{"type":"task.sidecar","id":9,"ordinal":0}]}
+  ],
+  "task-9.jsonl": [
+   {"format":1,"type":"record","seq":2,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"pending","checkpoint":{"phase":"prepare","attempt":1}}}}},
+   {"format":1,"type":"record","seq":3,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"prepare","attempt":1}},"startedAt":1797984449687}}},
+   {"format":1,"type":"record","seq":4,"ordinal":0,"payload":{"type":"task","value":{"id":9,"conversationId":1,"kind":"pi.generation","version":3,"input":{},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"request","attempt":1,"model":{"provider":"faux","modelId":"scripted"},"thinkingLevel":"off","streamOptions":{},"cutoff":10}},"startedAt":1797984449687}}}
+  ]
+ }
+}

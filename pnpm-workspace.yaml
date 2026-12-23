@@ -53,5 +53,10 @@ permissions:
 # replacement; unbounded, a large rewrite's diff held the run for minutes (packages/serve/test/pi-edit-diff-bound.test.mjs).
 # Upgrading pi means making the patch again for the new version, or dropping it once pi bounds the diff itself.
 # docker/build-inputs.mjs copies each patch into the image's install.
+#
+# pi-durable's reader: 1.8.0 also reads a conversation pi 1.11.0 stored (its live state at version 4, its tool tasks at
+# version 5, both of which only add fields) and goes on storing its own versions, so a server that ran 1.11.0 can go back
+# to 1.8.0 with its conversations (packages/serve/test/pi-newer-state.test.mjs). Upgrading pi drops it.
 patchedDependencies:
   '@earendil-works/pi-coding-agent@1.8.0': scripts/pnpm-patches/@earendil-works__pi-coding-agent@1.8.0.patch
+  '@earendil-works/pi-durable@1.8.0': scripts/pnpm-patches/@earendil-works__pi-durable@1.8.0.patch
