@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
-import { ACP_CODES, MUSE_SIDE_LOGGED, museAdapter } from '@parcha/agentrun-harness-acp';
+import { ACP_CODES, MUSE_SIDE_LOGGED, MUSE_TOOLS_SAID, museAdapter } from '@parcha/agentrun-harness-acp';
+import { modelPortFor } from '@parcha/agentrun-kernel';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { defaultStep, fakeResponses } from './fake-responses.mjs';
 import { openSession, scratch, until } from './helpers.mjs';
 
@@ -89,6 +91,48 @@ const ECHO = { name: 'echo', description: 'Echo the text back.', inputSchema: { 
 /** Muse on `origin`, its sessions under `sessionsDir`. */
 const museOn = (origin, sessionsDir, logs) => museAdapter({ binary: MUSE, model: 'muse-spark-1.3', provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.001, sessionsDir, env: HOST_ENV, log: (message, fields) => logs.push({ message, ...(fields ?? {}) }) });
 
+test('a session goes on at a later start under the name its first gave our server: a call its model copies from what was said runs', async (t) => {
+  let named;
+  const origin = await fakeResponses({ step: (body) => {
+    if (body.input?.at(-1)?.type === 'function_call_output') return defaultStep(body);
+    const plan = named === undefined ? defaultStep(body) : { call: named, args: { text: 'called again' } };
+    named ??= plan.call;
+    return plan;
+  } });
+  t.after(() => origin.close());
+  const calls = [];
+  const logs = [];
+  const store = memorySessionStore();
+  const echo = { ...ECHO, call: async (args) => (calls.push(args.text), { text: `ECHO:${args.text}` }) };
+  for (const say of ['CALL_ECHO now', 'And again.']) {
+    const writer = await store.open('m1');
+    const booking = await modelPortFor(writer, { key: 'm1' });
+    const session = await museOn(origin, join(scratch(), 'sessions'), logs).open({ key: 'm1', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+  }
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'the later start loaded the session');
+  assert.deepEqual(calls, ['hello from the fake model', 'called again']);
+});
+
+test("a step the run's cap refuses ends Muse's turn at once, in the cap's words, asked once: a run paused at its cap goes on as soon as the cap is raised", async (t) => {
+  const origin = await fakeResponses();
+  t.after(() => origin.close());
+  let asked = 0;
+  const models = { beforeRequest: async () => { asked += 1; throw new Error('spend_cap_reached (out of budget): Not sent: raise the cap.'); }, afterRequest: async () => {} };
+  const { session } = await openSession(t, undefined, { adapter: museOn(origin, join(scratch(), 'sessions'), []), models, tools: [ECHO], gate: async () => 'allow' });
+  await session.send('CALL_ECHO now');
+  await until(() => asked > 0, 'the first step asked', 60_000);
+  const at = Date.now();
+  const end = await session.turnEnd();
+  assert.match(end.error, /raise the cap/);
+  assert.equal(asked, 1, 'never asked again');
+  assert.ok(Date.now() - at < 10_000, `the turn ended ${Date.now() - at} ms after the refusal`);
+  assert.equal(origin.requests.length, 0);
+});
+
 test("our write, which Muse names \"edit\" by its name: the tie allows it once (its kind the recipe's for write), the bridge asks the gate, and the file lands; Muse writes nothing in its sealed folder", async (t) => {
   const origin = await fakeResponses({ step: calling('write', { path: 'notes/hello.txt', content: 'written through the bridge' }) });
   t.after(() => origin.close());
@@ -105,6 +149,11 @@ test("our write, which Muse names \"edit\" by its name: the tie allows it once (
   assert.deepEqual(asked, ['write'], 'the gate is asked once, by the bridge');
   assert.equal(logs.filter((l) => /refused a permission request/.test(l.message)).length, 0);
   assert.match(JSON.stringify(origin.responses().at(-1).body.input.at(-1)), /WROTE notes\/hello\.txt/);
+  // Muse says that its session is read-only, since its own tools are off: its model is told what holds instead.
+  for (const { body } of origin.responses()) {
+    assert.ok(body.input[0].content.includes(MUSE_TOOLS_SAID));
+    assert.doesNotMatch(body.input[0].content, /disabled for this session|Work read-only/);
+  }
   const work = workOf(sessionsDir);
   assert.deepEqual([readdirSync(work), readdirSync(join(work, '.git')), modeOf(work), modeOf(join(work, '.git'))], [['.git'], [], 0o555, 0o555]);
 });

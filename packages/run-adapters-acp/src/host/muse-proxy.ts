@@ -148,8 +148,25 @@ function ourTools(tools: unknown, options: MusePolicyOptions): void {
   }
 }
 
+/** What Muse 1.5.1 tells its model where its own write and shell tools are off (`--disable-write`, `--disable-shell`), in
+ *  the developer message that opens each request. The session's tools may well write files and run commands: a model
+ *  told this says that the session is read-only and calls none of them. */
+export const MUSE_READ_ONLY = `Filesystem writes are disabled for this session. Work read-only and report findings instead of writing files.
+Shell execution is disabled for this session. Plan without running commands and use the read-only tools instead.`;
+/** What its model is told in place of MUSE_READ_ONLY. */
+export const MUSE_TOOLS_SAID = "Muse Code's own file and shell tools are off in this session. Use the tools you are offered for any file or command work.";
+
+/** `input` with MUSE_READ_ONLY replaced in the developer message that opens it, and nothing else changed: the same words
+ *  in a person's message, a tool's result or a later item stay. */
+function toolsSaid(input: readonly unknown[]): unknown[] {
+  const [first, ...rest] = input;
+  if (!isPlain(first) || first.role !== "developer" || typeof first.content !== "string") return [...input];
+  return [{ ...first, content: first.content.replace(MUSE_READ_ONLY, () => MUSE_TOOLS_SAID) }, ...rest];
+}
+
 /** The body the provider gets for a step of Muse's turn: checked, `store` off, the model the session's, the output
- *  clamped. A side call is refused 400 (MUSE_SIDE_REFUSED); anything else that is not a step, 403. */
+ *  clamped, MUSE_READ_ONLY replaced (toolsSaid). A side call is refused 400 (MUSE_SIDE_REFUSED); anything else that is
+ *  not a step, 403. */
 export function applyMuse(body: unknown, options: MusePolicyOptions, context?: ProxyRequestContext): Record<string, unknown> {
   const role = roleOf(context?.headers);
   if (role === "side") return refuse(400, MUSE_SIDE_REFUSED);
@@ -171,7 +188,7 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
     parts(item.summary, "a reasoning summary");
   }
   ourTools(body.tools, options);
-  return limitResponsesOutput({ ...body, store: false }, options.maxOutputTokens ?? MUSE_MAX_OUTPUT_TOKENS);
+  return limitResponsesOutput({ ...body, input: toolsSaid(body.input as unknown[]), store: false }, options.maxOutputTokens ?? MUSE_MAX_OUTPUT_TOKENS);
 }
 
 /** The words a refusal ends the run in (ModelProxyOptions.onRefused): any but a side call's, which ends nothing. */
@@ -277,6 +294,10 @@ function usageFrom(usage: unknown): ProxyUsage | undefined {
   return { input: input - cacheRead - cacheWrite, output, cacheRead, ...(written === undefined ? {} : { cacheWrite }), ...(reasoning === undefined ? {} : { reasoning }) };
 }
 
+/** The most characters of an answer's end kept, its terminal line among them: that line repeats the request's
+ *  instructions and tools (80,000 to 90,000 characters with two tools, measured) beside the whole output. */
+const MUSE_USAGE_WINDOW = 2 * 1024 * 1024;
+
 /** The statuses a response ends in: only a response in one of them counts the whole answer. */
 const ENDED: ReadonlySet<unknown> = new Set(["completed", "incomplete", "failed"]);
 
@@ -310,6 +331,10 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     authHeaders: (credential) => ({ authorization: `Bearer ${credential}` }),
     apply: (body, _route, context) => applyMuse(body, options, context),
     usageOf: museUsage,
+    usageWindow: MUSE_USAGE_WINDOW,
+    // Muse 1.5.1 asks a main step again for minutes on a 400 (5 times in 24 s, each wait longer), and the turn, so a run
+    // paused at its cap, waits for it. It ends its turn on the first 402, in the refusal's words.
+    refusedStatus: 402,
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,

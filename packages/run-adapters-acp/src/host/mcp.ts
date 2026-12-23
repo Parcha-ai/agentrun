@@ -113,6 +113,11 @@ export async function startMcpServer(options: McpServerOptions): Promise<McpServ
     });
   });
 
+  // An idle connection stays open until close(): Node closes one after 6 s by default, and an agent whose model took that
+  // long sends its next call on it just then. The call is lost unread, and the agent (Muse 1.5.1, now and then) tells its
+  // model that the tool failed.
+  server.keepAliveTimeout = 0;
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const path = (req.url ?? "").split("?")[0];
     if (path !== "/mcp") return json(res, 404);

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyMuse, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { applyMuse, MUSE_READ_ONLY, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, MUSE_TOOLS_SAID, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
 import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
 
 // Every request here comes from this test's own process, never Muse's: the peer check (PEER_CHECK_ENV), which enforces by
@@ -92,6 +92,20 @@ test('a step that asks the provider to keep it is sent with store off', async (t
   const step = recorded('mainFirst');
   assert.equal((await post({ ...step, body: { ...step.body, store: true } })).status, 200);
   assert.equal(origin.responses()[0].body.store, false);
+});
+
+test("Muse's words that its session is read-only are replaced in the developer message that opens a step, and nowhere else", async (t) => {
+  const { origin, post } = await started(t);
+  const step = recorded('mainAfterTool');
+  const said = (text) => `Before. ${text} After, $& kept.`;
+  const [first, ...rest] = step.body.input;
+  const later = [...rest, { type: 'message', role: 'developer', content: said(MUSE_READ_ONLY) }, { type: 'message', role: 'user', content: said(MUSE_READ_ONLY) }];
+  assert.equal((await post({ ...step, body: { ...step.body, input: [{ ...first, content: said(MUSE_READ_ONLY) }, ...later] } })).status, 200);
+  assert.deepEqual(origin.responses()[0].body.input, [{ ...first, content: said(MUSE_TOOLS_SAID) }, ...later]);
+  // A first item that is not Muse's developer message is sent as it is.
+  const person = { type: 'message', role: 'user', content: said(MUSE_READ_ONLY) };
+  assert.equal((await post({ ...step, body: { ...step.body, input: [person, ...rest] } })).status, 200);
+  assert.deepEqual(origin.responses()[1].body.input, [person, ...rest]);
 });
 
 test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are answered 400 here, never sent, never booked, and the run goes on', async (t) => {
@@ -185,7 +199,7 @@ test('under a cap, a step is sent with its output limited to what is left, and o
   const sent = origin.responses()[0].body;
   assert.ok(sent.max_output_tokens < 128000 && sent.max_output_tokens >= 17408, `the cap limited the output to ${sent.max_output_tokens}`);
   const second = await post(recorded('mainAfterTool'));
-  assert.equal(second.status, 400, 'a status Muse takes as the request refused');
+  assert.equal(second.status, 402, 'the status Muse ends its turn on: it asks again for minutes on a 400');
   assert.match(second.text, /spend_cap_reached/);
   assert.equal(origin.responses().length, 1, 'the refused step never reached the provider');
   assert.equal(ends.length, 1);
@@ -254,6 +268,23 @@ test('a usage only a non-terminal event carries is never booked: an answer cut s
   assert.equal((await post(recorded('mainFirst'))).status, 200);
   assert.equal(ends.length, 1);
   assert.equal(ends[0].usd, null, 'an unknown cost, never 1000 in and 0 out');
+});
+
+test('a terminal event that repeats long instructions and tools, past the 64 KiB kept of other answers, books its own usage', async (t) => {
+  const usage = { input_tokens: 25147, output_tokens: 977, input_tokens_details: { cached_tokens: 1000 } };
+  const ending = (chars) => {
+    const events = answerEvents('long', { text: 'hi' }, { usage });
+    const { usage: own, ...rest } = events.at(-1).response;
+    events.at(-1).response = { ...rest, instructions: 'i'.repeat(chars), usage: own, tools: [{ type: 'function', name: 'x', description: 'd'.repeat(chars) }] };
+    return sse(events);
+  };
+  const raws = [ending(90_000), ending(1_100_000)];
+  const { post, ends } = await started(t, { step: () => ({ raw: raws.shift() }) });
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.equal(ends.length, 2);
+  assert.equal(ends[0].usd, price(MODEL, { input: 24147, output: 977, cacheRead: 1000 }));
+  assert.equal(ends[1].usd, null, 'one longer than Muse\'s window is an unknown cost, never read in part');
 });
 
 test('an answer whose only usage is a zero one echoed in its tools, or whose end reads no input, is booked at an unknown cost, never $0; one that reads its input books its counts', async (t) => {
