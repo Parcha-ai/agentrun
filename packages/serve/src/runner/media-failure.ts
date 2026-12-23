@@ -52,14 +52,14 @@ export type MediaFailure =
 // A refusal of the caller's program or input: running it again as it is fails the same way.
 const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
 // What a program that reached a limit of its own (call_limit, time_limit) keeps, and how to go on from there.
-const KEPT = " Files already saved are kept, and finished calls keep their charges.";
+const KEPT = " Files already saved are kept, and finished calls may still be charged.";
 const REST = " Make the rest in a new program, without repeating the finished calls.";
 // The host refuses a media call before its answer reaches the program, so the refusal ends the run there: a try/catch
 // around the call never sees it. Every call-level sentence says so, as the run declarations do (media-program.ts).
 const ENDS = " The run ended at this call: a try/catch around a media call does not continue past a refused one.";
-// A retryable end can follow paid calls the same program already made: they keep their charges, and a new run of the
+// A retryable end can follow paid calls the same program already made: they may still be charged, and a new run of the
 // program makes them again. Every "run again" sentence says so rather than calling the whole run free.
-const RERUN = " Media calls the program made before this one keep their charges, and running the program again makes them again.";
+const RERUN = " Media calls the program made before this one may still be charged, and running the program again makes them again.";
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
 
