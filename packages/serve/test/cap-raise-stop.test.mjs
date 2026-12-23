@@ -11,11 +11,11 @@ const raise = (api, runId, body) => api("PATCH", `/runs/${runId}`, body);
 const commandsOf = async (store, runId, kind) => (await store.commands(runId, 0)).filter((row) => row.kind === kind);
 
 /** A run paused at its $0.05 cap (its first request's least is $0.1024) with no runner up, so a command stays untaken. */
-async function paused(t, id) {
+async function paused(t, id, cap = { max_cost_usd: 0.05 }) {
   const server = await serve(t, { faux: OUTPUT_PRICED, runner: false });
   const stopRunner = await startInProcessRunner(server.data, { faux: OUTPUT_PRICED });
   assert.equal((await server.api("POST", "/agents", agent(id))).status, 201);
-  const { run_id } = (await server.api("POST", `/agents/${id}/runs`, { input: { content: "Write one.md" }, max_cost_usd: 0.05 })).body;
+  const { run_id } = (await server.api("POST", `/agents/${id}/runs`, { input: { content: "Write one.md" }, ...cap })).body;
   await follow(server.api, run_id, ["input_required", "completed", "failed", "cancelled"]);
   assert.equal((await view(server.api, run_id)).pending?.kind, "budget");
   await stopRunner();
@@ -35,7 +35,7 @@ const refused = (answer) => {
   assert.match(answer.body.error.message, /was stopped/);
 };
 
-test("a raise while a Stop is still finishing is refused with nothing written, as one after it is", { timeout: 120_000 }, async (t) => {
+test("a raise while the Stop is pending is refused with nothing written, as one after it is", { timeout: 120_000 }, async (t) => {
   const { api, store, runId, runner } = await paused(t, "stopping");
   assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
   assert.equal((await store.runs.get(runId)).state, "parked", "the stop's end is still to come");
@@ -48,7 +48,7 @@ test("a raise while a Stop is still finishing is refused with nothing written, a
   assert.deepEqual(await commandsOf(store, runId, "raise"), []);
 });
 
-test("a raise written before a Stop is repeated as refused, and the Stop wins", { timeout: 120_000 }, async (t) => {
+test("a raise first, then a Stop: the run stops under its old cap, the raise row refused, never half applied", { timeout: 120_000 }, async (t) => {
   const { api, store, runId, runner } = await paused(t, "raised-then-stopped");
   const first = await raise(api, runId, { max_cost_usd: 1 });
   assert.deepEqual([first.status, first.body.resumed], [200, true], JSON.stringify(first.body));
@@ -56,10 +56,19 @@ test("a raise written before a Stop is repeated as refused, and the Stop wins", 
   refused(await raise(api, runId, { max_cost_usd: 1 }));
   assert.equal((await commandsOf(store, runId, "raise")).length, 1);
   await runner();
-  await stopped(api, store, runId);
+  assert.equal((await stopped(api, store, runId)).cost.cap_usd, 0.05);
+  const rows = await commandsOf(store, runId, "raise");
+  assert.deepEqual(rows.map((row) => row.refused !== null), [true], JSON.stringify(rows));
 });
 
-test("a raise while a Cancel is still finishing is refused with nothing written", { timeout: 120_000 }, async (t) => {
+test("a raise of budgets while the Stop is pending is refused with nothing written", { timeout: 120_000 }, async (t) => {
+  const { api, store, runId } = await paused(t, "budgets-stopping", { limits: { time_usd: 0, other_usd: 0.05 } });
+  assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
+  refused(await raise(api, runId, { limits: { other_usd: 1 } }));
+  assert.deepEqual(await commandsOf(store, runId, "raise"), []);
+});
+
+test("a raise while a Cancel is pending is refused with nothing written", { timeout: 120_000 }, async (t) => {
   const { api, store, runId } = await paused(t, "cancelling");
   assert.ok((await api("POST", `/runs/${runId}/cancel`)).status < 300);
   const answer = await raise(api, runId, { max_cost_usd: 1 });
@@ -67,7 +76,7 @@ test("a raise while a Cancel is still finishing is refused with nothing written"
   assert.deepEqual(await commandsOf(store, runId, "raise"), []);
 });
 
-test("a raise naming an older message while a Stop is finishing is superseded, nothing written", { timeout: 120_000 }, async (t) => {
+test("a raise naming an older message while the Stop is pending is raise_superseded, which wins over the stop's answer", { timeout: 120_000 }, async (t) => {
   const { api, store, runId } = await paused(t, "older-stop");
   assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
   const answer = await raise(api, runId, { max_cost_usd: 1, after_message_id: "msg_older" });

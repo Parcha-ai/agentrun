@@ -4396,16 +4396,14 @@ class SqliteStore implements Store, LeaseStore {
         await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
         if (!turnRaise) await refuseMovedOn(tx, runId, (body as { after_message_id?: unknown } | null)?.after_message_id, true);
         // A Stop or a Cancel not yet taken ends the run and refuses this row with it. Under the commands and row locks.
-        const ending = turnRaise ? undefined : await tx.get<{ kind: "stop" | "cancel" }>(
+        const ending = await tx.get<{ kind: "stop" | "cancel" }>(
           "SELECT kind FROM commands WHERE run_id = ? AND kind IN ('stop','cancel') AND refused IS NULL AND taken_at IS NULL ORDER BY kind LIMIT 1", runId);
-        if (ending) throw new RunEnding(ending.kind);
+        if (ending && !turnRaise) throw new RunEnding(ending.kind);
         const head = await readUsageHead(tx, runId);
         if (head?.turnBudgetV1 || turnRaise) {
-          if (!head?.turnBudgetV1 || head.turnId !== turnRaise?.expectedTurnId ||
+          if (ending || !head?.turnBudgetV1 || head.turnId !== turnRaise?.expectedTurnId ||
               turnRaise.key.scope !== turnScope(runId) || turnRaise.key.lifetimeMs !== null ||
-              !await tx.get(`SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND state = ? AND NOT EXISTS
-              (SELECT 1 FROM commands WHERE run_id = ? AND kind IN ('stop','cancel') AND refused IS NULL AND taken_at IS NULL)`,
-              runId, turnRaise.epoch, turnRaise.state, runId)) throw new TurnConflict();
+              !await tx.get("SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND state = ?", runId, turnRaise.epoch, turnRaise.state)) throw new TurnConflict();
           const cut = await advanceUsageControl(tx, runId, head.turnId);
           receipt = { ...turnRaise.key, answer: turnRaise.acknowledge(cut) };
         }
