@@ -32,3 +32,13 @@ test("a request on it is priced as the gateway bills it, its uncached prompt cou
   const cost = price(model.modelId, { input: 0, cacheWrite: 40_000, cacheRead: 60_000, output: 2_000 });
   assert.ok(Math.abs(cost - 0.00738) < 1e-9, `${cost}`);
 });
+
+test("the gateway's DeepSeek V4.1 Flash is priced at Fireworks' list, not at the lower price other providers list the same id at", async () => {
+  const catalog = await catalogPrices();
+  // https://docs.fireworks.ai/serverless/pricing, read 2026-12-23.
+  const price = { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0 };
+  for (const id of ["fireworks/deepseek-v4.1-flash", "deepseek-v4.1-flash", "baseten/deepseek-v4.1-flash", "particle/deepseek-v4.1-flash"]) {
+    assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/${id}`, MODEL_PROVIDER), price, id);
+  }
+  assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/fireworks/inkling-2-small`, MODEL_PROVIDER), { input: 0.3, output: 1, cacheRead: 0.03, cacheWrite: 0 });
+});

@@ -132,6 +132,10 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
  *  catalog lists under no other provider stays unpriced without one, as it is now. */
 export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly id: string; readonly of: string }[] = [
   { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
+  // Without a row, the highest entry another provider lists prices these two below Fireworks' own: half of it for DeepSeek
+  // V4.1 Flash, whose other sellers halved their price in pi-ai 1.11.0.
+  { provider: "fireworks", id: "deepseek-v4.1-flash", of: "accounts/fireworks/models/deepseek-v4p1-flash" },
+  { provider: "fireworks", id: "inkling-2-small", of: "accounts/fireworks/models/inkling-2-small" },
   // DeepSeek V4.1 Flash 1214, under the id a gateway gives it.
   { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
 ];
