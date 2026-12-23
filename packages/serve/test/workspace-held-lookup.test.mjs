@@ -58,11 +58,19 @@ test("a request key answers its one computer while up and after release, and not
   assert.deepEqual(await b("GET", lookup), { status: 200, body: { computers: [], id: other.body.id } });
   assert.deepEqual(seam.opened, { "faux-desktop": 2 });
   assert.deepEqual(seam.released, [made.body.id, other.body.id]);
+  // The key used again makes another computer. The lookup still names the first one, while the later is up and once it is deleted too.
+  const later = await a("POST", "", { kind: "desktop", provider: "faux-desktop" });
+  assert.equal(later.status, 201, JSON.stringify(later));
+  assert.notEqual(later.body.id, made.body.id);
+  assert.deepEqual(none(await a("GET", lookup)), deleted);
+  assert.equal((await a("DELETE", "/" + later.body.id)).body.released, true);
+  assert.equal((await fetch(`${server.url}/v2/runs/${later.body.id}`, { method: "DELETE", headers: { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" } })).status, 204);
+  assert.deepEqual(none(await a("GET", lookup)), deleted);
 });
 
 const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
-const route = (call, query = "lookup_only=request") => inWorkspace("org:one", () =>
-  heldComputersRoute("listHeldComputers", call, {}, { query: new URLSearchParams(query) }));
+const route = (call, query = "lookup_only=request", mark = async () => undefined) => inWorkspace("org:one", () =>
+  heldComputersRoute("listHeldComputers", call, { walks: { get: mark } }, { query: new URLSearchParams(query) }));
 
 test("lookup of a start still waiting for a runner neither advances its walk nor starts a replacement", async () => {
   const seen = [];
@@ -91,4 +99,18 @@ test("lookup never answers a normal agent's ID, and passes an in-progress replay
 
 test("lookup is a workspace's alone: a server's own token gets 422 and no list", async () => {
   await assert.rejects(heldComputersRoute("listHeldComputers", async () => assert.fail("no dispatch"), {}, { query: new URLSearchParams("lookup_only=request") }), { code: "input_invalid" });
+});
+
+test("a run deleted while it is looked up answers run_deleted, purged or removed", async () => {
+  const gone = (status, mark) => route(async (ask) => (ask.method === "POST" ? answer(200, { run_id: "first" }) : answer(status, { error: { code: status === 410 ? "gone" : "not_found" } })), undefined, async () => mark);
+  const deleted = (error) => {
+    assert.deepEqual([error.code, error.extra.details], ["not_found", { reason: "run_deleted", id: "first" }]);
+    return true;
+  };
+  for (const status of [404, 410]) for (const mark of [undefined, { run: "first" }]) await assert.rejects(gone(status, mark), deleted);
+  // The delete lands after the run's read: the mark, read last, is what stands. A failed read is not a deleted run.
+  await assert.rejects(gone(200, { run: "first" }), deleted);
+  assert.equal((await gone(503, undefined)).status, 503);
+  // A later start still at work under the key does not hide the first run's deletion.
+  await assert.rejects(route(async () => answer(409, { error: { code: "idempotency_in_progress" } }), undefined, async () => ({ run: "first" })), deleted);
 });

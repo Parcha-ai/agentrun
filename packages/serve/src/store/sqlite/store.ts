@@ -1124,7 +1124,8 @@ async function markHeldKeyUsed(tx: Tx, runId: string, at: number): Promise<void>
   const labels = (await tx.get<{ labels: string | null }>("SELECT labels FROM runs WHERE id = ?", runId))?.labels;
   if (!labels || (JSON.parse(labels) as Record<string, unknown>)[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value) return;
   for (const { key } of await tx.all<{ key: string }>("SELECT key FROM run_origins WHERE run_id = ?", runId)) {
-    await tx.run(PUT_SETTING, heldKeyUsed(key), json({ run: runId }), null, at);
+    // Never over an earlier one: a key used again after its first run was deleted keeps the first run's.
+    await tx.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", heldKeyUsed(key), json({ run: runId }), at);
   }
 }
 

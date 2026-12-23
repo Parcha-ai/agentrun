@@ -2065,7 +2065,7 @@ strings can appear in logs. It answers one of four ways.
 |---|---|
 | 200 with `id` (and an empty `computers`) | The first run made under the key, running or ended. `DELETE /v2/computers/held/{id}` lets the whole start go. |
 | 404 `not_found` with `details.reason` `no_start_under_key` | No run was made under the key in the caller's workspace. Another workspace's key gets the same answer. |
-| 404 `not_found` with `details.reason` `run_deleted` | A computer was started under the key, and its run has been deleted since. `details.id` is that run. |
+| 404 `not_found` with `details.reason` `run_deleted` | The first computer started under the key has had its run deleted since. `details.id` is that run, also when the key was used again later. |
 | 409 `idempotency_in_progress` | A start under the key is at work. Ask again. |
 
 The lookup starts nothing and moves no start on. A start still choosing its provider can also answer 404, so ask again

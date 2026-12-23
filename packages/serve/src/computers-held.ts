@@ -88,7 +88,8 @@ import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "
 import { type NetworkPolicy, networkPolicy } from "./computer-network.js";
 import { unavailableHere } from "./workspace-held-providers.js";
 import { workspaceNow } from "./workspace-scope.js";
-import { COMPUTER_LABEL, RUN_DELETED } from "./held-key-used.js";
+import { COMPUTER_LABEL, heldKeyUsed, RUN_DELETED } from "./held-key-used.js";
+import { runOriginOf } from "./idempotency.js";
 import { sizeForCreate } from "./workspace/resolve-computer.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
@@ -1776,22 +1777,27 @@ async function listedEnd(deps: ComputersDeps, run: RunRead): Promise<string> {
 /** GET /computers/held?lookup_only=<key>: the first run a start made under its Idempotency-Key in the caller's workspace,
  *  as `id`, whether it is up or has ended; releasing it lets the whole walk go (releaseAnswer). It reads and nothing
  *  else: replayAnswer, sweepWalks and stepOf can each move a walk on to another provider. No run under the key is 404
- *  with details.reason no_start_under_key, the only answer that says there is none; a run since deleted is a 404 with
- *  another reason and its id (held-key-used.ts); a create at work is 409. */
-async function lookupAnswer(call: Dispatch, key: string, alone: boolean): Promise<HeldAnswer> {
+ *  with details.reason no_start_under_key, the only answer that says there is none; a first run since deleted is a 404
+ *  with another reason and its id, whatever the key made later; a create at work is 409. */
+async function lookupAnswer(call: Dispatch, deps: ComputersDeps, key: string, alone: boolean): Promise<HeldAnswer> {
   if (workspaceNow() === undefined || !alone || key.length < 1 || key.length > MAX_KEY || key.trim() !== key || /[\x00-\x1f\x7f]/.test(key)) {
     throw invalid([issue("lookup_only", "not_allowed", `lookup_only is a workspace's, given as the only parameter: a start's Idempotency-Key, 1 to ${MAX_KEY} characters with no space at either end`)]);
   }
+  const deleted = (made?: string) => new ApiError("not_found", "the held computer started under this key was deleted", { details: { reason: RUN_DELETED, ...(made === undefined ? {} : { id: made }) } });
   const replay = await replayUnder(call, key);
-  if (replay.status === 404) {
-    const { details } = (bodyOf(replay).error ?? {}) as { details?: { reason?: unknown; id?: unknown } };
-    if (details?.reason === RUN_DELETED) throw new ApiError("not_found", "the held computer started under this key was deleted", { details: { reason: RUN_DELETED, id: details.id } });
-    throw new ApiError("not_found", "no held computer was started under this key", { details: { reason: "no_start_under_key" } });
+  const made = replay.status < 400 ? String(bodyOf(replay).run_id) : undefined;
+  const read = made === undefined ? undefined : await call({ method: "GET", path: `/runs/${id(made)}` });
+  // Read after the run: a delete writes it in the transaction that takes the run away, so a run read before one stands.
+  const mark = await deps.walks.get(heldKeyUsed(runOriginOf(keyOf(key))));
+  if (mark !== undefined) throw deleted(isObject(mark) && typeof mark.run === "string" ? mark.run : undefined);
+  if (made === undefined || !read) {
+    if (replay.status === 404) throw new ApiError("not_found", "no held computer was started under this key", { details: { reason: "no_start_under_key" } });
+    throw passed(replay);
   }
-  if (replay.status >= 400) throw passed(replay);
-  const made = String(bodyOf(replay).run_id);
-  const run = await readRun(call, made);
-  if (!run || !walkFirst(run)) throw notHeld(made);
+  // Gone with no mark: deleted by a server from before the mark.
+  if (read.status === 404 || read.status === 410) throw deleted(made);
+  if (read.status >= 400) throw passed(read);
+  if (!walkFirst(bodyOf(read) as unknown as RunRead)) throw notHeld(made);
   return { status: 200, body: { computers: [], id: made } };
 }
 
@@ -1801,7 +1807,7 @@ async function lookupAnswer(call: Dispatch, key: string, alone: boolean): Promis
  *  gpu_seconds (jobOf), so a client that lost its ids finds what ran and its GPU-seconds, including attempts that never came up. */
 async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchParams): Promise<HeldAnswer> {
   const key = query.get("lookup_only");
-  if (key !== null) return lookupAnswer(call, key, query.size === 1);
+  if (key !== null) return lookupAnswer(call, deps, key, query.size === 1);
   const name = query.get("name") ?? undefined;
   const bad = nameIssue("name", name);
   if (bad) throw invalid([bad]);
