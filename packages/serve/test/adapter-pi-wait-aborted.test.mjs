@@ -46,6 +46,7 @@ function harnessLike() {
   const root = {
     id: 1,
     configure: async () => {},
+    entries: async () => ({ items: [] }),
     submit: async () => submission(7),
     abort: async () => {},
   };
@@ -116,7 +117,7 @@ test("a pi turn's wait that settles before any abort answers as before: complete
     registry: { install: () => {} },
     setModels: () => {},
     harness: {
-      root: async () => ({ id: 1, configure: async () => {}, submit: async () => ({ id: 7, wait: async () => ({ status: "done" }) }), abort: async () => {} }),
+      root: async () => ({ id: 1, configure: async () => {}, entries: async () => ({ items: [] }), submit: async () => ({ id: 7, wait: async () => ({ status: "done" }) }), abort: async () => {} }),
       commit: async (work) => work({ submissionByRequest: () => undefined }),
       inspect: async () => ({ submissions: [] }),
     },

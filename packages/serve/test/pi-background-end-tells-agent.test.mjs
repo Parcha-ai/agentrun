@@ -86,9 +86,9 @@ function model(script = []) {
 }
 
 /** A pi run over the loop, a terminal attached until `state.release()`. `nobody`: none is, and only a command still
- *  running holds the run; in a `later` claim, only one whose end was promised. `cap`: the run's cap as it is read. `wrap`:
+ *  running holds the run; in a `later` claim, only one whose end was promised. `input`: "" for a run started blank. `cap`: the run's cap as it is read. `wrap`:
  *  the session as the loop has it. */
-async function scenario(t, { box, origin = model(), on, nobody = false, later = false, cap, redact = (text) => text, wrap = (session) => session }) {
+async function scenario(t, { box, input = "Job", origin = model(), on, nobody = false, later = false, cap, redact = (text) => text, wrap = (session) => session }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -102,7 +102,7 @@ async function scenario(t, { box, origin = model(), on, nobody = false, later = 
       adapter: { ...adapter, open: async (spec, io) => (state.session = wrap(await adapter.open(spec, io), state)) },
       hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
       gate: () => "allow",
-      input: "Job",
+      input,
       agentId: "agent-1",
       session: { key: "root", label: "root", system: [], tools: toolsOn(box), context: "fresh" },
       runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? { id: MODEL, api: "anthropic-messages", price: { input: 1, output: 1 }, outputCeiling: 4_096 } : undefined) },
@@ -366,4 +366,27 @@ test("a text still queued in pi as its runner is lost, and a command that ends b
   assert.match(texts[0], /^Background process 1 ended/);
   assert.doesNotMatch(texts[1], /Background process 1 /);
   await second.release();
+});
+
+test("a run started blank whose terminal's first turn was over as its runner was lost: the next claim tells it the command's end", { timeout: 30_000 }, async (t) => {
+  const box = running("bash a.sh");
+  const first = await scenario(t, { box, input: "" });
+  const typed = await first.store.command("run-1", { kind: "steer", body: { text: "Start the suite.", message_id: "11111111-2222-4333-8444-555555555555" } });
+  await until(() => first.session !== undefined, "the session");
+  await first.loop.command(typed);
+  await first.held1();
+  first.lost.abort();
+  await first.ended.catch(() => undefined);
+  box.end("1", 1, "a failed\n");
+  first.clock.now += 120_000;
+  const later = { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } };
+  armBackground(later.hands);
+  const second = await scenario(t, { box: later, input: "", on: first });
+  await until(() => second.origin.sent.length === 1, "the wake-up turn");
+  assert.match(lastUser(second.origin.sent[0]), /^Background process 1 ended/);
+  assert.match(JSON.stringify(second.origin.sent[0].messages), /Start the suite\./, "in the same conversation");
+  await quiet(600);
+  assert.equal((await second.told()).length, 1);
+  await second.release();
+  assert.equal((await second.store.runs.get("run-1")).state, "ended");
 });

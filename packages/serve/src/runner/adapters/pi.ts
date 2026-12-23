@@ -617,7 +617,17 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     ? (await run.harness.inspect(context)).submissions.filter((one) => one.conversationId === root.id && one.type === "input").at(-1)
     : undefined;
   if (later) input = await run.harness.submission(later.id, context);
-  let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? "new" : existing.status === "done" ? "idle" : "open_turn";
+  /** Whether the root ever took an input: a run started blank that had its turns is idle, never new, on a later claim. */
+  const hadTurn = async (): Promise<boolean> => {
+    let cursor: Cursor | undefined;
+    do {
+      const page = await root.entries({ order: "ascending" }, TURN_PAGE, cursor, context);
+      if (page.items.some((entry) => entry.kind === "pi.user" || entry.kind === KINDS.input)) return true;
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return false;
+  };
+  let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? ((await hadTurn()) ? "idle" : "new") : existing.status === "done" ? "idle" : "open_turn";
   let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {

@@ -48,6 +48,7 @@ function fixture(t) {
   const root = {
     id: 1,
     configure: async () => {},
+    entries: async () => ({ items: [] }),
     async submit({ requestId, content }) {
       submissions.push([requestId, content]);
       await placement.promise;
