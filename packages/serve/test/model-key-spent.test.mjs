@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { StoreBusy } from "../dist/store/store.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 import { sandboxForClaim } from "./workspace-fake-processes.mjs";
@@ -35,6 +36,9 @@ async function fakeDocker(t) {
 
 /** A server behind a gateway whose refusal the test turns on and off, and one agent of `harness`. */
 async function behindGateway(t, harness, { gateway = {}, definition = {}, server: options = {} } = {}) {
+  await serverStoreOnTarget();
+  // A server on Postgres takes itself to serve others, and offers opencode only where it is named.
+  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode" }, ["AGENTRUN_SERVE_HARNESSES"]);
   const state = { refusal: undefined };
   const gw = await startFauxGateway({ text: "Answered.", refuse: () => state.refusal, ...gateway });
   t.after(() => gw.close());

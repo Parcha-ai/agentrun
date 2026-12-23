@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -14,6 +15,7 @@ const SPENT = { status: 400, type: "budget_exceeded", message: "Budget has been 
 /** A pi run behind a gateway: its first request calls a tool no one has (a booked step, no computer), the next is answered
  *  as `state` says. */
 async function behindGateway(t, { definition = {}, server: options = {}, gateway = {}, price = "10,20" } = {}) {
+  await serverStoreOnTarget();
   const state = { refusal: undefined };
   const gw = await startFauxGateway({
     text: "Answered.",
