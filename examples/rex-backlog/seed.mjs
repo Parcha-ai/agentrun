@@ -1,34 +1,73 @@
-// `node seed.mjs OWNER/REPOSITORY` puts the shop on that repository's main and opens its issues, for a board that works on
-// GitHub. Run it again for another go: main becomes the shop with its bugs again, in a new commit, and new issues are opened.
-import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+// `npm run seed -- OWNER/REPOSITORY` puts the Mug Shop on GitHub, bugs included, and files its nine issues.
+// Run it again to start over: the shop gets its bugs back, and the issues are filed anew.
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { LABEL } from "./github.mjs";
+import { join } from "node:path";
+import { exec } from "./board/exec.mjs";
+import { LABEL } from "./board/github.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url)), repo = process.argv[2] ?? "";
-if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { console.error("usage: node seed.mjs OWNER/REPOSITORY"); process.exit(1); }
-const dir = mkdtempSync(join(tmpdir(), "backlog-seed-")), url = `https://github.com/${repo}.git`;
-const git = (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=Backlog", "-c", "user.email=backlog@example.com", "-c", "commit.gpgsign=false", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", ...args], { encoding: "utf8" });
-const api = (method, path, ...fields) => JSON.parse(execFileSync("gh", ["api", "-X", method, `repos/${repo}/${path}`, ...fields.flatMap((f) => ["-f", f])], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-try {
-  git("clone", "-q", url, ".");
-  const has = git("ls-files").trim().split("\n").filter(Boolean);
-  // Only a repository that is empty, or whose main holds nothing but this script's commits and the team's merges, is written to.
-  const other = has.length && git("log", "--first-parent", "--format=%ae%x09%s").trim().split("\n").map((l) => l.split("\t")).find(([by, said]) => !(by === "backlog@example.com" && ["The shop", "Start the shop over"].includes(said)) && !/^Merge pull request #\d+ from [\w.-]+\/[a-z]+\d*\/issue-\d+$/.test(said));
-  if (other) throw new Error(`${repo} has something else in it, "${other[1]}": use an empty repository`);
-  if (!has.length) git("symbolic-ref", "HEAD", "refs/heads/main");
-  for (const name of readdirSync(dir)) if (name !== ".git") rmSync(join(dir, name), { recursive: true });
-  cpSync(join(here, "shop"), dir, { recursive: true });
-  git("add", "-A");
-  if (git("status", "--porcelain")) { git("commit", "-q", "-m", has.length ? "Start the shop over" : "The shop"); git("push", "-q", "origin", "HEAD:main"); }
-  for (const [name, color] of [[LABEL, "fbca04"], ["claude", "e08a6b"], ["codex", "a78bfa"], ["pi", "f472b6"]]) { try { api("POST", "labels", `name=${name}`, `color=${color}`); } catch { /* it is there */ } }
-  for (const i of api("GET", `issues?state=open&labels=${LABEL}&per_page=100`)) if (!i.pull_request) api("PATCH", `issues/${i.number}`, "state=closed", "state_reason=not_planned");
-  for (const p of api("GET", "pulls?state=open&per_page=100")) if (/^[a-z]+\d*\/issue-\d+$/.test(p.head.ref)) api("PATCH", `pulls/${p.number}`, "state=closed"); // what the last go left open
-  const tickets = JSON.parse(readFileSync(join(here, "tickets.json"), "utf8"));
-  for (const t of tickets) console.log(api("POST", "issues", `title=${t.title}`, `body=${t.about}`, `labels[]=${LABEL}`, `labels[]=${t.agent}`).html_url);
-  // GitHub takes a moment to list what was just filed.
-  for (let i = 0; i < 30 && api("GET", `issues?state=open&labels=${LABEL}&per_page=100`).length < tickets.length; i++) await new Promise((r) => setTimeout(r, 1000));
-} catch (error) { console.error(error.stderr?.trim() || error.message); process.exitCode = 1; }
-finally { rmSync(dir, { recursive: true, force: true }); }
+const SHOP = new URL("./shop/", import.meta.url);
+const TICKETS = JSON.parse(readFileSync(new URL("./tickets.json", import.meta.url), "utf8"));
+
+async function seed(repo) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "")) throw new Error("usage: npm run seed -- OWNER/REPOSITORY");
+  const gh = (...args) => exec("gh", [...args, "--repo", repo]);
+  const list = async (...args) => JSON.parse(await gh(...args, "--limit", "200"));
+
+  const exists = await exec("gh", ["repo", "view", repo]).then(() => true, () => false);
+  if (!exists) await exec("gh", ["repo", "create", repo, "--public"]);
+
+  const dir = mkdtempSync(join(tmpdir(), "mug-shop-"));
+  try {
+    await pushShop(repo, dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  await gh("label", "create", LABEL, "--color", "fbca04", "--force");
+  for (const { number, headRefName } of await list("pr", "list", "--json", "number,headRefName")) {
+    if (/^\w+\/issue-\d+$/.test(headRefName)) await gh("pr", "close", String(number));
+  }
+  for (const { number } of await list("issue", "list", "--label", LABEL, "--json", "number")) {
+    await gh("issue", "close", String(number), "--reason", "not planned");
+  }
+  for (const { title, about } of TICKETS) {
+    const url = await gh("issue", "create", "--title", title, "--body", about, "--label", LABEL);
+    console.log(url.trim());
+  }
+}
+
+/** Makes the shop the repository's main, in a commit on top of what is there. */
+async function pushShop(repo, dir) {
+  const settings = [
+    "user.name=Backlog", "user.email=backlog@example.com", "commit.gpgsign=false",
+    "credential.helper=", "credential.helper=!gh auth git-credential",
+  ].flatMap((setting) => ["-c", setting]);
+  const git = (...args) => exec("git", ["-C", dir, ...settings, ...args]);
+
+  await git("clone", "-q", `https://github.com/${repo}.git`, ".");
+  const files = readdirSync(dir).filter((name) => name !== ".git");
+  if (files.length && !isShop(dir)) {
+    throw new Error(`${repo} has something else in it: name a new repository, and this makes it`);
+  }
+  if (!files.length) await git("symbolic-ref", "HEAD", "refs/heads/main");
+  for (const name of files) rmSync(join(dir, name), { recursive: true });
+  cpSync(SHOP, dir, { recursive: true });
+  await git("add", "--all");
+  if (!(await git("status", "--porcelain"))) return;
+  await git("commit", "-q", "-m", files.length ? "Start the shop over" : "The Mug Shop");
+  await git("push", "-q", "origin", "HEAD:main");
+}
+
+function isShop(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name === "mug-shop";
+  } catch {
+    return false;
+  }
+}
+
+seed(process.argv[2]).catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
