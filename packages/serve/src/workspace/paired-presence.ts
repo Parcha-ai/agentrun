@@ -75,12 +75,13 @@ export class PairedPresence {
     });
   }
 
-  /** Box `id`'s socket here closed, or its dial came to nothing: its row goes, where it is still this server's. */
+  /** Box `id`'s socket here closed: its row goes, where it is still this server's. One that says it is moving stays until
+   *  its end: that close was the move's. */
   gone(id: string): Promise<void> {
     return this.#queue(id, async () => {
       const was = this.#mine.get(id);
       this.#mine.delete(id);
-      if (was !== undefined) await this.#settings.removeIf(PRESENCE_PREFIX + id, was);
+      if (was?.state === "attached") await this.#settings.removeIf(PRESENCE_PREFIX + id, was);
     });
   }
 
@@ -117,7 +118,7 @@ export class PairedPresence {
       const id = row.key.slice(PRESENCE_PREFIX.length);
       const theirs = this.#others(at);
       if (theirs) found.set(id, theirs);
-      else if (!this.#mine.has(id) && (at === undefined || at.until <= this.#now())) await this.#settings.removeIf(row.key, row.value);
+      else if (this.#mine.get(id)?.state !== "attached" && (at === undefined || at.until <= this.#now())) await this.#settings.removeIf(row.key, row.value);
     }
     return found;
   }

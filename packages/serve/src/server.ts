@@ -1511,7 +1511,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A handoff stands by on the Postgres owner lock alone: a SQLite store is one file one server opens.
   if (options.handoff && onSqlite) throw new TypeError(`${HANDOFF_ENV}=1 applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store is one file, which a second server never opens beside the first. Unset ${HANDOFF_ENV}.`);
   if (options.sharedStore) {
-    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, sealKeyGiven: Boolean(handedSecret(SEAL_KEY_ENV)?.trim()), pairedDevices: Boolean(process.env.AGENTRUN_EMBEDDED_GRANT || process.env.AGENTRUN_EMBEDDED_GRANTS) });
+    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, sealKeyGiven: Boolean(handedSecret(SEAL_KEY_ENV)?.trim()) });
     if (problem !== undefined) throw new TypeError(problem);
   }
   const store = await whileReplaced(() => (options.openStore ?? openStore)({

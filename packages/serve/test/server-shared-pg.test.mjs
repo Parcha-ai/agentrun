@@ -195,12 +195,11 @@ test("a draining server leaves its callers to no server that is still starting: 
 });
 
 test("sharedStoreProblem: each thing a server would keep to itself, named", () => {
-  const fit = { postgres: true, migratesItself: false, apiOnly: true, runnerApart: true, tokenGiven: true, sealKeyGiven: true, pairedDevices: false };
+  const fit = { postgres: true, migratesItself: false, apiOnly: true, runnerApart: true, tokenGiven: true, sealKeyGiven: true };
   assert.equal(sharedStoreProblem(fit), undefined);
   assert.match(sharedStoreProblem({ ...fit, postgres: false }), /needs a Postgres store/);
   assert.match(sharedStoreProblem({ ...fit, migratesItself: true }), /AGENTRUN_MIGRATE=off/);
   assert.match(sharedStoreProblem({ ...fit, runnerApart: false }), /--no-runner/);
   assert.match(sharedStoreProblem({ ...fit, sealKeyGiven: false }), /AGENTRUN_SEAL_KEY, the same on each/);
-  assert.match(sharedStoreProblem({ ...fit, pairedDevices: true }), /AGENTRUN_EMBEDDED_GRANTS unset/);
   assert.match(sharedStoreProblem({ ...fit, tokenGiven: false, apiOnly: false }), /AGENTRUN_API_ONLY=1.*; and AGENTRUN_TOKEN/);
 });

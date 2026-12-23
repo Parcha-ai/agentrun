@@ -834,9 +834,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     dialing.add(row.id);
     // Told before the dial: another server's tick calls no box missing while this one relays it.
     await presence?.moving(row.id, PAIRED_BRING_MS);
-    const done = () => {
-      if (dialing.delete(row.id)) told(row.id, presence?.gone(row.id));
-    };
+    const done = () => void dialing.delete(row.id);
     socket.once("close", done);
     try {
       await relayDial(pairedTarget(row, route, seen, bearer), bearer, req, socket, head, (status, words) => (done(), deny(status, words)));
@@ -950,7 +948,6 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** A paired computer's socket here closed: gone, or, closed for a move or by this server's stop, on its way back. */
   function left(id: string): void {
-    if (moving.has(id)) return;
     told(id, closing ? presence?.moving(id, PAIRED_BRING_MS) : presence?.gone(id));
   }
 
