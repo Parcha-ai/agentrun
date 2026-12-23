@@ -390,12 +390,12 @@ test("while a runner that would fail a waiting run is there, a start that asks t
   const { api, store } = await behindGateway(t, "pi", { server: { runner: false } });
   const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
   const start = (extra) => api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, ...extra });
-  await store.runners.put({ ...runner, version: "0.1.0-beta.1205" });
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1234" });
   const refused = await start({ on_model_key_spent: "wait" });
   assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
   assert.deepEqual((await api("GET", "/agents/spender/runs")).body.runs, [], "nothing was written");
   assert.equal((await start({})).status, 202, "a start that does not ask is taken");
-  await store.runners.put({ ...runner, version: "0.1.0-beta.1210" });
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1235" });
   assert.equal((await start({ on_model_key_spent: "wait" })).status, 202);
 });
 
