@@ -148,8 +148,25 @@ function ourTools(tools: unknown, options: MusePolicyOptions): void {
   }
 }
 
+/** What Muse 1.5.1 tells its model where its own write and shell tools are off (`--disable-write`, `--disable-shell`), in
+ *  the developer message that opens each request. The session's tools may well write files and run commands: a model
+ *  told this says that the session is read-only and calls none of them. */
+export const MUSE_READ_ONLY = `Filesystem writes are disabled for this session. Work read-only and report findings instead of writing files.
+Shell execution is disabled for this session. Plan without running commands and use the read-only tools instead.`;
+/** What its model is told in place of MUSE_READ_ONLY. */
+export const MUSE_TOOLS_SAID = "Muse Code's own file and shell tools are off in this session. Do all work, files and commands included, with the tools you are offered.";
+
+/** `input` with MUSE_READ_ONLY replaced in the developer message that opens it, and nothing else changed: the same words
+ *  in a person's message, a tool's result or a later item stay. */
+function toolsSaid(input: readonly unknown[]): unknown[] {
+  const [first, ...rest] = input;
+  if (!isPlain(first) || first.role !== "developer" || typeof first.content !== "string") return [...input];
+  return [{ ...first, content: first.content.replace(MUSE_READ_ONLY, () => MUSE_TOOLS_SAID) }, ...rest];
+}
+
 /** The body the provider gets for a step of Muse's turn: checked, `store` off, the model the session's, the output
- *  clamped. A side call is refused 400 (MUSE_SIDE_REFUSED); anything else that is not a step, 403. */
+ *  clamped, MUSE_READ_ONLY replaced (toolsSaid). A side call is refused 400 (MUSE_SIDE_REFUSED); anything else that is
+ *  not a step, 403. */
 export function applyMuse(body: unknown, options: MusePolicyOptions, context?: ProxyRequestContext): Record<string, unknown> {
   const role = roleOf(context?.headers);
   if (role === "side") return refuse(400, MUSE_SIDE_REFUSED);
@@ -171,7 +188,7 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
     parts(item.summary, "a reasoning summary");
   }
   ourTools(body.tools, options);
-  return limitResponsesOutput({ ...body, store: false }, options.maxOutputTokens ?? MUSE_MAX_OUTPUT_TOKENS);
+  return limitResponsesOutput({ ...body, input: toolsSaid(body.input as unknown[]), store: false }, options.maxOutputTokens ?? MUSE_MAX_OUTPUT_TOKENS);
 }
 
 /** The words a refusal ends the run in (ModelProxyOptions.onRefused): any but a side call's, which ends nothing. */

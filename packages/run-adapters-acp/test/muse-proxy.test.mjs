@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyMuse, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { applyMuse, MUSE_READ_ONLY, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, MUSE_TOOLS_SAID, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
 import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
 
 // Every request here comes from this test's own process, never Muse's: the peer check (PEER_CHECK_ENV), which enforces by
@@ -92,6 +92,20 @@ test('a step that asks the provider to keep it is sent with store off', async (t
   const step = recorded('mainFirst');
   assert.equal((await post({ ...step, body: { ...step.body, store: true } })).status, 200);
   assert.equal(origin.responses()[0].body.store, false);
+});
+
+test("Muse's words that its session is read-only are replaced in the developer message that opens a step, and nowhere else", async (t) => {
+  const { origin, post } = await started(t);
+  const step = recorded('mainAfterTool');
+  const said = (text) => `Before. ${text} After, $& kept.`;
+  const [first, ...rest] = step.body.input;
+  const later = [...rest, { type: 'message', role: 'developer', content: said(MUSE_READ_ONLY) }, { type: 'message', role: 'user', content: said(MUSE_READ_ONLY) }];
+  assert.equal((await post({ ...step, body: { ...step.body, input: [{ ...first, content: said(MUSE_READ_ONLY) }, ...later] } })).status, 200);
+  assert.deepEqual(origin.responses()[0].body.input, [{ ...first, content: said(MUSE_TOOLS_SAID) }, ...later]);
+  // A first item that is not Muse's developer message is sent as it is.
+  const person = { type: 'message', role: 'user', content: said(MUSE_READ_ONLY) };
+  assert.equal((await post({ ...step, body: { ...step.body, input: [person, ...rest] } })).status, 200);
+  assert.deepEqual(origin.responses()[1].body.input, [person, ...rest]);
 });
 
 test('Muse\'s side calls as recorded (its approval judge, its goal reminder) are answered 400 here, never sent, never booked, and the run goes on', async (t) => {

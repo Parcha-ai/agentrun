@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
-import { ACP_CODES, MUSE_SIDE_LOGGED, museAdapter } from '@parcha/agentrun-harness-acp';
+import { ACP_CODES, MUSE_SIDE_LOGGED, MUSE_TOOLS_SAID, museAdapter } from '@parcha/agentrun-harness-acp';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { defaultStep, fakeResponses } from './fake-responses.mjs';
@@ -149,6 +149,11 @@ test("our write, which Muse names \"edit\" by its name: the tie allows it once (
   assert.deepEqual(asked, ['write'], 'the gate is asked once, by the bridge');
   assert.equal(logs.filter((l) => /refused a permission request/.test(l.message)).length, 0);
   assert.match(JSON.stringify(origin.responses().at(-1).body.input.at(-1)), /WROTE notes\/hello\.txt/);
+  // Muse says that its session is read-only, since its own tools are off: its model is told what holds instead.
+  for (const { body } of origin.responses()) {
+    assert.ok(body.input[0].content.includes(MUSE_TOOLS_SAID));
+    assert.doesNotMatch(body.input[0].content, /disabled for this session|Work read-only/);
+  }
   const work = workOf(sessionsDir);
   assert.deepEqual([readdirSync(work), readdirSync(join(work, '.git')), modeOf(work), modeOf(join(work, '.git'))], [['.git'], [], 0o555, 0o555]);
 });
