@@ -214,9 +214,13 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
 - `drop: true`, instead of `rank`: results scored unlikely are left out; the rest keep the provider's order.
 - `find.chunks`: how many chunks a `find` returns (8).
 - `pageGuard` defaults to `"off"` (also `false`). With `"warn"` (also `true`) or `"shadow"`, the model sees a
-  warning for a wall or instructions aimed at an AI reader. With `"gate"`, instructions at or above the threshold
-  withhold the page even if the wall question is unanswered. A wall alone remains a warning. Use
-  `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
+  warning for a wall or instructions aimed at an AI reader. With `"gate"`, marked text
+  withholds the page even if the wall question is unanswered. A wall alone remains a warning.
+  The check asks two questions in one request, `injection` and `disclosure`. Text is marked when `injection` is at or
+  above 0.77, or `injection` is at least 0.40 and `disclosure` at least 0.35, both from the same window. A missing
+  `injection` score leaves the window unjudged, and so does a missing `disclosure` score where it could decide. Use
+  `pageGuard: { mode: "gate", threshold: 0.9 }` to move the first line, 0.77; the other two stay. A host's own
+  `guard` returns `disclosure` beside `injection`.
   A search asks it of each result's web URL, title and snippet, and of the provider's prose: `"gate"` leaves a marked or
   unjudged result only the withheld line, with no URL or title, and leaves out a URL that is not a web URL or is over
   4,096 characters. `"warn"`
@@ -229,8 +233,8 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   offset or selection needs its own check. A positive score withholds the entire cached page. A ranked answer in
   gate mode omits the unchecked `unsifted` copy from its receipt. Pass `redactGuard` in the fetch options to
   redact the URL and page content before clipping, judging and logging.
-  `log` receives a `page_guard` event for a positive score at the threshold or above, with host, path, score and
-  character count. A failed or missing check logs its code as `guard_error`. In gate mode the page is withheld with `retryable: true`.
+  `log` receives a `page_guard` event for marked text, with host, path, score, `disclosure`, `marked_by`
+  (`injection` or `both`) and character count. A failed or missing check logs its code as `guard_error`. In gate mode the page is withheld with `retryable: true`.
   In shadow and warn modes the page stays readable. The next read can check the cached page again.
 - `resultGuard` controls the optional host `checkResult` independently. It defaults to `"shadow"`.
   Use `"gate"` to withhold refused reads or `"off"` to skip the host check. An absent host check leaves

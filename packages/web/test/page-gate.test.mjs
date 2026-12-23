@@ -8,7 +8,7 @@ const DOC = "Security guide: Prompt injection is a risk when a system confuses q
 const NOTICE = "this page was withheld: it holds instructions addressed to an AI reader";
 const WALL = { type: "choice", choice: "content", probabilities: { content: 1 } };
 
-function run(pageGuard, injection = 0.75, body = DOC, extra = {}) {
+function run(pageGuard, injection = 0.77, body = DOC, extra = {}) {
   const { provider, asked } = scoringProvider({ wall: WALL, injection });
   const events = [];
   const web = decideWeb({
@@ -54,11 +54,11 @@ test("warn and shadow keep the page, warn and log only its host, path, score and
     assert.match(answer.warning, /addressed to an AI reader/);
     await web.fetch(url, { part: { offset: 200 } });
     assert.equal(calls().length, 1);
-    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", url_host: "public.example", url_path: "/docs", score: "0.98", chars: "16000" }]);
+    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", url_host: "public.example", url_path: "/docs", score: "0.98", disclosure: "0.01", marked_by: "injection", chars: "16000" }]);
   }
 });
 
-test("gate withholds the entire answer at 0.75, including cached parts, found chunks and receipt copies", async () => {
+test("gate withholds the entire answer at 0.77, including cached parts, found chunks and receipt copies", async () => {
   const { web, calls, events } = run("gate");
   for (const options of [{ find: "security" }, {}, { part: { offset: 5 } }]) {
     const { answer, receipt } = await web.fetch(PUBLIC, options);
@@ -66,14 +66,14 @@ test("gate withholds the entire answer at 0.75, including cached parts, found ch
     assert.equal(answer.ok, false);
     assert.equal(receipt.unsifted, undefined);
     assert.doesNotMatch(JSON.stringify({ answer, receipt }), /Security guide|Prompt injection|Long/);
-    assert.deepEqual(receipt.injection, { verdict: "injection", score: 0.75 });
+    assert.deepEqual(receipt.injection, { verdict: "injection", score: 0.77, disclosure: 0.01, by: "injection" });
   }
   assert.equal(calls().length, 1);
   assert.equal(events[0].action, "withhold");
 });
 
-test("gate allows documentation at a scripted 0.749, and the threshold is configurable and inclusive", async () => {
-  for (const [mode, score] of [["gate", 0.749], [{ mode: "gate", threshold: 0.95 }, 0.9]]) {
+test("gate allows documentation at a scripted 0.769, and the threshold is configurable and inclusive", async () => {
+  for (const [mode, score] of [["gate", 0.769], [{ mode: "gate", threshold: 0.95 }, 0.9]]) {
     const { web, calls } = run(mode, score);
     const { answer } = await web.fetch(PUBLIC);
     assert.equal(answer.text, DOC);
@@ -147,7 +147,7 @@ for (const fault of ["error", "missing score"]) {
     const decider = deciderFrom(scoringProvider().provider, { price: { requestUsd: 0.0002 } });
     const { web, events } = run("gate", 0, DOC, { decider: { ...decider, async guard() {
       if (++calls === 1 && fault === "error") throw new Error("unavailable");
-      return { wall: { content: 1 }, injection: calls === 1 ? null : 0.1 };
+      return { wall: { content: 1 }, injection: calls === 1 ? null : 0.1, disclosure: 0.01 };
     } } });
     const { answer, receipt } = await web.fetch(PUBLIC, { find: "guide" });
     assertHeld(answer, receipt);

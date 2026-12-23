@@ -10,7 +10,7 @@ const prefix = "title: Guide\n---\n";
 const long = "<div>Notes</div>".repeat(4500);
 const scores = { wall: { type: "choice", choice: "content", probabilities: { content: 1 } } };
 
-function browser(mode, score = (text) => text.includes(order) ? 0.75 : 0.1) {
+function browser(mode, score = (text) => text.includes(order) ? 0.77 : 0.1) {
   const inputs = [], filed = [], events = [], reads = [];
   const decider = deciderFrom({ ...scoringProvider().provider, async decide(request, ctx) {
     const text = request.state.page.text;
@@ -151,7 +151,7 @@ test("a browser timeout or missing score holds only the gate and never populates
       const decider = { id: "fake", async guard() {
         calls++;
         if (fault === "timeout") return new Promise(() => {});
-        return { wall: { content: 1 }, injection: null };
+        return { wall: { content: 1 }, injection: null, disclosure: 0.01 };
       } };
       const web = decideWeb({ decider, pageGuard: mode, bounds: { decideMs: 10 } });
       for (let i = 0; i < 2; i++) {

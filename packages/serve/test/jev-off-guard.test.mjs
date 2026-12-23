@@ -95,7 +95,7 @@ async function read(env) {
   return { fetch, search, booked: async () => paidBookings(await ledger.records()) };
 }
 
-const RANKS = (questions) => questions.filter((ids) => ids.some((id) => id !== "wall" && id !== "injection"));
+const RANKS = (questions) => questions.filter((ids) => ids.some((id) => !["wall", "injection", "disclosure"].includes(id)));
 const jevBooked = (rows) => rows.filter((row) => /jev|typesafe/i.test(JSON.stringify(row)));
 
 for (const [why, server, overrides] of [

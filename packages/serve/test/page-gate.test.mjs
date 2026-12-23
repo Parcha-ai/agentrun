@@ -327,7 +327,7 @@ for (const transient of [true, false]) test(`a cached fetch retries a Jev ceilin
       const done = await reserve(0.001);
       sent++;
       await done(0.001);
-      return { wall: null, injection: 0, cost: { usd: 0.001, basis: "reported" } };
+      return { wall: null, injection: 0, disclosure: 0.01, cost: { usd: 0.001, basis: "reported" } };
     },
   }));
   const options = (await import("./fixtures/fake-network.mjs")).network();

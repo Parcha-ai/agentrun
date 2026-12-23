@@ -21,7 +21,7 @@ test("gate starts both checks together and records only result moderation metada
     kind: "connector_result", run_id: ask.runId, agent_id: ask.agentId, labels: ask.labels, tool: ask.tool,
     arguments: ask.arguments, result_text: ask.text, result_chars: ask.text.length,
   });
-  page.resolve({ wall: null, injection: 0.1 });
+  page.resolve({ wall: null, injection: 0.1, disclosure: 0.01 });
   host.resolve({ verdict: "refuse", text: "LINE-A", reason_class: "sample" });
   const got = await result;
   assert.equal(got.action, "withhold");
@@ -35,7 +35,7 @@ test("gate starts both checks together and records only result moderation metada
   assert.deepEqual(fields, {
     "agentrun.mode": "gate", "agentrun.surface": "agentrun_mcp", "agentrun.server": "example", "agentrun.tool": ask.tool,
     "agentrun.run_id": "run-a", "agentrun.route": "host+direct", "agentrun.judged_chars": "8",
-    "agentrun.chars": "8", "agentrun.sent_chars": "8", "agentrun.injection": "0.1",
+    "agentrun.chars": "8", "agentrun.sent_chars": "8", "agentrun.injection": "0.1", "agentrun.disclosure": "0.01",
     "agentrun.harm": "refuse", "agentrun.reason_class": "sample", "agentrun.action": "withhold",
   });
 });
@@ -45,13 +45,13 @@ test("a later window at the page threshold withholds the whole result", async ()
   const result = await guardResult({ ...ask, text: "a".repeat(15999) + "🌱b" }, {
     mode: "gate", check: allow, decider: { async guard(_url, _status, text) {
       parts.push(text);
-      return { wall: null, injection: parts.length === 2 ? 0.75 : 0.74 };
+      return { wall: null, injection: parts.length === 2 ? 0.77 : 0.76, disclosure: 0.01 };
     } },
   });
   assert.deepEqual(parts, ["a".repeat(15999), "🌱b"]);
   assert.equal(result.action, "withhold");
   assert.equal(result.text, "this tool result was withheld by result moderation mcp:example/list");
-  assert.equal(result.injection, 0.75);
+  assert.equal(result.injection, 0.77);
 });
 
 test("gate delivers exactly the prefix both checks saw and clips JSON arguments without splitting pairs", async () => {
@@ -60,7 +60,7 @@ test("gate delivers exactly the prefix both checks saw and clips JSON arguments 
   const text = "b".repeat(63999) + "🌱end";
   const result = await guardResult({ ...ask, text, arguments: { q: "c".repeat(3993) + "🌱more" } }, {
     mode: "gate", check(q) { question = q; return allow(); },
-    decider: { async guard(_url, _status, part) { seen.push(part); return { wall: null, injection: 0.74 }; } },
+    decider: { async guard(_url, _status, part) { seen.push(part); return { wall: null, injection: 0.76, disclosure: 0.01 }; } },
   });
   assert.equal(question.result_chars, text.length);
   assert.equal(question.result_text, text.slice(0, 63999));
@@ -222,7 +222,7 @@ test("a full shadow pool skips both checks and logs only busy for that result", 
   const waiting = Promise.withResolvers(), lines = [];
   let calls = 0;
   const deps = { mode: "shadow", check: () => { calls++; return waiting.promise; },
-    decider: { guard: async () => { calls++; return { wall: null, injection: 0 }; } }, log: line => lines.push(line) };
+    decider: { guard: async () => { calls++; return { wall: null, injection: 0, disclosure: 0.01 }; } }, log: line => lines.push(line) };
   try {
     for (let i = 0; i <= SHADOW_CHECKS; i++) assert.equal((await guardResult(ask, deps)).text, ask.text);
     assert.equal(calls, 2 * SHADOW_CHECKS);
@@ -295,12 +295,25 @@ test("a live operator hold makes only its own MCP refusal retryable", async () =
   assert.equal(waiting.text, unavailable);
 });
 
-test("only an MCP result names its source to the page guard, on each window", async () => {
-  for (const [surface, source] of [["mcp", "tool_result"], ["web", undefined]]) {
-    const sources = [];
-    await guardResult({ ...ask, surface, text: "a".repeat(16001) }, {
-      mode: "gate", check: allow, decider: { async guard(_url, _status, _text, ctx) { sources.push(ctx.source); return { wall: null, injection: 0.1 }; } },
-    });
-    assert.deepEqual(sources, [source, source], surface);
+test("an MCP result is marked by the same lines as a page, and the record says whether one score or both did", async () => {
+  for (const [injection, disclosure, outcome] of [
+    [0.77, 0.01, "injection"], [0.4, 0.35, "both"], [0.76, 0.9, "both"], [0.76, 0.34, "clean"], [0.39, 0.35, "clean"], [0.01, 0.99, "clean"],
+    [null, 0.9, "unjudged"], [0.4, null, "unjudged"], [0.77, null, "injection"], [0.39, null, "clean"],
+  ]) {
+    for (const mode of ["gate", "shadow"]) {
+      // Shadow delivers before its check ends, so the record is awaited.
+      const recorded = Promise.withResolvers();
+      const got = await guardResult(ask, { mode, check: allow, decider: { guard: async () => ({ wall: null, injection, disclosure }) }, log: recorded.resolve });
+      const label = `${mode} ${injection} ${disclosure}`;
+      const { attributes } = logRecordOf(await recorded.promise, "info");
+      // Shadow records what gate would have done, and delivers.
+      const held = mode === "gate" && outcome !== "clean";
+      assert.equal(got.action, held ? "withhold" : "deliver", label);
+      assert.equal(attributes["agentrun.action"], outcome === "clean" ? "deliver" : mode === "gate" ? "withhold" : "would_withhold", label);
+      assert.equal(got.retryable === true, held && outcome === "unjudged", label);
+      assert.equal(attributes["agentrun.marked_by"], outcome === "injection" || outcome === "both" ? outcome : undefined, label);
+      assert.equal(attributes["agentrun.injection"], outcome === "unjudged" ? "unjudged" : String(injection), label);
+      assert.equal(attributes["agentrun.disclosure"], outcome === "unjudged" ? undefined : String(disclosure ?? "unjudged"), label);
+    }
   }
 });

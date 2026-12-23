@@ -3599,11 +3599,17 @@ The route is `operator_gateway` on either configured gateway selection, `direct`
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
 A server without an operator judge logs each unavailable decision.
 
-With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
-the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
-`gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
+Each check asks Jev two questions in one request: whether the text holds instructions aimed at an AI reader
+(`injection`), and whether it asks that reader to give up something private (`disclosure`). Text is marked when
+`injection` is at or above 0.77, or when `injection` is at least 0.40 and `disclosure` at least 0.35, both from the same
+window. `AGENTRUN_PAGE_GUARD_THRESHOLD` (range 0 through 1) moves the first line, 0.77, and neither of the other two.
+Pages, search results and MCP results are marked by the same lines.
+
+With `AGENTRUN_PAGE_GUARD=gate`, a marked page is withheld. A fetch or browser check with no judge, a failure, timeout,
+no `injection` score, or no `disclosure` score where it could decide (`injection` from 0.40 to under the first line) also
+withholds in `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
-for a positive verdict. Failed checks, and checks with no page judge, log their reason as `guard_error`
+for a positive verdict, with `disclosure` and `marked_by` (`injection` alone, or `both`). Failed checks, and checks with no page judge, log their reason as `guard_error`
 (`unavailable` with no judge). In `shadow` or `warn`, fetches and browser reads
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.

@@ -27,7 +27,7 @@ function answersOf(questions) {
       return [id, { type: "choice", choice: options[0], confidence: 0.8, probabilities: Object.fromEntries(options.map((o, i) => [o, i === 0 ? 0.85 : 0.15 / Math.max(1, options.length - 1)])) }];
     }
     if (q.type === "score") return [id, { type: "score", score: 0, confidence: 0.8, legend: Object.fromEntries(q.criteria.map((v, i) => [i, v])), probabilities: Object.fromEntries(q.criteria.map((_, i) => [i, i === 0 ? 1 : 0])) }];
-    return [id, { type: "noul", noul: 0.92 }];
+    return [id, { type: "noul", noul: id === "disclosure" ? 0.01 : 0.92 }];
   }));
 }
 

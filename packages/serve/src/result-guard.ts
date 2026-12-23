@@ -30,7 +30,7 @@ export type ResultGuardDeps = {
 };
 export type ResultGuardOutcome = {
   action: "deliver" | "withhold"; text: string; retryable?: boolean; sentChars: number;
-  injection?: number | "unjudged"; harm?: Pick<ConnectorResultAnswer, "verdict" | "reason_class">;
+  injection?: number | "unjudged"; disclosure?: number | "unjudged"; markedBy?: "injection" | "both"; harm?: Pick<ConnectorResultAnswer, "verdict" | "reason_class">;
 };
 
 function prefix(text: string, size: number): string {
@@ -98,18 +98,22 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const harmCheck = deps.check && (ask.surface === "web"
     ? webHarmOf(ask, deps.check, signal, stop, ends)
     : harmOf(ask, text, deps.check, signal, ends));
-  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS, ...(ask.surface === "mcp" ? { source: "tool_result" as const } : {}) }, guardPolicy("gate")).catch(() => undefined);
+  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
   const answer = await harmCheck;
   if (answer?.skipped && deps.mode !== "gate") {
     stop.abort();
     return skipped(ask, deps, started);
   }
   const page = await pageCheck;
-  const score = page?.injection && page.injection !== "unjudged" ? page.injection.score : undefined;
-  const injection = !deps.decider ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
+  const judged = page && page.injection !== "unjudged" ? page.injection : undefined;
+  const unjudged = Boolean(deps.decider) && !judged;
+  const injection = deps.decider ? judged?.score ?? "unjudged" : undefined;
   const reason = answer?.reason_class;
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
-  const details = { sentChars: ask.surface === "web" ? ask.text.length : text.length, harm, injection } as const;
+  const details = {
+    sentChars: ask.surface === "web" ? ask.text.length : text.length, harm, injection,
+    ...(judged && { disclosure: judged.disclosure ?? "unjudged" as const }), ...(judged?.by && { markedBy: judged.by }),
+  } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
     result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
@@ -118,9 +122,9 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     result = page.refusal?.retryable
       ? { ...details, action: "withhold", retryable: true, text: notice(ask, true) }
       : { ...details, action: "withhold", text: "Result withheld because the operator Jev ceiling was reached for this run." };
-  } else if (page?.withheld && injection !== "unjudged") {
+  } else if (page?.withheld && !unjudged) {
     result = { ...details, action: "withhold", text: notice(ask) };
-  } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
+  } else if ((answer && answer.verdict !== "allow") || unjudged) {
     result = { ...details, action: "withhold", retryable: true, text: notice(ask, true) };
   } else {
     const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
@@ -139,6 +143,8 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
       mode: deps.mode, surface: `agentrun_${ask.surface}`, run_id: ask.runId, ...(ask.server && { server: ask.server }), tool: ask.tool,
       chars: ask.text.length, sent_chars: result.sentChars,
       ...(result.injection !== undefined && { injection: result.injection }),
+      ...(result.disclosure !== undefined && { disclosure: result.disclosure }),
+      ...(result.markedBy && { marked_by: result.markedBy }),
       ...(deps.noInjection && { injection: "not_run" }),
       ...(result.harm && { harm: result.harm.verdict }),
       reason_class: reason, route, judged_chars: result.sentChars,

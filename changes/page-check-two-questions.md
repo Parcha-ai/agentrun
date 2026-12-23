@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun-web, @parcha/agentrun-serve
+kind: fix
+---
+The page check asks two questions in one request and marks text on either of two lines: `injection` at or above 0.77, or `injection` at least 0.40 with `disclosure` at least 0.35 in the same window. Pages, search results and MCP results alike. It adds no request.
+- `AGENTRUN_PAGE_GUARD_THRESHOLD` (and `pageGuard.threshold`) now moves the first line only; its default was 0.75. A server that set it keeps its value there, and text can also be marked by the second line.
+- A host with its own `WebDecider.guard` must return `disclosure`: without it, a text whose `injection` is from 0.40 to under the first line is unjudged, and `gate` withholds it.

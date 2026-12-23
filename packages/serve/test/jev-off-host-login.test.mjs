@@ -82,7 +82,7 @@ for (const [why, server, toolSettings] of [
     assert.equal(holdsKey(env), false, "the run's process is handed no key");
     assert.equal((await held.jev.page(text, signal())).injection, 0.92, "the runner answers the check");
     assert.equal(questions().length, 1, "checked once");
-    assert.deepEqual(questions()[0].sort(), ["injection", "wall"]);
+    assert.deepEqual(questions()[0].sort(), ["disclosure", "injection", "wall"]);
     // The process has no key to build a ranking or free question on. What it asks its runner for one is refused.
     const provider = held.jev.child?.provider;
     if (!operator) assert.equal(provider, undefined, "no provider at all on TypeSafe's key");

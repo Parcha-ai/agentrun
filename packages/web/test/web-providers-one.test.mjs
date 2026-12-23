@@ -97,7 +97,7 @@ function heldGuard() {
         asked();
         await released;
       }
-      const answers = isGuard ? { wall: CONTENT, injection: { type: "noul", noul: 0.02 } } : Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: "noul", noul: 0.9 }]));
+      const answers = isGuard ? { wall: CONTENT, injection: { type: "noul", noul: 0.02 }, disclosure: { type: "noul", noul: 0.01 } } : Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: "noul", noul: 0.9 }]));
       return { answers, evidence: [], model: "fake-1", usage: null, cost_usd: 0.0001, cost_basis: "estimate", provider_request_id: null };
     },
   };
