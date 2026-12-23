@@ -14,6 +14,8 @@ import { toolSettingsOverStore } from "../dist/tool-settings-store.js";
 
 const SEAL = randomBytes(32);
 const PASSWORD = "not-a-secret";
+/** Made-up tool keys, no real ones. */
+const [FIRST, SECOND, THIRD] = ["first", "second", "third"].map((nth) => `not-a-secret-${nth}`);
 const quiet = () => {};
 /** Waits until `held` answers true: a few looks at most (FOLLOW_MS), 15 s on a slow machine. */
 async function until(what, held) {
@@ -104,13 +106,13 @@ test("tool settings, tool keys and trigger settings saved on one server are read
   assert.equal(await settings[1].reload(), false, "nothing new");
   assert.equal(await settings[0].reload(), false, "its own save is no change");
 
-  await keys[0].save("parallel", { values: { PARALLEL_API_KEY: "first-key" } });
+  await keys[0].save("parallel", { values: { PARALLEL_API_KEY: FIRST } });
   assert.equal(await keys[0].reload(), false);
   assert.equal(await keys[1].reload(), true);
-  assert.equal(keys[1].value("PARALLEL_API_KEY"), "first-key");
-  await keys[0].save("firecrawl", { values: { FIRECRAWL_API_KEY: "second-key" } }, { state: "accepted", at: "2026-11-08T05:00:00.000Z" });
+  assert.equal(keys[1].value("PARALLEL_API_KEY"), FIRST);
+  await keys[0].save("firecrawl", { values: { FIRECRAWL_API_KEY: SECOND } }, { state: "accepted", at: "2026-11-08T05:00:00.000Z" });
   // The other has not read that save: its own keeps the check beside it, and its removal finds the key.
-  await keys[1].save("parallel", { values: { PARALLEL_API_KEY: "third-key" } }, { state: "accepted", at: "2026-11-08T05:00:00.000Z" });
+  await keys[1].save("parallel", { values: { PARALLEL_API_KEY: THIRD } }, { state: "accepted", at: "2026-11-08T05:00:00.000Z" });
   await keys[0].load();
   assert.deepEqual(keys[0].view().keys.find((key) => key.id === "firecrawl").check, { state: "accepted", at: "2026-11-08T05:00:00.000Z" });
 
@@ -132,7 +134,7 @@ test("a key saved on another server and not read here yet is removed all the sam
   const env = { AGENTRUN_SEAL_KEY: SEAL.toString("base64") };
   const [one, two] = [toolKeysOverStore(store, env, quiet), toolKeysOverStore(store, env, quiet)];
   await Promise.all([one.load(), two.load()]);
-  await one.save("parallel", { values: { PARALLEL_API_KEY: "first-key" } });
+  await one.save("parallel", { values: { PARALLEL_API_KEY: FIRST } });
   await two.remove("parallel");
   assert.deepEqual(await store.sealedKeys.all(), []);
 });
@@ -186,7 +188,7 @@ test("a running server takes up what another on its store saves: a tool denied, 
   await other.settings.put({ bash: { permission: "deny" } });
   await until("the tool denied there is denied here", async () => (await server.api("GET", "/settings/tools")).body.bash?.permission === "deny");
 
-  await other.toolKeys.save("parallel", { values: { PARALLEL_API_KEY: "not-a-real-key" } });
+  await other.toolKeys.save("parallel", { values: { PARALLEL_API_KEY: FIRST } });
   const parallel = async () => (await server.api("GET", "/settings/tool-keys")).body.keys.find((key) => key.id === "parallel").fields[0];
   await until("the tool key saved there is set here", async () => (await parallel()).source === "stored");
   await other.toolKeys.remove("parallel");
