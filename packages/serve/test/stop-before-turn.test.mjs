@@ -200,3 +200,21 @@ test("the stop's end that withdrew the message leaves the run claimable for noth
   assert.deepEqual([fate(rows.m1), fate(rows.m2)], ["withdrawn", "waiting"]);
   assert.ok((await played.store.runs.claimable()).includes(RUN));
 });
+
+// Entries a claim writes with no turn begun (its fold's failure, a release's cut, a computer's mark, a fal delivery, a secret's
+// audit, a note, a browser's mark): the store reads past them, wider than the loop's own list (root-step.ts betweenTurnsKinds).
+const { betweenTurnsKinds, BROWSER_PREFIX } = await import("../dist/runner/root-step.js");
+const EXTRA = [...betweenTurnsKinds(), `${BROWSER_PREFIX}_charged`, `${BROWSER_PREFIX}s_unheld`, `${BROWSER_PREFIX}_session_ended`, `${BROWSER_PREFIX}_unheld_owed`];
+for (const kind of EXTRA) {
+  test(`a stop before the turn began withdraws the message though the root holds ${kind} after the last end`, async (t) => {
+    const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [kind] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);
+    assert.equal((await played.row()).state, "stopped");
+    assert.equal(fate((await played.rows()).m1), "withdrawn");
+  });
+  test(`a turn that began and then wrote ${kind} still leaves a message waiting behind it to run next`, async (t) => {
+    const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart] }, { message: "m1" }, { entries: [kind] }, { steer: "m2" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);
+    assert.equal((await played.row()).state, "running");
+    const rows = await played.rows();
+    assert.deepEqual([fate(rows.m1), fate(rows.m2)], ["taken", "waiting"]);
+  });
+}

@@ -13,7 +13,7 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
-import { claimBookkeeping } from "../../runner/root-step.js";
+import { BROWSER_PREFIX, betweenTurnsKinds, claimBookkeeping } from "../../runner/root-step.js";
 import { HOLD_TURN, KINDS } from "../../runner/journal-kinds.js";
 import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
@@ -409,10 +409,10 @@ async function sendingMarks(tx: Pick<SqliteExecutor, "all">, runId: string, dial
  *  began one. */
 async function turnBegan(tx: Pick<SqliteExecutor, "get">, runId: string, dialect: Dialect, endEntry: number | undefined): Promise<boolean> {
   const kind = dialect.jsonText(readableJson(dialect, "record"), ["kind"]);
-  const skipped = [...claimBookkeeping()].filter((name) => name !== HOLD_TURN);
+  const skipped = [...claimBookkeeping(), ...betweenTurnsKinds()].filter((name) => name !== HOLD_TURN);
   const last = await tx.get<{ kind: string }>(
-    `SELECT ${kind} AS kind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id <> ? AND ${kind} NOT IN (${skipped.map(() => "?").join(", ")}) ORDER BY id DESC LIMIT 1`,
-    runId, endEntry ?? -1, ...skipped,
+    `SELECT ${kind} AS kind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id <> ? AND ${kind} NOT IN (${skipped.map(() => "?").join(", ")}) AND ${kind} NOT LIKE ? ORDER BY id DESC LIMIT 1`,
+    runId, endEntry ?? -1, ...skipped, `${BROWSER_PREFIX}%`,
   );
   return last !== undefined && last.kind !== KINDS.end && last.kind !== HOLD_TURN;
 }
