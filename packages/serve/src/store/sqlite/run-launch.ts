@@ -66,6 +66,14 @@ export async function writeLaunchLearning(tx: Pick<SqliteExecutor, "run" | "get"
   return true;
 }
 
+/** Run `runId`'s launch body replaced by `next`'s answer to it, read and written inside `tx`, under the run's own lock
+ *  (runs.reopen `relaunch`). StoreLaunchMissing when the run has no launch row. */
+export async function rewriteLaunch(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, next: (body: unknown) => unknown): Promise<void> {
+  const row = await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId);
+  if (!row) throw new StoreLaunchMissing(runId);
+  await tx.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(next(JSON.parse(row.body))), runId);
+}
+
 /** A census written in the place of a marker (Runs.recensus), inside `tx`: one UPDATE whose WHERE holds the whole check
  *  (the census still exactly `over.json`, no sealed secrets), so a message that seals secrets again, or an end or count
  *  that writes the census, before or after it, leaves it nothing to match. */

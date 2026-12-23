@@ -21,6 +21,7 @@ import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT, RELEASE_MARGIN_MS }
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { webRankingOf } from "./tool-plane.js";
+import { modelPayerOf } from "./model-access-move.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
@@ -1499,6 +1500,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...(launch?.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     // That Jev ranks nothing for its web tools, and why, where its model login says so; absent for any other run.
     ...(webRankingOf(launch) ? { web_ranking: webRankingOf(launch) } : {}),
+    // Which payer its turns ran on, where its start put it on its host's model login; absent for any other run.
+    ...(modelPayerOf(launch) ? { model_payer: modelPayerOf(launch) } : {}),
     // Where the plan its host's model login is on stands; absent until a turn's end said.
     ...(run.planLimit ? { plan_limit: planLimitBody(run.planLimit) } : {}),
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
