@@ -45,7 +45,7 @@ import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUME
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
-import { keptBy, readKept } from "../workspace/computer-kept.js";
+import { keptBy, parkedAtCap, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
 import { lostTooOftenWords } from "./lost-too-often.js";
 import { hostedOutcomeFields, outcomeModelPhase, type ModelPhase, type OutcomeFields } from "./outcome-fields.js";
@@ -1481,6 +1481,19 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** Whether the run parked at its cap on the computer its row keeps. A read that fails says no: the loop takes the stop,
+   *  as before. */
+  const keptAtCap = async (claim: Claim): Promise<boolean> => {
+    const { settings } = store;
+    if (!settings) return false;
+    try {
+      const kept = await readKept(settings, claim.runId);
+      return kept !== undefined && !kept.ending && !kept.ended && (await parkedAtCap(settings, claim.runId, kept));
+    } catch {
+      return false;
+    }
+  };
+
   // Omitting the cost from a run patch would keep the previous end's price on a reopened run.
   // An explicit null clears both that price and any upper bound for all readers of the row.
   const costUnread: EndCost = { costUsd: null, costUpperBound: false };
@@ -2268,6 +2281,8 @@ export function startRunner(options: RunnerOptions): Runner {
       //   A loop would take the kept row (takeKept) and try to attach it, orphaning it on that runner's host. Ending here,
       //   the run's end marks the row ending (run-end-computers.ts endingKept) before it deletes what its provider lists,
       //   so no follow-up claim takes that machine back; that runner's own timer at its time, or its janitor, ends the row.
+      // - a run parked at its cap stopped by a person: a loop would take its kept computer back and let it go at its end.
+      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptForRaise).
       // One read of those claims' rows, made only when the batch has a queued or a released run.
       const reread = claims.filter((claim) => claim.from === "queued" || claim.from === "running" || claim.from === "parked");
       const rows = reread.length ? await store.commandsOf(reread.map((claim) => ({ runId: claim.runId, after: 0 }))) : new Map<string, Command[]>();
@@ -2334,7 +2349,7 @@ export function startRunner(options: RunnerOptions): Runner {
             continue;
           }
         }
-        const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)))));
+        const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)) || (stop.kind === "stop" && (await keptAtCap(claim))))));
         // Check intake after the last read, before choosing an end, a give-back or a loop.
         const { closed, killed } = shutdown;
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {

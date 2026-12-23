@@ -3719,3 +3719,140 @@ for (const [what, given] of [
     assert.equal(account.records.get(kept.id).status, "deleted");
   });
 }
+
+/** A run of the `sandbox` setting parked (`cause`) at claim 3, then ended at claim 5 by a person's stop, as a runner
+ *  writes it: the run stopped, its end's computers asked (run-end-computers.ts). `processes`: what runs on its machine. */
+async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", features } = {}) {
+  const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+  const setting = { kind: "sandbox", provider: mode === 1 ? "docker" : "e2b" };
+  const one = await server({ setting, groups: ["exec", "files", "processes"], mode, ...(archil ? { archil } : {}), parks: "pause" });
+  const first = await one.claim(3);
+  one.account.computers.get("c1").processes = ["a server the agent started"];
+  if (features) one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" }, host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features } });
+  assert.equal(await first.park(cause), true, "kept");
+  await first.release();
+  const stop = async (epoch = 5, restore = true) => {
+    one.store.runs.take("run-1", epoch);
+    one.store.runs.end("run-1");
+    one.store.runs.set("run-1", "stopped");
+    (await one.store.runs.get("run-1")).outcome = outcome;
+    const logged = [];
+    const providers = { [setting.provider]: () => one.account.provider };
+    (await one.store.runs.get("run-1")).revisionId = "rev";
+    one.store.agents.revision = async () => ({ body: { computer: setting } });
+    const { launch } = one.store.runs;
+    one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } });
+    await runEndComputers({ store: one.store, computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: (line) => void logged.push(line), watchMs: 5,
+      ...(archil ? { mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } } : {}) })({ runId: "run-1", epoch, startedAt: STARTED });
+    // Only the run's end reads them here: the claims and sweeps after it read the store as before.
+    if (restore) one.store.runs.launch = launch;
+    return logged;
+  };
+  /** A follow-up queues the run again. */
+  const followUp = async () => {
+    one.store.runs.set("run-1", "queued");
+    delete (await one.store.runs.get("run-1")).outcome;
+  };
+  return { ...one, stop, followUp };
+}
+
+const soonTrue = async (done) => {
+  for (let tries = 0; tries < 400 && !done(); tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(done(), "not in time");
+};
+
+for (const cause of ["cap", "refusal"]) {
+  test(`a stop of a run parked at its cap (${cause}) leaves its sandbox and row, and a follow-up in time takes the same sandbox back, its process alive`, async () => {
+    const one = await stoppedAtPark(cause);
+    const row = await readKept(one.store.settings, "run-1");
+    await one.stop();
+    assert.deepEqual(deletes(one.account), [], "nothing deleted at the stop");
+    assert.deepEqual(await readKept(one.store.settings, "run-1"), row, "its row as the park wrote it, so an older runner reads it");
+    assert.deepEqual((await one.janitor()).ended, []);
+    await one.pass();
+    assert.deepEqual(deletes(one.account), [], "nor by the janitor's sweeps");
+    await one.followUp();
+    one.clock.now = T0 + KEEP_MS - 1;
+    const resumed = await one.claim(7, { hadComputer: async () => true });
+    assert.deepEqual([creates(one.account), deletes(one.account), resumed.replaced], [["c1"], [], undefined], "the same sandbox");
+    assert.deepEqual(one.account.computers.get("c1").processes, ["a server the agent started"]);
+    await resumed.release();
+    assert.deepEqual(deletes(one.account), ["c1"]);
+  });
+}
+
+test("a sandbox left at a stop with no follow-up is deleted at the keep's time, its mount credential removed, and a later follow-up is told the time passed", async () => {
+  const archil = mountUsers();
+  const one = await stoppedAtPark("cap", { mode: 2, archil });
+  await one.stop();
+  one.clock.now = T0 + KEEP_MS - 1;
+  await one.pass();
+  assert.deepEqual(deletes(one.account), []);
+  one.clock.now = T0 + KEEP_MS;
+  assert.deepEqual((await one.janitor()).ended, ["c1"]);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.deepEqual(nicknames(archil), ["agentrun:run-1:6", "agentrun:run-2:3"], "the parking claim's mount credential removed");
+  assert.equal((await readKept(one.store.settings, "run-1")).ended, true, "the row stays to say why, as a lapsed keep's does");
+});
+
+test("the parking runner's own timer deletes a sandbox a stop left, at the keep's time", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const one = await stoppedAtPark("cap");
+  await one.stop();
+  assert.deepEqual(deletes(one.account), []);
+  t.mock.timers.tick(KEEP_MS);
+  for (let turn = 0; turn < 50; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a cancel after a stop at the cap deletes the sandbox and removes its mount credential with no janitor pass; a cancel before the stop ends it at once", async () => {
+  const archil = mountUsers();
+  const one = await stoppedAtPark("cap", { mode: 2, archil });
+  await one.stop(5, false);
+  assert.deepEqual(deletes(one.account), []);
+  (await one.store.runs.get("run-1")).outcome = "cancelled";
+  await soonTrue(() => nicknames(archil).length === 2);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  const cancelled = await stoppedAtPark("cap", { outcome: "cancelled" });
+  await cancelled.stop();
+  assert.deepEqual(deletes(cancelled.account), ["c1"]);
+});
+
+test("a run purged after a stop at the cap has its sandbox deleted and its mount credential removed with no janitor pass", async () => {
+  const archil = mountUsers();
+  const one = await stoppedAtPark("cap", { mode: 2, archil });
+  await one.stop();
+  assert.deepEqual(deletes(one.account), []);
+  (await one.store.runs.get("run-1")).purgedAt = T0;
+  await soonTrue(() => nicknames(archil).length === 2);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a computer end that throws in the watch after a stop is logged, and nothing is thrown", async () => {
+  const one = await stoppedAtPark("cap");
+  const logged = await one.stop();
+  const row = await one.store.runs.get("run-1");
+  one.store.runs.get = async () => ({ ...row, outcome: "cancelled", get epoch() { throw new Error("an unreadable row"); } });
+  await soonTrue(() => logged.some((line) => line.includes("an unreadable row")));
+});
+
+test("a stop of a run parked for anything but its cap ends its sandbox as before", async () => {
+  const one = await stoppedAtPark("approval");
+  await one.stop();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a stop at the cap after the keep's time ends the sandbox at once", async () => {
+  const one = await stoppedAtPark("cap");
+  one.clock.now = T0 + KEEP_MS;
+  await one.stop();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const [name, cause, features] of [["a run with live usage", "cap", { live_usage_v1: true }], ["a park for stale usage", "stale", undefined]]) {
+  test(`a stop of ${name} ends its sandbox at the stop`, async () => {
+    const one = await stoppedAtPark(cause, { features });
+    await one.stop();
+    assert.deepEqual(deletes(one.account), ["c1"]);
+  });
+}
