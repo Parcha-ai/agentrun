@@ -90,6 +90,10 @@ export function learnedAskShown(asks: readonly LearnedAction[]): { mcp_arguments
  *  call's input, which the model wrote, is never shown on its card. */
 export const LEARNED_CARD_FIELDS: ReadonlySet<string> = new Set(["mcp_arguments", "mcp_calls", "workflow_digest"]);
 
+/** Indexed templates depend on the item values in the input, after the MCP fields. Require the whole
+ *  card to fit, both when offering one approval and when reading an earlier approval. */
+export const learnedMapCardFits = (card: unknown): boolean => Buffer.byteLength(JSON.stringify(card)) <= ARGS_PREVIEW_BYTES;
+
 /** The MCP actions an approval card names (learnedAskShown's `mcp_calls`); none for a card that named none. */
 const cardActions = (card: unknown): LearnedAction[] => {
   const named = card && typeof card === "object" ? (card as { mcp_calls?: unknown }).mcp_calls : undefined;
@@ -172,7 +176,7 @@ export async function learnedMcpCalls(workflow: string, input?: unknown): Promis
       const action = { tool: node.tool, args: node.args ?? {} };
       if (prefix === undefined) actions.push(action);
       else if (!rootMap) actions.push({ ...action, key: nestedKey(prefix + label, path, undefined) });
-      // Bound expansion by the minimum size. learnedAskShown measures the full card with its header and indices.
+      // Bound expansion by the minimum size. learnedAskShown measures the MCP fields with their header and indices.
       else if (Array.isArray(items) && items.length && items.length * Buffer.byteLength(JSON.stringify(action)) <= LEARNED_ASK_CARD_BYTES) {
         for (let index = 0; index < items.length; index++) {
           const itemPath = `/root/items/${index}${path.slice("/root".length)}`;
@@ -194,6 +198,7 @@ export async function learnedStepApproved(flows: readonly LearnedWorkflow[], car
   if (!flow || workflowDigest(flow) !== named?.workflow_digest) return false;
   const key = callId.slice(callId.lastIndexOf("/") + 1);
   const step = (await learnedMcpCalls(flow.workflow, named.input)).find((one) => one.key === key && one.tool === tool);
+  if (step?.item_index !== undefined && !learnedMapCardFits(card)) return false;
   return step !== undefined && learnedCardCovers(card, tool, args, step);
 }
 

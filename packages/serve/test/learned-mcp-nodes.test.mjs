@@ -15,8 +15,9 @@ import { agent, call, clientOwnerSession, follow, retried, runRecordOf, scratch,
 import { NODE_REQUESTS_ENV } from "./fixtures/faux-learned-node.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { learnedAskShown, learnedCardCovers, learnedCardTools, learnedMcpCalls, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
-import { ARGS_PREVIEW_BYTES } from "../dist/tool-gate.js";
+import { learnedAskShown, learnedCardCovers, learnedCardTools, learnedMcpCalls, learnedStepApproved, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
+import { workflowDigest } from "../dist/runner/workflow-first.js";
+import { ARGS_PREVIEW_BYTES, previewOf } from "../dist/tool-gate.js";
 import { putLearning } from "./learn-support.mjs";
 
 const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
@@ -417,23 +418,46 @@ const mapSums = (composed) => ({
   },
 });
 
-test("a 30-item root map that cannot show its indexed calls asks for each call directly", { timeout: 150_000 }, async (t) => {
-  const server = await serve(t);
-  const { api } = server;
-  const answer = await owner(server);
-  const fake = await addFake(t, api);
-  assert.equal((await api("PUT", "/settings/tools", { [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+test("a recorded root map approval covers indexed calls only while the complete card fits the preview", async () => {
   const flow = mapSums(false);
-  const input = { items: Array.from({ length: 30 }, (_, i) => i + 2) };
-  const runId = await learnedRun(server, "large-map", ["mcp:fake/add"], [flow], runOf(flow.name, input));
-  const first = await pendingOf(api, runId, "mcp:fake/add");
-  assert.deepEqual(JSON.parse(first.args_preview), { a: 2, b: 1 });
-  assert.equal(calls(fake).length, 0);
-  assert.equal(await answer(runId, first.id, { decision: "allow" }), 204);
-  const second = await pendingOf(api, runId, "mcp:fake/add", first);
-  assert.deepEqual(JSON.parse(second.args_preview), { a: 3, b: 1 });
-  assert.equal(calls(fake, "add").length, 1, "only the approved item ran");
+  flow.schemas.In.properties.note = { type: "string" };
+  const record = { name: flow.name, workflow: JSON.stringify(flow) };
+  const input = { note: "雪".repeat(400), items: [2, 3] };
+  const actions = await learnedMcpCalls(record.workflow, input);
+  const card = { workflow_digest: workflowDigest(record), ...learnedAskShown(actions.map(({ key, ...action }) => action)), name: flow.name, input };
+  const approved = () => learnedStepApproved([record], card, `call/${actions[0].key}`, "mcp:fake/add", { a: 2, b: 1 });
+  input.note += "a".repeat(ARGS_PREVIEW_BYTES - Buffer.byteLength(JSON.stringify(card)));
+  assert.equal(previewOf(JSON.stringify(card)), JSON.stringify(card));
+  assert.equal(await approved(), true);
+  input.note += "a";
+  assert.equal(await approved(), false);
+  input.note += "a".repeat(32);
+  assert.ok(!previewOf(JSON.stringify(card)).includes('"items"'));
+  assert.equal(await approved(), false);
 });
+
+for (const [reason, input] of [
+  ["cannot show its 30 indexed calls", { items: Array.from({ length: 30 }, (_, i) => i + 2) }],
+  ["cannot show its items after a long note", { note: "雪".repeat(610), items: [2, 3] }],
+]) {
+  test(`a root map that ${reason} asks for each call directly`, { timeout: 150_000 }, async (t) => {
+    const server = await serve(t);
+    const { api } = server;
+    const answer = await owner(server);
+    const fake = await addFake(t, api);
+    assert.equal((await api("PUT", "/settings/tools", { [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+    const flow = mapSums(false);
+    flow.schemas.In.properties.note = { type: "string" };
+    const runId = await learnedRun(server, "large-map", ["mcp:fake/add"], [flow], runOf(flow.name, input));
+    const first = await pendingOf(api, runId, "mcp:fake/add");
+    assert.deepEqual(JSON.parse(first.args_preview), { a: 2, b: 1 });
+    assert.equal(calls(fake).length, 0);
+    assert.equal(await answer(runId, first.id, { decision: "allow" }), 204);
+    const second = await pendingOf(api, runId, "mcp:fake/add", first);
+    assert.deepEqual(JSON.parse(second.args_preview), { a: 3, b: 1 });
+    assert.equal(calls(fake, "add").length, 1, "only the approved item ran");
+  });
+}
 
 for (const composed of [false, true]) {
   test(`a short root map lists both ${composed ? "composed" : "direct"} calls and runs them on one approval`, { timeout: 150_000 }, async (t) => {

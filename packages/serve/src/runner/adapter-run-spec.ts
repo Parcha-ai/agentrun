@@ -59,7 +59,7 @@ import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js";
-import { learnedStepApproved, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
+import { learnedStepApproved, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMapCardFits, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
@@ -84,7 +84,7 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { scratchHold } from "../store/scratch-hold.js";
-import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
+import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, cardOf, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";
 import { codexStandIn } from "../adapters.js";
@@ -757,7 +757,10 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     if (asks.length && !approvers) return refused(noApproverText(asks[0]!.tool, "no"));
     const shown = learnedAskShown(asks.filter((action) => action.key !== undefined).map(({ key, ...action }) => action));
     // If no action fits, keep the workflow's own setting. Each unlisted call still asks at execution.
-    return shown.mcp_calls.length ? { ask: { workflow_digest: workflowDigest(flow), ...shown } } : decision;
+    if (!shown.mcp_calls.length) return decision;
+    const ask = { workflow_digest: workflowDigest(flow), ...shown };
+    if (shown.mcp_calls.some((action) => action.item_index !== undefined) && !learnedMapCardFits(cardOf(LEARNED_WORKFLOW_TOOL, ask, call.args))) return decision;
+    return { ask };
   };
   /** The learned workflow of the run's a learned_workflow call's arguments name, if any. */
   const flowOf = (args: unknown) => learned.find((one) => one.name === (args as { name?: unknown } | undefined)?.name);

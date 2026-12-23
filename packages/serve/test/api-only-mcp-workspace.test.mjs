@@ -784,15 +784,37 @@ test("a cached Composio call rechecks its grant after reach and returns the unus
   assert.deepEqual([calls(), slots, spent, settled], [2, 2, 2, [0.05, 0, 0.05]]);
 });
 
-test("a workflow rechecks an earlier sealed pair on a separate runner, after revocation and on a cached client", { timeout: 60_000 }, async (t) => {
+async function workflowClient(t, options) {
   const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
   const { callMcpNode } = await import("../dist/runner/workflow-mcp.js");
   const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
-  const { requireComposioGrants } = await import("../dist/composio-grants.js");
-  const { options, write, grant, account, fail, composio, store } = await earlierClaim(t);
   const mcp = await mcpForClaim({ ...options, harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected") });
   t.after(() => mcp.release());
-  const invoke = (callId) => callMcpNode(mcp, "mcp:mail/add", { a: 2, b: 3 }, { callId, signal: new AbortController().signal });
+  return (callId) => callMcpNode(mcp, "mcp:mail/add", { a: 2, b: 3 }, { callId, signal: new AbortController().signal });
+}
+
+test("a Composio server replaced during account verification receives no further requests", { timeout: 60_000 }, async (t) => {
+  const { options, composio, store } = await earlierClaim(t);
+  const invoke = await workflowClient(t, options);
+  assert.equal(await invoke("first"), 5);
+  const before = composio.mcpLog.length;
+  const lookup = composio.hold("/connected_accounts", "GET");
+  const pending = invoke("waiting");
+  try {
+    await Promise.race([lookup.reached, pending.then(() => assert.fail("expected an account check"))]);
+    const url = `${composio.mcpOrigin}/v3/mcp/srv_replacement/mcp?include_composio_helper_actions=true`;
+    await store.mcp.put({ name: mcpRowKey("mail", W1), url, auth: "headers", tools: [ADD_TOOL], sealed: null });
+  } finally {
+    lookup.release();
+  }
+  await assert.rejects(pending, /binding changed/);
+  assert.equal(composio.mcpLog.length, before);
+});
+
+test("a workflow rechecks an earlier sealed pair on a separate runner, after revocation and on a cached client", { timeout: 60_000 }, async (t) => {
+  const { requireComposioGrants } = await import("../dist/composio-grants.js");
+  const { options, write, grant, account, fail, composio, store } = await earlierClaim(t);
+  const invoke = await workflowClient(t, options);
   assert.equal(await invoke("first"), 5);
   const lookup = composio.hold("/connected_accounts", "GET");
   const pending = invoke("waiting");
