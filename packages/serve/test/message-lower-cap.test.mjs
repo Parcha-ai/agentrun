@@ -113,6 +113,7 @@ test("a refused lower cap writes nothing, the message included", { timeout: 200_
 
 test("a message sets a higher cap: the turn it opens is held to that one, and a raise then has to name the message", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t);
+  assert.equal((await at.api("GET", "/capabilities")).body.features.message_sets_cap, true);
   const { runId } = await at.waiting({ max_cost_usd: 0.2 });
   // The most output a request asks for is what the run's cap leaves it.
   const room = (request) => request.body.max_output_tokens;

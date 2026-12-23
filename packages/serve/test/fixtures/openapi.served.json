@@ -563,6 +563,7 @@
         "Features.caller",
         "Features.caller_revoke",
         "Features.model_key_spent_wait",
+        "Features.message_sets_cap",
         "Features.replay_only",
         "Features.tool_quotas",
         "Features.run_tool_denies",
@@ -65654,6 +65655,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `on_model_key_spent` (RunCreate `on_model_key_spent`). Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "keyspent/1"
           },
+          "message_sets_cap": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/messages takes `max_cost_usd`, the run's new cap, higher or lower, also over a spend bounded by cut model requests (MessageCreate `max_cost_usd`). Absent on an earlier server.",
+            "x-agentrun-serve": "lowercap/1"
+          },
           "replay_only": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.",
@@ -75853,7 +75859,7 @@
           "max_cost_usd": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "The cap of the turn the message opens, for the whole run, higher or lower than it was, written with the message and in force before that turn's first request. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: a cap below what it spent, a spend that is not final yet (an unknown or unpriced cost, a call or receipt still open, or a bound, except one that counts nothing beside the exact figure but model requests cut or stopped part way, each at its hold: then the new cap is at or above the bound, `cost.usd`), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.",
+            "description": "The cap of the turn the message opens, for the whole run, higher or lower than it was, written with the message and in force before that turn's first request. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: a cap below what it spent, a spend that is not final yet (an unknown or unpriced cost, a call or receipt still open, or a bound, except one that counts nothing beside the exact figure but model requests cut or stopped part way, each at its hold: then the new cap is at or above the bound, `cost.usd`), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`. A server whose `capabilities.features.message_sets_cap` is not true refuses the field, or takes only part of this.",
             "x-agentrun-serve": "lowercap/1"
           },
           "after_message_id": {

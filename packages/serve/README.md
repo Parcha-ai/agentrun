@@ -2712,7 +2712,7 @@ message included. A spend that is a bound only because model requests were cut o
 above the bound. From then on every `PATCH` of the run's cap sends `after_message_id`, and is 409 `raise_superseded`
 without it: a raise written for an earlier turn never changes the cap a message set. The run's read gives
 `after_message_id` (the newest message's `message_id`, null while the start alone has opened its turns); a message may
-send it back too, and is refused the same way once the run has taken a later message.
+send it back too, and is refused the same way once the run has taken a later message. `capabilities.features.message_sets_cap` says the server does all of this.
 
 **The revoke contract: `learning_work`.** The write that ends a run's turn erases its key from the store. Every model
 request tied to the turn finishes before then: the job, its subagents, its learned workflows' nodes, its end-of-run
