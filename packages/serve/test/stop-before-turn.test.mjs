@@ -12,7 +12,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 const { endedReason } = await import("../dist/store/index.js");
-const { WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { refusedMessagesOf } = await import("../dist/store-view.js");
 const { Gate, writesEntry } = await import("../dist/runner/loop.js");
 const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
@@ -50,6 +50,13 @@ async function play(t, steps) {
       await open();
     }
     if (step.entries) for (const kind of step.entries) await held.harness.commit((tx) => tx.appendEntry(held.root.id, { kind, data: {} }), ctx);
+    // The message entry that takes a row, as the record writes it (a CLI's followUp, a steer's entry): one commit.
+    if (step.message) {
+      held.gate.expect(writesEntry(KINDS.message), { take: [named.get(step.message).id] }).catch(() => {});
+      await held.harness.commit((tx) => tx.appendEntry(held.root.id, { kind: KINDS.message, data: { text: step.message } }), ctx);
+    }
+    // The send's intent mark, committed before the send (cli-record.ts sending); the row stays untaken.
+    if (step.sending) await held.harness.commit((tx) => tx.appendEntry(held.root.id, { kind: KINDS.messageSending, data: { commandId: named.get(step.sending).id } }), ctx);
     if (step.steer) named.set(step.steer, await store.command(RUN, { kind: "steer", body: { text: step.steer, message_id: step.steer, ...step.body } }));
     if (step.stop) named.set(step.stop, await store.command(RUN, { kind: "stop", body: {} }));
     if (step.cancel) named.set(step.cancel, await store.command(RUN, { kind: "cancel", body: {} }));
@@ -67,7 +74,7 @@ async function play(t, steps) {
 
 const FIRST_TURN = [{ claim: true }, { entries: [KINDS.turnStart, KINDS.message, KINDS.turnEnd] }, { end: DONE }];
 /** What a row of a run reads as, in the words a test compares. */
-const fate = (row) => (row.refused === WITHDRAWN_BY_STOP ? "withdrawn" : row.refused === endedReason("stopped") ? "refused" : row.takenAt === null && row.refused === null ? "waiting" : "taken");
+const fate = (row) => (row.refused === WITHDRAWN_BY_STOP ? "withdrawn" : row.refused === STOPPED_WHILE_SENDING ? "sending" : row.refused === endedReason("stopped") ? "refused" : row.takenAt === null && row.refused === null ? "waiting" : "taken");
 
 // Each case: the steps, then the run's state and each named message's fate. `waiting` is a message the run opened again for.
 const CASES = [
@@ -102,19 +109,29 @@ const CASES = [
     run: "running", fates: { m1: "withdrawn", m2: "waiting" },
   },
   {
-    name: "d. a stop in a working turn with a message waiting: it runs as the next turn",
-    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart, KINDS.message] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
-    run: "running", fates: { m1: "waiting" },
+    name: "d. a stop in a working turn: the message it took is stopped, a second one waiting runs as the next turn",
+    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart] }, { message: "m1" }, { steer: "m2" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "running", fates: { m1: "taken", m2: "waiting" },
   },
   {
-    name: "d2. a second stop before that turn begins withdraws it (this stop's own end entry is left out)",
-    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart, KINDS.message] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s2" }, { end: STOPPED, take: ["s2"] }],
-    run: "stopped", fates: { m1: "withdrawn" },
+    name: "d2. a second stop before that next turn begins withdraws it (this stop's own end entry is left out)",
+    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart] }, { message: "m1" }, { steer: "m2" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s2" }, { end: STOPPED, take: ["s2"] }],
+    run: "stopped", fates: { m1: "taken", m2: "withdrawn" },
   },
   {
-    name: "e. the runner died after the turn began, a stop while the new computer starts: the turn began, so it is stopped and left as it was",
-    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart, KINDS.message, KINDS.callStart] }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
-    run: "running", fates: { m1: "waiting" },
+    name: "e. the runner died after the turn began (its message entry took the row), a stop while the new computer starts: nothing runs again",
+    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart] }, { message: "m1" }, { entries: [KINDS.callStart] }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "stopped", fates: { m1: "taken" },
+  },
+  {
+    name: "e2. the runner died after the send was marked and before its row was taken: the stop refuses it, never sent a second time",
+    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { sending: "m1" }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "stopped", fates: { m1: "sending" },
+  },
+  {
+    name: "e3. a message behind the marked one has no mark: the turn had begun, so it runs next, as in a working turn",
+    steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { sending: "m1" }, { steer: "m2" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
+    run: "running", fates: { m1: "sending", m2: "waiting" },
   },
   {
     name: "g. the first message of a new run and a second one, then the stop: both withdrawn",
