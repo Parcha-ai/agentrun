@@ -198,11 +198,13 @@ export function WorkflowEditor({ labels, text, onText, base, baseLabel, serverIs
   const workflowEdit = (_next: WorkflowDocument, result: EditResult) => { if (editable) apply(() => result, { keepFocus: true }); };
   const formIssues = useMemo<NodeFormIssue[]>(() => [...issues.filter((i) => i.severity === "error"), ...(serverIssues ?? [])]
     .map((i) => ({ path: i.path, message: i.message })), [issues, serverIssues]);
+  const offered = nodeFormOptions?.capabilities?.tools;
+  const toolTitles = useMemo(() => Object.fromEntries((offered ?? []).flatMap(({ name, title }) => (title ? [[name, title]] : []))), [offered]);
   const marks = useMemo<GraphMarks>(() => ({
     meta: metaOf(doc, graph, words),
     diff: diff ? { added: diff.added.map((n) => n.path), edited: [...diff.changed, ...diff.rewritten].map((n) => n.next), moved: diff.moved.map((n) => n.next), removed: diff.removed.map(({ label, kind }) => ({ label, kind })) } : undefined,
-    selected: selectedPath ? { path: selectedPath } : null,
-  }), [doc, graph, diff, selectedPath, words]);
+    selected: selectedPath ? { path: selectedPath } : null, toolTitles,
+  }), [doc, graph, diff, selectedPath, words, toolTitles]);
 
   const lines = text.split("\n").length;
   const located = (offset: number) => lineCol(text, offset);

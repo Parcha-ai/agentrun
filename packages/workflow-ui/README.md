@@ -36,10 +36,29 @@ reaches its own server its own way:
 - `ReadRunFile`: a run file's bytes as a Blob, for an image the views draw from an object URL.
 - `GraphActions`: pause and resume.
 
+## App tools
+
+A step may name a tool of an MCP server (`mcp:<server>/<tool>`): a call node in `tool`, an agent node in `tools`.
+
+- Give each one the workflow names an entry in `nodeFormOptions.capabilities.tools`, with its `title` and `input_schema`,
+  and its name in `workflows.node_tools`: the form shows the title, and a call gets a field for each argument.
+- `nodeFormOptions.findTool` draws your own control under those fields, to find any other tool.
+- `AppToolAccess` lists the tools the steps use (`workflowMcpTools(workflow)`), each with a switch. No step waits for a
+  person, so save a tool switched on as `definition.tool_settings[name] = { permission: "allow" }`, and pass those
+  settings to your check as `tool_settings`.
+
+```tsx
+<NodeForm doc={doc} path={path} onDoc={setDoc} options={{
+  capabilities,
+  findTool: ({ named, onPick }) => <FindTool taken={named} onPick={onPick} />,
+}} />
+<AppToolAccess tools={tools} onAllow={(name, allowed) => setAllowed(name, allowed)} />
+```
+
 ## Labels and legends
 
-`WorkflowEditor`, `NodeForm`, `WorkflowGraph`, `GraphLegend`, `RunGraphView`, `GraphUnavailable` and `NodeDrawer` accept
-an optional `labels` prop. The exported `workflowLabels` contains the English defaults. Supply any subset, or use
+`WorkflowEditor`, `NodeForm`, `AppToolAccess`, `WorkflowGraph`, `GraphLegend`, `RunGraphView`, `GraphUnavailable` and
+`NodeDrawer` accept an optional `labels` prop. The exported `workflowLabels` contains the English defaults. Supply any subset, or use
 `Required<WorkflowLabels>` to check a complete translation. Keep named slots such as `{count}` in translated templates.
 Document values, identifiers, model responses and diagnostics from the DSL and host are displayed as supplied.
 

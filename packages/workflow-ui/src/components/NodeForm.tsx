@@ -31,7 +31,13 @@ export type NodeFormIssue = { path: string; code?: string; message: string };
  *  console's `client.capabilities()`), as it is: a decision node's provider is then one of its decision providers and its
  *  model one that provider lists, a model node's tier names the model it runs on, its tools are ticked among those a node
  *  may name, and a call node's tool is one of those call nodes call. With none, each such field is the plain one. */
-export type NodeFormOptions = { capabilities?: NodeFormCapabilities };
+export type NodeFormOptions = {
+  capabilities?: NodeFormCapabilities;
+  /** The host's own control to find a tool of a connected app, drawn under a node's tools and a call's tool: an app has
+   *  too many to list as choices. `named`: the tools the field names now. `onPick`: adds the tool to a node's tools, or
+   *  makes it the call's. */
+  findTool?: (props: { named: readonly string[]; onPick: (tool: string) => void }) => React.ReactNode;
+};
 
 /** `doc`: the workflow document; `path`: the JSON Pointer of the node to edit, as `workflowGraph` gives it. `onDoc`: called
  *  with the next document and the edit's whole result (a rename's carries `mentions`) after each edit that writes; the form
@@ -110,8 +116,8 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
     };
   });
   // An agent with a configured result keeps the compact editor. An empty required
-  // format, including a new agent's, must be immediately reachable.
-  const isAdvanced = ({ name, required }: NodeField) => advancedNames.has(name) &&
+  // format, including a new agent's, must be immediately reachable. Its tools are too, where the host can find one to add.
+  const isAdvanced = ({ name, required }: NodeField) => advancedNames.has(name) && !(name === "tools" && options?.findTool) &&
     (!required || (name === "out" && node.node === "agent" && typeof node.out === "string" && !!node.out.trim()));
   const main = fields.filter(field => !isAdvanced(field));
   const rank = (field: NodeField) => basicNames.includes(field.name) ? basicNames.indexOf(field.name) : basicNames.length;
@@ -248,6 +254,10 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const locked = field.name === "as" && underLabel;
           const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities, words);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
+          // The tools the field names, where it takes a tool and holds what one may.
+          const toolsNamed = field.name !== "tools" && field.name !== "tool" ? undefined
+            : value === undefined ? [] : field.name === "tool" ? (typeof value === "string" ? [value] : undefined)
+              : Array.isArray(value) && value.every((name) => typeof name === "string") ? (value as string[]) : undefined;
           const condition = (field.name === "when" && node.node === "escalate") || (field.name === "until" && node.node === "loop") || field.name === "poll";
           const rule = answerRule(doc, path, field.name, value, words);
           // A node's state, the names its model is given, is a row for each key while it is an object of them.
@@ -293,7 +303,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                               onValue={(next) => write(field, next && Object.keys(next).length ? next : undefined)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : args
-                            ? <ArgsField schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => placeholderCompletions(doc, path, field.name, prefix, true, words)}
+                            ? <ArgsField key={String(node.tool)} schema={args} value={value as Record<string, unknown> | undefined} complete={(prefix) => placeholderCompletions(doc, path, field.name, prefix, true, words)}
                               onValue={(next) => write(field, next)}
                               onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                             : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
@@ -301,6 +311,10 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                               onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
                               onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
                 </Field>
+                {options?.findTool && toolsNamed && <div data-find-tool="" className="pt-2">{options.findTool({
+                  named: toolsNamed,
+                  onPick: (tool) => { if (!toolsNamed.includes(tool)) write(field, field.name === "tools" ? [...toolsNamed, tool] : tool); },
+                })}</div>}
               </div>
               {field.name === "out" && (outSchema !== undefined
                 ? <SchemaEditor key={outSchema} doc={doc} path={path} id={outSchema} scope={scope} asked={reads.asked} onDoc={onDoc} />
