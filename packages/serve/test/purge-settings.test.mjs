@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { purgingKey } from "../dist/agent-delete.js";
+import { agentTurnKey } from "../dist/agent-turn.js";
 import { agentRunLearningKey } from "../dist/agent-run-learning.js";
 import { runDiskKey } from "../dist/archil-settings.js";
 import { browserHoldKey } from "../dist/browser-hold.js";
@@ -58,9 +59,10 @@ async function fixture(t, agentDeleteAt) {
 }
 
 // Compare all keys and values, in store order. Include the server's own settings in the
-// baseline so a missing sibling, an unexpected rewrite or an extra row fails the same check.
+// baseline so a missing sibling, an unexpected rewrite or an extra row fails the same check. Not the turn the DELETE under
+// way holds (agent-turn.test.mjs).
 async function table(settings) {
-  return (await settings.all()).map(({ key, value }) => [key, value]);
+  return (await settings.all()).filter(({ key }) => key !== agentTurnKey(owner)).map(({ key, value }) => [key, value]);
 }
 
 async function seed(settings, rows) {
