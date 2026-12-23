@@ -522,10 +522,16 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  keeping, and a read that fails leaves the answers to the next one. */
   let early: Map<string, string | null> | undefined;
   /** The servers' word of who holds each paired computer: kept only where several share the store. A write that fails is
-   *  logged, and the next renewal writes it again. */
+   *  logged, and the next renewal writes it again. Resolves to whether the others are told (or there are none). */
   const presence = options.presence;
-  const told = async (id: string, write: Promise<unknown> | undefined): Promise<void> => {
-    await write?.catch((error: unknown) => log("computer_presence_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" }));
+  const told = async (id: string, write: Promise<unknown> | undefined): Promise<boolean> => {
+    try {
+      await write;
+      return true;
+    } catch (error) {
+      log("computer_presence_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" });
+      return false;
+    }
   };
   /** Whether a tick is running: the interval does not wait on one, and a tick then does nothing. */
   let ticking = false;
@@ -964,11 +970,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const relayedTo = (id: string): string | undefined => relayedPaired.get(id)?.runner;
 
   /** Closes a paired computer's socket with 1001 for a move, saying why, and notes it as moving: its driver redials, and
-   *  the upgrade sends it where its route says. */
+   *  the upgrade sends it where its route says. The other servers are told first, as they would call it missing: while
+   *  they can't be, the socket stays, and the next tick moves it. */
   const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
+    if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
-    // Before the close, as the redial may reach another server at once.
-    await told(id, presence?.moving(id, PAIRED_BRING_MS));
     closeAttach(ws, ATTACH_CLOSE.going, why);
   };
 

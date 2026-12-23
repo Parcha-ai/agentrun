@@ -6,7 +6,10 @@ import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "
 import type { Gate } from "../loop.js";
 
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
-type ReleaseHook = (harness: Harness) => void | Promise<void>;
+/** What a hook that waits on a last copy is lent: `extend`, `ms` more on the bound it runs under, for work that still gets
+ *  further; `leaving`, whether it should stop waiting, for one whose work the release takes on. */
+export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean };
+type ReleaseHook = (harness: Harness, room?: ReleaseRoom) => void | Promise<void>;
 /** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now. At a park, a shutdown
  *  or a lost claim it runs among the beforeRelease hooks, where it was registered (hostLifecycle); at the run's end it is
  *  skipped there and runs after the project capture, still before the cost is read. `ending`, when the run's end begins:
@@ -19,7 +22,7 @@ export type ReleasePhase = "release" | "end" | "settle";
 
 /** An end, a host hook and a shutdown hold share a default bound. Each
  *  applies the close window differently and reads it at its own time. */
-export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseBoundMs" | "releaseMarginMs">, live: {
+export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseBoundMs" | "releaseMarginMs" | "releaseHeld">, live: {
   readonly gate: Gate | undefined;
   readonly settled: Promise<LoopEnd> | undefined;
   readonly specNow: {
@@ -85,16 +88,25 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
   let releaseHold: (() => void) | undefined;
 
   function hookTimer(began: number) {
-    const boundMs = (): number => Math.max(0, Math.min(bound(), (deps.releaseBy?.() ?? Infinity) - began));
+    /** What the hooks took past their share while they still got further (ReleaseRoom.extend): the bound moves by it, so
+     *  the hooks after them keep their room. The close's cut does not move. */
+    let extended = 0;
+    const room: ReleaseRoom = {
+      extend(ms) {
+        extended += ms;
+        deps.releaseHeld?.(ms);
+      },
+    };
+    const boundMs = (): number => Math.max(0, Math.min(bound() + extended, (deps.releaseBy?.() ?? Infinity) - began));
     /** What is left before the cut as the wall clock reads now: the release's bound from when it began, or the close's
      *  cut (LoopDeps.releaseBy, which a close reads onto the wall clock as it reads now), whichever comes first. A wall
      *  clock stepped back after the release began then delays only the bound's term, never the close's cut. */
-    const leftAt = (now: number, ms: number = bound(), by: number = deps.releaseBy?.() ?? Infinity): number => Math.min(began + ms - now, by - now);
+    const leftAt = (now: number, ms: number = bound() + extended, by: number = deps.releaseBy?.() ?? Infinity): number => Math.min(began + ms - now, by - now);
     /** Nothing left now (the clock read first, then the bound and the close's cut). */
     const due = (): boolean => leftAt(Date.now()) <= 0;
     /** What is left, for the timer (the bound and the close's cut read first, then the clock). */
     const leftMs = (): number => {
-      const ms = bound();
+      const ms = bound() + extended;
       const by = deps.releaseBy?.() ?? Infinity;
       return leftAt(Date.now(), ms, by);
     };
@@ -113,15 +125,15 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       clearTimeout(timer);
       releaseRearm = undefined;
     }
-    return { late, clear, boundMs };
+    return { late, clear, boundMs, room };
   }
 
   /** The release runs inside the journal gate. Stop hooks run in order.
    *  After a cut the current hosts book in parallel, within one margin. */
   function hooksFor(on: Harness, phase: ReleasePhase = "release") {
-    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut" | "settle") {
+    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut" | "settle", room?: ReleaseRoom) {
       const warn = (error: unknown) => console.warn(`[runner] a tool host's ${name} failed: ${(error as Error)?.message ?? String(error)}`);
-      return Promise.resolve().then(() => fn(on)).catch(warn);
+      return Promise.resolve().then(() => fn(on, room)).catch(warn);
     }
 
     return async function release(): Promise<void> {
@@ -140,14 +152,14 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       const began = Date.now();
       let finished = 0;
       let cut = false;
+      const { late, clear, boundMs, room } = hookTimer(began);
       const running = (async () => {
         for (const stop of hooks) {
           if (cut) return;
-          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease");
+          await invoke(stop, phase === "settle" ? "settle" : "beforeRelease", room);
           finished += 1;
         }
       })();
-      const { late, clear, boundMs } = hookTimer(began);
       const ended = await Promise.race([running.then(() => "done" as const), late]);
       clear();
       if (ended === "done") return;

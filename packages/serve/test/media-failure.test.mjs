@@ -82,6 +82,7 @@ test("the call limit's sentence says the limit and how many calls finished, and 
   assert.deepEqual(error.details, { reason: "refused" });
   assert.match(error.message, /its limit of 7 media calls: 7 finished, and the next one was not made/);
   assert.match(error.message, /list, search, upload, run and save counts as one call/);
+  assert.match(error.message, /finished calls may still be charged/);
   for (const bad of [{}, { limit: "7", finished: 7 }, { limit: 7, finished: -1 }, { limit: 0, finished: 0 }, { limit: 7, finished: 1.5 }]) {
     assert.equal(mediaRunError({ kind: "call_limit", ...bad }), undefined, JSON.stringify(bad));
   }
@@ -94,6 +95,7 @@ test("the time limit's sentence says the limit and how many calls finished, and 
   assert.deepEqual(error.details, { reason: "refused" });
   assert.match(error.message, /all of its 7 seconds of script time: 3 media calls finished/);
   assert.match(error.message, /Waiting for a model does not count/);
+  assert.match(error.message, /finished calls may still be charged/);
   for (const bad of [{}, { seconds: "7", finished: 3 }, { seconds: 7, finished: -1 }, { seconds: 0, finished: 0 }, { seconds: 1.5, finished: 1 }]) {
     assert.equal(mediaRunError({ kind: "time_limit", ...bad }), undefined, JSON.stringify(bad));
   }

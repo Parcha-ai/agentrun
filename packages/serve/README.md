@@ -4518,6 +4518,12 @@ account. A malformed user or account is `422 input_invalid` at
 other server, are `422` at `mcp_auth.<server>`, and no run starts. A per-run server makes no Composio trigger: a trigger
 runs as one account. A server saved for one user before this mode keeps calling as that user.
 
+The server seals the run's workspace (including no workspace) and the saved Composio server ID with the binding.
+The runner refuses reuse outside that context, even on a shared server or a copied launch. This check cannot establish
+workspace membership. The authenticated backend must authorize each user and account for the workspace before
+supplying them. Upgrade both the server and runners for these checks. Older bindings keep their previous checks
+until replaced. Existing accounts keep their IDs and require no reconnection.
+
 With `user_id: "per_run"`, whoever can start a run chooses its Composio user, so the host owns which user each run
 binds: it binds each run to its own person and never takes the ids from that person. The API token never binds a run to
 a Composio user the owner calls as here, in any letter case: the user any preset server the owner saved calls as or
