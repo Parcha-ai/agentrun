@@ -180,6 +180,9 @@ test("a start that may not share its store is refused in words that say what it 
   const disk = await d.start("disk", { AGENTRUN_ARCHIL_REGION: "", AGENTRUN_ARCHIL_S3_URL: "", ARCHIL_API_KEY: "" });
   assert.notEqual(await disk.exited, 0);
   assert.ok(disk.said(/AGENTRUN_SHARED_STORE=1 .* needs the runs' folders on Archil/), disk.err.join("\n"));
+  const other = await d.start("other-key", { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 3).toString("base64") });
+  await until("a start with another seal key serving", () => serving(other));
+  assert.equal(other.child.exitCode, null, "the refused start recorded no key of its own");
 });
 
 test("a draining server leaves its callers to no server that is still starting: it serves on until that one answers, or its wait is over", { ...postgresOnly("servers sharing a store"), timeout: 120_000 }, async (t) => {
