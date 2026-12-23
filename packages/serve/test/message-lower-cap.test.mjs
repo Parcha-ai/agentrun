@@ -2,8 +2,11 @@
 // request of the new turn. From then on a raise of that run names the message that opened its newest turn
 // (after_message_id), so an older raise never undoes the lower cap. The gateway is a loopback stand-in.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
+import { runEntries } from "../dist/store-reads/journal.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { client, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -382,3 +385,90 @@ test("a raise sent while the end that opens the run again is uncommitted is supe
   assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
   assert.equal((await at.store.commands(runId, 0)).filter((each) => each.kind === "raise").length, 0);
 });
+
+test("a runner that dies with the lower cap journaled and the message not yet placed: the next claim starts that turn", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  await at.closeRunner();
+  const headers = { "idempotency-key": "lower-then-die" };
+  const sent = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const timing = { name: at.beside.runner, incarnation: at.beside.incarnation };
+  // The claim's third journal commit is the first after the lowering entry's.
+  let dying;
+  let died = false;
+  dying = await startInProcessRunner(at.data, { runnerTiming: { ...timing, leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500, pollMs: 50, commandPollMs: 50 }, failJournalCommit: (n) => {
+    if (n < 3) return undefined;
+    died = true;
+    dying?.kill();
+    return new Error("the runner died (a test's fault)");
+  } });
+  t.after(() => dying());
+  for (let tries = 0; !died && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  const kinds = async () => (await runEntries(at.store, runId, BACKGROUND_CONTEXT)).map((entry) => entry.kind);
+  assert.deepEqual([(await kinds()).at(-1), at.posts().length], [KINDS.raise, 2], "the lowering is the journal's last entry and the old turn asked nothing");
+  const close = await startInProcessRunner(at.data, { runnerTiming: timing });
+  t.after(() => close());
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
+  assert.match(at.posts()[2].raw, /Go on\./);
+  const again = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.deepEqual([again.status, again.body], [202, sent.body]);
+  assert.deepEqual([at.posts().length, (await kinds()).filter((kind) => kind === KINDS.raise).length], [3, 1], "one turn, one lowering");
+});
+
+test("a message written into a claim's turn takes over the raise fence, with no end between", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  await at.closeRunner();
+  const second = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(second.status, 202, JSON.stringify(second.body));
+  const claim = await at.store.claim(runId, "a-runner", { leaseMs: 60_000 });
+  for (const row of (await at.store.commands(runId, 0)).filter((each) => each.takenAt === null)) await at.store.take(claim, row.id);
+  const third = await at.send(runId, {});
+  assert.equal(third.status, 202, JSON.stringify(third.body));
+  const late = await at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
+  assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
+  assert.equal((await at.store.commands(runId, 0)).filter((each) => each.kind === "raise").length, 0);
+  assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: third.body.message_id })).status, 200);
+});
+
+test("a media run takes no lower cap", async () => {
+  const { lowerCapOf } = await import("../dist/runs-over-store.js");
+  const store = { runs: { launch: async () => ({ body: { media_program: { version: 1 } } }) }, toolAdmissions: { hasUnsettledTools: async () => false } };
+  const view = { status: "input_required", state: "idle", pending: { kind: "stopped" }, cost: { cap_usd: 5, usd: 1 } };
+  await assert.rejects(lowerCapOf(store, { id: "r", state: "stopped", endedAt: 1 }, view, 2), (error) => error.fields?.[0]?.reason === "not_allowed" || /lowered/.test(JSON.stringify(error)));
+});
+
+for (const harness of ["codex"]) {
+  test(`${harness}: a message queued inside the lowered turn opens the next one in the same claim, and an older raise moves nothing`, { timeout: 400_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const releases = [];
+    t.after(() => releases.splice(0).forEach((release) => release()));
+    const hold = () => new Promise((resolve) => releases.push(resolve));
+    const held = new Map();
+    const at = await behindGateway(t, { definition: { harness }, gateway: { wait: (request) => held.get(at.posts().indexOf(request)) } });
+    const { runId } = await at.waiting();
+    const asked = at.posts().length;
+    held.set(asked, hold()).set(asked + 1, hold());
+    const second = await at.send(runId, { max_cost_usd: 2 });
+    assert.equal(second.status, 202, JSON.stringify(second.body));
+    const posted = async (count) => {
+      for (let tries = 0; at.posts().length < count && tries < 900; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(at.posts().length, count);
+    };
+    await posted(asked + 1);
+    const { epoch } = await at.store.runs.get(runId);
+    const third = await at.send(runId, { content: "And then this." });
+    assert.equal(third.status, 202, JSON.stringify(third.body));
+    releases[0]();
+    await posted(asked + 2);
+    assert.match(at.posts()[asked + 1].raw, /And then this/);
+    assert.equal((await at.store.runs.get(runId)).epoch, epoch, "the same claim");
+    const late = await at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
+    assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
+    assert.equal((await at.read(runId)).cost.cap_usd, 2);
+    releases[1]();
+    const done = await at.settle(runId, () => at.posts().length === asked + 2);
+    assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
+  });
+}

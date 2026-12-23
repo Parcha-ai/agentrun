@@ -466,9 +466,9 @@ export type LowerCap = { readonly capUsd: number; readonly endedAt: number };
  *  written; until it is there is no end to fence on, so that is a retryable 503, nothing written. */
 export async function lowerCapOf(store: Pick<Store, "runs" | "toolAdmissions">, row: { readonly id: string; readonly state: string; readonly endedAt: number | null }, view: Record<string, any>, capUsd: number): Promise<LowerCap> {
   const refuse = (message: string) => invalid([{ field: "max_cost_usd", reason: "not_allowed", message }]);
-  const launch = (await store.runs.launch(row.id)).body as { limits?: unknown; mediaProgram?: unknown; features?: { turn_budget_v1?: boolean } } | null;
+  const launch = (await store.runs.launch(row.id)).body as { limits?: unknown; media_program?: unknown; features?: { turn_budget_v1?: boolean } } | null;
   if (launch?.limits !== undefined) throw refuse("This run was started with budgets (limits): a message cannot lower them.");
-  if (launch?.features?.turn_budget_v1 || launch?.mediaProgram) throw refuse("This run's cap cannot be lowered with a message.");
+  if (launch?.features?.turn_budget_v1 || launch?.media_program) throw refuse("This run's cap cannot be lowered with a message.");
   const waits = view.status === "input_required" && view.state === "idle" && (view.pending?.kind === "stopped" || view.pending?.kind === "model_key_spent");
   if (!waits) throw new ApiError("not_continuable", "A cap is lowered only with a message to a run that is stopped or waiting on a spent key.");
   if (row.state !== "stopped" || row.endedAt === null) throw new ApiError("unavailable", "The run's stop is still being written. Send the message again with its Idempotency-Key.");

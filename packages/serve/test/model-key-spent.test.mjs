@@ -36,14 +36,14 @@ async function fakeDocker(t) {
 }
 
 /** A server behind a gateway whose refusal the test turns on and off, and one agent of `harness`. */
-async function behindGateway(t, harness, { gateway = {}, definition = {}, server: options = {} } = {}) {
+async function behindGateway(t, harness, { gateway = {}, definition = {}, server: options = {}, env = {} } = {}) {
   await serverStoreOnTarget();
   // A server on Postgres takes itself to serve others, and offers opencode only where it is named.
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode" }, ["AGENTRUN_SERVE_HARNESSES"]);
   const state = { refusal: undefined };
   const gw = await startFauxGateway({ text: "Answered.", refuse: () => state.refusal, ...gateway });
   t.after(() => gw.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, NAMES);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2", ...env }, NAMES);
   const server = await serve(t, { faux: undefined, ...options });
   const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: 5, ...definition }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -85,6 +85,22 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
     assert.match(later[0].raw, /heron/, "the conversation is kept");
   });
 }
+
+test("a run waiting on a spent key never goes on on the server's own key: a message brings the next one", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", { env: { AGENT_MODEL_API_KEY: "not-a-secret-server-own-key" } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  at.state.refusal = undefined;
+  const rows = (await at.store.commands(runId, 0)).length;
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+  assert.equal(refused.body.error?.code, "model_key_required", JSON.stringify(refused.body));
+  assert.equal((await at.store.commands(runId, 0)).length, rows, "nothing is written");
+  assert.deepEqual([(await at.settle(runId)).pending?.kind, at.posts().length], ["model_key_spent", 1], "it keeps waiting");
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  await at.settle(runId, () => at.posts().length === 2);
+  assert.ok(at.posts().every((post) => !JSON.stringify(post.headers).includes("server-own-key")));
+});
 
 test("a learning agent's spent-key wait asks nothing more and learns nothing of the unfinished job", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t, "pi", { definition: { learning: { draft_after: 1, serve_after: 1 } } });

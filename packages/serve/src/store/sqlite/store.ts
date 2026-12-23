@@ -1188,6 +1188,12 @@ function markScrub(path: string): void {
   }
 }
 
+/** A message row's body as it is written: once a message lowered the run's cap, every later one takes over the raise fence,
+ *  whether it opens its turn in a reopen or waits for the claim at work to open it. */
+async function overFence(tx: Pick<SqliteExecutor, "get">, runId: string, kind: string, body: unknown): Promise<unknown> {
+  return kind === "steer" && body && typeof body === "object" && await fenceOf(tx, runId) !== undefined ? { ...body, cap_fence: true } : body;
+}
+
 /** The store's domain code, written once for both databases: its SQL takes `?` parameters, and what a database says
  *  differently, or must lock where SQLite's one writer serializes, is the connection's Dialect (store/dialect.ts). */
 class SqliteStore implements Store, LeaseStore {
@@ -1745,7 +1751,7 @@ class SqliteStore implements Store, LeaseStore {
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
           // or written, where it would wait untaken; a final run takes none (RunFinal) and the firing stays as it was.
           await lockCommandsOf(tx, runId);
-          const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
+          const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(await overFence(tx, runId, command.kind, command.body)), at, runId);
           if (!row) throw new RunFinal(runId);
           // A host's delivery's launch secrets, in the message's own write, as command() writes a message's.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
@@ -2634,10 +2640,7 @@ class SqliteStore implements Store, LeaseStore {
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           const written = now();
-          // Once a message lowered the run's cap, every message that opens a turn takes over the raise fence.
-          if (kind === "steer" && feedbackEpoch === undefined && body && typeof body === "object" && await fenceOf(tx, runId) !== undefined) {
-            body = { ...body, cap_fence: true };
-          }
+          if (feedbackEpoch === undefined) body = await overFence(tx, runId, kind, body);
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
           if (receipt) await commitReceipt(tx, acknowledgement ? { ...receipt, answer: acknowledgement } : receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
@@ -4314,6 +4317,7 @@ class SqliteStore implements Store, LeaseStore {
           receipt = { ...turnRaise.key, answer: turnRaise.acknowledge(cut) };
         }
       }
+      const written = await overFence(tx, runId, kind, body);
       // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
       // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
       const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
@@ -4321,7 +4325,7 @@ class SqliteStore implements Store, LeaseStore {
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
         sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${unparked ? " AND (state <> 'parked' OR summary = ?)" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
-        params: [kind, json(body), this.#now(), runId, ...(unparked ? [IDLE_PAUSED_WORDS] : [])],
+        params: [kind, json(written), this.#now(), runId, ...(unparked ? [IDLE_PAUSED_WORDS] : [])],
         expect: { kind: "final", runId },
       });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
