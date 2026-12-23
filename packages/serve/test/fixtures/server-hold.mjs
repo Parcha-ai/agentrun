@@ -6,8 +6,10 @@ import { spawnSync } from "node:child_process";
 function cutsForever() {
   for (let n = 0; ; ) n = (n + JSON.stringify({ n }).length) % 1_000_003;
 }
+// The process the native call waits for: it ends within 200 ms of this one's end, so none outlives the test.
+const WAITS = `setInterval(() => { if (process.ppid !== ${process.pid}) process.exit(); }, 200)`;
 process.on("SIGUSR2", () => {
-  if (process.env.HOLD_KIND === "native") spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 45_000)"]);
+  if (process.env.HOLD_KIND === "native") spawnSync(process.execPath, ["-e", WAITS]);
   else if (process.env.HOLD_KIND === "asleep") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
   else cutsForever();
 });

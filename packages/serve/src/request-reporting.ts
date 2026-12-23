@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { rawPathOf } from "./http-request.js";
 import { requestSpans, type RequestSpans } from "./otel/request-spans.js";
+import { preRouteTemplate } from "./pre-routes.js";
 import { logLine, requestLevel } from "./print.js";
 
 interface ReportingDeps {
@@ -24,11 +25,11 @@ export function requestReporting({ log, quiet, stopping, identity }: ReportingDe
     routed.set(req, { operation, route });
   }
 
-  /** How a stall profile's line names a request: its method and its route's template, never its path; `other` for one no
-   *  route matched, or none yet. */
+  /** How a stall profile's line names a request: its method and its route's template, never its path: the route
+   *  table's, or that of an address answered before it (pre-routes.ts). `other` for one no route matched, or none yet. */
   function routeLabel(req: IncomingMessage): string {
     const at = routed.get(req);
-    return `${req.method ?? "GET"} ${at?.route ?? at?.operation ?? "other"}`;
+    return `${req.method ?? "GET"} ${at?.route ?? preRouteTemplate(rawPathOf(req)) ?? at?.operation ?? "other"}`;
   }
 
   function observeRequest(req: IncomingMessage, res: ServerResponse, requestId: string): void {

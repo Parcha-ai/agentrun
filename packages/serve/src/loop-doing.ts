@@ -9,8 +9,6 @@ import { performance } from "node:perf_hooks";
  *  and when it ended (ms, performance.now()). */
 interface Work {
   readonly label: string;
-  /** What underWay names it by, read when asked: a request's route is known only once it is routed. */
-  readonly pattern: () => string;
   readonly from: number;
   to?: number;
 }
@@ -23,7 +21,9 @@ export const DOING_NAMED = 8;
 /** The work under way and the work that ended lately, on `now`'s clock (ms, monotonic). */
 export class LoopDoing {
   readonly #now: () => number;
-  readonly #open = new Set<Work>();
+  /** The work under way, each with what underWay names it by, read when asked: a request's route is known only once it is
+   *  routed. Let go as the work ends, since a request's holds the request. */
+  readonly #open = new Map<Work, () => string>();
   readonly #ended: Work[] = [];
 
   constructor(now: () => number = () => performance.now()) {
@@ -33,8 +33,8 @@ export class LoopDoing {
   /** Begins work `label`; the function returned ends it (once: a second call does nothing). `pattern`: a request's method
    *  and route template, for underWay. */
   begin(label: string, pattern: () => string = () => label): () => void {
-    const work: Work = { label, pattern, from: this.#now() };
-    this.#open.add(work);
+    const work: Work = { label, from: this.#now() };
+    this.#open.set(work, pattern);
     return () => {
       if (!this.#open.delete(work)) return;
       work.to = this.#now();
@@ -65,7 +65,7 @@ export class LoopDoing {
   during(heldMs: number): { label: string; ms: number }[] {
     const to = this.#now();
     const from = to - heldMs;
-    const overlapped = [...this.#open, ...this.#ended.filter((work) => work.to! >= from)].filter((work) => work.from <= to);
+    const overlapped = [...this.#open.keys(), ...this.#ended.filter((work) => work.to! >= from)].filter((work) => work.from <= to);
     return named(overlapped)
       .map((work) => ({ label: work.label, ms: Math.round((work.to ?? to) - work.from) }));
   }
@@ -73,7 +73,7 @@ export class LoopDoing {
   /** The work under way now, in during's order and bound: a request by its method and route template alone, never its path. */
   underWay(): { label: string; ms: number }[] {
     const now = this.#now();
-    return named([...this.#open]).map((work) => ({ label: work.pattern(), ms: Math.round(now - work.from) }));
+    return named([...this.#open.keys()]).map((work) => ({ label: this.#open.get(work)!(), ms: Math.round(now - work.from) }));
   }
 }
 
