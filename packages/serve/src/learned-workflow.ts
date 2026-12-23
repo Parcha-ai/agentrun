@@ -49,7 +49,9 @@ import { isMcpName } from "./tool-names.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
-import { type DecisionProvider, placeholdersOf } from "@parcha/agentrun-dsl";
+import { canonicalArgs } from "./approval-card.js";
+import { isObject } from "./validate.js";
+import { type DecisionProvider, type WorkflowNode, getPath, inspectWorkflow, MAP_LIMITS, placeholdersOf, placeholderValue } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
@@ -140,24 +142,85 @@ const fillsShape = (shape: unknown, value: unknown): boolean => {
 
 /** Whether the card a person approved covers a call of `tool` with `args` nested in the approved one: it names an action
  *  of that tool whose arguments' shape the call's fill in (fillsShape). Any other call, one of a tool the card names with
- *  other arguments included, asks on its own. */
-export const learnedCardCovers = (card: unknown, tool: string, args: unknown): boolean =>
-  cardActions(card).some((one) => one.tool === tool && one.args !== undefined && fillsShape(one.args, args ?? {}));
+ *  other arguments included, asks on its own. The runner also supplies the exact template of the named step. */
+export const learnedCardCovers = (card: unknown, tool: string, args: unknown, template?: unknown): boolean =>
+  cardActions(card).some((one) => one.tool === tool && one.args !== undefined
+    && (template === undefined || canonicalArgs(one.args) === canonicalArgs(template)) && fillsShape(one.args, args ?? {}));
+
+/** Only a whole placeholder can carry a list into a composed workflow's map. */
+function childInput(value: unknown, state: Record<string, unknown>): unknown {
+  if (Array.isArray(value)) return value.map((one) => childInput(one, state));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, childInput(v, state)]));
+  if (typeof value !== "string") return value;
+  const [one] = placeholdersOf(value);
+  return one && value === `{${one.path}${one.optional ? "?" : ""}}` ? placeholderValue(state, one.path) : value;
+}
+
+/** Check the key runLearned would issue for this step. Inspection gives the static paths. A child workflow
+ *  prefixes the label, and maps and loops insert an index before /body. Never run a node to recover a list. */
+export function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unknown, key: string, tool: string, args: unknown): boolean {
+  if (!isObject(card) || !isObject(card.input) || !isMcpName(tool)) return false;
+  const flow = flows.find((one) => one.name === card.name);
+  if (!flow) return false;
+  const doc = JSON.parse(flow.workflow);
+  const inspection = inspectWorkflow(doc);
+  const nodes = workflowNodes(doc, inspection) as WorkflowNode[];
+  const byPath = new Map(inspection.nodes.map((entry, i) => [entry.path, { ...entry, node: nodes[i]! }]));
+  for (const step of byPath.values()) {
+    const call = step.node;
+    if (call.node !== "call" || call.via !== "tool" || call.tool !== tool) continue;
+    if (!learnedCardCovers(card, tool, args, call.args ?? {})) continue;
+    const parents: (typeof step)[] = [];
+    for (let p = step.parent; p;) {
+      const parent = byPath.get(p)!;
+      if (parent.kind === "workflow" || parent.kind === "map" || parent.kind === "loop") parents.unshift(parent);
+      p = parent.parent;
+    }
+    const label = parents.filter((p) => p.kind === "workflow").map((p) => p.label).concat(call.label).join("/");
+    // Only retries and polls issue numbered keys at the same location.
+    const checks = call.poll ? Math.ceil(call.poll.deadline_s / call.poll.interval_s) : 1;
+    const attempts = checks * (call.retry?.attempts ?? 1);
+    // Bound the search even for nested maps over the same list.
+    let remaining = MAP_LIMITS.items;
+    function matches(depth: number, path: string, state: Record<string, unknown>, item?: { index: number }): boolean {
+      const parent = parents[depth];
+      const here = path + (parent ?? step).path.slice(parents[depth - 1]?.path.length ?? 0);
+      if (!parent) {
+        const base = nestedKey(label, here, item);
+        if (key === base) return true;
+        const n = Number(key.slice(base.length + 1));
+        return Number.isSafeInteger(n) && n > 0 && n < attempts && key === `${base}-${n}`;
+      }
+      const { node } = parent;
+      if (node.node === "workflow") return matches(depth + 1, here, childInput(node.input, state) as Record<string, unknown>, item);
+      if (node.node === "loop") {
+        for (let i = 0; i < node.maxIters && remaining-- > 0; i++) {
+          if (matches(depth + 1, `${here}/iterations/${i}`, state, item)) return true;
+        }
+      }
+      if (node.node === "map") {
+        const items = getPath(state, node.itemsPath);
+        if (!Array.isArray(items) || items.length > MAP_LIMITS.items) return false;
+        for (let i = 0; i < items.length && remaining-- > 0; i++) {
+          const next = parents[depth + 1] ? { ...state, item: items[i], item_index: i } : state;
+          if (matches(depth + 1, `${here}/items/${i}`, next, { index: i })) return true;
+        }
+      }
+      return false;
+    }
+    if (matches(0, "", card.input)) return true;
+  }
+  return false;
+}
 
 /** The MCP actions a learned workflow's call nodes name (`via: "tool"`, `tool: "mcp:<server>/<tool>"`), each with its
  *  arguments as written, once per distinct pair; none for one that does not read. The run's gate asks about them before
  *  the workflow's call runs (adapter-run-spec.ts). */
 export async function learnedMcpCalls(workflow: string): Promise<LearnedAction[]> {
-  let doc: unknown;
   try {
-    doc = JSON.parse(workflow);
-  } catch {
-    return [];
-  }
-  const { inspectWorkflow } = await import("@parcha/agentrun-dsl");
-  try {
+    const doc = JSON.parse(workflow);
     const seen = new Map<string, LearnedAction>();
-    for (const node of workflowNodes(doc, inspectWorkflow(doc as never))) {
+    for (const node of workflowNodes(doc, inspectWorkflow(doc))) {
       if (node.node !== "call" || node.via !== "tool" || typeof node.tool !== "string" || !isMcpName(node.tool)) continue;
       const action = { tool: node.tool, args: node.args ?? {} };
       seen.set(JSON.stringify(action), action);

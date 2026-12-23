@@ -8,8 +8,8 @@
 // - an ask lets it go only on a person's approval of that very call: an approve command for the call's id in the store
 //   (not refused) whose card (approval-card.ts: the digest of the card the server showed the person, recorded on the
 //   command when they answered) is the call's own tool and arguments; or, for a call nested in a learned_workflow call,
-//   that outer call's approve command whose card is an ask of it naming the tool with arguments this call's fill in
-//   (learned-workflow.ts learnedCardCovers), as the adapter loop passes it (adapter-loop.ts approvedCardOver). What the
+//   that outer call's approval for a step of the workflow selected by the runner. Its nested id, tool and argument
+//   template must match that step (learned-workflow.ts learnedStepApproved). What the
 //   run's process writes in its journal never decides what was approved: only an ask whose digest is the one the server
 //   recorded is read. Each approved call goes once, its approval spent right before it leaves (mcp-gateway.ts `sending`), so a call the gateway refuses unsent first (its price past the cap) keeps it: the
 //   runner keeps the calls it let go on approvals in a store row of its own (runnerApprovalsKey), which the run's process
@@ -18,7 +18,8 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { approvalCardDigest } from "../approval-card.js";
-import { LEARNED_WORKFLOW_TOOL, learnedCardCovers } from "../learned-workflow.js";
+import { LEARNED_WORKFLOW_TOOL, learnedStepApproved } from "../learned-workflow.js";
+import type { LearnedWorkflow } from "../learning.js";
 import { readApprovers } from "../server-approvers.js";
 import type { Store } from "../store/store.js";
 import { type ArgumentsOf, type RunGate, runGate, type ToolEffect } from "../tool-gate.js";
@@ -46,7 +47,7 @@ const cardOf = (command: { readonly body: unknown } | undefined): string | undef
   return typeof card === "string" ? card : undefined;
 };
 
-export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | "commands" | "readJournal">; readonly claim: Claim; readonly revision: { readonly kind: string; readonly body: Record<string, unknown> }; readonly effectOf: (name: string) => ToolEffect | undefined; readonly argumentsOf: ArgumentsOf; readonly log?: (line: string) => void }): HeldCallCheck {
+export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | "commands" | "readJournal">; readonly claim: Claim; readonly revision: { readonly kind: string; readonly body: Record<string, unknown> }; readonly effectOf: (name: string) => ToolEffect | undefined; readonly argumentsOf: ArgumentsOf; readonly workflows?: () => readonly LearnedWorkflow[]; readonly log?: (line: string) => void }): HeldCallCheck {
   const { store, claim, revision } = options;
   const key = runnerApprovalsKey(claim.runId);
   let current: Awaited<ReturnType<typeof storeSettings>> = { settings: {}, problems: [], unreadable: true };
@@ -62,9 +63,9 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
   const approved = async (run: RunGate, catalog: string, args: unknown, callId: string): Promise<boolean> => {
     const commands = await store.commands(claim.runId, 0);
     const answerOf = (id: string) => commands.find((command) => (command.kind === "approve" || command.kind === "deny") && command.refused === null && approvalOf(command) === id);
-    // The call itself: its approve command's card is its own tool and arguments.
+    // A direct answer takes precedence. An outer approval cannot override a denial or a different card.
     const direct = answerOf(callId);
-    if (direct?.kind === "approve" && cardOf(direct) === approvalCardDigest(run.askedAs(catalog), args)) return true;
+    if (direct) return direct.kind === "approve" && cardOf(direct) === approvalCardDigest(run.askedAs(catalog), args);
     // Nested in a learned_workflow call: the outer call's approve command's card is an ask of that call, read from the
     // journal only by that digest, and it names this action: the tool, its arguments as the workflow writes them.
     const at = callId.lastIndexOf("/");
@@ -77,7 +78,7 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
     // A run with no root yet asked nothing.
     const entries = await entriesOf(store.readJournal(claim.runId) as never, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT).catch(() => []);
     const shown = entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => entry.data as unknown as AskData).find((ask) => ask?.callId === outer && ask.tool === learnedAs && approvalCardDigest(ask.tool, ask.args) === card);
-    return shown !== undefined && learnedCardCovers(shown.args, catalog, args);
+    return shown !== undefined && learnedStepApproved(options.workflows?.() ?? [], shown.args, callId.slice(at + 1), catalog, args);
   };
 
   /** The calls in the approvals row as read now, and the row itself (the compare of the next write). */
