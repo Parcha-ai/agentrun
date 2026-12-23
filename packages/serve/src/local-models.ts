@@ -82,6 +82,28 @@ export function gatewayToolsAs(id: string): ToolsAs {
   return id.split("/").pop()?.toLowerCase() === "particle-1" ? "text" : "native";
 }
 
+/** pi-ai 1.8.0's prices, USD per million tokens, of models 1.11.0 lists at another: a model gateway serves them, or they
+ *  are GPT-5.6 Sol on Amazon Bedrock, so moving pi changes no price they are held or booked at
+ *  (pi-1-11-prices.test.mjs). A row goes when its new price is taken on purpose. Cloudflare's GPT-5.5 row keeps a
+ *  gateway's `gpt-5-5` unpriced: that spelling takes a price only when every provider's entry has the same one. */
+const BEDROCK_SOL_PRICE = { input: 4.4, output: 22, cacheRead: 0.44, cacheWrite: 5.5, tiers: [{ inputTokensAbove: 272_000, input: 8.8, output: 33, cacheRead: 0.88, cacheWrite: 11 }] };
+const CLAUDE_SONNET_4_5_PRICE = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, tiers: [{ inputTokensAbove: 200_000, input: 6, output: 22.5, cacheRead: 0.6, cacheWrite: 7.5 }] };
+const PI_1_8_0_PRICES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"] }[] = [
+  { provider: "amazon-bedrock", id: "global.openai.gpt-5.6-sol", cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 8, output: 30, cacheRead: 0.8, cacheWrite: 10 }] } },
+  { provider: "amazon-bedrock", id: "openai.gpt-5.6-sol", cost: BEDROCK_SOL_PRICE },
+  { provider: "amazon-bedrock", id: "us.openai.gpt-5.6-sol", cost: BEDROCK_SOL_PRICE },
+  { provider: "cloudflare-ai-gateway", id: "gpt-5.5", cost: { input: 5, output: 30, cacheRead: 0, cacheWrite: 0 } },
+  { provider: "openrouter", id: "anthropic/claude-sonnet-4.5", cost: CLAUDE_SONNET_4_5_PRICE },
+  { provider: "openrouter", id: "deepseek/deepseek-v4.1-flash", cost: { input: 0.051, output: 0.48, cacheRead: 0.018, cacheWrite: 0 } },
+  { provider: "openrouter", id: "deepseek/deepseek-v4-pro", cost: { input: 0.888188, output: 1.5082, cacheRead: 0.2, cacheWrite: 0 } },
+  { provider: "openrouter", id: "google/gemini-4-carbon", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0.375 } },
+  { provider: "openrouter", id: "google/gemini-4-hydrogen", cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0.083333 } },
+  { provider: "openrouter", id: "google/gemini-4-neon", cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0.083333 } },
+  { provider: "openrouter", id: "openai/gpt-5-mini", cost: { input: 0.25, output: 2, cacheRead: 0.025, cacheWrite: 0 } },
+  { provider: "openrouter", id: "thinkingmachines/inkling", cost: { input: 1, output: 4.05, cacheRead: 0.17, cacheWrite: 0 } },
+  { provider: "openrouter", id: "z-ai/glm-5.1", cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 } },
+];
+
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
  *  tools (`toolsAs`, absent: native). pi-ai 1.11.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
@@ -121,6 +143,7 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE },
   // DeepSeek V4.1 Flash 1214 on Fireworks: see FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE.
   { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE },
+  ...PI_1_8_0_PRICES,
 ];
 
 /** Gateway ids priced as a provider's catalog entry that pi-ai lists under another id, by price only (model.ts
@@ -138,6 +161,18 @@ export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly i
   { provider: "fireworks", id: "inkling-2-small", of: "accounts/fireworks/models/inkling-2-small" },
   // DeepSeek V4.1 Flash 1214, under the id a gateway gives it.
   { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
+];
+
+/** Entries pi-ai 1.8.0 listed and 1.11.0 does not, for models a model gateway still serves: listed in the catalog a
+ *  gateway id is read from (model.ts catalogPrices), so each keeps its price, output ceiling and thinking levels there,
+ *  and a capped run on one is not refused for having no price. As with GATEWAY_PRICE_IDS, no request on a provider's own
+ *  key and no picker finds a model here. */
+export const GATEWAY_KEPT: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly thinkingLevelMap?: NonNullable<Model<Api>["thinkingLevelMap"]>; readonly contextWindow: number; readonly maxTokens: number }[] = [
+  { provider: "cloudflare-ai-gateway", id: "o4-mini", cost: { input: 1.1, output: 4.4, cacheRead: 0.275, cacheWrite: 0 }, thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null }, contextWindow: 200_000, maxTokens: 100_000 },
+  { provider: "meta", id: "muse-spark-1.3-contributor", cost: { input: 0.1, output: 0.2, cacheRead: 0.002, cacheWrite: 0 }, thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null }, contextWindow: 1_048_576, maxTokens: 131_072 },
+  { provider: "opencode", id: "claude-sonnet-4-5", cost: CLAUDE_SONNET_4_5_PRICE, contextWindow: 200_000, maxTokens: 64_000 },
+  { provider: "openai", id: "gpt-5-mini", cost: { input: 0.25, output: 2, cacheRead: 0.025, cacheWrite: 0 }, thinkingLevelMap: { off: null }, contextWindow: 400_000, maxTokens: 128_000 },
+  { provider: "zai", id: "glm-5.2", cost: { input: 1.4, output: 4.4, cacheRead: 0.26, cacheWrite: 0 }, thinkingLevelMap: { off: "none", minimal: null, low: null, medium: null, high: "high", xhigh: null, max: "max" }, contextWindow: 1_000_000, maxTokens: 131_072 },
 ];
 
 /** The output a gateway model is asked for in place of what the catalog says of its id (model.ts gatewayOutputCeiling),

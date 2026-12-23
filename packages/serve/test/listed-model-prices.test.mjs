@@ -45,13 +45,13 @@ const BY_ID = {
 // Google's, xAI's and DeepSeek's models, pi-ai's catalog prices, by the form a run takes: OpenRouter's cache writes and
 // DeepSeek's providers there are priced apart, and the gateway's bare Gemini ids at Vertex's non-global price.
 const BY_REF = {
-  "google/gemini-4-neon": price(3, 15, 0.15, 0), "openrouter/google/gemini-4-neon": price(3, 15, 0.15, 0), "agent-model/gemini-4-neon": price(3.3, 16.5, 0.165, 0),
-  "google/gemini-4-carbon": price(4, 20, 0.2, 0), "openrouter/google/gemini-4-carbon": price(4, 20, 0.2, 0), "agent-model/gemini-4-carbon": price(4.4, 22, 0.22, 0),
-  "google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0), "openrouter/google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0), "agent-model/gemini-4-hydrogen": price(1.65, 8.25, 0.0825, 0),
+  "google/gemini-4-neon": price(3, 15, 0.15, 0), "openrouter/google/gemini-4-neon": price(3, 15, 0.15, 0.083333), "agent-model/gemini-4-neon": price(3.3, 16.5, 0.165, 0),
+  "google/gemini-4-carbon": price(4, 20, 0.2, 0), "openrouter/google/gemini-4-carbon": price(4, 20, 0.2, 0.375), "agent-model/gemini-4-carbon": price(4.4, 22, 0.22, 0),
+  "google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0), "openrouter/google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0.083333), "agent-model/gemini-4-hydrogen": price(1.65, 8.25, 0.0825, 0),
   "google/gemini-4-argon": price(4, 20, 0.2, 0), "openrouter/google/gemini-4-argon": price(4, 20, 0.2, 0), "agent-model/gemini-4-argon": price(4.4, 22, 0.22, 0),
   ...Object.fromEntries(["xai/grok-4.7", "openrouter/x-ai/grok-4.7", "agent-model/grok-4.7"].map((ref) => [ref, price(2, 6, 0.5, 0, above(200_000, 4, 12, 1, 0))])),
-  "deepseek/deepseek-flash": price(0.3, 1.2, 0.006, 0), "openrouter/deepseek/deepseek-v4.1-flash": price(0.13, 0.59, 0.002, 0), "agent-model/deepseek-flash": price(0.3, 1.2, 0.006, 0),
-  "deepseek/deepseek-v4-pro": price(1.32, 3.96, 0.044, 0), "openrouter/deepseek/deepseek-v4-pro": price(0.74374, 1.5099, 0.21, 0), "agent-model/deepseek-v4-pro": price(1.925, 3.828, 0.165, 0),
+  "deepseek/deepseek-flash": price(0.3, 1.2, 0.006, 0), "openrouter/deepseek/deepseek-v4.1-flash": price(0.051, 0.48, 0.018, 0), "agent-model/deepseek-flash": price(0.3, 1.2, 0.006, 0),
+  "deepseek/deepseek-v4-pro": price(1.32, 3.96, 0.044, 0), "openrouter/deepseek/deepseek-v4-pro": price(0.888188, 1.5082, 0.2, 0), "agent-model/deepseek-v4-pro": price(1.925, 3.828, 0.165, 0),
 };
 const PRICED_BY_REF = ["google", "xai", "deepseek"];
 /** Each form a run takes a listed model in, as serve names it there, with the key it runs on. */
