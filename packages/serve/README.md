@@ -2401,6 +2401,8 @@ expiry bounds this snapshot. A new claim can see different runners and policy.
 
 On `GET /v2/runs/{id}/timeline`, look for `phase` rows with `sandbox`. The reporting rules are versioned as
 `policy_version: "sandbox/1"`. This identifies the interpretation of the fields. It does not identify an immutable grant.
+Launch evidence accompanies the opening runner row when it is still queued. If setup already published that row,
+the report gets its own phase. Share bundles omit sandbox reports and retain the anonymized runner row.
 
 - A runner's launch reports the child process and user separation when known. `filesystem: "run_folder"` describes
   the run's file tools only. The run-folder shell runs on a computer, on serverless exec (`local`), or is absent

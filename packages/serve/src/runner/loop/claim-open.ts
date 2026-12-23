@@ -100,6 +100,16 @@ export function createClaimOpen(live: {
       // person sees the row during the wait, and a failed step keeps it (run()'s catch writes the end on that root). The
       // session opens onto that root later and sets its agent there (pi.ts configures it on every open). Else at once.
       const phase = (summary: string, sandbox?: SandboxEvent): void => {
+        // Keep the opening row and its position. A setup step can already have committed it
+        // (for example, while starting a computer), in which case the report needs its own row.
+        if (sandbox?.surface === "runner") {
+          for (const entry of beforeRoot) {
+            const { kind, data } = entry;
+            if (kind !== HOST_PHASE || !data || typeof data !== "object" || !("runner" in data)) continue;
+            entry.data = { ...data, sandbox };
+            return;
+          }
+        }
         const data = { summary, at: Date.now(), ...(sandbox ? { sandbox } : {}) };
         const write = (async () => {
           if (!rootMade && queueIfMissing(await phasing.conversation(ROOT_CONVERSATION_ID, live.context), { kind: HOST_PHASE, data })) {

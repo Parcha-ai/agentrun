@@ -89,6 +89,7 @@ __all__ = [
     "CapabilitiesPlacesDefaultPlace2",
     "CapabilitiesResource",
     "CapabilitiesResultGuard",
+    "CapabilitiesSandbox",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
     "CapabilitiesSignIn",
@@ -1622,6 +1623,7 @@ __all__ = [
     "TimelineRowLearnedNodesItem",
     "TimelineRowLearning",
     "TimelineRowMediaJob",
+    "TimelineRowSandbox",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -11144,6 +11146,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     session: str
     path: str
     usage: TimelineUsage
+    sandbox: TimelineRowSandbox
     paused: Literal[True]
     refused: Literal[True]
     origin: Literal["server", "trigger"]
@@ -11172,6 +11175,34 @@ class TimelineUsage(_TimelineUsageRequired, total=False):
     unpriced: int
     upper_bound: Literal[True]
     not_metered: int
+
+
+class _TimelineRowSandboxRequired(TypedDict):
+    policy_version: Literal["sandbox/1"]
+    surface: Literal["runner", "computer", "tool"]
+    phase: Literal["claim", "attach", "before_dispatch", "replay", "response"]
+    layer: Literal["runner", "computer", "tool_gate"]
+    managed_by: Literal["server", "vendor", "unknown"]
+    evidence: Literal["spec", "provider_readback", "launch", "decision", "observation"]
+
+
+class TimelineRowSandbox(_TimelineRowSandboxRequired, total=False):
+    requested: Literal["none", "allow", "open", "unknown"]
+    selected: Literal["none", "allow", "open", "unknown"]
+    enforced: Literal["none", "allow", "open", "unknown"]
+    process: Literal["child", "unknown"]
+    user: Literal["separate", "shared", "unknown"]
+    filesystem: Literal["run_folder"]
+    shell: Literal["none", "computer", "local"]
+    bash_policy: Literal["read-only", "unset", "unknown"]
+    command_credentials: Literal["configured", "withheld", "unset"]
+    serverless_network: Literal["deny_requested", "unknown"]
+    reason: Literal["gate_denied", "approval_denied", "network_required", "computer_denied", "network_disabled", "reported_denial", "outcome_unknown"]
+    dispatch: Literal["not_sent", "unknown"]
+    next: Literal["request_scoped_access", "reconcile"]
+    provider: str
+    operation_id: str
+    expires_at: str | None
 
 
 class _TimelineRowTriggerRequired(TypedDict):
@@ -11629,6 +11660,7 @@ class Capabilities(_CapabilitiesRequired, total=False):
     links: CapabilitiesLinks
     home: CapabilitiesHome
     secrets: CapabilitiesSecrets
+    sandbox: CapabilitiesSandbox
     run_isolation: Literal["uid", "process"]
     runner_refused: str | None
 
@@ -12193,6 +12225,18 @@ class CapabilitiesSecrets(_CapabilitiesSecretsRequired, total=False):
     names: list[str]
     condition: str
     limit: str
+
+
+class _CapabilitiesSandboxRequired(TypedDict):
+    reporting: bool
+    evidence: Literal["no_claimants", "runner_presence", "unknown"]
+
+
+class CapabilitiesSandbox(_CapabilitiesSandboxRequired, total=False):
+    policy_version: Literal["sandbox/1"]
+    expires_at: str
+    user: Literal["separate", "shared", "unknown"]
+    script_jail: Literal["required", "off", "unknown"]
 
 
 class CapabilitiesSwitchesValue(TypedDict):

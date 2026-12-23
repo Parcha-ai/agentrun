@@ -338,6 +338,14 @@ export interface components {
       condition?: string;
       limit?: string;
     };
+    sandbox?: {
+      reporting: boolean;
+      policy_version?: "sandbox/1";
+      evidence: "no_claimants" | "runner_presence" | "unknown";
+      expires_at?: string;
+      user?: "separate" | "shared" | "unknown";
+      script_jail?: "required" | "off" | "unknown";
+    };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;
     switches: Record<string, {
@@ -2091,6 +2099,30 @@ export interface components {
     session?: string;
     path?: string;
     usage?: components["TimelineUsage"];
+    sandbox?: {
+      policy_version: "sandbox/1";
+      surface: "runner" | "computer" | "tool";
+      phase: "claim" | "attach" | "before_dispatch" | "replay" | "response";
+      layer: "runner" | "computer" | "tool_gate";
+      managed_by: "server" | "vendor" | "unknown";
+      evidence: "spec" | "provider_readback" | "launch" | "decision" | "observation";
+      requested?: "none" | "allow" | "open" | "unknown";
+      selected?: "none" | "allow" | "open" | "unknown";
+      enforced?: "none" | "allow" | "open" | "unknown";
+      process?: "child" | "unknown";
+      user?: "separate" | "shared" | "unknown";
+      filesystem?: "run_folder";
+      shell?: "none" | "computer" | "local";
+      bash_policy?: "read-only" | "unset" | "unknown";
+      command_credentials?: "configured" | "withheld" | "unset";
+      serverless_network?: "deny_requested" | "unknown";
+      reason?: "gate_denied" | "approval_denied" | "network_required" | "computer_denied" | "network_disabled" | "reported_denial" | "outcome_unknown";
+      dispatch?: "not_sent" | "unknown";
+      next?: "request_scoped_access" | "reconcile";
+      provider?: string;
+      operation_id?: string;
+      expires_at?: string | null;
+    };
     paused?: true;
     refused?: true;
     origin?: "server" | "trigger";
