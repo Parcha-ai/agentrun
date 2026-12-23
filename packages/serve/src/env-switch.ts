@@ -25,6 +25,11 @@ function resultModeFrom(value: string | undefined, name: "AGENTRUN_RESULT_GUARD"
 export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_RESULT_GUARD, "AGENTRUN_RESULT_GUARD");
 export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_WEB_RESULT_GUARD, "AGENTRUN_WEB_RESULT_GUARD");
 
+/** Whether Jev is asked about MCP results under `env`: the one rule of the runner's check (mcp-run.ts resultGuardForClaim)
+ *  and of what the server says of it (decisions.ts resultInjectionRoute). The page guard has no say. Under
+ *  AGENTRUN_WEB_JEV_OFF, once the way to send TypeSafe nothing, only where AGENTRUN_RESULT_GUARD is set. */
+export const asksJevOfResults = (env: NodeJS.ProcessEnv): boolean => !webJevOff(env) || Boolean(env.AGENTRUN_RESULT_GUARD?.trim());
+
 /** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
 export function pageGuardFrom(env: NodeJS.ProcessEnv) {
   // AGENTRUN_WEB_JEV_OFF was once the way to send TypeSafe nothing: under it an unset guard stays off, so an upgrade
