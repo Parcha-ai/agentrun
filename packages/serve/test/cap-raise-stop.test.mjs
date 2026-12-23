@@ -1,0 +1,76 @@
+// A raise (PATCH /runs/{id}) beside a person's Stop. A stop's end refuses every command row the run has not taken, so a
+// raise written while that end is still to come would be answered as done and then refused: it is refused instead, with
+// nothing written. `resumed: true` is answered only for a raise no earlier Stop stands against.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
+
+const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
+const view = async (api, runId) => (await api("GET", `/runs/${runId}`)).body;
+const raise = (api, runId, body) => api("PATCH", `/runs/${runId}`, body);
+const commandsOf = async (store, runId, kind) => (await store.commands(runId, 0)).filter((row) => row.kind === kind);
+
+/** A run paused at its $0.05 cap (its first request's least is $0.1024) with no runner up, so a command stays untaken. */
+async function paused(t, id) {
+  const server = await serve(t, { faux: OUTPUT_PRICED, runner: false });
+  const stopRunner = await startInProcessRunner(server.data, { faux: OUTPUT_PRICED });
+  assert.equal((await server.api("POST", "/agents", agent(id))).status, 201);
+  const { run_id } = (await server.api("POST", `/agents/${id}/runs`, { input: { content: "Write one.md" }, max_cost_usd: 0.05 })).body;
+  await follow(server.api, run_id, ["input_required", "completed", "failed", "cancelled"]);
+  assert.equal((await view(server.api, run_id)).pending?.kind, "budget");
+  await stopRunner();
+  const runner = async () => t.after(await startInProcessRunner(server.data, { faux: OUTPUT_PRICED }));
+  return { ...server, runId: run_id, runner };
+}
+
+/** The run once its Stop's end is written. */
+async function stopped(api, store, runId) {
+  for (let tries = 0; tries < 1_000 && (await store.runs.get(runId)).state !== "stopped"; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((await store.runs.get(runId)).state, "stopped");
+  return view(api, runId);
+}
+
+const refused = (answer) => {
+  assert.deepEqual([answer.status, answer.body.error?.code], [409, "not_continuable"], JSON.stringify(answer.body));
+  assert.match(answer.body.error.message, /was stopped/);
+};
+
+test("a raise while a Stop is still finishing is refused with nothing written, as one after it is", { timeout: 120_000 }, async (t) => {
+  const { api, store, runId, runner } = await paused(t, "stopping");
+  assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
+  assert.equal((await store.runs.get(runId)).state, "parked", "the stop's end is still to come");
+  refused(await raise(api, runId, { max_cost_usd: 1 }));
+  refused(await raise(api, runId, { max_cost_usd: 1 }));
+  assert.deepEqual(await commandsOf(store, runId, "raise"), [], "no raise row");
+  await runner();
+  assert.equal((await stopped(api, store, runId)).cost.cap_usd, 0.05);
+  refused(await raise(api, runId, { max_cost_usd: 1 }));
+  assert.deepEqual(await commandsOf(store, runId, "raise"), []);
+});
+
+test("a raise written before a Stop is repeated as refused, and the Stop wins", { timeout: 120_000 }, async (t) => {
+  const { api, store, runId, runner } = await paused(t, "raised-then-stopped");
+  const first = await raise(api, runId, { max_cost_usd: 1 });
+  assert.deepEqual([first.status, first.body.resumed], [200, true], JSON.stringify(first.body));
+  assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
+  refused(await raise(api, runId, { max_cost_usd: 1 }));
+  assert.equal((await commandsOf(store, runId, "raise")).length, 1);
+  await runner();
+  await stopped(api, store, runId);
+});
+
+test("a raise while a Cancel is still finishing is refused with nothing written", { timeout: 120_000 }, async (t) => {
+  const { api, store, runId } = await paused(t, "cancelling");
+  assert.ok((await api("POST", `/runs/${runId}/cancel`)).status < 300);
+  const answer = await raise(api, runId, { max_cost_usd: 1 });
+  assert.equal(answer.status, 409, JSON.stringify(answer.body));
+  assert.deepEqual(await commandsOf(store, runId, "raise"), []);
+});
+
+test("a raise naming an older message while a Stop is finishing is superseded, nothing written", { timeout: 120_000 }, async (t) => {
+  const { api, store, runId } = await paused(t, "older-stop");
+  assert.ok((await api("POST", `/runs/${runId}/stop`)).status < 300);
+  const answer = await raise(api, runId, { max_cost_usd: 1, after_message_id: "msg_older" });
+  assert.deepEqual([answer.status, answer.body.error?.code], [409, "raise_superseded"], JSON.stringify(answer.body));
+  assert.deepEqual(await commandsOf(store, runId, "raise"), []);
+});

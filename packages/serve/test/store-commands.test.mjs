@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
-import { CommandRaced, Fenced, RunFinal } from "../dist/store/store.js";
+import { CommandRaced, Fenced, RunEnding, RunFinal } from "../dist/store/store.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 test("commands are read after a cursor, in id order, and marked taken once under the claim", async (t) => {
@@ -43,6 +43,23 @@ test("a command for a final run, or no run, is refused (RunFinal) and nothing is
   await assert.rejects(store.command("run-1", { kind: "steer", body: { text: "go on" } }), (error) => error instanceof RunFinal && error.runId === "run-1");
   await assert.rejects(store.command("run-none", { kind: "stop" }), RunFinal);
   assert.deepEqual(await store.commands("run-1", 0), []);
+});
+
+test("a raise for a run a stop or a cancel waits on is refused (RunEnding) and nothing is written, the two writes one after the other", async (t) => {
+  const { store } = await storeOn(t);
+  for (const kind of ["stop", "cancel"]) {
+    const run = `run-${kind}`;
+    await queued(store, run);
+    await store.command(run, { kind: "raise", body: { capUsd: 2 } });
+    await store.command(run, { kind });
+    await assert.rejects(store.command(run, { kind: "raise", body: { capUsd: 3 } }), (error) => error instanceof RunEnding && error.command === kind);
+    assert.equal((await store.commands(run, 0)).filter((row) => row.kind === "raise").length, 1);
+  }
+  // Written at once: a raise that got in is ahead of the Stop, never behind it.
+  await queued(store, "run-raced");
+  await Promise.allSettled([store.command("run-raced", { kind: "stop" }), store.command("run-raced", { kind: "raise", body: { capUsd: 2 } })]);
+  const kinds = (await store.commands("run-raced", 0)).map((row) => row.kind);
+  assert.ok(["stop", "raise,stop"].includes(kinds.join(",")), kinds.join(","));
 });
 
 test("a command written on the newest of its kind the writer read: one read before another of that kind landed is CommandRaced, and nothing is written", async (t) => {

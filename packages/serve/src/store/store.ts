@@ -2974,6 +2974,13 @@ export class CommandRaced extends Error {
   }
 }
 
+/** A raise for a run a Stop or a Cancel already waits on: that end would refuse it unread. Nothing is written. */
+export class RunEnding extends Error {
+  constructor(readonly command: "stop" | "cancel") {
+    super(`a ${command} waits on the run, so the raise was not written`);
+  }
+}
+
 /** A command for a run that is final, or that does not exist. */
 export class RunFinal extends Error {
   readonly runId: string;
