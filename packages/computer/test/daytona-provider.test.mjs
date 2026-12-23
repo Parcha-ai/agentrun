@@ -16,7 +16,7 @@ import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../dist/daemon-version.js");
 const KEY = "daytona_fake_computer_key_0123456789";
 const BARE = "daytona_bare_key_must_never_be_used";
 const API = "https://api.daytona.test/api";

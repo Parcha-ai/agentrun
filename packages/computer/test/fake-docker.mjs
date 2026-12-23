@@ -10,10 +10,12 @@ import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkAddress } from "../dist/docker/egress-table.js";
 import { DockerProvider } from "../dist/docker.js";
+import { DAEMON_VERSION as VERSION } from "../dist/daemon-version.js";
 import { PROTOCOL_VERSION } from "../dist/protocol.js";
 import { records } from "./jsonl.mjs";
 
-export const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+/** What computerd says in its hello, which every provider of it expects. */
+export { VERSION };
 export const HELLO = { protocol: PROTOCOL_VERSION, version: VERSION, os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 
 const dirs = [];

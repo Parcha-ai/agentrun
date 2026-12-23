@@ -133,6 +133,8 @@ test("only a provider not reached is tried again: a timeout, unreachable, a 5xx 
     { code: "aborted", message: "create was aborted" },
     { code: "vendor", message: "POST /sandboxes answered 413: too large" },
     { code: "gone", message: "the machine is gone" },
+    { code: "refused", message: "it did not match its spec: mount: declared exclusive, read back not exclusive" },
+    { code: "not_ready", message: "the folder's helper did not answer", left: true },
   ]) {
     assert.equal(launchUnreached(error), false, JSON.stringify(error));
   }
@@ -174,6 +176,33 @@ for (const startNow of [true, false]) {
     await answer.release();
   });
 }
+
+const NOT_READY = { code: "not_ready", message: "the folder's helper in c1 did not answer a sync within 30s" };
+
+test("a computer made and not ready in time is tried again on a new one, only once the listing shows nothing of the old one", async () => {
+  assert.equal(launchUnreached(NOT_READY), true);
+  const { answer, made, record, lines } = await claim({ creates: [NOT_READY], listed: [shared("slow", 3, HERE)] });
+  await made;
+  assert.deepEqual(record.requests, [REQUEST, `${REQUEST}#retry-1`]);
+  assert.deepEqual(record.released, [["slow", "delete"]], "what the first left is deleted before the second is made");
+  assert.ok(lines.some((line) => /try 1 of 3, was not ready in time \(not_ready\); trying again/.test(line)), JSON.stringify(lines));
+  await answer.release();
+});
+
+test("a computer not ready in time whose delete is not proven is never tried again: never two writers of one folder", async () => {
+  const { made, record } = await claim({ creates: [{ ...NOT_READY, left: true }] });
+  await assert.rejects(made, /did not get ready in time\. Try again\./);
+  assert.deepEqual(record.requests, [REQUEST]);
+  const stuck = await claim({ creates: [NOT_READY], listed: [shared("slow", 3, HERE)], releaseOk: false });
+  await assert.rejects(stuck.made, /did not get ready in time/);
+  assert.deepEqual(stuck.record.requests, [REQUEST]);
+});
+
+test("past its tries, a computer never ready in time ends the start in those words, not as the provider's error", async () => {
+  const { made, record } = await claim({ creates: [NOT_READY, NOT_READY, NOT_READY] });
+  await assert.rejects(made, (error) => /the sandbox did not get ready in time\. Try again\./.test(error.message) && !/answered with an error|refused/.test(error.message));
+  assert.equal(record.requests.length, 3);
+});
 
 test("a computer that did not connect for a timeout is deleted, then a new one is made in its place", async () => {
   const { answer, made, record } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }] });

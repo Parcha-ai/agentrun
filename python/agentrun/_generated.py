@@ -1314,6 +1314,7 @@ __all__ = [
     "RunFactoryObservation",
     "RunFile",
     "RunFileList",
+    "RunFolderSyncFailed",
     "RunHostScope",
     "RunImportedFrom",
     "RunLearning",
@@ -1418,6 +1419,7 @@ __all__ = [
     "RunToolSettingsValue",
     "RunTrigger",
     "RunWaiting",
+    "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -7929,6 +7931,7 @@ class Run(_RunRequired, total=False):
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
+    web_ranking: RunWebRanking
     github: Literal["operator"]
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
@@ -7938,6 +7941,7 @@ class Run(_RunRequired, total=False):
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
+    folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -8154,6 +8158,12 @@ class RunToolSettingsValue(TypedDict):
     permission: Literal["deny"]
 
 
+class RunWebRanking(TypedDict):
+    enabled: Literal[False]
+    reason: Literal["host_login"]
+    message: str
+
+
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
@@ -8161,6 +8171,12 @@ class RunPaidCallsRefusedItem(TypedDict):
     provider: str
     allowance: Literal["none", "short"] | None
     calls: int
+
+
+class RunFolderSyncFailed(TypedDict):
+    reason: Literal["timeout", "computer_gone", "failed"]
+    message: str
+    at: str | None
 
 
 class RunRefusedMessagesItem(TypedDict):

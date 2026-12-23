@@ -1,6 +1,7 @@
 // The processes an agent started, read from Linux's /proc: what ownTools "refused" watches for (recipe.ts). Each task's
-// `children` file lists the processes that task forked; their own children are walked in turn. Written for AgentRun.
-import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+// `children` file lists the processes that task forked; their own children are walked in turn. A kernel built without
+// CONFIG_PROC_CHILDREN has no such file: there every process's parent is read instead. Written for AgentRun.
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 /** A file by its device and inode: which file it is, wherever it is named. */
@@ -128,14 +129,15 @@ export const endedSince = (pid: number, start: number | undefined, proc = "/proc
   return now.start !== start || unreaped(now);
 };
 
-/** Whether this host's /proc lists a process's children (Linux with CONFIG_PROC_CHILDREN): only then are an agent's
- *  processes read. */
-export function childrenListed(proc = "/proc"): boolean {
+/** How this host's /proc tells a process's children: "list", it lists them (Linux with CONFIG_PROC_CHILDREN); "parents",
+ *  it has no list but shows every process's parent, another user's too (the first process's is read: a /proc that hides
+ *  other users' processes, hidepid, refuses it). Undefined when neither: then no agent's processes can be read. */
+export function childrenTold(proc = "/proc"): "list" | "parents" | undefined {
   try {
     readFileSync(join(proc, String(process.pid), "task", String(process.pid), "children"), "utf8");
-    return true;
+    return "list";
   } catch {
-    return false;
+    return statOf(readText, proc, 1) === undefined ? undefined : "parents";
   }
 }
 
@@ -190,8 +192,38 @@ export function readAgain(pid: number, start: number | undefined, proc = "/proc"
   return argv.length && start !== undefined && statOf(read, proc, pid)?.start === start ? { ...files, argv } : undefined;
 }
 
-/** The children of each of `pid`'s tasks; `failed` is handed each read that fails, and what it throws is thrown. */
-const childrenOf = (proc: string, pid: number, failed: (error: unknown) => void): number[] => {
+/** A child as found: `at`, when it started, where every process's parent was read to find it (childrenByParent). */
+interface Child {
+  readonly pid: number;
+  readonly at?: number;
+}
+
+/** Every process on the host by its parent, each with its start: read once for a whole walk, for a kernel that keeps no
+ *  children lists. `failed` is handed each read that fails, and what it throws is thrown. */
+const childrenByParent = (proc: string, read: (path: string) => string, failed: (error: unknown) => void): Map<number, Child[]> => {
+  const out = new Map<number, Child[]>();
+  let pids: number[] = [];
+  try {
+    pids = pidsIn(proc)();
+  } catch (error) {
+    failed(error);
+  }
+  for (const pid of pids) {
+    try {
+      const { parent, start } = statRead(read, proc, pid);
+      const beside = out.get(parent);
+      if (beside) beside.push({ pid, at: start });
+      else out.set(parent, [{ pid, at: start }]);
+    } catch (error) {
+      failed(error);
+    }
+  }
+  return out;
+};
+
+/** The children of each of `pid`'s tasks, from the kernel's lists, else (it keeps none: the file is not there though the
+ *  task is) from `byParent`; `failed` is handed each read that fails, and what it throws is thrown. */
+const childrenOf = (proc: string, pid: number, failed: (error: unknown) => void, byParent: () => Map<number, Child[]>): Child[] => {
   let tasks: string[];
   try {
     tasks = readdirSync(join(proc, String(pid), "task"));
@@ -199,16 +231,17 @@ const childrenOf = (proc: string, pid: number, failed: (error: unknown) => void)
     failed(error);
     return [];
   }
-  const out: number[] = [];
+  const out: Child[] = [];
   for (const task of tasks) {
     let listed = "";
     try {
       listed = readFileSync(join(proc, String(pid), "task", task, "children"), "utf8");
     } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && existsSync(join(proc, String(pid), "task", task))) return byParent().get(pid) ?? [];
       failed(error);
       continue;
     }
-    for (const each of listed.split(/\s+/)) if (/^\d+$/.test(each)) out.push(Number(each));
+    for (const each of listed.split(/\s+/)) if (/^\d+$/.test(each)) out.push({ pid: Number(each) });
   }
   return out;
 };
@@ -231,7 +264,9 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     if (short(error)) missed?.();
   };
   const seen = new Set<number>(pid === undefined ? [] : [pid]);
-  const queue: { child: number; from?: number; start?: number }[] = pid === undefined ? [] : childrenOf(proc, pid, failed).map((child) => ({ child, from: pid }));
+  let parents: Map<number, Child[]> | undefined;
+  const below = (from: number) => childrenOf(proc, from, failed, () => (parents ??= childrenByParent(proc, read, failed))).map(({ pid: child, at }) => ({ child, from, at }));
+  const queue: { child: number; from?: number; start?: number; at?: number | undefined }[] = pid === undefined ? [] : below(pid);
   const rest = also.map(({ pid: child, start }) => ({ child, start }));
   const out: OwnProcess[] = [];
   const now = uptimeMs(read, proc);
@@ -245,13 +280,15 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
   };
   // The walk from `pid` first, whole, so a process it reaches is read below its parent; then each one kept.
   for (let next = queue.shift() ?? rest.shift(); next; next = queue.shift() ?? rest.shift()) {
-    const { child, from, start: was } = next as { child: number; from?: number; start?: number };
+    const { child, from, start: was, at } = next as { child: number; from?: number; start?: number; at?: number };
     if (seen.has(child)) continue;
     seen.add(child);
     // Its flags are read before and after its file and arguments: a process that exec'd between those reads, read
     // with only one of them, would pair its parent's arguments with a cleared fork flag.
     const before = statIn(child);
     if (was !== undefined && (before?.start !== was || unreaped(before))) continue;
+    // Its pid another process's since every parent was read: that one is for the next walk to place.
+    if (at !== undefined && before !== undefined && before.start !== at) continue;
     // Counted only now: one kept that has ended takes no place.
     if (out.length >= cap) {
       if (strict) throw new Error(`more than ${cap} processes run below it`);
@@ -274,7 +311,7 @@ export function ownProcesses(pid: number | undefined, { proc = "/proc", cap = 25
     const session = after?.session ?? before?.session;
     const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
     out.push({ pid: child, parent, ...files, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}), ...(Number.isInteger(group) ? { group } : {}), ...(Number.isInteger(session) ? { session } : {}), ...(start !== undefined && Number.isFinite(start) ? { start } : {}) });
-    queue.push(...childrenOf(proc, child, failed).map((grandchild) => ({ child: grandchild, from: child })));
+    queue.push(...below(child));
   }
   return out;
 }
@@ -523,6 +560,24 @@ export function watchedLook(look: () => void, who: string, trip: (words: string,
         // Ending already: nothing more can be done from a timer.
       }
     }
+  };
+}
+
+/** The most of the time the watch's looks may take where each reads every process on the host (childrenTold "parents").
+ *  It bounds the time between two looks too, at four times what one takes: a process whose parent starts it and ends
+ *  within that time is not seen below the launch, so a smaller share would let more go unseen. */
+const LOOKS_SHARE = 0.25;
+
+/** `look` as the watch's timer runs it where each look reads every process on the host: a tick is passed over while the
+ *  looks would take more than `share` of the time, so a host of thousands of processes is looked at less often, and one
+ *  of a few hundred at every tick. */
+export function pacedLook(look: () => void, { share = LOOKS_SHARE, clock = () => performance.now() }: { share?: number; clock?: () => number } = {}): () => void {
+  let next = Number.NEGATIVE_INFINITY;
+  return () => {
+    const at = clock();
+    if (at < next) return;
+    look();
+    next = at + (clock() - at) / share;
   };
 }
 

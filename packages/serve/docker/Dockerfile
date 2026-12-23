@@ -59,8 +59,8 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 
 # The narrow inputs later stages take in place of whole files or folders (docker/build-inputs.mjs): the pnpm version
 # package.json pins, the files `pnpm install` reads (the lockfiles, the workspace's settings, each package's package.json
-# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which the daemon's
-# and phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one
+# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which phoned's
+# build stamps. This stage runs again for any change to the context, but its output changes only when one
 # of those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
@@ -68,7 +68,8 @@ RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomi
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
 
 # The computer daemon (computerd), built for both architectures into the computer package's dist, where a computer finds
-# it, from packages/computer/daemon and the package's version alone: its build stamps that version and records the source
+# it, from packages/computer/daemon and the daemon's own version (src/daemon-version.ts) alone, so a release that leaves
+# both as they were ships the same bytes: its build stamps that version and records the source
 # it came from (dist/computerd.json). Go 1.26.11, the version both go.mod files name, from the official image pinned by
 # digest (a multi-arch index). The toolchain stays in this stage; GOTOOLCHAIN=local fetches no other. The runtime copies
 # dist as this stage leaves it, so it ends readable by all and writable by root alone (a+rX,go-w), as the build's tree
@@ -79,8 +80,8 @@ RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomi
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/computer
-COPY --from=inputs /out/computer/package.json ./
 COPY packages/computer/scripts/build-daemon.mjs packages/computer/scripts/daemon-source.mjs scripts/
+COPY packages/computer/src/daemon-version.ts src/
 COPY packages/computer/daemon daemon/
 RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
     node scripts/build-daemon.mjs \

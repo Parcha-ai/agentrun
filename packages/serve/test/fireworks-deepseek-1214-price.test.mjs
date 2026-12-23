@@ -33,6 +33,16 @@ test("a request on it is priced as the gateway bills it, its uncached prompt cou
   assert.ok(Math.abs(cost - 0.00738) < 1e-9, `${cost}`);
 });
 
+test("the gateway's deepseek-v4.1-flash-1214, which names no provider, is held at the dearest one's list", async () => {
+  // https://www.baseten.co/pricing/, read 2026-12-23. A gateway may answer the bare id from any of its providers.
+  const dearest = { input: 0.25, output: 1, cacheRead: 0.005, cacheWrite: 0 };
+  const catalog = await catalogPrices();
+  for (const id of ["deepseek-v4.1-flash-1214", "baseten/deepseek-v4.1-flash-1214"]) {
+    assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/${id}`, MODEL_PROVIDER), dearest, id);
+    assert.deepEqual(await unpricedModels(ON_GATEWAY, `${MODEL_PROVIDER}/${id}`), [], id);
+  }
+});
+
 test("the gateway's DeepSeek V4.1 Flash is priced at Fireworks' list, not at the lower price other providers list the same id at", async () => {
   const catalog = await catalogPrices();
   // https://docs.fireworks.ai/serverless/pricing, read 2026-12-23.

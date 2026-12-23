@@ -75,6 +75,7 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } 
 import { FAUX_BROWSER_ENV, grantedOf, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
+import { ownAddress, ScriptOwners } from "./script-owner.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
 import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
@@ -98,6 +99,7 @@ import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./l
 import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
 import { diskCheck, freeBytesAt } from "./disk-health.js";
+import { refuseLocalUploads, SHARED_NEEDS_ARCHIL, sharedStoreProblem } from "./shared-store.js";
 import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
@@ -207,7 +209,7 @@ import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgenticBody, type AgentRow, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
+import { type AgenticBody, type AgentRow, type McpCredentialMark, migrateMode, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
@@ -231,7 +233,7 @@ import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, 
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, deniedComputer, harnessDrops, issueOf, NOT_SET_UP, type RevisionComputer, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
-import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
+import { handedSecret, hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, RENEWAL_DRAIN_MS, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { GATEWAY_SETTING, modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
@@ -243,6 +245,7 @@ import { FAL_QUOTE_MAX_BODY } from "./fal-quote.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
+import { storeTurns } from "./store-turn.js";
 import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { hostModelPrices, priceMapNote } from "./model-prices.js";
@@ -474,6 +477,9 @@ export type ServeOptions = {
    *  stands by while another server holds the store, and this server's stop drains (Serve.handOver) before it closes.
    *  Refused on SQLite. */
   handoff?: HandoffSettings;
+  /** Serve beside the other servers of this store that say so too (shared-store.ts; AGENTRUN_SHARED_STORE). Refused where
+   *  what this server keeps itself would be missing on them (sharedStoreProblem). */
+  sharedStore?: boolean;
   /** A read-only directory of documents a workflow's `pdf_pages` calls read by file name (`--documents`); default
    *  AGENTRUN_SERVE_DOCUMENTS. */
   documents?: string;
@@ -1507,10 +1513,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const schemaName = onSqlite ? "main" : target.schema;
   // A handoff stands by on the Postgres owner lock alone: a SQLite store is one file one server opens.
   if (options.handoff && onSqlite) throw new TypeError(`${HANDOFF_ENV}=1 applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store is one file, which a second server never opens beside the first. Unset ${HANDOFF_ENV}.`);
+  if (options.sharedStore) {
+    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, sealKeyGiven: Boolean(handedSecret(SEAL_KEY_ENV)?.trim()), pairedDevices: Boolean(process.env.AGENTRUN_EMBEDDED_GRANT || process.env.AGENTRUN_EMBEDDED_GRANTS) });
+    if (problem !== undefined) throw new TypeError(problem);
+  }
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
     ...(options.onStoreLost ? { onOwnerLost: options.onStoreLost } : {}),
+    ...(options.sharedStore ? { shared: true } : {}),
     // A standby from the moment its open waits for another server's lock: its health says so and its requests are held.
     ...(options.handoff ? { handoff: {
       onStandby: () => { if (options.listener) standBy(options.listener); },
@@ -1538,7 +1549,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const registry = new TemplateRegistry(templates);
   // The marketplace's list (marketplace.ts), read when the console or a caller asks for it, never at the start.
   const marketplace = new Marketplace(options.marketplace !== undefined ? options.marketplace : marketplaceUrlOf(process.env, Boolean(options.faux)));
-  await loadImported({ registry, store, harnesses }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
+  const reloadImported = await loadImported({ registry, store, harnesses }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
   stopObservationRetention = await maintainObservations(new Observations(store), {
     onError: () => { process.stderr.write("agentrun-serve: observation retention failed; retrying on the next sweep\n"); },
   });
@@ -1573,6 +1584,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (a person told the token is there, a CLI that reads it) takes a dead token from it. A later start without one makes a
   // new file and token.
   if (given) await rm(join(data, TOKEN_FILE), { force: true });
+  // Before the seal key is recorded: a start refused here leaves the store as it was.
+  if (options.sharedStore && !(await inArchilMode(store, process.env))) throw new TypeError(SHARED_NEEDS_ARCHIL);
   // No start without a seal key (seal-key.ts), checked against the store before anything reads it: the one handed over,
   // else the one in the data directory beside the store, made at the first start with only its path printed. A store whose
   // secrets another key sealed is refused, in words, and no key is made over them. Every secret here is kept under it;
@@ -1700,7 +1713,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const row = await getMcpServer(mcpStore, name);
     return row !== undefined && (await offApiOnlyMcpOrigins(mcpStore, name, row)) !== undefined;
   };
-  const mcpServers = mcpServersOverStore(mcpStore, own(withSecrets(base, "own")), VERSION);
+  /** The turns this server's queues take on the store too, so another server's wait (store-turn.ts). */
+  const turnOn = (thing: string, what: string) => storeTurns(store, { keyOf: (name) => `${thing}.turn.${name}`, what });
+  const mcpServers = mcpServersOverStore(mcpStore, own(withSecrets(base, "own")), VERSION, undefined, turnOn("mcp_server", "the MCP server"));
   // A Composio cleanup reads every workspace's records before it removes a thing there (McpServersOverStore.registry).
   mcpServers.registry = store;
   if (options.githubMcpOrigin) mcpServers.appOrigin = options.githubMcpOrigin;
@@ -2452,7 +2467,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const archilFiles = archilUploads({ store, sealKey, env: archilEnv, ...(log ? { log } : {}), ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where the files routes find uploads now: the uploads disk in Mode 2, else this data directory. `make`: an upload,
    *  which makes the uploads disk when there is none. */
-  const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
+  const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? (make && options.sharedStore ? refuseLocalUploads() : uploads);
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
   const stopUploadRetention = startUploadRetention(archilFiles, store, uploadRetention, log);
   if (stopUploadRetention) stops.unshift(stopUploadRetention);
@@ -3045,6 +3060,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   const githubRoutes = githubSuggestionRoutes({
     settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, stopping,
+    onStore: turnOn("github", "the agent"),
     applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
     readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
@@ -3083,6 +3099,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (startServe's `store`).
     store: options.store ?? store,
     clock: options.triggerClock,
+    onStore: turnOn("trigger", "the trigger"),
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     adapters,
     unavailable: triggerUnavailable,
@@ -3109,6 +3126,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.apiOnly === true ? { hostOnly: true, ...(embeddedGrant ? { embeddedGrant } : {}) } : {}),
   });
   const composioTriggers = new ComposioTriggers({
+    onStore: turnOn("composio_project", "the Composio project"),
     control: options.composioControl ?? {},
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     sealed: triggerSettings.get("composio")!,
@@ -3210,6 +3228,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnly: () => options.apiOnly,
     control: () => options.composioControl ?? {},
     scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf,
+    onStore: turnOn("mcp_servers", "the MCP servers on"),
   });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
@@ -3938,7 +3957,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     digestOf: (parameters) => parametersDigest(sealKey, stable(parameters)),
   });
 
-  const applyTemplate = templateApply({
+  const { applyTemplate, resumeApply } = templateApply({
     prepareApply, twinsOf, updateDefinition, createAgentOf, reviseAgentOf, triggers,
     told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
@@ -4257,10 +4276,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
     jsonBody, bodyOf, bytesOf, byHost,
   });
-  const sealedModelLogins = modelLoginStore({ archil, byHost });
+  const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
-    bodyOf, idempotent, applyTemplate, mayHoldSecrets,
+    bodyOf, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
@@ -5003,7 +5022,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "startScript":
       case "answerScript":
       case "stopScript":
-        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf });
+        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf, owners: scriptOwners });
       case "listToolKeys":
         return await keyOwner.listToolKeys(res);
       case "saveToolKey":
@@ -5388,6 +5407,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let names: Set<string> | undefined;
   // The listener: the CLI's, bound early and answering warming until the takeover below (listen-first.ts), or a new one.
   const server = options.listener ?? createServer();
+  // A script of this server's says so in its id, for the store's other servers (remote-script.ts).
+  const scriptOwners = options.sharedStore ? new ScriptOwners(sealKey, () => ownAddress(server.address(), reach.blocks)) : undefined;
   // A request's headers come within 10 s, whatever its route: nothing sends more than a few kilobytes of them. Its body
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
@@ -5506,17 +5527,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   follower = followSettings({
     marks: async () => {
-      const { sealed_keys, trigger_settings, beside, ...rest } = await store.settings.marks({
+      const { sealed_keys, beside, ...rest } = await store.settings.marks({
         tool_settings: { keys: [TOOL_SETTINGS_KEY] },
         api_keys: { prefix: API_KEY_SETTING },
         beside: { keys: [TOOL_KEY_CHECKS_KEY, HARNESS_KEY_BINDS, GATEWAY_SETTING, ARCHIL_SETTINGS_KEY] },
       });
-      return { ...rest, trigger_settings, keys: `${sealed_keys} ${beside}` };
+      return { ...rest, keys: `${sealed_keys} ${beside}` };
     },
     parts: {
       tool_settings: async () => { if (await settings.reload()) recompose(); },
       api_keys: () => apiKeys.reload(),
       trigger_settings: reloadSecrets,
+      imported_templates: reloadImported,
       keys: followedKeys,
     },
     say: (fields) => (log ? log(logLine("settings", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("settings", fields)}\n`)),
@@ -5539,7 +5561,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Its own addresses, kept in the store for a runner in its own process whose own opt-in lets it reach loopback: its runs
   // never reach this server's ports there either (mcp-private-hosts.ts saveServerOwn). It listens already: a write that
   // fails stops the start and lets go of the port, as the start's other stops let go of the store and the locks.
-  await saveServerOwn(store, mcpServers.own).catch(async (error: unknown) => {
+  // Then each server of a shared store tells the others it answers callers, so one that drains may leave them to it: as
+  // the last step that can fail the start.
+  const settled = async () => {
+    await saveServerOwn(store, mcpServers.own);
+    const shell = await runnerShellNow();
+    if (options.sharedStore) await store.handoff?.markServing();
+    return shell;
+  };
+  const runnerShell = await settled().catch(async (error: unknown) => {
     server.closeAllConnections();
     await new Promise<void>((done) => server.close(() => done()));
     throw error;
@@ -5674,7 +5704,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     tokenMade: stored?.made ?? false,
     ...(setupUrl ? { setupUrl, setupOpen: openSetup } : {}),
     ...(consoleSessions ? { launchCode: consoleSessions.code } : {}),
-    boxesLine: boxesLine(boxOffers, enabledBoxes(env), boxAllow, boxesByDefault(env), await runnerShellNow()),
+    boxesLine: boxesLine(boxOffers, enabledBoxes(env), boxAllow, boxesByDefault(env), runnerShell),
     attachHub,
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
@@ -5686,7 +5716,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Once: a second call, at any time, is the first one's promise, so a close repeated after the next server started
     // never writes this data root's record again (the next server's, by then).
     close: () => (stopped ??= stop()),
-    ...(drain && options.handoff ? { handOver: () => drain.drain({ server, store: store.handoff, settings: options.handoff!, say: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) }) } : {}),
+    ...(drain && options.handoff ? { handOver: () => drain.drain({ server, store: store.handoff, shared: options.sharedStore === true, settings: options.handoff!, say: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) }) } : {}),
     // No per-run process drains here: the runner owns a run's turn, so a stop waits on none. A signed-in plan's renewal
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).
     // A handoff's drain (handOver) is not in it: whoever runs handOver before close adds drainBoundMs (cli.ts).

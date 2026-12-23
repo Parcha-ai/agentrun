@@ -173,6 +173,10 @@ export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly i
   { provider: "fireworks", id: "inkling-2-small", of: "accounts/fireworks/models/inkling-2-small" },
   // DeepSeek V4.1 Flash 1214, under the id a gateway gives it.
   { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
+  // The same model on Baseten ($0.25 input, $0.005 cached input, $1 output, https://www.baseten.co/pricing/, read
+  // 2026-12-23), the dearest of the providers a gateway may serve the bare id from: an id that names no provider takes
+  // the highest entry, so a hold on it covers whichever answers. An id that names Fireworks keeps Fireworks' price.
+  { provider: "baseten", id: "deepseek-v4.1-flash-1214", of: "deepseek-ai/DeepSeek-V4.1-Flash-1214" },
   { provider: "fireworks", id: "muse-spark-open", of: FIREWORKS_MUSE_SPARK_OPEN },
 ];
 

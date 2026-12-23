@@ -30,6 +30,9 @@ import type { ClaudeAgentSdk } from '../harness.js';
  * - A message sent at priority `next` while a call runs is folded into that
  *   turn (one result consumes both), as Claude Code does with a steer, and
  *   mirrored as the CLI does: a `queued_command` attachment naming its uuid.
+ * - Messages that wait when a turn starts are that turn's, joined as the CLI
+ *   joins them: one user entry with their words on a line each, under the last
+ *   one's uuid, the others' in `mergedSendUuids`.
  * - With `remoteModel`, what it says is a model request, as the CLI's is: a
  *   streamed Messages API POST, made by the "CLI" child itself (the runner),
  *   so the relay's model port sees the process the attach spawned as its
@@ -418,13 +421,16 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           }
         }
         for (;;) {
-          const m = await nextMessage();
-          if (!m || signal?.aborted) return;
-          const consumed = [m.uuid];
-          const text = typeof m.message.content === 'string' ? m.message.content : '';
-          fake.onMessage?.({ uuid: m.uuid, text, ...(m.priority ? { priority: m.priority } : {}) });
+          const first = await nextMessage();
+          if (!first || signal?.aborted) return;
+          const waiting = [first, ...inbox.splice(0)];
+          const m = waiting.at(-1);
+          const consumed: string[] = waiting.map((one) => one.uuid);
+          const words = waiting.map((one) => (typeof one.message.content === 'string' ? one.message.content : ''));
+          const text = words.join('\n');
+          waiting.forEach((one, i) => fake.onMessage?.({ uuid: one.uuid, text: words[i]!, ...(one.priority ? { priority: one.priority } : {}) }));
           parent = undefined;
-          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: text } };
+          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: text }, ...(waiting.length > 1 ? { mergedSendUuids: consumed.slice(0, -1) } : {}) };
           parent = u.uuid;
           await mirror([{ type: 'queue-operation', operation: 'enqueue' }, u]);
           // A note the harness put before the message (the sandbox's: a lost Drive) is not part of the command.

@@ -36,7 +36,7 @@ import {
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
-  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingGroup, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
+  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type MarkedTable, type SettingGroup, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
@@ -3339,10 +3339,11 @@ class SqliteStore implements Store, LeaseStore {
           const { clause, params } = "prefix" in group ? settingsPrefix(group.prefix) : { clause: `key IN (${group.keys.map(() => "?").join(", ")})`, params: [...group.keys] };
           return { name, sql: `SELECT ${mark} FROM settings WHERE ${clause}`, params };
         });
-        const parts = [...groups, ...["sealed_keys", "trigger_settings"].map((table) => ({ name: table, sql: `SELECT ${mark} FROM ${table}`, params: [] as string[] }))];
+        const tables = [{ name: "sealed_keys", of: mark }, { name: "trigger_settings", of: mark }, { name: "imported_templates", of: mark.replace("updated_at", "imported_at") }];
+        const parts = [...groups, ...tables.map(({ name, of }) => ({ name, sql: `SELECT ${of} FROM ${name}`, params: [] as string[] }))];
         // Each part's place in the list names it: a bound name would need a type on Postgres.
         const rows = await db.all<{ part: number | string; mark: string }>(parts.map(({ sql }, place) => sql.replace("SELECT ", `SELECT ${place} AS part, `)).join(" UNION ALL "), ...parts.flatMap(({ params }) => params));
-        return Object.fromEntries(rows.map((row) => [parts[Number(row.part)]!.name, row.mark])) as Record<keyof typeof watched | "sealed_keys" | "trigger_settings", string>;
+        return Object.fromEntries(rows.map((row) => [parts[Number(row.part)]!.name, row.mark])) as Record<keyof typeof watched | MarkedTable, string>;
       },
     };
 

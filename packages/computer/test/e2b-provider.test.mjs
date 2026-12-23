@@ -27,7 +27,7 @@ const { providerFor } = registry;
 const { E2B_ENV: ENV, settingsFromEnv, createHost, dialKit } = await import("../dist/conformance/e2b.js");
 const { checkExecStream, formatExecStream } = await import("../dist/conformance/exec-stream.js");
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../dist/daemon-version.js");
 const KEY = "e2b_fake_computer_key_0123456789";
 const COMPUTER = "agentrun.computer";
 const SPEC = { image: "desktop", lifetimeMs: 600_000, network: "none" };

@@ -6,12 +6,14 @@
 import { createHash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
 import { gunzipSync } from "node:zlib";
+import { DAEMON_VERSION as VERSION } from "../dist/daemon-version.js";
 import { PROTOCOL_VERSION } from "../dist/protocol.js";
 import { LOOPBACK_ROUTES } from "./fake-host.mjs";
 import { scriptOf } from "./fake-shell.mjs";
 import { netDevText } from "./net-dev.mjs";
 
-export const VERSION = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../package.json", import.meta.url), "utf8")).version;
+/** What computerd says in its hello, which every provider of it expects. */
+export { VERSION };
 export const KEY = "sk_fake_orgo_key_0123456789abcdef";
 export const WORKSPACE = "ws-0000-agentrun";
 export const API = "https://orgo.example/api";
