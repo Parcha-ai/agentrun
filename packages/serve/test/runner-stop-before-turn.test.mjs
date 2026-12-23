@@ -25,7 +25,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { CODEX_STANDIN_ENV } = await import("../dist/adapters.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
-const { WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { Fenced } = await import("../dist/store/index.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
@@ -142,7 +142,21 @@ async function world(t, harness, { lose = false } = {}) {
     },
   };
   const start = (name, leaseMs = 30_000) => {
-    const running = startRunner({ store: runnerStore, name, leaseMs, renewEveryMs: Math.min(10_000, leaseMs / 6), stopMarginMs: Math.min(5_000, leaseMs / 3), createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (given_, given) => (given_ === harness ? createAdapterLoop((claim, run) => tool.spec(given, run, deps, claim)) : undefined) }) });
+    // The dispatch chooses its loop after the launch read, which on a real runner takes seconds (the child's import): while `hold`
+    // is on, the read waits until a message row has been handed to the dispatch, so the message is buffered (dispatch.ts
+    // `early`, answered taken at once) and a Stop after it reaches the loop that is still starting.
+    let handed;
+    const handedOver = new Promise((resolve) => (handed = resolve));
+    const dispatch = createDispatchLoop({ launchOf: async (runId) => { if (state.hold) await handedOver; return store.runs.launch(runId); }, resolve: (given_, given) => (given_ === harness ? createAdapterLoop((claim, run) => tool.spec(given, run, deps, claim)) : undefined) });
+    const running = startRunner({ store: runnerStore, name, leaseMs, renewEveryMs: Math.min(10_000, leaseMs / 6), stopMarginMs: Math.min(5_000, leaseMs / 3), createLoop: (loopDeps) => {
+      const loop = dispatch(loopDeps);
+      const command = loop.command.bind(loop);
+      loop.command = async (row) => {
+        if (row.kind === "steer") handed();
+        return command(row);
+      };
+      return loop;
+    } });
     runners.push(running);
     return running;
   };
@@ -169,11 +183,8 @@ async function answeredOnce(w, previous, requests, withdrawn = true) {
 }
 
 for (const harness of Object.keys(TOOLS)) {
-  // The path a Stop takes with no loop: the run was made and its message and the Stop were written before any runner claimed
-  // it, so the runner ends it on the Stop's row alone (runner.ts endRetried, a claim from "queued": no loop, no computer, no
-  // tool) and the store's end decides what becomes of the message. (A Stop written while a claim's computer starts, with the
-  // message already waiting, is not delivered before the start ends: the runner hands rows over in order, and the message's
-  // delivery waits for the claim, adapter-loop.ts steer/readyOrOver, runner.ts delivery.)
+  // Test 1: a claim from "queued" with the message and the Stop already stored: the runner ends it on the Stop's row alone
+  // (runner.ts endRetried: no loop, no computer, no tool) and the store's end decides what becomes of the message.
   test(`${harness}: a message and the Stop written before the run's first claim: the Stop ends the run alone, the message is withdrawn and never sent, and a new message is answered once and alone`, { timeout: 240_000 }, async (t) => {
     const w = await world(t, harness);
     const message = await w.server.command(RUN, { kind: "steer", body: { text: "Not this one.", message_id: "m1" } });
@@ -191,25 +202,55 @@ for (const harness of Object.keys(TOOLS)) {
     await answeredOnce(w, stopped, 0);
   });
 
-  // The Stop is already there when the runner claims: the loop reads the message and the Stop in either order. Never a run
-  // after the Stop.
-  test(`${harness}: a message and a Stop already together at the claim: withdrawn, or taken and stopped, never run`, { timeout: 240_000 }, async (t) => {
+  // Test 4, the field path (runs claimed from "running"): the claim's loop is still being chosen when the message row comes, so
+  // the dispatch buffers it (dispatch.ts early, taken at once) and a Stop that comes while the computer starts reaches the
+  // starting loop. Its start is cut by the Stop's signal (adapter-loop.ts, specOf throws, the catch ends the run on the Stop's
+  // row alone), the message still untaken at that end. The start is never let go: only the abort ends it.
+  test(`${harness}: a Stop while the new computer starts, the message buffered ahead of it: the start is cut, the message is withdrawn and never sent, the run stays stopped, and a new message is answered once and alone`, { timeout: 240_000 }, async (t) => {
     const w = await world(t, harness);
     const runnerA = w.start("runner-a");
     const first = await w.settled("the first turn's end");
     const asked = w.tool.requests();
     await runnerA.close();
+    w.state.hold = true;
+    const message = await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Not this one.", message_id: "m1" } });
+    await w.server.flush?.();
+    w.start("runner-b");
+    await until(() => w.computers.starting === 1, "the new computer's start is held");
+    await sendCommand(w.server, RUN, { kind: "stop" });
+    await w.server.flush?.();
+    const stopped = await w.settled("the stopped run settles", first.endedAt ?? 0);
+    assert.equal(w.computers.cut, 1, "the Stop's signal cut the start: the path was hit");
+    assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
+    assert.equal((await w.rowOf(message.id)).refused, WITHDRAWN_BY_STOP, "the message is withdrawn");
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    const later = await w.server.runs.get(RUN);
+    assert.deepEqual([later.state, later.outcome, later.runner, later.epoch], [stopped.state, stopped.outcome, null, stopped.epoch], "no second claim");
+    assert.equal(w.tool.requests(), asked, "no model request for it");
+    assert.equal(w.computers.released, w.computers.made, JSON.stringify(w.computers));
+    await answeredOnce(w, stopped, asked);
+  });
+
+  // The Stop is already there when the runner claims: the loop reads the message and the Stop in either order. Never a run
+  // after the Stop.
+  test(`${harness}: a message and a Stop already together at a claim from running (the Stop buffered with the message): the start is cut, the message is withdrawn and never sent`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness);
+    const runnerA = w.start("runner-a");
+    const first = await w.settled("the first turn's end");
+    const asked = w.tool.requests();
+    await runnerA.close();
+    w.state.hold = true;
     const message = await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Not this one.", message_id: "m1" } });
     await sendCommand(w.server, RUN, { kind: "stop" });
     await w.server.flush?.();
     w.start("runner-b");
     const stopped = await w.settled("the stopped run settles", first.endedAt ?? 0);
     assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
-    const row = await w.rowOf(message.id);
-    assert.ok(row.refused === WITHDRAWN_BY_STOP || (row.refused === null && row.takenAt !== null), JSON.stringify(row));
+    assert.equal(w.computers.cut, 1, "the buffered Stop cut the start");
+    assert.equal((await w.rowOf(message.id)).refused, WITHDRAWN_BY_STOP);
     assert.equal(w.tool.requests(), asked, "no model request for it");
     await until(() => w.computers.released >= w.computers.made, "every computer is released");
-    await answeredOnce(w, stopped, asked, row.refused !== null);
+    await answeredOnce(w, stopped, asked);
   });
 }
 
@@ -237,7 +278,27 @@ for (const harness of ["claude-agent", "codex"]) {
     assert.equal(said.filter((line) => line === "user_message:Say it again.").length, 1, "its words once on the timeline");
     assert.ok(w.tool.requests() > asked, "the message was answered");
   });
+
+  // The Stop in that window, on the field path: the runner lost after the mark, the next claim's start cut by the Stop.
+  test(`${harness}: a Stop that cuts the next claim's computer start after a send was marked and lost: refused as possibly started, never sent again`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness, { lose: true });
+    const runnerA = w.start("runner-a");
+    const first = await w.settled("the first turn's end");
+    await runnerA.close();
+    w.state.losing = true;
+    const message = await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Say it again.", message_id: "m1" } });
+    await w.server.flush?.();
+    w.start("runner-b", 2_000);
+    await until(() => w.state.lost === 1, "the take is lost with the runner");
+    const sent = w.tool.requests();
+    w.state.hold = true;
+    w.start("runner-c", 2_000);
+    await until(() => w.computers.starting === 1, "the next claim's computer start is held");
+    await sendCommand(w.server, RUN, { kind: "stop" });
+    const stopped = await w.settled("the stopped run settles", first.endedAt ?? 0);
+    assert.equal(w.computers.cut, 1, "the Stop cut the start");
+    assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
+    assert.equal((await w.rowOf(message.id)).refused, STOPPED_WHILE_SENDING);
+    assert.equal(w.tool.requests(), sent, "it was never sent again");
+  });
 }
-// A Stop in that same window is the store's rule (stop-before-turn.test.mjs e2: STOPPED_WHILE_SENDING). With a row already
-// delivered to the loop, a Stop behind it is not delivered before the claim is ready (adapter-loop.ts steer/readyOrOver), so
-// no runner-level case reaches it.
