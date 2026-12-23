@@ -897,6 +897,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         declined: LAGGING_RESULT,
         deadline,
         main: () => synced(),
+        logged: () => logged,
         broken: (err) => broken(err),
         changed: () => rested(),
         hostFailed: (text) => hostFailed(text),

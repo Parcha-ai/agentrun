@@ -65,6 +65,8 @@ export interface ChildrenDeps {
   deadline: number;
   /** The main thread's rollout read into the log: what started a sub-agent is there before anything the sub-agent does. */
   main(): Promise<void>;
+  /** The calls of the main thread's rollout. */
+  logged(): ReadonlySet<string>;
   /** A thread's rollout can no longer be kept: the drive stops, as it does on the main one's. */
   broken(err: unknown): void;
   /** A sub-agent's turn started or ended. */
@@ -188,8 +190,12 @@ export class Children {
         declined: deps.declined,
         ...(deps.budget ? { budget: budget as ResultBudget } : {}),
         deadline: deps.deadline,
-        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's.
-        hostFailed: (text) => void (text.includes(': aborted by user') || deps.hostFailed(text)),
+        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. A script in the
+        // history it was started with is its parent's, answered there (a restart's answer to one has no status either).
+        hostFailed: (text, exec) => {
+          const before = record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged;
+          if (!text.includes(': aborted by user') && !before?.has(exec!)) deps.hostFailed(text);
+        },
         // Its rollout may open with a script of its parent's, whose end it never holds: Codex's own bound on a quiet host serves.
         timed: false,
       }),
