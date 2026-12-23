@@ -9,6 +9,10 @@ export const BACKGROUND_ORIGIN = { kind: "server", reason: "background_ended" } 
 const REQUEST = "agentrun:background-ended:";
 /** Joined by no comma: a harness that lists the ids a recovery carried splits them at one (codex's owedSubmissions). */
 export const backgroundRequest = (keys: readonly string[]): string => `${REQUEST}${keys.join("+")}`;
+/** The keys a request id names: none for an id that is not one of these texts'. A key holds no colon: what follows one
+ *  marks a text pi was sent again (adapter-loop.ts tellBackground). */
+export const backgroundKeys = (requestId: unknown): string[] =>
+  typeof requestId === "string" && requestId.startsWith(REQUEST) ? requestId.slice(REQUEST.length).split(":")[0]!.split("+") : [];
 /** How often the runner looks at the run's background processes while one may be running. */
 export const BACKGROUND_LOOK_MS = 5_000;
 /** How long the run holds after its last client left while a background command it started still runs (`alive`): the
@@ -27,9 +31,7 @@ export function backgroundIn(entries: readonly Row[]): { told: Set<string>; star
   const told = new Set<string>();
   for (const entry of entries) {
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
-    if (originOf(data?.origin)?.kind !== "server" || typeof data?.requestId !== "string" || !data.requestId.startsWith(REQUEST)) continue;
-    // A key holds no colon: what follows one marks a text pi was sent again (adapter-loop.ts tellBackground).
-    for (const key of data.requestId.slice(REQUEST.length).split(":")[0]!.split("+")) told.add(key);
+    if (originOf(data?.origin)?.kind === "server") for (const key of backgroundKeys(data?.requestId)) told.add(key);
   }
   const { ran } = toolCalls(entries, "bash_background");
   const promised = entries.slice(entries.findLastIndex((entry) => entry.kind === KINDS.end) + 1).some((entry) => {

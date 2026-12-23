@@ -334,3 +334,36 @@ test("a later claim finds a withdrawn text never sent again: told under a new id
   await until(() => /^Background process 1 ended/.test(lastUser(origin.sent.at(-1))), "the model reading it");
   await second.release();
 });
+
+test("a text still queued in pi as its runner is lost, and a command that ends before the next claim looks: each told once", { timeout: 30_000 }, async (t) => {
+  const box = running("bash a.sh");
+  box.start("2", "bash b.sh");
+  box.start("3", "npm run dev");
+  const origin = model();
+  // The job's own turn stays in flight, in this claim and in the next.
+  origin.hold(1);
+  const first = await scenario(t, { box, origin });
+  await until(() => origin.sent.length === 1, "the job's turn");
+  box.end("1", 1, "a failed\n");
+  await until(first.queuedText, "the first text queued behind the turn");
+  first.lost.abort();
+  await first.ended.catch(() => undefined);
+  box.end("2", 3, "b failed\n");
+  first.clock.now += 120_000;
+  const later = { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } };
+  armBackground(later.hands);
+  const answer = origin.hold(2);
+  const second = await scenario(t, { box: later, on: first, origin });
+  await until(() => origin.sent.length === 2, "the turn again");
+  await quiet();
+  const ids = (await second.records()).submissions.map((one) => one.requestId).filter((id) => id?.startsWith("agentrun:background-ended:"));
+  assert.deepEqual(ids, box.keys().slice(0, 2).map((key) => backgroundRequest([key])), "one text for each");
+  answer();
+  await until(async () => (await second.told()).length === 2, "both told");
+  await until(() => endsIn(origin.sent.at(-1)).length === 2, "the model reading both");
+  await quiet();
+  const texts = endsIn(origin.sent.at(-1)).map(textOf);
+  assert.match(texts[0], /^Background process 1 ended/);
+  assert.doesNotMatch(texts[1], /Background process 1 /);
+  await second.release();
+});

@@ -29,7 +29,7 @@ import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { armBackground, backgroundAlive, type Hands, lookBackground, onBackgroundChange } from "@parcha/agentrun-kernel/kernel";
-import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
+import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -1458,6 +1458,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
     afterTurn.push(message);
     return true;
+  };
+
+  /** `ends` as the texts that tell them: one, but for what an earlier claim gave pi and pi has yet to place, told as that
+   *  claim did, under the id pi knows it by. In one text with what ended since, it would be told twice. */
+  const tellTogether = async <End extends { readonly key: string }>(ends: readonly End[]): Promise<End[][]> => {
+    if (ends.length < 2 || cliRecord || !harness || !root) return [[...ends]];
+    const rootId = root.id;
+    let rest = [...ends];
+    const groups: End[][] = [];
+    for (const one of (await harness.inspect(context)).submissions) {
+      const keys = one.conversationId === rootId ? backgroundKeys(one.requestId) : [];
+      const group = keys.map((key) => rest.find((end) => end.key === key)).filter((end) => end !== undefined);
+      if (!group.length || group.length < keys.length) continue;
+      groups.push(group);
+      rest = rest.filter((end) => !group.includes(end));
+    }
+    return rest.length ? [...groups, rest] : groups;
   };
 
   /** A person's message placed (steer): as the run's next turn, into the turn in flight, or after it. */
@@ -3687,8 +3704,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const ends = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
               showTasks();
               if (!ends?.length || (await wrapUp()) !== undefined) return;
-              const keys = ends.map((end) => end.key);
-              if (await tellBackground(backgroundWords(ends, deps.redact), keys)) for (const key of keys) toldNow.add(key);
+              for (const group of await tellTogether(ends)) {
+                const keys = group.map((end) => end.key);
+                if (await tellBackground(backgroundWords(group, deps.redact), keys)) for (const key of keys) toldNow.add(key);
+              }
             } catch (error) {
               options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
             } finally {
