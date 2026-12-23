@@ -196,11 +196,72 @@ test("a raise written after the message and before its claim lands on top of the
   const sent = await at.send(runId, { max_cost_usd: 2 });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.equal((await at.read(runId)).cost.cap_usd, 2);
-  assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: sent.body.message_id })).status, 200);
+  // A second lower cap while the first turn is not over: refused, nothing written.
+  const before = (await at.store.commands(runId, 0)).length;
+  const second = await at.send(runId, { max_cost_usd: 1 });
+  assert.equal(second.status, 409, JSON.stringify(second.body));
+  assert.equal((await at.store.commands(runId, 0)).length, before);
+  // A raise that names the message is taken, back up to the old figure too.
+  assert.equal((await at.raise(runId, { max_cost_usd: 5, after_message_id: sent.body.message_id })).status, 200);
   const close = await startInProcessRunner(at.data, { runnerTiming: { name: at.beside.runner, incarnation: at.beside.incarnation } });
   t.after(() => close());
   const done = await at.settle(runId, () => at.posts().length === 3);
-  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 3], JSON.stringify(done));
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 5], JSON.stringify(done));
+});
+
+test("a runner that dies before it journals the lower cap leaves it in force for the next claim", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId, spent } = await at.waiting();
+  await at.closeRunner();
+  const cap = spent * 1.0001;
+  assert.equal((await at.send(runId, { max_cost_usd: cap })).status, 202);
+  const timing = { name: at.beside.runner, incarnation: at.beside.incarnation };
+  let dying;
+  let died = false;
+  dying = await startInProcessRunner(at.data, { runnerTiming: timing, failJournalCommit: () => {
+    died = true;
+    dying?.kill();
+    return new Error("the runner died (a test's fault)");
+  } });
+  t.after(() => dying.kill());
+  for (let tries = 0; !died && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(died, "the claim reached its first journal commit");
+  assert.equal(at.posts().length, 2, "no request before the lower cap is journaled");
+  const close = await startInProcessRunner(at.data, { runnerTiming: timing });
+  t.after(() => close());
+  const paused = await at.settle(runId, async () => false).catch(() => at.read(runId));
+  assert.deepEqual([paused.pending?.kind, paused.cost.cap_usd, at.posts().length], ["budget", cap, 2], JSON.stringify(paused));
+});
+
+test("a raise left untaken from before a stop is over by the stop's end, and never undoes the lower cap", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  await at.closeRunner();
+  // A runner that dies at its second write, before any request, so the raise and the stop find the run claimed and nothing takes the raise.
+  let dying;
+  let died = false;
+  const timing = { name: at.beside.runner, incarnation: at.beside.incarnation };
+  dying = await startInProcessRunner(at.data, { runnerTiming: { ...timing, leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500, pollMs: 50, commandPollMs: 50 }, failJournalCommit: (n) => {
+    if (n < 2) return undefined;
+    died = true;
+    dying?.kill();
+    return new Error("the runner died (a test's fault)");
+  } });
+  t.after(() => dying());
+  const runId = await at.start();
+  for (let tries = 0; !died && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal((await at.raise(runId, { max_cost_usd: 8 })).status, 200);
+  assert.ok((await at.api("POST", `/runs/${runId}/stop`, {})).status < 300);
+  const raiseRow = async () => (await at.store.commands(runId, 0)).find((command) => command.kind === "raise");
+  assert.equal((await raiseRow()).takenAt, null, "the raise is untaken at the stop");
+  const close = await startInProcessRunner(at.data, { runnerTiming: timing });
+  t.after(() => close());
+  for (let tries = 0; (await at.store.runs.get(runId)).state !== "stopped" && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  const old = await raiseRow();
+  assert.notEqual(old.takenAt, null, "no raise is left to take once the run is stopped");
+  const sent = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
 });
 
 test("a lowering entry drops the older raise's ceiling and key figure, and an earlier build's runner refuses the message", async () => {
