@@ -241,7 +241,7 @@ export const COMPUTER_NOTE = "agentrun.computer_note";
 export const BROWSERS_UNHELD = "agentrun.browsers_unheld";
 /** The run's synced folder's final sync, made before its end or park was written (serve's runner/final-sync.ts), failed or
  *  did not finish within its deadline: `words` say writes since the last sync may be missing, `code` why (`timeout`
- *  past its deadline, `deadline_ms`), `timed_out`. Never the provider's words. A row of its own, the server's, as the
+ *  past its deadline, `deadline_ms`), `timed_out`, `at` when (ms). Never the provider's words. A row of its own, the server's, as the
  *  wrap-up's; no request, no cost. */
 export const FOLDER_SYNC_FAILED = "agentrun.folder_sync_failed";
 /** A tool call with no price, run outside the run's cost and its cap (an MCP tool its owner set no price for): `tool`,

@@ -6,10 +6,11 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import * as durable from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { FINAL_SYNC_MS, finalSyncRelease, registerComputerRelease } from "../dist/runner/final-sync.js";
+import { FINAL_SYNC_MS, finalSyncRelease, keepOf, registerComputerRelease } from "../dist/runner/final-sync.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { hostLifecycle } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { folderSyncFailedOf } from "../dist/run-view.js";
 import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
 
 /** A run's root over an in-memory journal, its entries read back in order. */
@@ -59,6 +60,23 @@ test("a final sync that fails is said once on the run's root, under the claim, a
   const rows = timelineOf(await root.entries(), { settled: true }).filter((row) => row.origin === "server");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].text, said[0].data.words);
+});
+
+test("the run's view names the newest final sync that did not land by its reason, in the words its root says: out of time, its computer gone, or any other failure", async (t) => {
+  const root = await runRoot(t);
+  const release = (answer, deadlineMs) => finalSyncRelease(computer(answer).finalSync, { ...told([]), ...(deadlineMs ? { deadlineMs } : {}) })(root.harness);
+  const viewed = async () => folderSyncFailedOf(await root.entries());
+  await release(() => ({ ok: true, value: undefined }));
+  assert.equal(await viewed(), undefined, "one that lands is not named");
+  await release(() => new Promise(() => {}), 50);
+  assert.equal((await viewed()).reason, "timeout");
+  await release(() => ({ ok: false, error: { code: "gone", message: PROVIDER_WORDS } }));
+  assert.equal((await viewed()).reason, "computer_gone");
+  await release(() => ({ ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } }));
+  assert.deepEqual(await viewed(), { reason: "failed", message: (await root.said()).at(-1).data.words, at: new Date((await root.said()).at(-1).data.at).toISOString() });
+  assert.ok(Math.abs(Date.parse((await viewed()).at) - Date.now()) < 60_000, "the time it failed");
+  await release(() => ({ ok: true, value: undefined }));
+  assert.equal((await viewed()).reason, "failed", "a later one that lands takes none back");
 });
 
 test("a final sync that throws is said as a failure, never thrown on to the run's release", async (t) => {
@@ -155,6 +173,25 @@ test("every run with a synced folder registers its final sync and then its booki
   registerComputerRelease(life.register, { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, told([]));
   for (const hook of life.beforeRelease) await hook({ commit: async () => {} });
   assert.deepEqual(order, ["sync", "settle"]);
+});
+
+test("a park's keep whose own copy of the folder failed or ran out of time is said on the run's root, and keeps nothing; one refused for any other reason, or one that keeps, says nothing", async (t) => {
+  const kept = async (keepRow, lostAtKeep) => {
+    const root = await runRoot(t);
+    const asked = [];
+    const keep = keepOf({ keeps: "sandbox", keepRow: async (deadline) => (asked.push(deadline), keepRow), finalSync: { provider: "daytona", lostAtKeep: async () => lostAtKeep } });
+    assert.equal(await keep(1_234, root.harness), keepRow);
+    assert.deepEqual(asked, [1_234], "asked once, with the deadline");
+    return (await root.said()).map(({ data }) => ({ code: data.code, timed_out: data.timed_out, deadline_ms: data.deadline_ms, provider: data.provider, at: typeof data.at }));
+  };
+  assert.deepEqual(await kept(false, { code: "unavailable" }), [{ code: "unavailable", timed_out: false, deadline_ms: FINAL_SYNC_MS, provider: "daytona", at: "number" }]);
+  assert.deepEqual(await kept(false, { code: "timeout" }), [{ code: "timeout", timed_out: true, deadline_ms: FINAL_SYNC_MS, provider: "daytona", at: "number" }]);
+  assert.deepEqual(await kept(false, undefined), [], "refused for another reason");
+  assert.deepEqual(await kept(true, undefined), [], "kept");
+  const root = await runRoot(t);
+  assert.equal(await keepOf({ keeps: "desktop", keepRow: async () => false })(undefined, root.harness), false, "a computer with no synced folder");
+  assert.deepEqual(await root.said(), []);
+  assert.equal(keepOf({ keepRow: async () => true }), undefined, "a computer that keeps nothing has no keep");
 });
 
 /** A spec's lifecycle as the loop makes it (adapter-loop.ts hostLifecycle), for registerComputerRelease to fill. */

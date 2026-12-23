@@ -1314,6 +1314,7 @@ __all__ = [
     "RunFactoryObservation",
     "RunFile",
     "RunFileList",
+    "RunFolderSyncFailed",
     "RunHostScope",
     "RunImportedFrom",
     "RunLearning",
@@ -7950,6 +7951,7 @@ class Run(_RunRequired, total=False):
     idle_paused: Literal[True]
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
+    folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -8189,6 +8191,12 @@ class RunPaidCallsRefusedItem(TypedDict):
     provider: str
     allowance: Literal["none", "short"] | None
     calls: int
+
+
+class RunFolderSyncFailed(TypedDict):
+    reason: Literal["timeout", "computer_gone", "failed"]
+    message: str
+    at: str | None
 
 
 class RunRefusedMessagesItem(TypedDict):
