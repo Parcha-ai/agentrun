@@ -50,9 +50,9 @@ export async function deployment(t, bounds) {
   };
   return {
     schema,
-    async start(name, more = {}) {
+    async start(name, more = {}, args = []) {
       const port = await freePort();
-      return this.spawned(name, port, ["--data", join(root, name), "--port", String(port), "--faux", FAUX, "--no-runner"], more);
+      return this.spawned(name, port, ["--data", join(root, name), "--port", String(port), "--faux", FAUX, "--no-runner", ...args], more);
     },
     /** Applies the schema's migrations, as a deploy's own step does before its servers start. */
     async migrate() {

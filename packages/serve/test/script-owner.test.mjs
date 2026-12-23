@@ -30,7 +30,8 @@ test("a server's own address: the one it is bound to, else its IPv4 one, one in 
   const v4 = (address, internal = false) => ({ address, family: "IPv4", internal });
   const interfaces = () => ({ lo: [v4("127.0.0.1", true)], eth0: [v4("192.168.1.5")], eth1: [v4("10.32.4.5")] });
   const any = { address: "::", port: 80 };
-  assert.deepEqual(ownAddress({ address: "127.0.0.1", port: 80 }, [], interfaces), { host: "127.0.0.1", port: 80 });
+  assert.deepEqual(ownAddress({ address: "192.168.1.5", port: 80 }, [], interfaces), { host: "192.168.1.5", port: 80 });
+  for (const address of ["127.0.0.1", "127.0.0.2", "::1"]) assert.equal(ownAddress({ address, port: 80 }, [], interfaces), undefined, `${address}: each other server's own`);
   assert.deepEqual(ownAddress(any, [], interfaces), { host: "192.168.1.5", port: 80 });
   assert.deepEqual(ownAddress(any, [{ base: (10 << 24) + (32 << 16), bits: 14 }], interfaces), { host: "10.32.4.5", port: 80 });
   assert.equal(ownAddress(any, [], () => ({ lo: [v4("127.0.0.1", true)] })), undefined);

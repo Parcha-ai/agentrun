@@ -12,6 +12,7 @@ import { type AddressInfo, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { ApiError } from "./errors.js";
 import { inBlock, type Interfaces, type Ipv4Block, ipv4Of } from "./live-reach.js";
+import { loopbackBound } from "./serves-others.js";
 
 export type ServerAddress = { readonly host: string; readonly port: number };
 
@@ -25,9 +26,11 @@ const PASSED_HEADER = "x-agentrun-script-passed";
 const OF_ONE_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "expect"]);
 
 /** Where the store's other servers reach the one listening `at`: the address it is bound to, or, bound to every one, its
- *  own IPv4 address, one in the runners' `blocks` first. Undefined when it has none. */
+ *  own IPv4 address, one in the runners' `blocks` first. Undefined when it has none, as a server bound to loopback (behind
+ *  a proxy of its own machine) has none: there the address is each other server's own. */
 export function ownAddress(at: AddressInfo | string | null, blocks: readonly Ipv4Block[] = [], interfaces: Interfaces = networkInterfaces): ServerAddress | undefined {
   if (at === null || typeof at === "string") return undefined;
+  if (loopbackBound([at.address])) return undefined;
   if (at.address !== "0.0.0.0" && at.address !== "::") return { host: at.address, port: at.port };
   const own = Object.values(interfaces()).flatMap((many) => many ?? []).filter((one) => one.family === "IPv4" && !one.internal).map((one) => one.address);
   const inside = own.find((address) => {
