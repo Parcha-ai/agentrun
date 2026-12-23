@@ -24,7 +24,7 @@ const { MODAL } = await import("../dist/descriptors/modal.js");
 const { unpackLabels: labelsIn, packLabels } = await import("../dist/hosted/values.js");
 const { ModalProvider } = modal;
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../dist/daemon-version.js");
 const SPEC = { image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none" };
 const APP = "computers";
 const COMPUTER = "agentrun.computer";

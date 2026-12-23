@@ -1,14 +1,13 @@
 // The daemon of another version every conformance module's drifted twin runs, built with Go for the drift case.
 import { execFile } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DAEMON_VERSION } from "../daemon-version.js";
 
-const VERSION: string = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
-
-/** The version a drifted daemon reports: this package's, which every provider reports, with -drift. */
-export const DRIFT_VERSION = `${VERSION}-drift`;
+/** The version a drifted daemon reports: the daemon's own, which every provider of it reports, with -drift. */
+export const DRIFT_VERSION = `${DAEMON_VERSION}-drift`;
 
 /** Go's own settings and the target, and nothing else of this process's environment: never a key. */
 function goEnv(arch: string): Record<string, string> {

@@ -10,13 +10,15 @@ import { gunzipSync } from "node:zlib";
 import { DEADLINE_LABEL } from "../dist/drift.js";
 import { HostError } from "../dist/host.js";
 import { EGRESS_POLICY as POLICY, EGRESS_RELAY as RELAY } from "../dist/hosted/network.js";
+import { DAEMON_VERSION as VERSION } from "../dist/daemon-version.js";
 import { MAX_CHUNK_BYTES, PROTOCOL_VERSION } from "../dist/protocol.js";
 import { tarOf } from "../dist/tar.js";
 import { GOOD_PREFLIGHT, mountsOf, rootVerb } from "./fake-archil.mjs";
 import { scriptOfWords } from "./fake-shell.mjs";
 import { netDevText } from "./net-dev.mjs";
 
-export const VERSION = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../package.json", import.meta.url), "utf8")).version;
+/** What computerd says in its hello, which every provider of it expects. */
+export { VERSION };
 export const DAEMON = "/opt/agentrun/computerd";
 export const LINUX_GROUPS = ["exec", "files", "processes"];
 export const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"];
