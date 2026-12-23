@@ -372,7 +372,8 @@ async function eraseLaunchSecrets(tx: Pick<SqliteExecutor, "run">, runId: string
 
 /** A person's stop given before the turn began withdraws the person's messages sent before it: each untaken one is refused
  *  with WITHDRAWN_BY_STOP, so the stop's end does not open the run again for it. Only for a run stopped by a person (state
- *  'stopped', outcome 'stopped') that has a stop row, not refused: S, the newest by id, never by clock. A message is a
+ *  'stopped', outcome 'stopped') that has a stop row of this end's: S, the newest by id, never by clock, that is not refused
+ *  and is untaken or in this end's own takes (`takes`). A stop an earlier end took withdraws nothing here. A message is a
  *  person's own when its row names no origin and no feedback and does not say `reopens: false`. A message after S, and the
  *  rows of any other kind, are left to the end's usual handling. */
 async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect, endEntry: number | undefined, takes: readonly number[]): Promise<void> {
