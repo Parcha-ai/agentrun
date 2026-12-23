@@ -92,17 +92,17 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @connectrpc/connect-web | 2.3.0 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @connectrpc/connect | 2.3.0 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @e2b/dockerfile-utils | 0.1.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
-| @earendil-works/chord | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-agent-core | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-ai | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-codemode | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-coding-agent | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-durable | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/chord | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/pi-agent-core | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-ai | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-codemode | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
+| @earendil-works/pi-coding-agent | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-durable | 1.11.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-images | 0.1.1 | MIT | agentrun, pi-browser, serve | no | 1 |
-| @earendil-works/pi-mcp | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-schema | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-telemetry | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-tui | 1.8.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-mcp | 1.11.0 | MIT | agentrun, serve | no | 1 |
+| @earendil-works/pi-schema | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-telemetry | 1.11.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-tui | 1.11.0 | MIT | agentrun, serve | no | 1 |
 | @emnapi/core | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/runtime | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/wasi-threads | 2.2.0 | MIT | eve | yes | 1 |
@@ -467,7 +467,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | mime-types | 2.1.35 | MIT | agentrun, pi-browser, serve, slack | no | 1 |
 | mime-types | 3.0.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | minimatch | 11.0.10 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
-| minimatch | 11.0.9 | BlueOak-1.0.0 | agentrun, serve | no | 1 |
+| minimatch | 11.0.13 | BlueOak-1.0.0 | agentrun, serve | no | 1 |
 | minipass | 7.1.3 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
 | modal | 0.11.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | ms | 2.1.3 | MIT | agentrun, client, decisions, eve, import, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -569,7 +569,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | safer-buffer | 2.1.2 | MIT | agentrun, client, computer, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | scheduler | 0.23.2 | MIT | workflow-ui | no | 1 |
 | selderee | 0.12.0 | MIT | agentrun, serve | no | 1 |
-| semver | 7.8.5 | ISC | agentrun, serve | no | 1 |
+| semver | 7.8.6 | ISC | agentrun, serve | no | 1 |
 | send | 1.2.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | serve-static | 2.2.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | setprototypeof | 1.2.0 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |

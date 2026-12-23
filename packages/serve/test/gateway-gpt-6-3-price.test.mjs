@@ -1,4 +1,4 @@
-// GPT-6.3 Sol and Astra (local-models.ts ADDED_MODELS): pi-ai's catalog lists neither, so serve adds both, and a model
+// GPT-6.3 Sol and Astra: pi-ai's catalog lists Astra alone, so serve adds Sol (local-models.ts ADDED_MODELS), and a model
 // gateway serving one has its price from the first request: a capped run on it is let through the launch check
 // (unpricedModels, blockersOf) instead of refused with "has no price here". Astra is offered in the Model picker on
 // OpenAI's key and OpenRouter's; Sol (not launched) is offered on neither.
@@ -62,7 +62,7 @@ test("the Model picker offers gpt-6.3-astra and never gpt-6.3-sol, on OpenAI's k
     for (const harness of ["pi", "codex", "opencode"]) {
       const offered = await pickerCandidates(env, harness);
       const what = `${Object.keys(env)[0]} on ${harness}`;
-      assert.deepEqual(offered.filter((ref) => ref.includes("gpt-6.3")).map((ref) => ref.slice(ref.lastIndexOf("/") + 1)), launched, what);
+      assert.deepEqual(offered.map((ref) => ref.slice(ref.lastIndexOf("/") + 1)).filter((id) => /^gpt-6\.3-(?:sol|astra)$/.test(id)), launched, what);
       for (const sibling of Object.values(SIBLING)) assert.ok(offered.some((ref) => ref.endsWith(`openai/${sibling}`)), `${what}: ${sibling}`);
     }
   }

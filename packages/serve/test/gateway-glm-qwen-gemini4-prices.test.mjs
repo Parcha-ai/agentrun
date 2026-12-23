@@ -30,7 +30,7 @@ const PRICES = {
   "gemini-4-neon": { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 },
   "gemini-4-hydrogen": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
   // Gemini Helium, Hydrogen's successor, at Hydrogen's prices (https://ai.google.dev/gemini-api/docs/pricing, read
-  // 2026-12-18): serve's own catalog row (local-models.ts ADDED_MODELS), as pi-ai 1.8.0 does not list it.
+  // 2026-12-18): serve's own google-vertex row (local-models.ts ADDED_MODELS), as pi-ai 1.11.0 does not list it there.
   "gemini-helium": { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 },
 };
 

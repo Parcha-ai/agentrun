@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { priceOf } from "../dist/adapters.js";
-import { catalogPrice, catalogPrices, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
+import { catalogPrice, catalogPrices, gatewayOutputCeiling, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 
 const ON_GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
 const WONDER = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
@@ -47,4 +47,17 @@ test("Spark Open's uncached prompt, reported as cache writes, is booked at the i
   // 40,000 x $1.25 + 60,000 x $0.15 + 2,000 x $4.25 a million = $0.0675.
   const cost = priceOf({ model, models, unpriced })(model.modelId, { input: 0, cacheWrite: 40_000, cacheRead: 60_000, output: 2_000 });
   assert.ok(Math.abs(cost - 0.0675) < 1e-9, `${cost}`);
+});
+
+test("each Muse route may answer with the gateway's most output tokens, not the 32,000 of a model nothing lists", async () => {
+  const catalog = await catalogPrices();
+  for (const id of Object.keys(PRICES)) {
+    assert.equal(gatewayOutputCeiling(catalog, id, undefined), 64_000, id);
+    assert.equal(gatewayOutputCeiling(catalog, `${MODEL_PROVIDER}/${id}`, MODEL_PROVIDER), 64_000, `${MODEL_PROVIDER}/${id}`);
+  }
+});
+
+test("Glimmer 1.5 on OpenRouter asks for no more output than its providers serve", async () => {
+  const { models, model } = await runModels({ OPENROUTER_API_KEY: "k" }, "openrouter/meta/muse-glimmer-1.5");
+  assert.equal(models.getModel(model.provider, model.modelId)?.maxTokens, 65_536);
 });
