@@ -42,6 +42,9 @@ function repository(t) {
   return { root, record, daemon, write, commit, digest };
 }
 
+/** This checkout's version with its last number one higher: what a changed daemon is recorded with. */
+const NEXT_VERSION = DAEMON_VERSION.replace(/\d+$/, (last) => String(Number(last) + 1));
+
 test('a daemon source changed with nothing recorded fails; recorded without a raised version fails; raised passes', t => {
   const { root, record, daemon, commit, digest } = repository(t);
   daemon('package main\n');
@@ -57,7 +60,7 @@ test('a daemon source changed with nothing recorded fails; recorded without a ra
   record({ version: '0.1.0-beta.1201' });
   commit();
   assert.throws(() => check(root, base), /raise DAEMON_VERSION above/);
-  record({ version: '0.1.0-beta.1203' });
+  record({ version: NEXT_VERSION });
   commit();
   assert.equal(check(root, base).source, digest());
 });
