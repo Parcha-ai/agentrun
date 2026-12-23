@@ -118,6 +118,7 @@ test("a pi turn's wait that settles before any abort answers as before: complete
     harness: {
       root: async () => ({ id: 1, configure: async () => {}, submit: async () => ({ id: 7, wait: async () => ({ status: "done" }) }), abort: async () => {} }),
       commit: async (work) => work({ submissionByRequest: () => undefined }),
+      inspect: async () => ({ submissions: [] }),
     },
   };
   const adapter = piAdapter({ redact: heldRedactor((text) => text), run, model: "claude-sonnet-5-5", provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" } });
