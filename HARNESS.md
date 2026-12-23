@@ -10,6 +10,9 @@ without changing AgentRun:
 - **A harness module**: a small package that the server's owner installs beside the server, for an agent a recipe
   can't describe. Most of this page is about it.
 
+To give a harness a terminal on a person's own machine (`agentrun codex`, `agentrun claude`, `agentrun pi`), follow
+[docs/adding-a-terminal.md](docs/adding-a-terminal.md) once its loop runs.
+
 The module tells serve what the harness is (its facts) and how to start it for one run. serve does the rest the way it
 does for its own harnesses: which models the harness is offered, which key rows name it, what its offer says when
 something is missing, how its tool calls are gated, and how each model request is booked against the run's cap.

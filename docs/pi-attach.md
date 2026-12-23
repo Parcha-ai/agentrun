@@ -62,3 +62,12 @@ by the same code as Claude's (`runner/claude-run-screen.ts`, whose rules are unc
 - `set_model`, `compact`, `bash`, and every other command: the run decides these itself.
 - An image, or any field beside the text: the run takes text alone from a terminal.
 - A turn past 20,000 characters, and one past 256 still waiting.
+
+## What is not built yet
+
+Codex and Claude Code runs have these, and pi runs do not ([the checklist](adding-a-terminal.md) has a row for each).
+
+- The agent is not told when a background command ends. It has to ask, with `bash_output` or `bash_list`.
+- A background command does not hold the run open. The run ends about 30 seconds after its last terminal leaves, and its
+  commands end with it.
+- An idle run with a terminal open does not pause. It keeps its runner until the terminal leaves.

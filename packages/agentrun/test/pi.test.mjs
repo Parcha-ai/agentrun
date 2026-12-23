@@ -50,10 +50,10 @@ const frame = (op, payload) => {
 const HISTORY = { history: [{ role: "user", content: "hello from the history", timestamp: 1 }], open: false, model: PI_MODEL };
 
 /** The server. Agents by id (`agents`, each a definition; one POSTed is kept); `hosted` answers capabilities as AgentRun
- *  cloud's; the run run-7, read `status`. Each upgrade is answered by `answers` in turn (a status, or `{ status, body }`
+ *  cloud's; the run run-7, read `status` and `pending`. Each upgrade is answered by `answers` in turn (a status, or `{ status, body }`
  *  a refusal), else 101 and the history; `closeWith` ({ code, reason }) closes each socket past the first (the TUI's,
  *  after the wait's probe) once its history is out. */
-async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, status = "running" } = {}) {
+async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, status = "running", pending } = {}) {
   const seen = { requests: [], made: [], creates: [], upgrades: [], cancels: 0 };
   const sockets = new Set();
   const server = createServer(async (req, res) => {
@@ -76,7 +76,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status, pending });
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
     notFound();
@@ -223,4 +223,33 @@ test("the server's close of the TUI's socket is said with its reason made inert,
   assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
   assert.match(ended.err(), /^  To continue it: agentrun runs message run-7 --content TEXT --base-url http:\S+, then attach again$/m);
   assert.equal(over.seen.cancels, 0);
+});
+
+test("a run with no session to dial again is read for why: one that waits for an approval keeps the TUI, which says so and attaches once it goes on; at its cap, the raise is said; ended, its end", { timeout: 60_000 }, async (t) => {
+  const gone = { status: 404 };
+  const asked = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone, gone], status: "input_required", pending: { kind: "approval", tool: "bash" } });
+  const run = pi(t, ["--run", "run-7", "--base-url", asked.base]);
+  await until(async () => run.over() || (await run.term.screen()).includes("waits for your approval of bash in the console"), "the approval said");
+  await drawn(run);
+  assert.equal(run.over(), false, run.err());
+  assert.equal(asked.seen.upgrades.length, 4, "the wait's probe, then the TUI's dials until the run had a session again");
+
+  // Left while it waits: what it waits for is said, never that it ends in a short while.
+  const parked = await standIn(t, { agents: { box: SANDBOX }, answers: [101, ...Array(20).fill(gone)], status: "input_required", pending: { kind: "approval", tool: "bash" } });
+  const left = pi(t, ["--run", "run-7", "--base-url", parked.base]);
+  await until(async () => left.over() || (await left.term.screen()).includes("waits for your approval of bash"), "the approval said");
+  left.term.type("\x04");
+  assert.equal(await within(left.code), 0, left.err());
+  assert.match(left.err(), /^agentrun pi: run run-7 waits for your approval of bash in the console, and goes on once it has your answer\. To attach again then: agentrun pi --run run-7/m);
+  assert.doesNotMatch(left.err(), /then ends/);
+
+  const capped = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone], status: "input_required", pending: { kind: "budget", cap_usd: 0.15, suggested_cap_usd: 0.18 } });
+  const atCap = pi(t, ["--run", "run-7", "--base-url", capped.base]);
+  assert.equal(await within(atCap.code), 1, atCap.err());
+  assert.match(atCap.err(), /^agentrun pi: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 0\.18 --base-url http:\S+, then attach again\.$/m);
+
+  const over = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone], status: "completed" });
+  const ended = pi(t, ["--run", "run-7", "--base-url", over.base]);
+  assert.equal(await within(ended.code), 0, ended.err());
+  assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
 });
