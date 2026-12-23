@@ -167,6 +167,8 @@ export class CodexAttachHub implements AttachPoint {
   private readonly resuming = new Map<AttachClient, { pending: number; kept: RpcMessage[]; ok: boolean }>();
   /** Each client's unsubscribes so far: a resume answered after one subscribes no one (the client said it was done). */
   private readonly unsubscribes = new Map<AttachClient, number>();
+  /** The sub-agents' threads each client unsubscribed from: it hears nothing of them until it resumes them. */
+  private readonly left = new Map<AttachClient, Set<string>>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
   /** The sub-agents of the last app-server, while none is linked. */
@@ -279,6 +281,8 @@ export class CodexAttachHub implements AttachPoint {
 
   /** A message to one client: one whose send throws loses it, and no other client or the session does. */
   private deliver(client: AttachClient, message: RpcMessage): void {
+    const thread = (message.params as { threadId?: unknown } | undefined)?.threadId;
+    if (typeof thread === 'string' && this.left.get(client)?.has(thread)) return;
     try {
       client.send(message);
     } catch (error) {
@@ -320,8 +324,11 @@ export class CodexAttachHub implements AttachPoint {
         if (!open || typeof message?.method !== 'string' || message.id === undefined) return;
         const id = message.id;
         const method = message.method;
+        const child = this.childOf(message.params);
+        if (child !== undefined && method === 'thread/resume') this.left.get(client)?.delete(child);
         // Done with a sub-agent's thread, a client still follows the run's.
-        if (method === 'thread/unsubscribe' && this.childOf(message.params) === undefined) {
+        if (child !== undefined && method === 'thread/unsubscribe') this.left.set(client, (this.left.get(client) ?? new Set()).add(child));
+        else if (method === 'thread/unsubscribe') {
           this.subscribed.delete(client);
           this.resuming.delete(client);
           this.unsubscribes.set(client, (this.unsubscribes.get(client) ?? 0) + 1);
@@ -373,6 +380,7 @@ export class CodexAttachHub implements AttachPoint {
         this.subscribed.delete(client);
         this.resuming.delete(client);
         this.unsubscribes.delete(client);
+        this.left.delete(client);
         if (this.clients.size === 0) {
           this.leftAt = Date.now();
           // The grace's end is a change too: a holding drive looks again then.

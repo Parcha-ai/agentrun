@@ -40,7 +40,7 @@ import { MessageQueue } from './inbox.js';
 import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from './children.js';
-import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
+import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
 import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
@@ -918,9 +918,16 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // A WebSearch the gate held (an ask): put to it again, under its own id, before the CLI resumes. Then every release
         // the transcript holds that no search has taken up, this resume's and one a restart cut off before the search.
         for (const { id, talk } of store.hasSession && webSearch ? talks : []) {
-          if (!talk.gated) continue;
-          await resumeDanglingSearches(ctx, store, talk.gated, id);
-          talk.released.push(...releasedSearches(store.lines(id), id));
+          if (talk.gated) {
+            await resumeDanglingSearches(ctx, store, talk.gated, id);
+            talk.released.push(...releasedSearches(store.lines(id), id));
+          }
+          // One left was cut as it ran: the CLI answers it and never runs it again, so its row ends here.
+          for (const { callId, tool, args } of danglingSearches(store.lines(id), id)) {
+            const call = { name: tool, callId, ...(id === undefined ? {} : { conversation: id }) };
+            ctx.live({ type: 'tool_start', ...call, args, builtin: true });
+            ctx.live({ type: 'tool_end', ...call, isError: true, result: 'The search was interrupted.' });
+          }
         }
         // A turn a crash cut off: the harness's own account of it (which calls completed, which may have half-run) goes
         // in this drive's system prompt, not in a user message the model might answer back to the user. A resumed

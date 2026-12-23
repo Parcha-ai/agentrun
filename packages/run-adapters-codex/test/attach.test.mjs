@@ -964,6 +964,26 @@ for (const before of ['once one was linked', 'on a session just opened again', '
   tui.close();
 });
 
+test("a client that unsubscribes from a sub-agent's thread hears nothing of it until it resumes it, and still hears the run's", async () => {
+  const hub = new CodexAttachHub({ log: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', children: () => new Map([['a', false], ['b', false]]), request: async (_method, { threadId }) => ({ thread: { id: threadId } }) });
+  const got = [];
+  const [tui, other] = [got, []].map((to) => hub.join({ send: (m) => to.push(m) }, { submit: async () => {}, interrupt: async () => {} }));
+  const ask = async (method, threadId) => (tui.receive({ id: got.length + 1, method, params: { threadId } }), await new Promise((r) => setTimeout(r, 20)));
+  const heard = () => {
+    const from = got.length;
+    for (const threadId of ['run-thread', 'a', 'b']) hub.notify({ method: 'item/completed', params: { threadId, item: {} } }, threadId !== 'run-thread');
+    return got.slice(from).map((m) => m.params.threadId);
+  };
+  await ask('thread/resume', 'run-thread');
+  assert.deepEqual(heard(), ['run-thread', 'a', 'b']);
+  await ask('thread/unsubscribe', 'a');
+  assert.deepEqual(heard(), ['run-thread', 'b']);
+  await ask('thread/resume', 'a');
+  assert.deepEqual(heard(), ['run-thread', 'a', 'b']);
+  for (const one of [tui, other]) one.close();
+});
+
 test("a person's command's record goes into the run's thread as Codex keeps one, once a drive is linked; no client method reaches it", async () => {
   const asked = [];
   const hub = new CodexAttachHub({ wake: () => {} });

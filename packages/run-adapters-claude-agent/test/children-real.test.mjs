@@ -25,7 +25,7 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
   const w = { asked: [], own: [], ran: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
   const provider = await fakeAnthropic({
     reply: async (request) => {
-      if (request.body.tools?.some(({ type }) => type?.startsWith('web_search'))) return { search: { query: 'otters', results: [], text: 'Otters swim.' } };
+      if (request.body.tools?.some(({ type }) => type?.startsWith('web_search'))) return await w.searching?.(), { search: { query: 'otters', results: [], text: 'Otters swim.' } };
       const who = /CHILD-\w+/.exec(JSON.stringify(request.messages[0]))?.[0] ?? MAIN;
       assert.equal(request.headers['x-claude-code-agent-id'], undefined, 'the provider is not told whose it is');
       const k = w.bodies.filter((one) => one.who === who).length;
@@ -246,6 +246,34 @@ test("a sub-agent's own web search is on the host's record, as its own", { skip,
   assert.deepEqual(w.own, [['opened', callId, 'web_search', 'otters', conversation], ['ended', callId, false]]);
   assert.equal(conversation, w.children().get('a').id);
 });
+
+for (const by of [MAIN, 'CHILD-a']) {
+  test(`a web search of ${by === MAIN ? 'the main conversation' : 'a sub-agent'} a crash cut ends on the host's record, and is not made again`, { skip, timeout: 60_000 }, async (t) => {
+    const cut = Promise.withResolvers();
+    const w = await world(t, async (who, k) => {
+      if (w.crashed) return { text: 'done' };
+      return who === by ? { tool: { name: 'WebSearch', input: { query: 'otters' } } } : k === 0 ? { tools: [spawn('a')] } : { text: 'done' };
+    }, { search: true });
+    let searches = 0;
+    w.searching = () => (searches++, cut.resolve(), new Promise(() => {}));
+    const stop = new AbortController();
+    const a = await w.open(stop.signal);
+    await a.send('go');
+    await cut.promise;
+    w.crashed = true;
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    assert.deepEqual(w.own.map(([what]) => what), ['opened']);
+    const b = await w.open();
+    await b.recover();
+    await completed(b);
+    await b.close();
+    const [[, callId, , , conversation]] = w.own;
+    assert.deepEqual([searches, w.own.at(-1), w.own.at(-2)], [1, ['ended', callId, true], ['opened', callId, 'web_search', 'otters', conversation]]);
+    assert.equal(conversation, by === MAIN ? undefined : w.children().get('a').id);
+  });
+}
 
 test('a call is held to the run it came in: a stop since, new work since, and a call that comes after the stop', async () => {
   const journal = { records: () => [], append: () => {}, flush: async () => {} };
