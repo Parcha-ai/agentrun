@@ -603,6 +603,7 @@ export type RunSummary = {
     args_preview: string;
     summary?: string;
     asks_because?: string;
+    child?: string;
     requested_at: string;
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
@@ -1064,6 +1065,7 @@ export type Run = {
     args_preview: string;
     summary?: string;
     asks_because?: string;
+    child?: string;
     requested_at: string;
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
