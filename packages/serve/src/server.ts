@@ -98,7 +98,7 @@ import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./l
 import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
 import { diskCheck, freeBytesAt } from "./disk-health.js";
-import { refuseLocalUploads, sharedStoreProblem } from "./shared-store.js";
+import { refuseLocalUploads, SHARED_NEEDS_ARCHIL, sharedStoreProblem } from "./shared-store.js";
 import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
@@ -232,7 +232,7 @@ import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, 
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, deniedComputer, harnessDrops, issueOf, NOT_SET_UP, type RevisionComputer, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
-import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
+import { handedSecret, hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, RENEWAL_DRAIN_MS, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { GATEWAY_SETTING, modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
@@ -1511,7 +1511,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A handoff stands by on the Postgres owner lock alone: a SQLite store is one file one server opens.
   if (options.handoff && onSqlite) throw new TypeError(`${HANDOFF_ENV}=1 applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store is one file, which a second server never opens beside the first. Unset ${HANDOFF_ENV}.`);
   if (options.sharedStore) {
-    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, pairedDevices: Boolean(process.env.AGENTRUN_EMBEDDED_GRANT || process.env.AGENTRUN_EMBEDDED_GRANTS) });
+    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, sealKeyGiven: Boolean(handedSecret(SEAL_KEY_ENV)?.trim()), pairedDevices: Boolean(process.env.AGENTRUN_EMBEDDED_GRANT || process.env.AGENTRUN_EMBEDDED_GRANTS) });
     if (problem !== undefined) throw new TypeError(problem);
   }
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
@@ -1590,6 +1590,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // What a runner apart reads to tell its disk from this server's, and its environment's gaps (runner/disk-free.ts,
   // runner/runner-check.ts): this data root's id, and the names (never the values) of the run-facing environment this
   // server holds, each said in the store at every start, replacing the last start's.
+  if (options.sharedStore && !(await inArchilMode(store, process.env))) throw new TypeError(SHARED_NEEDS_ARCHIL);
   await recordDataRoot(store, data);
   // Harness modules and recipes this start was given as options (--harness-module, --harness-recipe) are said under the
   // setting a runner apart reads them from, as an exported setting is: a runner without them would claim their runs and
@@ -5473,6 +5474,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     server.on("upgrade", handleUpgrade);
     await listenOn(server, host, options.port ?? DEFAULT_PORT, options.nextFreePort === true);
   }
+  // Each server of a shared store tells the others it answers callers, so one that drains may leave them to it.
+  if (options.sharedStore) await store.handoff?.markServing();
   // The address it is bound to now (serves-others.ts): a host its start resolved to loopback that it is not bound to on
   // loopback serves others, and the harnesses it offers are read again.
   const at = server.address();

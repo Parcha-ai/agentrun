@@ -893,11 +893,11 @@ request may reach any of them: what one takes the others read, and an `Idempoten
 run. One that stops or dies leaves the others serving.
 
 - **What it needs.** `AGENTRUN_API_ONLY=1`, `--no-runner` with the runners started apart, `AGENTRUN_TOKEN` or
-  `AGENTRUN_TOKENS` the same on each, and `AGENTRUN_MIGRATE=off` with the migrations applied before the start. A start
-  that lacks one is refused, and says which. Uploads need the Archil disk: with none, an upload is refused 501
-  `unsupported_here`, as `POST /v2/scripts` always is.
-- **Deploys.** Set `AGENTRUN_HANDOFF=1` too. A server sent SIGTERM drains as above, and counts another serving server as
-  the one its callers go to.
+  `AGENTRUN_TOKENS` and `AGENTRUN_SEAL_KEY` the same on each, the runs' folders on Archil, and `AGENTRUN_MIGRATE=off`
+  with the migrations applied before the start. A start that lacks one is refused, and says which. `POST /v2/scripts` is
+  refused 501 `unsupported_here`.
+- **Deploys.** Set `AGENTRUN_HANDOFF=1` too. A server sent SIGTERM drains as above, and leaves its callers to
+  another server once that one answers them, not while it still starts.
 - **Turning it on or off.** Each server holds the store's owner lock shared. One with the switch off, or a build from
   before it, holds the lock alone: it waits for every sharing server to stop, and they wait for it, so the two kinds never
   serve together. Turn it on with one server first, then add the second. To turn it off, or to go back to a build from

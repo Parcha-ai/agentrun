@@ -5,13 +5,16 @@
 // serves beside them, whichever starts first.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { postgresOnly } from "./store-target.mjs";
+import { client as pgClient, postgresOnly } from "./store-target.mjs";
 import { admin, deployment, health, seedInline, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
 import { front, load, summary } from "./fixtures/handoff-harness.mjs";
 
 const { sharedStoreProblem } = await import("../dist/shared-store.js");
 
-const SHARED = { AGENTRUN_SHARED_STORE: "1", AGENTRUN_API_ONLY: "1", AGENTRUN_MIGRATE: "off", AGENTRUN_HANDOFF_LINGER: "1s" };
+/** Runs' folders on Archil, where nothing answers: these servers have no runner, so no folder is ever opened. */
+const STAND_IN = "stand-in";
+const ARCHIL = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", AGENTRUN_ARCHIL_S3_URL: "https://127.0.0.1:9", ARCHIL_API_KEY: STAND_IN };
+const SHARED = { AGENTRUN_SHARED_STORE: "1", AGENTRUN_API_ONLY: "1", AGENTRUN_MIGRATE: "off", AGENTRUN_HANDOFF_LINGER: "1s", ...ARCHIL };
 /** The same server with the switch off, as every server was before it. */
 const ALONE = { AGENTRUN_SHARED_STORE: "0" };
 const json = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
@@ -171,14 +174,33 @@ test("a start that may not share its store is refused in words that say what it 
   assert.notEqual(await console_.exited, 0);
   assert.ok(console_.said(/AGENTRUN_SHARED_STORE=1 .* needs AGENTRUN_API_ONLY=1/), console_.err.join("\n"));
   assert.deepEqual(await holders(d.schema), [], "refused before it takes the store");
+  const disk = await d.start("disk", { AGENTRUN_ARCHIL_REGION: "", AGENTRUN_ARCHIL_S3_URL: "", ARCHIL_API_KEY: "" });
+  assert.notEqual(await disk.exited, 0);
+  assert.ok(disk.said(/AGENTRUN_SHARED_STORE=1 .* needs the runs' folders on Archil/), disk.err.join("\n"));
+});
+
+test("a draining server leaves its callers to no server that is still starting: it serves on until that one answers, or its wait is over", { ...postgresOnly("servers sharing a store"), timeout: 120_000 }, async (t) => {
+  const { d, servers: [a] } = await sharing(t, ["a"], { AGENTRUN_HANDOFF_LINGER: "200ms", AGENTRUN_HANDOFF_STANDBY_WAIT: "3s" });
+  // A server that took its share of the store and has not finished its start: its session holds the owner lock alone.
+  const starting = await pgClient();
+  t.after(() => starting.end());
+  await starting.query("SELECT pg_advisory_lock_shared(hashtext($1), hashtext('owner'))", [d.schema]);
+  const from = Date.now();
+  a.child.kill("SIGTERM");
+  await sleep(1_500);
+  assert.equal((await call(a, "GET", "/runs")).status, 200, "still serving, past its linger");
+  assert.equal(await a.exited, 0, a.err.join("\n"));
+  assert.ok(Date.now() - from >= 3_000, `it waited: ${Date.now() - from} ms`);
+  assert.ok(a.said(/draining: no other server waited within 3 s; stopping/), a.err.join("\n"));
 });
 
 test("sharedStoreProblem: each thing a server would keep to itself, named", () => {
-  const fit = { postgres: true, migratesItself: false, apiOnly: true, runnerApart: true, tokenGiven: true, pairedDevices: false };
+  const fit = { postgres: true, migratesItself: false, apiOnly: true, runnerApart: true, tokenGiven: true, sealKeyGiven: true, pairedDevices: false };
   assert.equal(sharedStoreProblem(fit), undefined);
   assert.match(sharedStoreProblem({ ...fit, postgres: false }), /needs a Postgres store/);
   assert.match(sharedStoreProblem({ ...fit, migratesItself: true }), /AGENTRUN_MIGRATE=off/);
   assert.match(sharedStoreProblem({ ...fit, runnerApart: false }), /--no-runner/);
+  assert.match(sharedStoreProblem({ ...fit, sealKeyGiven: false }), /AGENTRUN_SEAL_KEY, the same on each/);
   assert.match(sharedStoreProblem({ ...fit, pairedDevices: true }), /AGENTRUN_EMBEDDED_GRANTS unset/);
   assert.match(sharedStoreProblem({ ...fit, tokenGiven: false, apiOnly: false }), /AGENTRUN_API_ONLY=1.*; and AGENTRUN_TOKEN/);
 });

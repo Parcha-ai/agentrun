@@ -18,6 +18,8 @@ export type SharedStart = {
   readonly apiOnly: boolean;
   readonly runnerApart: boolean;
   readonly tokenGiven: boolean;
+  /** Whether AGENTRUN_SEAL_KEY was handed to it. */
+  readonly sealKeyGiven: boolean;
   /** Whether paired computers are taken here (AGENTRUN_EMBEDDED_GRANT or AGENTRUN_EMBEDDED_GRANTS, on an API-only server). */
   readonly pairedDevices: boolean;
 };
@@ -30,10 +32,15 @@ export function sharedStoreProblem(start: SharedStart): string | undefined {
     ...(start.apiOnly ? [] : ["AGENTRUN_API_ONLY=1: the console's sign-ins are kept by the server that made them"]),
     ...(start.runnerApart ? [] : ["--no-runner, with the runners started apart: a run beside a server keeps its files on that server's disk"]),
     ...(start.tokenGiven ? [] : ["AGENTRUN_TOKEN or AGENTRUN_TOKENS, the same on each: a token a server makes is its own"]),
+    ...(start.sealKeyGiven ? [] : ["AGENTRUN_SEAL_KEY, the same on each: a key a server makes is in its own data directory, and the others cannot open the store's secrets"]),
     ...(start.pairedDevices ? ["AGENTRUN_EMBEDDED_GRANT and AGENTRUN_EMBEDDED_GRANTS unset: a paired computer's connection is known only to the server that holds it, and the others would drop its runs"] : []),
   ];
   return needs.length === 0 ? undefined : `${SHARED_STORE_ENV}=1 (several servers on one store) needs ${needs.join("; and ")}.`;
 }
+
+/** Refuses a start with no Archil settings, in the environment or the store (read once it is open): runs' folders would be
+ *  on one server's disk, where a runner started on it alone can claim and the other servers read nothing. */
+export const SHARED_NEEDS_ARCHIL = `${SHARED_STORE_ENV}=1 (several servers on one store) needs the runs' folders on Archil, which every server and runner reaches (AGENTRUN_ARCHIL_REGION and ARCHIL_API_KEY, or the settings saved in the store).`;
 
 /** Refuses an upload that would be kept in this server's data directory, where the store's other servers do not find it.
  *  Reads need no refusal: none was kept there. */
