@@ -689,12 +689,12 @@ export function recordedFolder(labels: Record<string, string> | undefined, recor
 	return { mount: recorded.mount, ...epoch, expected: readBackOf(recorded.mount.kind === "sync" ? recorded.mount : { ...recorded.mount, token: "" }, epoch.epoch) };
 }
 
-/** A mount read-back in words. */
-export function mountWords(mount: MountReadBack): string {
+/** A mount read-back in words; `hold`, given, says an Archil mount's hold in place of whether it is exclusive. */
+export function mountWords(mount: MountReadBack, hold?: string): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
-	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
+	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${hold ?? (mount.exclusive ? "exclusive" : "not exclusive")}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
 }
 
 /** Whether two read-backs of a mount are the same mount. */
@@ -757,8 +757,10 @@ export async function readMount(
 	// Only the client itself says it did not hold the folder: no answer leaves the rest of the mount to be compared.
 	const unanswered = !synced.ok && (synced.error.code === "aborted" || synced.error.code === "timeout");
 	const read = archilReadBack({ mounts, epoch, served: unanswered || (synced.ok && synced.value.exitCode === 0), ...(mount === undefined ? {} : { recorded: mount }) });
-	if (unanswered && mountDrift(expected, read).length === 0) return fail("not_ready", `the folder's helper in ${name} did not answer a sync within ${timeoutMs / 1000}s`);
-	return ok(read);
+	if (!unanswered) return ok(read);
+	if (mountDrift(expected, read).length === 0) return fail("not_ready", `the folder's helper in ${name} did not answer a sync within ${timeoutMs / 1000}s`);
+	// Another mount is told as it is, its hold as not read: nothing answered for it.
+	return ok(read === undefined ? undefined : { other: mountWords(read, "whether exclusive not answered") });
 }
 
 /** The claim epoch of labels check() has held to it (archilRefusals): a caller's mistake otherwise, so it throws. */

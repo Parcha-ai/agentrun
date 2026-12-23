@@ -2889,7 +2889,8 @@ export class HostedProvider implements ComputerProvider {
 				const runsAs = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };
 				const want = { ...runsAs, ...(daemonVersion === undefined ? {} : { daemonVersion }) };
 				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
-				if (!inside.ok && inside.error.code !== "refused") return inside;
+				// What was found before stands, whether or not the folder's helper answered in time.
+				if (!inside.ok && inside.error.code !== "refused" && !(inside.error.code === "not_ready" && found.length > 0)) return inside;
 				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
 				else {
 					notes = inside.value;

@@ -20,6 +20,8 @@ const load = () => import("../dist/archil.js");
 const descriptors = () => import("../dist/descriptors/index.js");
 const sandboxModule = () => import("../dist/conformance/archil-sandbox.js");
 const { ownerFilter, runLabels } = await import("../dist/labels.js");
+const { DEADLINE_LABEL } = await import("../dist/drift.js");
+const { packLabels, unpackLabels } = await import("../dist/hosted/values.js");
 const { releaseOlder } = await import("../dist/janitor.js");
 
 const dir = mkdtempSync(join(tmpdir(), "computer-archil-"));
@@ -222,6 +224,18 @@ test("a kept sandbox whose helper never answers a sync is not taken back, code n
 		assert.equal(said.error.code, "refused", JSON.stringify(change));
 		assert.match(said.error.message, /not exclusive/);
 	}
+	// A deadline label that reads as no time is told as it is, though the helper is silent too.
+	const get = provider.host.get.bind(provider.host);
+	Object.assign(box, { served: true, syncSilent: true });
+	provider.host.get = async (...args) => {
+		const read = await get(...args);
+		return { ...read, ...packLabels({ ...unpackLabels(read.labels), [DEADLINE_LABEL]: "soon" }, computer.name, provider.host.facts.labels) };
+	};
+	const undated = await provider.attach({ id: computer.id });
+	provider.host.get = get;
+	assert.equal(undated.ok, false);
+	assert.equal(undated.error.code, "refused", "a wrong label is a mismatch, not a slow helper");
+	assert.match(undated.error.message, /deadline: the label/);
 	// What is mounted there is told as it is, whatever the helper does.
 	Object.assign(box, { served: true, syncSilent: true, mounted: { ...box.mounted, folder: "another/folder" } });
 	const elsewhere = await provider.attach({ id: computer.id });
@@ -229,6 +243,7 @@ test("a kept sandbox whose helper never answers a sync is not taken back, code n
 	assert.equal(elsewhere.error.code, "refused", "another folder is a mismatch, not a slow helper");
 	assert.match(elsewhere.error.message, /another\/folder/);
 	assert.doesNotMatch(elsewhere.error.message, /not exclusive/);
+	assert.match(elsewhere.error.message, /read back [^;]*whether exclusive not answered/, "its hold is not told as read");
 	box.mounted = undefined;
 	const bare = await provider.attach({ id: computer.id });
 	assert.equal(bare.ok, false);
