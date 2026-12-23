@@ -31,7 +31,7 @@ import { GROK_PIN, type GrokRelease } from "./grok-facts.js";
 import { checkGrokRuntime } from "./grok-install.js";
 import { recipeFile } from "./goose.js";
 import type { AcpHelper } from "./host/own-helpers.js";
-import { childrenListed, ownProcesses } from "./host/own-processes.js";
+import { childrenTold, ownProcesses } from "./host/own-processes.js";
 import { placeGrokSessions } from "./host/grok-folder.js";
 import { GROK_PROXY_ENV, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
 import { ACP_CODES } from "./facts.js";
@@ -210,7 +210,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
     beforeStart: async (command, start) => {
-      if (!childrenListed()) throw new Error("acp: this host's /proc does not list a process's children, so Grok Build's agent host cannot be told from another process: Grok is not started");
+      if (!childrenTold()) throw new Error("acp: this host's /proc does not tell a process's children, so Grok Build's agent host cannot be told from another process: Grok is not started");
       await verifyPinnedBinaryAsync(command, release.sha256);
       await checkGrokRuntime(rt, release);
       await refuseWritable(rt);
