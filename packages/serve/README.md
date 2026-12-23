@@ -1460,7 +1460,8 @@ including on resume, and checks them again for each new terminal. The MCP endpoi
 
 Strict mode also refuses ordinary CLI harness and recipe runs at claim time, before opening the run's keys,
 and refuses recipe checks. Their current launch interface cannot restrict descendants to the invocation's
-endpoints. Use pi or a supported jailed pane. With `AGENTRUN_PROCESS_CONFINEMENT` unset or `local`, ordinary
+endpoints. Use pi or a supported jailed pane. A media program runs in the script jail on each claim, including
+after a job wakes it, even when its agent normally uses a CLI. With `AGENTRUN_PROCESS_CONFINEMENT` unset or `local`, ordinary
 CLI runs retain their existing access even on shared runners. Linux `no_new_privs` limits privilege changes.
 Proxy variables configure cooperative clients and leave direct network access possible. Treat CLI installation
 and sign-in as separate trusted operator actions. This setting does not change computer or host tool egress.

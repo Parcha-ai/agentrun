@@ -76,7 +76,8 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
 /** A prefix alone has no way to restrict a CLI's descendants to this claim's ports.
  * Check both dispatch paths before opening keys, including on a resumed claim. */
 export function checkCliConfinement(env: NodeJS.ProcessEnv = process.env, harness: string, launch: RunLaunch): void {
-  if (!strictProcesses(env) || launch.pane !== undefined) return;
+  // loopOn routes media to its jailed script on every wake, even on an agent that normally runs a CLI.
+  if (!strictProcesses(env) || launch.pane !== undefined || launch.mediaProgram) return;
   const entry = harnessOf(env, harness);
   if (entry?.facts && entry.adapter) throw new ClaimRefused(CLI_UNCONFINED);
 }
