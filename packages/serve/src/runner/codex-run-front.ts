@@ -894,20 +894,21 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
  *  first word of it, so no piece of a held value split before then reaches it. */
 export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage) => RpcMessage[]) & { sent(message: RpcMessage): void } {
   const screen = streamScreen(redact, held);
-  /** Each item's thread, by the item's id. */
-  const started = new Map<unknown, unknown>();
+  /** Each item's thread, by thread and item id: two threads' items may have one id. */
+  const started = new Map<string, unknown>();
+  const keyOf = (threadId: unknown, itemId: unknown): string => JSON.stringify([threadId, itemId]);
   const sent = (message: RpcMessage): void => {
     const params = message.params as { item?: { id?: unknown }; threadId?: unknown } | undefined;
-    if (message.method === "item/started") started.set(params?.item?.id, params?.threadId);
+    if (message.method === "item/started") started.set(keyOf(params?.threadId, params?.item?.id), params?.threadId);
   };
   return Object.assign((message: RpcMessage) => {
     const { method } = message;
     const params = (message.params ?? {}) as Record<string, unknown>;
     const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
-    if (streamed && !started.has(params.itemId)) return [];
+    if (streamed && !started.has(keyOf(params.threadId, params.itemId))) return [];
     const out = screen(message);
-    if (method === "item/completed") started.delete((params.item as { id?: unknown } | undefined)?.id);
-    if (method === "turn/completed") for (const [id, thread] of started) if (thread === params.threadId) started.delete(id);
+    if (method === "item/completed") started.delete(keyOf(params.threadId, (params.item as { id?: unknown } | undefined)?.id));
+    if (method === "turn/completed") for (const [key, thread] of started) if (thread === params.threadId) started.delete(key);
     return out;
   }, { sent });
 }

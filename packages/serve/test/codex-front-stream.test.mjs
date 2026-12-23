@@ -366,3 +366,14 @@ test("a sub-agent's turn that ends while the main thread streams sends none of t
   assert.deepEqual(out.map(({ method }) => method), ["turn/completed", "item/agentMessage/delta", "turn/completed"]);
   assert.equal(out[1].params.delta, "Before [redacted] after");
 });
+
+test("a sub-agent's item under the id of the main thread's own ends alone: the held value's halves are still sent as one, redacted", () => {
+  const { redact, held } = redactorOf([S1]);
+  const screen = clientStreams(redact, held);
+  const child = ({ method, params }) => ({ method, params: { ...params, threadId: "child" } });
+  screen.sent(started());
+  const out = [delta(`Before ${S1.slice(0, 12)}`)].flatMap((message) => screen(message));
+  screen.sent(child(started()));
+  out.push(...[child(delta("child")), child(completed()), delta(`${S1.slice(12)} after`), completed()].flatMap((message) => screen(message)));
+  assert.deepEqual(out.filter(({ params }) => params.delta).map(({ params }) => [params.threadId, params.delta]), [["child", "child"], ["th", "Before [redacted] after"]]);
+});
