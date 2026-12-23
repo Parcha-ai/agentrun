@@ -341,6 +341,9 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 	return undefined;
 }
 
+/** A call the hub never sent: the computer has no connection now, or a new one the caller has not used yet. */
+const notSent = (message: string): Result<never> => ({ ok: false, error: { code: "gone", goneReason: "not_connected", message } });
+
 interface Live {
 	socket: AttachSocket;
 	client: ComputerClient;
@@ -477,10 +480,10 @@ export class AttachHub {
 			call: (method, params, options) => {
 				if (stop.signal.aborted) return Promise.resolve(fail("gone", "this connection to the computer was closed: connect again"));
 				const now = this.#live.get(id);
-				if (now === undefined) return Promise.resolve(fail("gone", "the computer is not attached now: it dials back on its own, so try again shortly"));
+				if (now === undefined) return Promise.resolve(notSent("the computer is not attached now: it dials back on its own, so try again shortly"));
 				if (now !== using) {
 					using = now;
-					return Promise.resolve(fail("gone", "the computer dialed back since the last call: its refs, states and handles from before are void, so observe again (this call did not run)"));
+					return Promise.resolve(notSent("the computer dialed back since the last call: its refs, states and handles from before are void, so observe again (this call did not run)"));
 				}
 				return now.client.call(method, params, { ...options, signal: options?.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]) });
 			},

@@ -42,7 +42,9 @@ const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connecti
 const MACHINE = (provider) => `${provider} refused the sandbox, or no longer has it. Try again, and a new one starts.`;
 /** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, in serve's words (the
  *  provider's own are the runner log's). */
-const LOST = (id, provider = "Modal") => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: ${MACHINE(provider)}` } });
+const LOST = (id, provider = "Modal") => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: ${MACHINE(provider)}${provider === "Daytona" ? ` ${MISSING}` : ""}` } });
+/** What a loss adds where the run's folder is copied from the computer (here Daytona's, synced). */
+const MISSING = "Files written in it since the run's folder was last saved may be missing.";
 
 /** The server's settings in memory, as the store keeps them: a compare-and-set on the JSON text, a prefix read. */
 function memorySettings() {
@@ -440,25 +442,20 @@ test("confirmed deletion cuts both calls and replaces the sandbox once under eit
   }
 });
 
-test("a lost transport probes the provider and ordinary not_found never marks a sandbox lost", async () => {
-  for (const code of ["gone", "not_found"]) {
-    const { record, inCall, answer, store } = await claim();
-    const failure = { ok: false, error: { code, message: "the computer c1 (c1) was deleted: text from a remote call" } };
-    record.lostAnswer = () => failure;
-    record.lose = (id) => id === "c1";
-    const probes = [];
-    record.attachOf = async (ref) => {
-      probes.push(ref.id);
-      return { ok: false, error: { code: "unreachable", message: "the instance directory is temporarily unavailable" } };
-    };
-    assert.deepEqual(await inCall(...STAT), failure);
-    assert.deepEqual(await inCall(...STAT), failure, "neither reply authorizes a replacement");
-    assert.deepEqual(probes, code === "gone" ? ["c1", "c1"] : []);
-    assert.deepEqual(record.requests, [CLAIM]);
-    assert.deepEqual(record.released, []);
-    assert.deepEqual(await intervalsOf(store), [["c1", false]]);
-    await answer.release();
-  }
+test("an ordinary not_found never marks a sandbox lost, and asks its provider nothing", async () => {
+  const { record, inCall, answer, store } = await claim();
+  const failure = { ok: false, error: { code: "not_found", message: "the computer c1 (c1) was deleted: text from a remote call" } };
+  record.lostAnswer = () => failure;
+  record.lose = (id) => id === "c1";
+  let probes = 0;
+  record.attachOf = async () => (probes++, { ok: false, error: { code: "unreachable", message: "down" } });
+  assert.deepEqual(await inCall(...STAT), failure);
+  assert.deepEqual(await inCall(...STAT), failure, "neither reply authorizes a replacement");
+  assert.equal(probes, 0);
+  assert.deepEqual(record.requests, [CLAIM]);
+  assert.deepEqual(record.released, []);
+  assert.deepEqual(await intervalsOf(store), [["c1", false]]);
+  await answer.release();
 });
 
 test("a call outside the run's tool calls (the run's end, the owner's channel) gets the loss's answer and starts nothing", async () => {
@@ -544,9 +541,9 @@ test("a loss and a failed replacement start whose words carry the provider's own
   await answer.release();
 });
 
-test("a provider read that comes back after the sandbox it asked about was replaced changes nothing: the new one serves on, and no allowance is spent", async () => {
+test("two calls cut by one loss share one read of the provider: one new sandbox serves on, and no allowance is spent twice", async () => {
   const { record, inCall, paused, answer } = await claim({ recreates: 1 });
-  // c1 is deleted; every read of it answers not_found, but the first read is held until c2 is up.
+  // c1 is deleted; every read of it answers not_found, the first one held a moment.
   record.lose = (id) => id === "c1";
   let reads = 0;
   let letRead;
@@ -556,14 +553,14 @@ test("a provider read that comes back after the sandbox it asked about was repla
     if (reads === 1) await held;
     return { ok: false, error: { code: "not_found", message: `no fake computer has the id ${ref.id}` } };
   };
-  const slow = inCall(...STAT);
-  const fast = await inCall(...STAT);
-  assert.deepEqual(fast, LOST("c1"), "the second call's read confirmed the loss first");
+  const [slow, fast] = [inCall(...STAT), inCall(...STAT)];
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(reads, 1, "two calls share one wait, and one read");
+  letRead();
+  assert.deepEqual([await slow, await fast], [LOST("c1"), LOST("c1")], "both are cut by the one loss");
   record.attachOf = undefined;
   assert.equal((await inCall(...STAT)).ok, true, "a new one, c2, serves");
-  letRead();
-  assert.deepEqual(await slow, LOST("c1"), "the late read's call is cut by the same loss: it fails in the lost words, never sent to c2");
-  assert.equal((await inCall(...STAT)).ok, true, "c2 still serves: the late read did not mark it lost");
+  assert.equal((await inCall(...STAT)).ok, true, "c2 still serves");
   assert.equal(record.created.length, 2);
   assert.deepEqual(record.released, [["c1", "delete"]], "c2 never let go");
   assert.deepEqual(paused, [], "no allowance spent past the one new sandbox");

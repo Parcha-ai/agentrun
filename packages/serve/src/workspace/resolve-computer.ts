@@ -40,7 +40,8 @@ import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { within } from "./computer-reconnect.js";
+import { emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
@@ -95,6 +96,8 @@ export type LaunchedComputer = {
   /** A sandbox made at the run's first call of it, not yet made at the claim (ClaimSide.launch's `lazy`): whether it is
    *  made, and its making. Until then it has no id or hello. */
   readonly lazy?: LazySandbox;
+  /** Whether its connection is cut and being made again (computer-for-claim.ts lostAware). */
+  readonly cut?: () => boolean;
   release(): Promise<void>;
 };
 
@@ -899,7 +902,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         copy: guarded.copy,
         async release() {
           if (guarded.made()) return launched.release();
-          const synced = await guarded.final();
+          // One still on its way is waited for, while its computer answers: a connection that is cut has the final sync's
+          // bound to come back in, never a call's longer wait.
+          const final = guarded.final();
+          let synced = await within(final, [], FINAL_SYNC_MS);
+          while (synced === undefined) synced = launched.cut?.() ? { ok: false, error: { code: "timeout", message: "the connection to the computer did not come back in time" } } : await within(final, [], FINAL_SYNC_MS);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end is written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone.

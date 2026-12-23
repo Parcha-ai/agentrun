@@ -2840,6 +2840,78 @@ test("a synced folder's final sync is made before the run's end is written, unde
   assert.deepEqual(deletes(one.account), ["c1"], "the computer still goes");
 });
 
+/** `one`'s connections made to die: `cut` ends each open one, and while `up` is false none is made. `refuses`: what an
+ *  attach answers, where given. */
+function cutting(one) {
+  const link = { up: true, turn: 0, refuses: undefined };
+  const { connect, attach } = one.account.provider;
+  const dead = () => ({ ok: false, error: { code: "gone", goneReason: "not_connected", message: "no connection" } });
+  one.account.provider.connect = async (ref) => {
+    if (!link.up) return dead();
+    const connected = await connect(ref);
+    if (!connected.ok) return connected;
+    const { turn } = link;
+    const { client } = connected.value;
+    return { ok: true, value: { ...connected.value, client: Object.assign(Object.create(client), { call: (...asked) => (turn === link.turn ? client.call(...asked) : Promise.resolve(dead())) }) } };
+  };
+  one.account.provider.attach = (...asked) => (link.refuses ? Promise.resolve(link.refuses) : attach(...asked));
+  return Object.assign(link, { cut: (up) => { link.turn += 1; link.up = up; } });
+}
+const QUICK = { withinMs: 200, pausesMs: [10], sayMs: 20, pingMs: 20 };
+
+test("a synced folder's final sync over a connection that died meanwhile connects again to the same computer and lands, also for a run that was stopped; then the computer goes", async () => {
+  for (const stopped of [false, true]) {
+    const one = await syncedServer();
+    const link = cutting(one);
+    const stop = new AbortController();
+    const a = await one.claim(4, { signal: stop.signal });
+    one.account.computer.plant.file("/workspace/last.txt", "written before the end\n");
+    link.cut(true);
+    if (stopped) stop.abort();
+    assert.deepEqual(await a.finalSync.sync(), { ok: true, value: undefined }, `stopped: ${stopped}`);
+    assert.equal(text(one.disk.files.get(`${RUN_ROOT}/last.txt`)), "written before the end\n");
+    assert.deepEqual(deletes(one.account), [], "copied first");
+    await a.release();
+    assert.deepEqual([creates(one.account), deletes(one.account)], [["c1"], ["c1"]]);
+  }
+});
+
+test("a synced folder's final sync over a connection that does not come back holds the release no longer than its own deadline: the computer goes at once, and nothing connects to it again", async () => {
+  const one = await syncedServer();
+  const link = cutting(one);
+  const a = await one.claim(4);
+  link.cut(false);
+  let answered;
+  void a.finalSync.sync().then((synced) => void (answered = synced));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(answered, undefined, "still waiting: its hook gives up at its deadline and says files may be missing");
+  const from = performance.now();
+  await a.release().catch(() => undefined);
+  assert.ok(performance.now() - from < 2_000);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  link.up = true;
+  const connects = one.account.calls.filter(([verb]) => verb === "connect").length;
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(one.account.calls.filter(([verb]) => verb === "connect").length, connects);
+  assert.equal(answered.ok, false);
+});
+
+test("a park, or a claim's leave, keeps no computer that was lost or that is another's now: another's is never deleted", async () => {
+  for (const [refuses, gone] of [[{ ok: false, error: { code: "gone", standing: "failed", message: "failed" } }, ["c1"]], [{ ok: false, error: { code: "refused", standing: "other", message: "held" } }, []]]) {
+    for (const how of ["park", "leave"]) {
+      const one = await server(SANDBOX);
+      const link = cutting(one);
+      const a = await one.claim(3, { reconnect: QUICK }, { holder: RUNNER_A });
+      link.cut(true);
+      link.refuses = refuses;
+      assert.equal((await bookedIn({ call: "toolu_1", pause: async () => {} }, () => a.computer.computer.client.call("files.stat", { path: "/workspace" }))).ok, false);
+      assert.equal(await a[how]("shutdown"), false, `${how} keeps nothing`);
+      assert.equal(await readKept(one.store.settings, "run-1"), undefined);
+      assert.deepEqual(deletes(one.account), gone);
+    }
+  }
+});
+
 test("a synced folder's final sync that fails is answered to its caller, and the release after it makes no second one and still lets the computer go, throwing nothing", async () => {
   const one = await syncedServer();
   const a = await one.claim(4);

@@ -1,0 +1,532 @@
+// A sandbox whose connection died (computer-reconnect.ts, computer-for-claim.ts lostAware): the claim connects to the
+// same one again within a fixed time, and gives it up only then, or once its vendor says so. Its time is metered on a
+// real run ledger; the vendor is a fake whose connection, machine and answers each test sets.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { runCap, TOOL_SESSION } from "../../run-adapters/dist/kernel/cap/index.js";
+import { bookedIn } from "../dist/paid-calls.js";
+import { journalSessions } from "../dist/runner/sessions.js";
+import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { queued, storeOn, T0 } from "./store-helpers.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+const ok = (value) => ({ ok: true, value });
+const err = (code, more = {}) => ({ ok: false, error: { code, message: "SECRET vendor words", ...more } });
+const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
+const BOUNDS = { withinMs: 400, pausesMs: [10], sayMs: 40, pingMs: 40 };
+const STAT = ["files.stat", { path: "/workspace" }];
+const RUN = ["exec.run", { argv: ["true"], timeoutMs: 1_000 }];
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (done) => { for (let n = 0; n < 200; n++) { if (done()) return; await pause(5); } assert.fail("not reached"); };
+
+/** What is booked comes to be `want`: a meter's tick books on its own, asking the computer first. */
+const bookedAs = async (booked, want, why) => { for (let n = 0; n < 400 && JSON.stringify(await booked()) !== JSON.stringify(want); n++) await pause(5); assert.deepEqual(await booked(), want, why); };
+
+/** Where a desktop's folder is on its fake disk. */
+const SYNCED = runKey("acme", "run-1");
+
+/** A fake computer whose folder at `root` is a synced one's: a push into it is extracted for real. */
+function syncedComputer(root, epoch) {
+  mkdirSync(root);
+  const computer = fakeComputer(root, { readBack: { kind: "sync", epoch } });
+  const tar = [];
+  computer.overrides["tar.push.begin"] = () => ({ id: "push-1" });
+  computer.overrides["tar.push.write"] = ({ data }) => (tar.push(Buffer.from(data, "base64")), {});
+  computer.overrides["tar.push.end"] = () => {
+    assert.equal(spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(tar.splice(0)) }).status, 0);
+    return { entries: readdirSync(root).length };
+  };
+  return computer;
+}
+
+/** A claim of one Modal sandbox, or one Daytona desktop with the run's folder synced into it, at $0.002 a second, its
+ *  clock moved by hand (`pass`). `machine`: the first computer's. */
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd = 100 } = {}) {
+  const { store, dir, clock } = await storeOn(t);
+  await queued(store);
+  const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
+  const harness = await Harness.open(store.journal(held), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  t.after(() => harness.close(ctx));
+  t.mock.timers.enable({ apis: ["Date"], now: T0 });
+  const pass = (ms) => { clock.now += ms; t.mock.timers.tick(ms); };
+  const sessions = journalSessions(harness, ctx, store);
+  const paid = await runCap({ sessions, capUsd: () => capUsd, now: () => clock.now, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  const vendor = kind === "desktop" ? "daytona" : "modal";
+  const disk = new FakeArchilDisk();
+  const seen = { created: [], released: [], sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [] };
+  const machines = new Map();
+  const newMachine = (id) => {
+    const machine = { id, root: join(dir, id), computer: kind === "desktop" ? syncedComputer(join(dir, id), held.epoch) : fakeComputer(dir), up: true, live: new Set(), attach: undefined, connect: undefined, connecting: undefined, releaseFails: false,
+      /** The connection dies; the machine runs on. `up` false: it takes no new one either. */
+      cut(up = false) { this.up = up; for (const end of [...this.live]) end(); } };
+    machines.set(id, machine);
+    return machine;
+  };
+  const provider = {
+    id: vendor, version: "0",
+    ...(kind === "desktop" ? { watch: async () => ok({ input: async () => ok({ done: 0 }), close: async () => {} }) } : {}),
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [], prepareImage: async () => ok("prepared"), list: async () => ok([]),
+    async create() { const id = `c${seen.created.length + 1}`; seen.created.push(id); newMachine(id); return ok({ id, name: id }); },
+    async connect({ id }) {
+      seen.connects += 1;
+      const machine = machines.get(id);
+      await machine.connecting;
+      if (machine.connect) return machine.connect;
+      if (!machine.up) return err("gone", { goneReason: "not_connected" });
+      let dead = false;
+      const pending = new Set();
+      const end = () => { dead = true; machine.live.delete(end); for (const one of pending) one(err("gone")); };
+      machine.live.add(end);
+      const client = {
+        async call(method, params, options) {
+          if (dead) return err("gone", { goneReason: "not_connected" });
+          seen.sent.push([id, method, params]);
+          return new Promise((resolve) => {
+            pending.add(resolve);
+            options?.signal?.addEventListener("abort", () => resolve(err("aborted")), { once: true });
+            Promise.resolve(machine.hold?.(method)).then(() => machine.computer.client.call(method, params)).then(resolve);
+          });
+        },
+        close() {},
+      };
+      return ok({ client, hello: kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; end(); } });
+    },
+    async attach({ id }) {
+      const machine = machines.get(id);
+      if (machine.attach) return typeof machine.attach === "function" ? machine.attach() : machine.attach;
+      return ok({ id, name: id, spec: { image: "prepared", network: "none", mount: (await machine.computer.readBack()).value } });
+    },
+    async release({ id }, how) {
+      seen.released.push(id);
+      assert.equal(how, "delete");
+      return machines.get(id).releaseFails ? err("vendor") : ok();
+    },
+  };
+  const answer = await computerForClaim({ runId: "run-1", server: "0123456789ab", startedAt: T0, epoch: held.epoch, computer: { kind, provider: vendor } }, { computerIntervals: store.computerIntervals }, {
+    mode: 2, kinds: KINDS, startNow: true, now: () => clock.now, reconnect,
+    keyOf: async () => "fixture", providers: { [vendor]: () => provider },
+    spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "open", cpus: 2, memoryMb: 4096 }),
+    workspace: kind === "desktop" ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch: held.epoch }, revokeMount: async () => {},
+    compute: { env: { [`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_${vendor.toUpperCase()}`]: "0.001" }, ledger: { paid, pause: async (refusal) => void seen.paused.push(refusal) }, every: (tick) => (seen.ticks.push(tick), () => {}) },
+    onComputerNote: (words) => void seen.notes.push(words), log: (line) => void seen.lines.push(line), ...(signal ? { signal } : {}),
+  });
+  const client = answer.computer.computer.client;
+  const call = (method, params, options) => bookedIn({ call: "tool", pause: async () => {} }, () => client.call(method, params, options));
+  const booked = async () => Object.fromEntries((await store.computerIntervals.forRun("run-1")).map((one) => [one.providerId, one.bookedMs]));
+  const charges = async () => (await sessions.read(TOOL_SESSION)).filter((row) => row.data.ref).map((row) => [row.data.charged_by, row.data.ref.replace(`compute:${vendor}:`, "").replaceAll(String(T0).slice(0, -6), "")]);
+  const asked = () => seen.lines.filter((line) => line.includes("computer_reconnect"));
+  const tick = async (n = 0) => { seen.ticks[n](); await pause(80); };
+  return { seen, answer, call, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk };
+}
+
+test("a connection that dies while a command runs: the command says it was cut and is never sent again, the next waits for the same computer, nothing is deleted, and the wait is charged once", async (t) => {
+  const { seen, answer, call, client, pass, machine, booked, charges, asked, paid } = await claim(t);
+  pass(10_000);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...RUN);
+  await until(() => seen.sent.some(([, method]) => method === "exec.run"));
+  machine.cut();
+  const said = await cut;
+  assert.equal(said.error.code, "gone");
+  assert.match(said.error.message, /^the connection to the computer c1 was cut while this call ran\. The call may have run in part, and it was not run again\./);
+  machine.hold = undefined;
+  assert.match((await client.call(...STAT)).error.message, /is not back yet$/, "a call outside the run's tool calls answers at once");
+  const waiting = [call(...STAT), call("exec.run", { argv: ["date"], timeoutMs: 1_234 })];
+  let answered = false;
+  void waiting[0].then(() => (answered = true));
+  await pause(60);
+  assert.equal(answered, false, "it waits");
+  pass(20_000);
+  machine.up = true;
+  assert.deepEqual((await Promise.all(waiting)).map((one) => one.ok), [true, true]);
+  assert.deepEqual(seen.sent.filter(([, , params]) => params.argv?.[0] === "true").length, 1, "the cut command was sent once");
+  assert.equal(seen.sent.find(([, , params]) => params.argv?.[0] === "date")[2].timeoutMs, 1_234, "a call that waited keeps its whole time limit");
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  assert.ok(seen.notes.some((words) => words.startsWith("Its computer is connected again.")));
+  assert.ok(!seen.notes.join().includes("Modal"), "the Timeline does not blame the vendor");
+  assert.ok(asked().length > 1 && asked().at(-1).includes("found=back"));
+  assert.ok(asked().every((line) => line.includes("run=run-1") && !line.includes("SECRET")), "each question is logged with no vendor words");
+  pass(5_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 35_000 });
+  assert.equal((await charges()).length, 1, "one charge, the wait in it once");
+  assert.ok(Math.abs(paid.spentUsd() - 0.07) < 1e-9);
+  assert.equal(paid.heldUsd(), 0);
+  await answer.release();
+});
+
+test("two calls cut together share one wait: one connect at a time, one new connection", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  machine.hold = () => new Promise(() => {});
+  const both = [call(...RUN), call(...RUN)];
+  await until(() => seen.sent.filter(([, method]) => method === "exec.run").length === 2);
+  const before = seen.connects;
+  let letConnect;
+  machine.connecting = new Promise((resolve) => (letConnect = resolve));
+  machine.cut(true);
+  assert.deepEqual((await Promise.all(both)).map((one) => /was cut while/.test(one.error.message)), [true, true]);
+  assert.equal(seen.connects, before + 1);
+  machine.hold = undefined;
+  letConnect();
+  assert.equal((await call(...STAT)).ok, true);
+  assert.equal(seen.connects, before + 1);
+  await answer.release();
+});
+
+test("never back: given up at the end of its time, deleted, then a new one; the old one is charged up to its last answer, the new one from its start, and no second twice", async (t) => {
+  const { seen, answer, call, pass, machine, booked, charges } = await claim(t);
+  pass(10_000);
+  assert.equal((await call(...STAT)).ok, true);
+  pass(3_000);
+  machine.cut();
+  const first = await call(...STAT);
+  assert.equal(first.ok, false);
+  assert.match(first.error.message, /lost before this call ran, so it did not run: its connection was cut and did not come back within/, "a call never sent says so");
+  pass(60_000);
+  await until(() => seen.released.length === 1);
+  assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]], "deleted at once, before any new one is made");
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  assert.ok(seen.notes.some((words) => words.startsWith("Its computer was given up: its connection was cut")));
+  assert.ok(!seen.notes.join().includes("Modal") && !first.error.message.includes("Modal"), "nobody said the vendor did it");
+  pass(4_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 4_000 });
+  assert.equal((await charges()).length, 2);
+  await answer.release();
+  assert.deepEqual(seen.released, ["c1", "c2"]);
+});
+
+test("never back and its delete fails: charged up to its last answer only, and the delete is tried again before a new one and at the end", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await claim(t);
+  pass(10_000);
+  await call(...STAT);
+  machine.releaseFails = true;
+  machine.cut();
+  await call(...STAT);
+  await until(() => seen.released.length === 1);
+  pass(100_000);
+  assert.equal((await call(...STAT)).ok, true);
+  const tried = seen.released.length;
+  assert.ok(tried >= 2, "tried again");
+  machine.releaseFails = false;
+  pass(1_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 1_000 });
+  await answer.release();
+  assert.deepEqual(seen.released.slice(tried).sort(), ["c1", "c2"], "and once more as the claim ends");
+});
+
+test("a connection that comes after its time is closed and never used", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  let letConnect;
+  machine.connecting = new Promise((resolve) => (letConnect = resolve));
+  machine.cut(true);
+  assert.match((await call(...STAT)).error.message, /did not come back/);
+  const [closed, sent] = [seen.closed, seen.sent.length];
+  letConnect();
+  await until(() => seen.closed > closed);
+  assert.deepEqual(seen.sent.slice(sent), [], "nothing was sent on it");
+  await answer.release();
+});
+
+for (const [name, at, answer_, deleted] of [
+  ["its vendor says it failed", "connect", err("gone", { standing: "failed" }), true],
+  ["its vendor stopped it", "connect", err("refused", { standing: "stopped" }), true],
+  ["its vendor no longer has it", "attach", err("not_found"), true],
+  ["it is not this run's", "connect", err("not_found", { standing: "other" }), false],
+  ["another claim holds it", "attach", err("refused", { standing: "other" }), false],
+]) {
+  test(`a dead connection and ${name}: ${deleted ? "lost at once, deleted, then a new one" : "left alone, never deleted, not even as the claim ends, and a new one made"}`, async (t) => {
+    const { seen, answer, call, machine, asked } = await claim(t);
+    machine[at] = answer_;
+    machine.cut(true);
+    const from = performance.now();
+    assert.match((await call(...STAT)).error.message, deleted ? /Modal refused the sandbox, or no longer has it/ : /no longer this run's, so it was left as it is/);
+    assert.ok(performance.now() - from < BOUNDS.withinMs, "no wait");
+    assert.equal((await call(...STAT)).ok, true);
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+    assert.ok(asked()[0].includes(`code=${answer_.error.code}`) && (!answer_.error.standing || asked()[0].includes(`standing=${answer_.error.standing}`)), asked()[0]);
+    await answer.release();
+    assert.deepEqual(seen.released, deleted ? ["c1", "c2"] : ["c2"]);
+  });
+}
+
+test("a refusal with no reason all through the wait: left alone, never deleted", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  machine.connect = err("refused");
+  machine.cut(true);
+  await call(...STAT);
+  await answer.release();
+  assert.deepEqual(seen.released, []);
+});
+
+test("a vendor that fails for a moment, and a machine still starting, are waited for; a paused one is run again, once", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  for (const failure of [err("vendor"), err("timeout"), err("refused", { standing: "starting" })]) {
+    machine.connect = failure;
+    machine.cut(true);
+    setTimeout(() => (machine.connect = undefined), 60);
+    assert.equal((await call(...STAT)).ok, true, JSON.stringify(failure));
+  }
+  machine.connect = err("refused", { standing: "paused" });
+  let resumed = 0;
+  machine.attach = () => { resumed += 1; machine.connect = undefined; machine.attach = undefined; return ok({}); };
+  machine.cut(true);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.equal(resumed, 1);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.release();
+});
+
+test("a machine that started again, that does not say, or whose folder reads back otherwise never passes for the same one", async (t) => {
+  for (const change of [
+    (machine) => (machine.computer.upMs = 1_000),
+    (machine) => (machine.computer.overrides["exec.run"] = () => ({ exitCode: 1, stdout: "", stderr: "", timedOut: false, truncated: false })),
+    (machine) => (machine.attach = ok({ id: "c1", name: "c1", spec: { image: "prepared", network: "none", mount: { kind: "bind", path: "/elsewhere" } } })),
+  ]) {
+    await t.test(String(change), async (t) => {
+      const { seen, answer, call, pass, machine } = await claim(t);
+      assert.equal((await answer.computer.computer.readBack()).ok, true, "as the run's folder is read back at its attach");
+      pass(5_000);
+      change(machine);
+      machine.cut(true);
+      assert.match((await call(...STAT)).error.message, /the computer had started again, so its files are not the run's any more/);
+      assert.equal((await call(...STAT)).ok, true);
+      assert.deepEqual(seen.created, ["c1", "c2"]);
+      await answer.release();
+    });
+  }
+});
+
+test("a quiet connection that is alive is booked up to now, asked with a call of its own, also while a long command runs", async (t) => {
+  const { seen, answer, call, pass, machine, booked, tick } = await claim(t);
+  let finish;
+  machine.hold = (method) => (method === "exec.run" ? new Promise((resolve) => (finish = resolve)) : undefined);
+  const long = call(...RUN);
+  await until(() => finish);
+  pass(300_000);
+  await tick();
+  await bookedAs(booked, { c1: 300_000 });
+  assert.ok(seen.sent.some(([, method]) => method === "ping"));
+  assert.equal(seen.connects, 1, "nothing read as dead");
+  finish();
+  assert.equal((await long).ok, true);
+  await answer.release();
+});
+
+test("a connection that died unnoticed and is found minutes later: booked up to its last answer, whether it is found by the meter or at the end; one that comes back is booked whole, once", async (t) => {
+  await t.test("found by the meter, never back", async (t) => {
+    const { seen, answer, call, pass, machine, booked, tick } = await claim(t);
+    pass(10_000);
+    await call(...STAT);
+    machine.cut();
+    pass(290_000);
+    await tick();
+    await bookedAs(booked, { c1: 10_000 }, "what a runner that dies now has booked, and nothing books the rest later");
+    await until(() => seen.released.length === 1);
+    assert.match((await call(...STAT)).error.message, /lost before this call ran/, "the next call is told, before anything runs on a new one");
+    assert.equal((await call(...STAT)).ok, true);
+    await answer.release();
+    assert.equal((await booked()).c1, 10_000);
+  });
+  await t.test("found by the meter, then back", async (t) => {
+    const { answer, call, pass, machine, booked, charges, tick } = await claim(t);
+    pass(10_000);
+    await call(...STAT);
+    machine.cut();
+    pass(290_000);
+    await tick();
+    machine.up = true;
+    assert.equal((await call(...STAT)).ok, true);
+    pass(300_000);
+    await tick();
+    await bookedAs(booked, { c1: 600_000 });
+    assert.equal((await charges()).length, 2);
+    await answer.release();
+  });
+  await t.test("found at the end", async (t) => {
+    const { seen, answer, call, pass, machine, booked } = await claim(t);
+    pass(10_000);
+    await call(...STAT);
+    machine.cut();
+    pass(200_000);
+    await answer.settle();
+    assert.deepEqual(await booked(), { c1: 10_000 }, "the amount is decided before the end is written");
+    await answer.release();
+    assert.deepEqual(seen.released, ["c1"]);
+    assert.equal((await booked()).c1, 10_000);
+  });
+});
+
+test("a connection that hangs is asked for a sign of life once at the run's end, not at each step of it: booked up to its last answer, and deleted", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await claim(t);
+  pass(10_000);
+  await call(...STAT);
+  machine.hold = () => new Promise(() => {});
+  pass(20_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000 });
+  await answer.release();
+  assert.equal(seen.sent.filter(([, method]) => method === "ping").length, 1);
+  assert.deepEqual(seen.released, ["c1"]);
+});
+
+test("a stop ends a waiting call at once, and time not yet charged counts against the run's limit", async (t) => {
+  const stop = new AbortController();
+  // A stretch is $0.60: room for one held ahead, and none for one more with 290 s waiting to be charged.
+  const { seen, answer, call, pass, machine, tick, paid } = await claim(t, { signal: stop.signal, capUsd: 1, reconnect: { ...BOUNDS, withinMs: 5_000 } });
+  pass(10_000);
+  await call(...STAT);
+  machine.cut();
+  pass(290_000);
+  await tick();
+  assert.equal(seen.paused.length, 1, "the run pauses at its limit during the wait");
+  assert.ok(paid.spentUsd() < 0.03);
+  const own = new AbortController();
+  const [one, two] = [call(...STAT, { signal: own.signal }), call(...STAT)];
+  own.abort();
+  assert.equal((await one).error.code, "aborted");
+  stop.abort();
+  assert.equal((await two).error.code, "aborted");
+  const [from, connects] = [performance.now(), seen.connects];
+  await answer.release();
+  assert.ok(performance.now() - from < 1_000, "the claim's end does not wait for the computer");
+  await pause(50);
+  assert.ok(seen.connects <= connects + 1, "nothing connects to it again");
+  assert.deepEqual(seen.released, ["c1"]);
+});
+
+test("a loss past the most new ones ends the run, in words that say what happened", async (t) => {
+  const { seen, answer, call, machines } = await claim(t);
+  for (const id of ["c1", "c2"]) {
+    machines.get(id).cut();
+    assert.match((await call(...STAT)).error.message, /did not come back/);
+    assert.equal((await call(...STAT)).ok, true);
+  }
+  machines.get("c3").cut();
+  assert.match((await call(...STAT)).error.message, /^computer_unavailable: the run's sandbox was lost 3 times.*did not come back within/);
+  assert.equal(seen.created.length, 3);
+  await answer.release();
+});
+
+const CLICK = ["input.pointer", { actions: [{ type: "click", x: 1, y: 1 }] }];
+const SHOT = ["screen.shot", {}];
+/** A claim of one desktop, whose clicks and screenshots answer. */
+async function desktop(t, more = {}) {
+  const one = await claim(t, { kind: "desktop", ...more });
+  Object.assign(one.machine.computer.overrides, { "input.pointer": () => ({ done: 1 }), "screen.shot": () => ({ png: "" }) });
+  return one;
+}
+const clicks = (seen) => seen.sent.filter(([, method]) => method === "input.pointer").length;
+
+test("a desktop's connection that dies: a click on its way is never sent again and may have happened, a screenshot waits and runs once, a click made meanwhile is not run, and the same desktop goes on", async (t) => {
+  const { seen, answer, call, pass, machine, booked, charges } = await desktop(t);
+  pass(10_000);
+  machine.hold = () => new Promise(() => {});
+  const cut = call(...CLICK);
+  await until(() => clicks(seen) === 1);
+  machine.cut();
+  assert.match((await cut).error.message, /may have run in part, and it was not run again\..*It is not known whether it happened: look at the screen again first\.$/);
+  machine.hold = undefined;
+  const waiting = [call(...SHOT), call(...CLICK)];
+  await pause(60);
+  pass(20_000);
+  machine.up = true;
+  const [shot, click] = await Promise.all(waiting);
+  assert.equal(shot.ok, true, JSON.stringify(shot));
+  assert.match(click.error.message, /^the connection to the computer c1 was cut and is back\. This call did not run: look at the screen again, then go on\.$/);
+  assert.equal(seen.sent.filter(([, method]) => method === "screen.shot").length, 1);
+  assert.equal(clicks(seen), 1);
+  assert.equal((await call(...CLICK)).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 30_000 });
+  assert.equal((await charges()).length, 1);
+  await answer.release();
+  assert.deepEqual(seen.released, ["c1"]);
+});
+
+test("a desktop that never comes back: said plainly, charged up to its last answer, deleted, and no new one, however many calls follow; the run goes on", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await desktop(t);
+  pass(10_000);
+  assert.equal((await call(...SHOT)).ok, true);
+  pass(5_000);
+  machine.cut();
+  for (let n = 0; n < 4; n++) assert.match((await call(...SHOT)).error.message, /lost before this call ran, so it did not run: its connection was cut and did not come back within .* Its windows and logins are gone with it, and no new one starts in this run\. Files written in it since the run's folder was last saved may be missing\.$/);
+  await until(() => seen.released.length === 1);
+  pass(60_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000 });
+  await assert.rejects(answer.release(), /the final sync failed/);
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+test("a desktop's end while its connection is dead, with no loss found yet: charged up to its last answer", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 3_000 } });
+  pass(10_000);
+  await call(...SHOT);
+  pass(1_000);
+  machine.cut();
+  pass(7_000);
+  await answer.settle();
+  await assert.rejects(answer.release(), /the final sync failed/);
+  assert.deepEqual(await booked(), { c1: 10_000 });
+  assert.deepEqual([...new Set(seen.released)], ["c1"]);
+});
+
+test("a stop ends a desktop's wait at once", async (t) => {
+  const stop = new AbortController();
+  const { answer, call, machine } = await desktop(t, { signal: stop.signal, reconnect: { ...BOUNDS, withinMs: 3_000 } });
+  machine.cut();
+  const waiting = call(...SHOT);
+  await pause(60);
+  const from = performance.now();
+  stop.abort();
+  assert.equal((await waiting).error.code, "aborted");
+  assert.ok(performance.now() - from < 1_000);
+  await assert.rejects(answer.release(), /the final sync failed/);
+});
+
+test("a desktop's last copy at the run's end, its connection dead: it connects again within the copy's bound, and the file lands", async (t) => {
+  const { seen, answer, machine, disk } = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 3_000 } });
+  writeFileSync(join(machine.root, "last.txt"), "made at the end");
+  machine.cut();
+  setTimeout(() => (machine.up = true), 60);
+  assert.equal((await answer.finalSync.sync()).ok, true);
+  assert.ok(disk.files.has(`${SYNCED}/last.txt`));
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.release();
+  assert.deepEqual(seen.released, ["c1"]);
+});
+
+test("a desktop that is gone at the run's end: its last copy fails, so the run says files may be missing, and it is deleted", async (t) => {
+  const { seen, answer, machine } = await desktop(t);
+  writeFileSync(join(machine.root, "last.txt"), "made at the end");
+  machine.cut();
+  assert.equal((await answer.finalSync.sync()).ok, false);
+  await answer.release();
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+test("a release that makes the last copy itself, the connection dead: held for that copy's bound, not for a call's whole wait", async (t) => {
+  const { seen, answer, call, machine } = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 600_000 } });
+  machine.cut();
+  void call(...SHOT);
+  await until(() => seen.connects > 2);
+  const from = performance.now();
+  await assert.rejects(answer.release(), /the final sync failed \(the connection to the computer did not come back in time\)/);
+  assert.ok(performance.now() - from < FINAL_SYNC_MS + 5_000);
+  assert.deepEqual(seen.released, ["c1"]);
+});
