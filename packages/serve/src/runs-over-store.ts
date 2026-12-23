@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import { turnRatesOf } from "./turn-rates.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { heldModelRequests } from "./runner/metrics.js";
+import { runEntries } from "./store-reads/journal.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { TurnConflict } from "./store/store.js";
@@ -58,7 +61,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, StepsOpen, RunKeyNeeded, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -406,7 +409,8 @@ export async function message(
   if (lower) {
     const { capUsd, endedAt } = lower;
     // Never the steer path: the cap is written with the reopen of the stop it was checked against, or not at all.
-    await store.runs.reopen(moment.id, { kind: "steer", body: { ...body, max_cost_usd: capUsd, cap_fence: true } }, { endedAt, launchSealed, receipt: receipt?.("follow_up", messageId), ...named }).catch((error: unknown) => {
+    await store.runs.reopen(moment.id, { kind: "steer", body: { ...body, max_cost_usd: capUsd, cap_fence: true } }, { endedAt, launchSealed, receipt: receipt?.("follow_up", messageId), stepsSettled: true, ...named }).catch((error: unknown) => {
+      if (error instanceof StepsOpen) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: SPEND_NOT_FINAL }]);
       if (error instanceof RunFinal) throw new ApiError("not_continuable", "The run moved on while this message was written, so nothing was: read the run again.");
       throw error;
     });
@@ -483,7 +487,7 @@ export type LowerCap = { readonly capUsd: number; readonly endedAt: number };
  *  key left waiting, only below its cap, and only over a spend that is final (no bound, nothing unpriced or still held),
  *  so no later booking leaves more room than the new cap was chosen for. A read says stopped before the stop's end is
  *  written; until it is there is no end to fence on, so that is a retryable 503, nothing written. */
-export async function lowerCapOf(store: Pick<Store, "runs" | "toolAdmissions">, row: { readonly id: string; readonly state: string; readonly endedAt: number | null }, view: Record<string, any>, capUsd: number): Promise<LowerCap> {
+export async function lowerCapOf(store: Pick<Store, "runs" | "toolAdmissions" | "readJournal">, row: { readonly id: string; readonly state: string; readonly endedAt: number | null }, view: Record<string, any>, capUsd: number): Promise<LowerCap> {
   const refuse = (message: string) => invalid([{ field: "max_cost_usd", reason: "not_allowed", message }]);
   const launch = (await store.runs.launch(row.id)).body as { limits?: unknown; media_program?: unknown; features?: { turn_budget_v1?: boolean } } | null;
   if (launch?.limits !== undefined) throw refuse("This run was started with budgets (limits): a message cannot lower them.");
@@ -493,12 +497,25 @@ export async function lowerCapOf(store: Pick<Store, "runs" | "toolAdmissions">, 
   if (row.state !== "stopped" || row.endedAt === null) throw new ApiError("unavailable", "The run's stop is still being written. Send the message again with its Idempotency-Key.");
   const { cap_usd: cap, usd, upper_bound, unknown, unpriced, repair } = view.cost ?? {};
   if (typeof cap !== "number") throw refuse("This run has no cap to lower.");
-  if (typeof usd !== "number" || upper_bound || unknown || unpriced || repair || await store.toolAdmissions.hasUnsettledTools(row.id)) {
-    throw refuse("What this run has spent is not final yet (an unknown cost, or a call still held), so its cap cannot be lowered.");
+  // A bound is taken where all it holds beside the exact figure are model requests cut or stopped part way, each at its
+  // hold: `usd` is then the most the run can have spent, and the floor for the new cap.
+  const bounded = upper_bound === true && Number.isInteger(unpriced) && unpriced > 0;
+  if (typeof usd !== "number" || unknown || repair || (!bounded && (upper_bound || unpriced)) || await store.toolAdmissions.hasUnsettledTools(row.id)
+      || (bounded && !await holdsModelRequestsAlone(store, row.id, unpriced, usd - view.cost.so_far_usd))) {
+    throw refuse(SPEND_NOT_FINAL);
   }
   if (!(capUsd < cap - CAP_TOLERANCE)) throw invalid([{ field: "max_cost_usd", reason: "invalid", message: `A message only lowers the cap: name less than the run's ${money(cap)}, or raise it with PATCH.` }]);
   if (capUsd < usd - CAP_TOLERANCE) throw invalid([{ field: "max_cost_usd", reason: "invalid", message: `The run has already spent ${money(usd)}: a cap cannot be below it.` }]);
   return { capUsd, endedAt: row.endedAt };
+}
+
+const SPEND_NOT_FINAL = "What this run has spent is not final yet (an unknown cost, or a call or receipt still open), so its cap cannot be lowered.";
+
+/** Whether the `held` figures a run's bound counts, `heldUsd` in all, are every one a model request booked at its hold
+ *  (heldModelRequests): the view's count says how many, not what. */
+async function holdsModelRequestsAlone(store: Pick<Store, "readJournal">, runId: string, held: number, heldUsd: number): Promise<boolean> {
+  const proven = heldModelRequests(await runEntries(store as Store, runId, BACKGROUND_CONTEXT));
+  return proven?.count === held && Math.abs(proven.usd - heldUsd) <= CAP_TOLERANCE;
 }
 
 /** A steer command row, as message() writes it. */

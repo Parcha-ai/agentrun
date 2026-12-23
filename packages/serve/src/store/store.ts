@@ -1666,7 +1666,7 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null; readonly stepsSettled?: true }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -2948,6 +2948,10 @@ export class CapFenced extends ApiError {
 export class RunKeyNeeded extends Error {
   constructor() { super("This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn."); }
 }
+
+/** A reopen asked for settled steps (`stepsSettled`) found the runner's own ledger holding a step open or a paid call
+ *  awaiting its receipt: its spend can still move. Nothing is written. */
+export class StepsOpen extends Error {}
 
 /** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
  *  message declined an approval with), and null while the start alone has opened its turns. A refused message does not

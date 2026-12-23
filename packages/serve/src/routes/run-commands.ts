@@ -31,7 +31,7 @@ const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's ho
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> extends MessageGuards {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions">;
+  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "readJournal">;
   readonly beside: BesideRunner;
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;

@@ -4677,7 +4677,7 @@ export const COMMANDS = [
         "name": "max_cost_usd",
         "type": "number",
         "required": false,
-        "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`."
+        "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (an unknown or unpriced cost, a call or receipt still open, or a bound, except one that counts nothing beside the exact figure but model requests cut or stopped part way, each at its hold: then the new cap is at or above the bound, `cost.usd`), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`."
       },
       {
         "name": "after_message_id",
