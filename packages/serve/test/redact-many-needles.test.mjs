@@ -79,3 +79,15 @@ test("a text made of the needles' first characters costs at most about two reads
   assert.equal(maybeIn(text, found), found);
   assert.ok(scanned.chars - before <= 2 * text.length + 50, `${scanned.chars - before} characters read of ${text.length}`);
 });
+
+test("tens of thousands of long needles are looked for in a megabyte of bytes in one read, and one that stands there is found", () => {
+  const rng = rngOf(11);
+  const alphabet = ALPHABETS[3];
+  // What a runner holding a thousand values looks for: their forms, some of them thousands of characters long.
+  const needles = Array.from({ length: 40_000 }, (_, at) => wordOf(rng, alphabet, at % 20 === 0 ? 2_000 : 48));
+  const bytes = Array.from({ length: 1_000_000 }, () => String.fromCharCode(rng(256))).join("");
+  const before = scanned.chars;
+  assert.deepEqual(maybeIn(bytes, needles), []);
+  assert.ok(scanned.chars - before <= 2 * bytes.length, `${scanned.chars - before} characters read of ${bytes.length}`);
+  for (const at of [0, 1, 20_000, 39_999]) assert.deepEqual(maybeIn(`${bytes.slice(0, 500_000)}${needles[at]}${bytes.slice(500_000)}`, needles), [needles[at]]);
+});
