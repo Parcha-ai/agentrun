@@ -446,10 +446,13 @@ test("a run's `pane` still takes Codex's alone: a Claude pane is refused at crea
 const KEY = `not-a-secret-${"anthropic"}`;
 const MODEL = "claude-sonnet-5-5";
 
+/** What a person who opens the terminal sends, so a run paused idle wakes (idle-pause.ts WAKE_HEADER). */
+const WAKE = { "agentrun-wake": "1" };
+
 /** A client on the attach route of run `runId`: what it was sent, and a frame sent. */
-async function attachClaude(t, url, token, runId) {
+async function attachClaude(t, url, token, runId, more = {}) {
   for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
-    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/claude`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/claude`, { headers: { authorization: `Bearer ${token}`, ...more }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
@@ -951,8 +954,9 @@ for (const late of [false, true]) {
     const [kept, followUp] = ["no room words", "Continue with the last message."].map((words) => [said.indexOf(words), said.lastIndexOf(words)]);
     assert.ok(kept[0] >= 0 && kept[0] === kept[1] && followUp[0] === followUp[1] && kept[0] < followUp[0], said);
     assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
-    // The thread itself, as a client that attaches afterwards is given it.
-    const again = await attachClaude(t, url, token, id);
+    // The thread itself, as a client that attaches afterwards is given it: the wait above is as long as the run stays
+    // unpaused with nothing to do, so it may be paused by now.
+    const again = await attachClaude(t, url, token, id, WAKE);
     await until(() => again.got.some((frame) => Array.isArray(frame.history)), "the history", 40_000);
     // Its own message, or one sent with the run's note of the raise, which is shown as a notice.
     const { history } = again.got.find((frame) => Array.isArray(frame.history));
