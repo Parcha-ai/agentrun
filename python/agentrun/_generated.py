@@ -11697,6 +11697,7 @@ class Features(_FeaturesRequired, total=False):
     inline_media_program: bool
     subagents: FeaturesSubagents
     caller_run_id: bool
+    workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers

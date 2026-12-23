@@ -556,6 +556,8 @@ test("a run that names its own workspace's disk learns as one on its agent's dis
     const runId = answer.body.run_id;
     return { runId, launch: (await server.store.runs.launch(runId)).body, row: await server.store.runs.get(runId) };
   };
+  const caps = await inW1(server, "GET", "/v2/capabilities");
+  assert.equal(caps.body.features?.workspace_disk_learns, true, "a host reads this before it names the disk");
   const mine = await start(learner, own);
   assert.equal(mine.launch.archil_disk.kind, "workspace");
   assert.equal(mine.row.disk, null, "its history is the agent's own");
