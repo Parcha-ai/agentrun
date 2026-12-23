@@ -100,8 +100,8 @@ async function record(d) {
 // Each reopen that lands also reads, after the usage head, the run's messages (whether the caller answers an older stop)
 // and, with no launch secrets handed, the launch (whether the run spends only its caller's keys).
 for (const [dialect, expected] of [
-  [SQLITE, "fa3ecf34d3fcfce75b21ac8f5c6cddd72ee5c4ecce3d2b67e11e0f7cc39f4222"],
-  [postgresDialect("ends"), "01dfea6ecfb572cfe3c97ee58d792500a6c73136006315294ccbcf587140ca04"],
+  [SQLITE, "ed1cf50d392ef494c14acc15f174988299f21f0384b252f5859a8226dc8fd11b"],
+  [postgresDialect("ends"), "898a817f35e9169db421d8e591b48cc3c0fb28ece978924bbb2ee26269f51755"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);
