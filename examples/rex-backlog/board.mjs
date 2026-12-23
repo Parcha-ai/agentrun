@@ -146,6 +146,8 @@ export class Board {
   /** The person's answer to an agent's poll. The agent asks a moment after it posts one, so until then the answer waits here. */
   async decide(by, text) {
     const [card] = this.pick([by], []);
+    if (this.timeline.asking(by)) this.answered(card, await this.rows(card));
+    if (!this.timeline.asking(by)) fail("that poll is closed");
     if (this.runs.get(card.run)?.pending?.question) {
       try { return await this.answer(by, text); } catch (error) { if (error.status !== 412) throw error; }
     }
@@ -154,6 +156,16 @@ export class Board {
     if (option) this.timeline.vote("you", open.id, option);
     card.early = text;
     return `#${card.id} gets it when it asks.`;
+  }
+
+  /** Closes a poll whose question was answered somewhere else, such as in the terminal. The first question a run asks after it posts a poll is that poll's. */
+  answered(card, rows) {
+    const poll = this.timeline?.asking(card.id);
+    const at = poll ? rows.findIndex((row) => row.kind === "waiting" && Date.parse(row.timestamp) >= poll.at) : -1;
+    const answer = at < 0 ? undefined : rows.slice(at).find((row) => row.kind === "user_message");
+    if (!answer) return;
+    this.timeline.settle(card.id, (answer.text ?? "").trim());
+    card.early = undefined; // a vote that still waited was for that question
   }
 
   /** What the person posts. Under an agent's open poll it is the answer. */
@@ -193,15 +205,36 @@ export class Board {
     return { ...of, title: card.title, body: card.body_pr, state: card.stage === "done" ? "merged" : "open", base: "main", branch: card.branch, at: card.settled, ...card.made, checks: [{ name: "npm test", state: "pass" }], comments: card.notes };
   }
 
+  /** Refuses a fix whose checks on GitHub are not through. */
+  passed(card) {
+    const checks = this.checks(card);
+    if (checks !== "running" && checks !== "fail") return;
+    card.told = false; // whoever was refused hears again when the checks are through
+    fail(`#${card.id} is not ready to merge: its checks on GitHub ${checks === "fail" ? "failed and it goes back to its agent" : `are ${this.late(card) ? `not here: ${this.late(card)}` : "still running. You will hear when they are through"}`}`);
+  }
+
+  /** Tests a fix with main as it is. On GitHub main can move meanwhile, and then it is tested again; its checks are read last, just before the merge. */
+  async proven(card, wanted) {
+    if (!card.pr) return tested(this.shop, card);
+    const main = async () => { await this.github.sync(); return git(this.shop, "rev-parse", "main"); };
+    for (let at = await main(), tries = 0; tries < TRIES; tries++) {
+      wanted();
+      const still = await tested(this.shop, card), now = await main();
+      if (still.ok && now !== at) { at = now; continue; }
+      if (!still.ok) return still;
+      card.pr = await this.github.pull(card.pr.number);
+      if (card.pr.state !== "open") { card.looked = 0; fail(`#${card.id} was not merged here: its pull request is ${card.pr.state} on GitHub`); }
+      this.passed(card);
+      return still;
+    }
+    fail(`#${card.id} was not merged: main on GitHub moved each time it was tested. Approve it again`);
+  }
+
   /** Merges a fix, on GitHub first where the board has one. `by` is who approved it. */
   async approve(id, by = "Main agent", comment = "approved this.") {
     const [card] = this.pick([id], []);
     if (this.column(card) !== "review" || card.merging) fail(`#${card.id} is not in review: it is ${card.merging ? "being merged" : this.column(card)}`);
-    const checks = this.checks(card);
-    if (checks === "running" || checks === "fail") {
-      card.told = false; // whoever was refused hears again when the checks are through
-      fail(`#${card.id} is not ready to merge: its checks on GitHub ${checks === "fail" ? "failed and it goes back to its agent" : `are ${this.late(card) ? `not here: ${this.late(card)}` : "still running. You will hear when they are through"}`}`);
-    }
+    this.passed(card);
     card.merging = true;
     // One at a time: each is tested with everything that was merged before it.
     const before = this.landed;
@@ -211,7 +244,7 @@ export class Board {
       await before;
       const wanted = () => { if (this.column(card) !== "review") fail(`#${card.id} was not merged: it is ${this.column(card)} now`); };
       wanted();
-      const still = await tested(this.shop, card);
+      const still = await this.proven(card, wanted);
       wanted(); // it may have been cancelled, paused or sent back while its tests ran
       if (!still.ok) {
         await this.back(card, still);
@@ -354,9 +387,21 @@ export class Board {
     card.rest = this.now() + REST_MS;
   }
 
+  /** Everything a run has said and done. A long one comes in pages. */
+  async rows(card) {
+    const all = [];
+    for (let after = 0; ;) {
+      const page = await this.api("GET", `/runs/${card.run}/timeline?after=${after}`);
+      all.push(...page.rows);
+      if (!page.has_more) return all;
+      after = page.next_after;
+    }
+  }
+
   /** The agent's own latest steps and the model that answered, for its card. */
   async read(card) {
-    const { rows } = await this.api("GET", `/runs/${card.run}/timeline`);
+    const rows = await this.rows(card);
+    this.answered(card, rows);
     const words = spoken(rows);
     if (words) card.words = words;
     const feed = steps(rows), says = feed.findLast((step) => step.kind !== "out")?.text;

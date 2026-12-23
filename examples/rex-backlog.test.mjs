@@ -119,14 +119,14 @@ test("a ticket's prompt says where the code is, whose commits they are, and how 
 });
 
 /** A board over an AgentRun that is only its runs: the test sets each run's state, and the calls move it as the server would. */
-function world(t, { files = RIGHT, github, body = "Links work.", step = 10_000, bare, ...more } = {}) {
+function world(t, { files = RIGHT, github, body = "Links work.", step = 10_000, bare, rows = [], ...more } = {}) {
   const shop = shopCopy(t);
   if (bare) { git(shop, "rm", "-rq", ".github"); git(shop, "commit", "-q", "-m", "No workflow"); }
   const runs = new Map(), calls = [], told = [];
   let clock = 0;
   const api = async (method, path, body) => {
     if (path.startsWith("/runs?")) return { runs: [...runs.values()].map((run) => ({ ...run })) };
-    if (path.endsWith("/timeline")) return { rows: [{ kind: "text_block", text: "Reading the file" }] };
+    if (path.includes("/timeline?")) return { rows: [{ kind: "text_block", text: "Reading the file" }, ...rows] };
     if (path.endsWith("/usage")) return { lines: [{ meter: "tokens", model: "gpt-6.3-astra" }] };
     const [, , id, action] = path.split("/");
     calls.push([method, path, body?.content, body]);
@@ -437,6 +437,41 @@ test("checks that fail on GitHub send a fix back to its agent", async (t) => {
   assert.equal(w.columns()[0], "working");
 });
 
+test("checks that turn while a merge waits its turn stop it", async (t) => {
+  for (const [checks, why] of [[RUNNING, /still running/], [[{ name: "test", state: "fail" }], /failed/]]) {
+    const w = await handed(t), { at } = w.github;
+    await w.board.tick();
+    const merging = w.board.approve("8", "You");
+    at.checks = checks; // after the board last read them
+    await assert.rejects(merging, why);
+    assert.deepEqual([at.merged, at.said, w.columns()[0]], [[], [], "review"]);
+  }
+});
+
+test("a pull request somebody merges on GitHub while a merge waits its turn is not merged twice", async (t) => {
+  const w = await handed(t), { at } = w.github;
+  await w.board.tick();
+  const merging = w.board.approve("8", "You");
+  at.state = "merged";
+  await assert.rejects(merging, /its pull request is merged on GitHub/);
+  await w.board.tick();
+  assert.deepEqual([at.merged, w.columns()[0]], [[], "done"]);
+});
+
+test("a fix is tested with what GitHub's main has now, also when that moves during the test", async (t) => {
+  const files = { "src/mine.mjs": "export {};\n", "test/mine.test.mjs": 'import assert from "node:assert/strict";\nimport { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("alone", () => assert.equal(existsSync("src/theirs.mjs"), false));\n' };
+  for (const lands of [1, 2]) {
+    let looks = 0;
+    const w = await handed(t, { files, github: (shop) => hub({ sync: async () => {
+      if (++looks !== lands) return;
+      writeFileSync(join(shop, "src/theirs.mjs"), "export {};\n"); git(shop, "add", "-A"); git(shop, "commit", "-q", "-m", "Somebody else's");
+    } })(shop) });
+    await w.board.tick();
+    assert.match(await w.board.approve("8", "You"), /#8 was not merged: .*alone/, `main moved at look ${lands}`);
+    assert.deepEqual([w.github.at.merged, w.columns()[0]], [[], "working"]);
+  }
+});
+
 test("a pull request says once which issue it fixes", async (t) => {
   for (const [body, times] of [["Links work.", 1], ["Links work.\n\nFixes #8", 1], ["Like #8 and #80. Fixes #80", 2]]) {
     const w = await handed(t, { body });
@@ -681,6 +716,23 @@ test("an answer to a question that is gone is not sent as something else, and le
   Object.assign(run, { status: "working", pending: undefined });
   await w.board.vote(id, 1);
   assert.deepEqual([w.calls.filter(([, p]) => p.endsWith("/messages")).length, poll.closed_at], [0, undefined]);
+});
+
+test("a vote is for its poll's question, and never answers a later one", async (t) => {
+  for (const when of ["before the terminal's answer", "after it"]) {
+    const rows = [], { t: timeline } = feed(), w = world(t, { timeline, rows }), sent = () => w.calls.filter(([, p]) => p === "/runs/run-8/messages").map((c) => c[2]);
+    w.board.start(["8"]);
+    await w.board.tick();
+    const { id, poll } = await timeline.poll("8", { question: "Which?", options: ["Keep it", "Move it"] });
+    if (when !== "after it") await w.board.vote(id, 2); // it waits for the question
+    // The person answers in the terminal, and the agent asks something else, all between two looks at the run.
+    rows.push({ kind: "waiting", text: "Which?", timestamp: "2027-01-01T00:00:00Z" }, { kind: "user_message", text: "Keep it", timestamp: "2027-01-01T00:00:01Z" }, { kind: "waiting", text: "Delete the old links?", timestamp: "2027-01-01T00:00:02Z" });
+    Object.assign(w.runs.get("run-8"), { status: "input_required", pending: { kind: "question", question: "Delete the old links?", asked_at: "2027-01-01T00:00:02Z" } });
+    if (when === "after it") await assert.rejects(w.board.vote(id, 2), /poll is closed/);
+    await w.board.tick(); await w.board.tick();
+    assert.deepEqual([sent(), Boolean(poll.closed_at), poll.picked], [[], true, 0], when);
+    assert.equal(w.board.view().cards[0].options, undefined, "the new question does not show the old choices");
+  }
 });
 
 test("the person posts alone, and a reply to an open poll is its answer, sent once", async (t) => {
