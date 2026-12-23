@@ -15,7 +15,7 @@ import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
 import { repairOutput } from './harness.js';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, type NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, toolBridges } from './host/process.js';
-import { callIdOf, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout } from './rollout.js';
+import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout } from './rollout.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, itemLine, nextRolloutOrdinal, settleCall } from './transcript.js';
 
@@ -107,6 +107,8 @@ export class Children {
   private root = '';
   /** The threads whose turn ended and whose parent has not read its answer yet: Codex wakes the parent for it. */
   private readonly unread = new Set<string>();
+  /** The threads whose running turn took such an answer: Codex writes that down before it asks the model with it. */
+  private readonly reading = new Set<string>();
 
   constructor(private readonly deps: ChildrenDeps) {}
 
@@ -120,18 +122,19 @@ export class Children {
     return new Map([...this.known.keys(), ...this.facts.keys(), ...this.turns.keys()].map((id) => [id, this.turns.has(id)]));
   }
 
-  /** Whether a sub-agent's answer still waits for its parent to read it. */
+  /** Whether a sub-agent's answer still waits for its parent to read it, or the turn that reads it has not ended. */
   get waking(): boolean {
-    return this.unread.size > 0;
+    return this.unread.size + this.reading.size > 0;
   }
 
-  /** A line of any thread's rollout: a sub-agent's message its parent now has. */
-  readLine(line: string): void {
+  /** A line of the rollout of `thread`: a sub-agent's message it now has, or the end of its turn. */
+  readLine(line: string, thread = this.root): void {
+    if (this.reading.has(thread) && endsTurn(line)) this.reading.delete(thread);
     if (this.unread.size === 0) return;
     const message = messageIn(line);
     for (const id of message ? this.unread : []) {
       const path = this.known.get(id)?.record.agentPath;
-      if (path === message!.from && message!.to === path.slice(0, path.lastIndexOf('/'))) this.unread.delete(id);
+      if (path === message!.from && message!.to === path.slice(0, path.lastIndexOf('/')) && this.unread.delete(id)) this.reading.add(thread);
     }
   }
 
@@ -351,7 +354,7 @@ export class Children {
     for (const line of child.tail.read()) {
       if (!line) continue;
       child.lines.push(line);
-      this.readLine(line);
+      this.readLine(line, child.record.threadId);
       this.deps.journal.append(rolloutStream(child.record.threadId), line);
       const callId = callIdOf(line);
       if (callId) child.logged.add(callId);
