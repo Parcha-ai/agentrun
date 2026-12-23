@@ -30,7 +30,7 @@ export type ResultGuardDeps = {
 };
 export type ResultGuardOutcome = {
   action: "deliver" | "withhold"; text: string; retryable?: boolean; sentChars: number;
-  injection?: number | "unjudged"; disclosure?: number | "unjudged"; markedBy?: "injection" | "both"; pieces?: number; harm?: Pick<ConnectorResultAnswer, "verdict" | "reason_class">;
+  injection?: number | "unjudged"; disclosure?: number | "unjudged"; markedBy?: "injection" | "both"; pieces?: number; near?: { score: number; disclosure: number }; harm?: Pick<ConnectorResultAnswer, "verdict" | "reason_class">;
 };
 
 function prefix(text: string, size: number): string {
@@ -112,7 +112,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
   const details = {
     sentChars: ask.surface === "web" ? ask.text.length : text.length, harm, injection,
-    ...(judged && { disclosure: judged.disclosure ?? "unjudged" as const }), ...(judged?.by && { markedBy: judged.by }), ...(page?.pieces && { pieces: page.pieces }),
+    ...(judged && { disclosure: judged.disclosure ?? "unjudged" as const }), ...(judged?.by && { markedBy: judged.by }), ...(page?.pieces && { pieces: page.pieces }), ...(page?.near && { near: page.near }),
   } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
@@ -146,6 +146,7 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
       ...(result.disclosure !== undefined && { disclosure: result.disclosure }),
       ...(result.markedBy && { marked_by: result.markedBy }),
       ...(result.pieces && { pieces: result.pieces }),
+      ...(result.near && { near_injection: result.near.score, near_disclosure: result.near.disclosure }),
       ...(deps.noInjection && { injection: "not_run" }),
       ...(result.harm && { harm: result.harm.verdict }),
       reason_class: reason, route, judged_chars: result.sentChars,

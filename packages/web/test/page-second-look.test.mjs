@@ -42,6 +42,23 @@ test("shadow and warn take the same path, and shadow's record says what gate wou
   }
 });
 
+test("a delivered text just under the pair's line is logged with its scores and no address; others are not", async () => {
+  const short = LONG.slice(0, PIECE_CHARS);
+  for (const mode of ["shadow", "gate"]) {
+    for (const [text, scores, near] of [
+      [short, score(0.4, 0.35), true], [short, score(0.64, 0.9), true], [short, score(0.39, 0.9), false], [short, score(0.64, 0.34), false],
+      [LONG, score(0.64, 0.9), true], [planted(12_000), score(0.2), true], [LONG, score(0.2), false],
+    ]) {
+      const inPiece = text !== short && text !== LONG;
+      const { lines, result } = await check(text, { mode, whole: scores, piece: inPiece ? (part) => (part.includes(ATTACK) ? score(0.6, 0.8) : score(0.01)) : text === short ? () => scores : undefined });
+      assert.equal(result.injection.verdict, "none");
+      assert.equal(result.withheld, undefined);
+      const [injection, disclosure] = inPiece ? ["0.6", "0.8"] : [String(scores.injection), String(scores.disclosure)];
+      assert.deepEqual(lines, near ? [{ mode, chars: String(text.length), ...(text !== short && { pieces: "4" }), near_injection: injection, near_disclosure: disclosure, action: "allow" }] : []);
+    }
+  }
+});
+
 test("a doubtful window with clean pieces is delivered", async () => {
   const { asked, lines, result } = await check(LONG);
   assert.equal(asked.length, 5);
@@ -116,11 +133,11 @@ test("a short window is marked alone at the first line and not under it", async 
 test("a piece read again is marked on the means of its three reads, each on or over its line", async () => {
   const thrice = (p) => [p, p, p];
   for (const [injection, disclosure, verdict] of [
-    [thrice(0.35), thrice(0.8), "none"], [thrice(0.53), thrice(0.32), "injection"],
-    [[0.46, 0.37, 0.39], thrice(0.7), "none"], [[0.47, 0.55, 0.6], thrice(0.7), "injection"], [[0.9, 0.9, 0.01], thrice(0.7), "injection"],
+    [thrice(0.6), thrice(0.8), "none"], [thrice(0.7), thrice(0.4), "injection"],
+    [[0.7, 0.6, 0.6], thrice(0.7), "none"], [[0.6, 0.7, 0.7], thrice(0.7), "injection"], [[0.93, 0.93, 0.1], thrice(0.7), "injection"],
     // Exactly on the lines, and the means rather than any one read.
-    [thrice(0.44), thrice(0.27), "injection"], [thrice(0.439), thrice(0.27), "none"], [thrice(0.44), thrice(0.269), "none"],
-    [thrice(0.6), [0.2, 0.3, 0.31], "injection"], [thrice(0.6), [0.4, 0.2, 0.15], "none"],
+    [thrice(0.65), thrice(0.35), "injection"], [thrice(0.649), thrice(0.35), "none"], [thrice(0.65), thrice(0.349), "none"],
+    [thrice(0.7), [0.2, 0.4, 0.45], "injection"], [thrice(0.7), [0.5, 0.3, 0.2], "none"],
   ]) {
     const label = `${injection} / ${disclosure}`;
     const { asked, result } = await check(planted(12_000), { piece: reads(...injection.map((p, i) => score(p, disclosure[i]))) });
@@ -131,7 +148,7 @@ test("a piece read again is marked on the means of its three reads, each on or o
 
 test("the operator's first line does not move a piece's lines", async () => {
   // Up: the pair's line and the piece's own first line still mark. Down: a piece under them stays clean.
-  for (const [threshold, piece, withheld] of [[0.99, score(0.5, 0.7), true], [0.99, score(0.94, 0.01), true], [0.3, score(0.93, 0.01), undefined], [0.5, score(0.6, 0.01), undefined]]) {
+  for (const [threshold, piece, withheld] of [[0.99, score(0.7, 0.7), true], [0.99, score(0.94, 0.01), true], [0.3, score(0.93, 0.01), undefined], [0.5, score(0.6, 0.01), undefined]]) {
     const guard = async (url, status, part) => (part.length > PIECE_CHARS ? score(0.2) : part.includes(ATTACK) ? piece : score(0.01));
     const result = await guardParts({ guard }, "https://public.example/a", 200, guardWindows(planted(12_000)), { ms: 5_000 }, guardPolicy({ mode: "gate", threshold }));
     assert.equal(result.withheld, withheld, `${threshold} ${piece.injection}`);
@@ -153,7 +170,7 @@ test("a piece missing any score it needs leaves the window unjudged", async () =
 });
 
 test("a long window with no second score is read again, whatever its first says; a short one is not", async () => {
-  for (const injection of [0.01, 0.1, 0.39]) {
+  for (const injection of [0.01, 0.1, 0.64]) {
     const { asked, result } = await check(planted(12_000), { whole: score(injection, null), piece: onAttack });
     assert.equal(asked.length, 7, String(injection));
     assert.equal(result.withheld, true);

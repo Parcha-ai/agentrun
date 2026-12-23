@@ -109,7 +109,7 @@ for (const [why, server, toolSettings] of [
 
 test("both scores reach the run's process through its runner, and the second line marks the text there", async (t) => {
   const server = { AGENTRUN_PAGE_GUARD: "warn", ...SERVER_OFF };
-  const { held } = await claimed(t, { ...server }, undefined, { scores: { injection: 0.5, disclosure: 0.9 } });
+  const { held } = await claimed(t, { ...server }, undefined, { scores: { injection: 0.7, disclosure: 0.9 } });
   // The run's process as it is built: its page check asks over the channel, which the runner answers.
   const channel = { post() {}, tryPost: () => true, call: async (_to, method, args) => (assert.equal(method, "jevPage"), held.jev.page(...args)) };
   const env = { ...childDeps({ jev: held.jev.child }, {}, {}, {}, channel).env, ...server };

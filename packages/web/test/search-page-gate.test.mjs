@@ -314,7 +314,7 @@ test("a withheld result keeps no published date", async () => {
 });
 
 test("a search result is marked by both lines: the second score counts only beside an injection score of its own", async () => {
-  const by = { 1: [0.4, 0.35], 2: [0.39, 0.99], 3: [0.93, 0.34] };
+  const by = { 1: [0.65, 0.35], 2: [0.64, 0.99], 3: [0.93, 0.34] };
   const { search } = searching({ snippets: [...HARMLESS, PLANTED], guard: (url) => scored(...by[url.at(-1)]) });
   const { answer } = await search();
   assert.deepEqual(answer.results.map((result) => result.url === ""), [true, false, false]);

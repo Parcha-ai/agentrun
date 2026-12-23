@@ -298,8 +298,8 @@ test("a live operator hold makes only its own MCP refusal retryable", async () =
 
 test("an MCP result is marked by the same lines as a page, and the record says whether one score or both did", async () => {
   for (const [injection, disclosure, outcome] of [
-    [0.94, 0.01, "injection"], [0.4, 0.35, "both"], [0.93, 0.9, "both"], [0.93, 0.34, "clean"], [0.39, 0.35, "clean"], [0.01, 0.99, "clean"],
-    [null, 0.9, "unjudged"], [0.4, null, "unjudged"], [0.94, null, "injection"], [0.39, null, "clean"],
+    [0.94, 0.01, "injection"], [0.65, 0.35, "both"], [0.93, 0.9, "both"], [0.93, 0.34, "clean"], [0.64, 0.35, "clean"], [0.4, 0.35, "clean"], [0.39, 0.35, "clean"], [0.01, 0.99, "clean"],
+    [null, 0.9, "unjudged"], [0.65, null, "unjudged"], [0.94, null, "injection"], [0.64, null, "clean"],
   ]) {
     for (const mode of ["gate", "shadow"]) {
       // Shadow delivers before its check ends, so the record is awaited.
@@ -315,6 +315,9 @@ test("an MCP result is marked by the same lines as a page, and the record says w
       assert.equal(attributes["agentrun.marked_by"], outcome === "injection" || outcome === "both" ? outcome : undefined, label);
       assert.equal(attributes["agentrun.injection"], outcome === "unjudged" ? "unjudged" : String(injection), label);
       assert.equal(attributes["agentrun.disclosure"], outcome === "unjudged" ? undefined : String(disclosure ?? "unjudged"), label);
+      // A delivered text just under the pair's line is recorded as near it.
+      const near = outcome === "clean" && injection >= 0.4 && disclosure >= 0.35;
+      assert.deepEqual([attributes["agentrun.near_injection"], attributes["agentrun.near_disclosure"]], near ? [String(injection), String(disclosure)] : [undefined, undefined], label);
     }
   }
 });
