@@ -188,11 +188,11 @@ test("a run is laid no model key of the server's before its move, and from the m
   const { store, run, launch, send } = await hosted(t, { env: { AGENTRUN_SEAL_KEY: sealKey.toString("base64") } });
   const id = await run(LIMIT_END);
   const revision = await store.agents.revision((await store.runs.get(id)).revisionId);
-  const laid = async () => (await claimSecrets({ store, sealKey, env: { ANTHROPIC_API_KEY: "not-a-secret-server-key" }, redact: { carry() {} } }, revision, readLaunchBody(await launch(id)), id)).ANTHROPIC_API_KEY;
+  const laid = async () => (await claimSecrets({ store, sealKey, env: { ANTHROPIC_API_KEY: "not-a-secret" }, redact: { carry() {} } }, revision, readLaunchBody(await launch(id)), id)).ANTHROPIC_API_KEY;
   assert.equal(await laid(), undefined);
   assert.equal(await openRunModelKey({ store, sealKey }, id), undefined);
   assert.equal((await send(id, MOVE)).status, 202);
-  assert.equal(await laid(), "not-a-secret-server-key", "as any run on a key: its runner drops it for the run's own");
+  assert.equal(await laid(), "not-a-secret", "as any run on a key: its runner drops it for the run's own");
   assert.equal((await openRunModelKey({ store, sealKey }, id))?.key, MOVE.model_key);
 });
 
