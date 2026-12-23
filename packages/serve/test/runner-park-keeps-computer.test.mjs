@@ -29,7 +29,7 @@ const { fauxComputers } = await import("../dist/faux-computers.js");
 const { KEEP_MS, keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { momentOverStore, viewOverStore } = await import("../dist/store-view.js");
-const { lowerCapOf, message } = await import("../dist/runs-over-store.js");
+const { message, messageCapOf } = await import("../dist/runs-over-store.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -315,8 +315,8 @@ test("a run stopped at its cap takes a message with a lower cap and goes on on t
   one.clock.offset = 60_000;
   // The next request costs little enough to fit under the lower cap.
   Object.assign(capped, { usd: 0.01, output: 10 });
-  const lower = await lowerCapOf(one.server, row, view, cap);
-  await message(one.server, await momentOverStore(one.server, RUN, deps), "Go on.", { lower });
+  const setCap = await messageCapOf(one.server, row, view, cap);
+  await message(one.server, await momentOverStore(one.server, RUN, deps), "Go on.", { setCap });
   const said = await ends(one);
   assert.deepEqual(creates(one.vendor), ["d1"], "no second desktop");
   assert.equal(said.filter((summary) => summary.endsWith(SAME)).length, 1, `the resume said it is the same one: ${JSON.stringify(said)}`);
