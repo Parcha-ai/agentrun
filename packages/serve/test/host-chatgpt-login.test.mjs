@@ -159,6 +159,22 @@ test("once the login is refused for good, every later request of the claim ends 
   }
 });
 
+test("a request whose ask is out when another request's second refusal ends the turn is refused in the same words, never handed the token that ask brings", async () => {
+  const { plan, asks } = planOver([ONE, TWO, "not-a-secret-token-three"]);
+  await plan.token();
+  // Both go on the second token: one again after its refusal, the other for the first time.
+  assert.equal(await plan.refused(ONE, { again: false }), TWO);
+  assert.equal(await plan.token(), TWO);
+  const waiting = plan.refused(TWO, { again: false }).then((token) => ({ token }), (error) => ({ error }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(asks.length, 3, "its ask is out");
+  const ends = (error) => error.endsTurn === true && error.message.startsWith(`${F.tokenRefused}: `);
+  await assert.rejects(plan.refused(TWO, { again: true }), ends);
+  const { token, error } = await waiting;
+  assert.equal(token, undefined, "no third token");
+  assert.ok(ends(error), String(error));
+});
+
 test("a Codex run on its host's ChatGPT login and a follow-up run to their ends on a server with no ChatGPT sign-in and no key: OpenAI gets the host's token, usage is billed to the plan at no price, and nothing but the run's own proxy ever holds it", { timeout: 180_000 }, async (t) => {
   const { api, start, end, openai, host, markers, rows, lines, data, runnerData, codexSaw, close } = await chatgptServer(t, { openai: { replies: [{ call: "no_such_tool" }, { text: "Forty-two." }] } });
   const runId = await start("conn-ok");

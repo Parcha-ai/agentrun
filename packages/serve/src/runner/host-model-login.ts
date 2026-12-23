@@ -163,7 +163,10 @@ export function hostPlanOf(login: HostModelLogin, modelId: string): PlanReader {
   };
   const token = async (): Promise<string> => {
     if (ended) throw ended;
-    return login.token().catch(endedIn);
+    const given = await login.token().catch(endedIn);
+    // Another request may have ended the turn while this one's ask was out.
+    if (ended) throw ended;
+    return given;
   };
   return {
     state: "signed_in",
