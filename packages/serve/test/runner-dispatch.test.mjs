@@ -39,7 +39,7 @@ function fakeLoop(end = { state: "ended" }) {
       done.resolve();
     },
   };
-  return { factory: (d) => ((gotDeps = d), loop), log, finish: () => done.resolve(), whenStarted: startCalled.promise, depsOf: () => gotDeps };
+  return { factory: (d) => ((gotDeps = d), loop), log, finish: () => done.resolve(), over: done.promise, whenStarted: startCalled.promise, depsOf: () => gotDeps };
 }
 
 test("dispatch picks the harness the launch names and runs the run on its loop", async () => {
@@ -116,6 +116,81 @@ test("a command after the inner loop is chosen goes straight to it", async () =>
   inner.finish();
   await run;
   assert.deepEqual(inner.log, [["start", "run-1"], ["command", 3, "steer"]]);
+});
+
+/** A loop whose session opens when the test says (`open`), and ends when it is stopped: until either, a command it was
+ *  handed gives no answer, as an adapter loop's message does. */
+function startingLoop(answer = () => ({ taken: true })) {
+  const base = fakeLoop({ state: "stopped" });
+  const ready = defer();
+  let isOpen = false;
+  const factory = (d) => {
+    const made = base.factory(d);
+    return {
+      ...made,
+      opened: () => isOpen,
+      async command(command) {
+        await made.command(command);
+        await Promise.race([ready.promise, base.over]);
+        return isOpen ? answer(command) : { later: "the claim is over" };
+      },
+    };
+  };
+  return { ...base, factory, open: () => ((isOpen = true), ready.resolve()) };
+}
+const steer = (id) => ({ id, kind: "steer", body: { text: `message ${id}` } });
+const turnOver = () => new Promise((resolve) => setImmediate(resolve));
+
+test("messages handed over while the chosen loop's session is not open are held, so a stop behind them reaches the loop at once", { timeout: 10_000 }, async () => {
+  const inner = startingLoop();
+  const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => inner.factory })(deps);
+  const run = dispatch.start(CLAIM);
+  await inner.whenStarted;
+  // As the runner hands rows on: each once the one before it was answered.
+  assert.deepEqual(await dispatch.command(steer(3)), { taken: true });
+  assert.deepEqual(await dispatch.command(steer(4)), { taken: true });
+  await dispatch.stop({ kind: "command", commandId: 5 });
+  assert.deepEqual(await run, { state: "stopped" });
+  await turnOver();
+  // Each message is the loop's once, in order; it leaves both untaken (`later`), for the run's end to settle.
+  assert.deepEqual(inner.log, [["start", "run-1"], ["command", 3, "steer"], ["stop", "command"], ["command", 4, "steer"]]);
+});
+
+test("rows held while the session opens reach it once each and in order, one that comes while they are handed on after them, and later ones go straight to it", { timeout: 10_000 }, async () => {
+  const inner = startingLoop();
+  let handedOn = 0;
+  const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => inner.factory })({ ...deps, delivered: Promise.resolve(), deliverNow: async () => void (handedOn += 1) });
+  const run = dispatch.start(CLAIM);
+  await inner.whenStarted;
+  for (const id of [3, 4]) assert.deepEqual(await dispatch.command(steer(id)), { taken: true });
+  let [delivered, now] = [false, false];
+  void inner.depsOf().delivered.then(() => (delivered = true));
+  void inner.depsOf().deliverNow().then(() => (now = true));
+  await turnOver();
+  assert.deepEqual([handedOn, delivered, now], [1, false, false], "neither answers while a row is still held here");
+  inner.open();
+  // The session is open, but a row is held still: this one waits behind it.
+  assert.deepEqual(await dispatch.command(steer(5)), { taken: true });
+  await turnOver();
+  assert.deepEqual([delivered, now], [true, true]);
+  await dispatch.command(steer(6));
+  assert.deepEqual(inner.log.slice(1), [3, 4, 5, 6].map((id) => ["command", id, "steer"]));
+  inner.finish();
+  await run;
+});
+
+test("a row held while the session opens and then refused by its loop is refused in the runner's store", { timeout: 10_000 }, async () => {
+  const inner = startingLoop((command) => (command.kind === "raise" ? { refused: "A cap is only raised." } : { taken: true }));
+  const refused = [];
+  const dispatch = createDispatchLoop({ launchOf: async () => ({ body: piBody }), resolve: () => inner.factory })({ ...deps, refuse: async (id, reason) => void refused.push([id, reason]) });
+  const run = dispatch.start(CLAIM);
+  await inner.whenStarted;
+  assert.deepEqual(await dispatch.command({ id: 3, kind: "raise", body: { capUsd: 0.12 } }), { taken: true });
+  inner.open();
+  await inner.depsOf().delivered;
+  assert.deepEqual(refused, [[3, "A cap is only raised."]]);
+  inner.finish();
+  await run;
 });
 
 test("a launch naming a harness this runner does not run fails the run in words", async () => {

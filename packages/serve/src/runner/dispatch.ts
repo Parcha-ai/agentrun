@@ -5,8 +5,11 @@
 //
 // A command or a stop can reach the dispatch before the launch read has chosen the inner loop (the runner delivers rows
 // and the claim's start() race): they are buffered here (loop.ts buffers an early steer the same way) and replayed
-// through the inner loop the moment it is chosen. A launch whose harness this runner does not run, or whose body cannot
-// be read, fails the run in words (the dispatch's start() throws, which the runner records as the run failing).
+// through the inner loop the moment it is chosen. A command is buffered the same way while the chosen loop's session is not
+// open (Loop.opened: its computer is still coming up): the runner hands rows on one at a time, so a message the loop
+// answers only once its session is open would keep a stop behind it from the loop for as long as the computer takes.
+// A launch whose harness this runner does not run, or whose body cannot be read, fails the run in words (the dispatch's
+// start() throws, which the runner records as the run failing).
 import type { Store } from "../store/store.js";
 import { requireAttachCli } from "../attach-clis.js";
 import { harnessOfBody } from "../harness.js";
@@ -69,21 +72,31 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
   mustHold(loopDeps.redact, "A dispatch loop");
   /** The harness's loop, once the launch read has chosen it. */
   let inner: Loop | undefined;
-  /** Commands handed over before the inner loop was chosen: replayed through it once it is. */
+  /** Commands handed over before the inner loop was chosen or its session open, or behind one held for that: replayed
+   *  through it in their order. */
   const early: Command[] = [];
+  /** The replay's pass over `early` under way, if any: until it is done, a command waits its turn behind it. */
+  let passing: Promise<void> | undefined;
+  /** Starts a pass over `early`, unless one is under way or nothing is held; set once the inner loop is chosen. */
+  let handOn: () => void = () => {};
   /** A stop handed over before the inner loop was chosen: applied to it once it is. */
   let earlyStop: StopReason | undefined;
   /** start()'s promise, so stop() for a run whose inner loop is not chosen yet resolves only once start() settles (the
    *  inner loop has been told to stop, or the run failed to choose one and writes nothing). */
   let started: Promise<LoopEnd> | undefined;
-  /** Resolved once the commands buffered before the inner loop was chosen have been replayed through its command(). */
-  let replayed: () => void = () => {};
-  const earlyReplayed = new Promise<void>((resolve) => (replayed = resolve));
+  /** Resolved once the inner loop is chosen and the pass over the commands buffered until then is under way. */
+  let chosen: () => void = () => {};
+  const loopChosen = new Promise<void>((resolve) => (chosen = resolve));
   // The inner loop's `delivered` must not resolve until the runner's first delivery is done AND every command this
-  // dispatch buffered before the inner loop was chosen has reached its command(): a loop that parks on `delivered` (the
-  // adapter loop) would otherwise wake with a buffered answer still held here and park again, never ending. The runner's
-  // delivered sees this dispatch's command() return at once for a buffered row, so the wait for the replay is added here.
-  const innerDeps: LoopDeps = { ...loopDeps, delivered: Promise.all([loopDeps.delivered ?? Promise.resolve(), earlyReplayed]).then(() => undefined) };
+  // dispatch buffered by then has reached its command(): a loop that parks on `delivered` (the adapter loop) would otherwise
+  // wake with a buffered answer still held here and park again, never ending. The runner's delivered sees this dispatch's
+  // command() return at once for a buffered row, so the wait for the replay is added here, and to deliverNow for the same.
+  const { deliverNow } = loopDeps;
+  const innerDeps: LoopDeps = {
+    ...loopDeps,
+    delivered: Promise.all([loopDeps.delivered, loopChosen]).then(() => passing),
+    ...(deliverNow ? { deliverNow: () => deliverNow().then(() => passing) } : {}),
+  };
 
   /** Aborted with the claim's own signal, or by a stop that reaches the dispatch before its loop is chosen: a launch read
    *  that waits (learning-reseed.ts) ends at once. */
@@ -112,8 +125,8 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     if (claimGone()) return { state: "interrupted" };
     // Set the inner loop and start it before anything awaits: a command() or stop() that interleaves here sees it, so no
     // buffered row and no buffered stop is lost between choosing the loop and replaying what was buffered.
-    inner = factory(innerDeps);
-    const end = inner.start(claim);
+    const loop = (inner = factory(innerDeps));
+    const end = loop.start(claim);
     // Replay the buffered commands through the inner loop in order, each awaited, then let its `delivered` resolve. A
     // command whose delivery throws is never thrown out of here, where nothing would catch it and the runner's process
     // would go down. The runner already moved past its row (the dispatch said it holds it), so the dispatch tries it again
@@ -121,12 +134,15 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     // moment), up to REPLAY_TRIES times. Once the inner loop has ended, or the tries are spent, a row still not delivered
     // stays untaken (the store's take is the inner loop's own commit), so the run's next claim delivers it again and
     // nobody's words are lost.
-    const buffered = early.splice(0);
-    void replay(claim.runId, inner, buffered, end);
+    handOn = () => {
+      if (!passing && early.length > 0) passing = new Promise((passed) => void replay(claim.runId, loop, end, passed));
+    };
+    handOn();
+    chosen();
     // The buffered stop, not awaited here (start() returns the inner loop's end): an inner stop that throws is said in
     // the log, never an unhandled rejection, which would end the runner process and every run it holds.
     if (earlyStop) {
-      inner.stop(earlyStop).catch((error: unknown) => {
+      loop.stop(earlyStop).catch((error: unknown) => {
         const text = (error as Error)?.message ?? String(error);
         console.warn(`[runner] run ${claim.runId}: its stop failed: ${loopDeps.redact(text)}`);
       });
@@ -134,10 +150,10 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     return end;
   }
 
-  /** Hands each of `buffered` to `loop` once, in order, then lets the loop's `delivered` resolve; the ones whose delivery
+  /** Hands each of `early` to `loop` once, in order, those buffered meanwhile too, then calls `passed`; the ones whose delivery
    *  threw are tried again, in order, until each goes through, the loop has ended, or a row has been tried REPLAY_TRIES
    *  times (said once; it and the failed rows after it are left untaken for the run's next claim). Never rejects. */
-  async function replay(runId: string, loop: Loop, buffered: readonly Command[], end: Promise<LoopEnd>, tries = REPLAY_TRIES): Promise<void> {
+  async function replay(runId: string, loop: Loop, end: Promise<LoopEnd>, passed: () => void, tries = REPLAY_TRIES): Promise<void> {
     let ended = false;
     const loopEnded = end.then(() => undefined, () => undefined).then(() => void (ended = true));
     let lastError: unknown;
@@ -169,17 +185,19 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     try {
       // Every row is tried once before the inner loop's `delivered` resolves, a later one even when an earlier one threw:
       // a loop that waits on `delivered` (a run reopened by a follow-up) never goes on with a row still held here.
-      for (const command of buffered) if (!(await delivers(command))) failed.push(command);
+      for (let command = early.shift(); command; command = early.shift()) if (!(await delivers(command))) failed.push(command);
     } finally {
-      replayed();
+      // In the step that found nothing more held: a command buffered after it starts a pass of its own.
+      passing = undefined;
+      passed();
     }
     if (failed.length === 0) return;
-    console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was chosen was not delivered (${why()}); it is tried again while the loop runs, up to ${tries} times in all`);
+    console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was not delivered (${why()}); it is tried again while the loop runs, up to ${tries} times in all`);
     // How many times the first row still to deliver has been tried: once, in the pass above.
     let tried = 1;
     for (let wait = REPLAY_RETRY_FIRST_MS; failed.length > 0 && !ended; wait = Math.min(wait * 2, REPLAY_RETRY_MAX_MS)) {
       if (tried >= tries) {
-        console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was chosen was tried ${tried} times and not delivered (${why()}); it and the ${failed.length - 1} after it are left untaken, for the run's next claim`);
+        console.warn(`[runner] ${runId}: a ${failed[0]!.kind} row held before its loop was open was tried ${tried} times and not delivered (${why()}); it and the ${failed.length - 1} after it are left untaken, for the run's next claim`);
         return;
       }
       let timer: NodeJS.Timeout | undefined;
@@ -202,10 +220,12 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
       return (started = begin(claim));
     },
     async command(command): Promise<CommandOutcome> {
-      if (inner) return inner.command(command);
-      // Before the inner loop is chosen: buffer it, as loop.ts buffers an early steer, taken now and replayed once the
-      // loop is chosen (its own journal commit takes the row; a refusal is written through the runner's refuse).
+      if (inner && !passing && inner.opened?.() !== false) return inner.command(command);
+      // Before the inner loop is chosen or its session is open: buffer it, as loop.ts buffers an early steer, taken now and
+      // replayed (its own journal commit takes the row; a refusal is written through the runner's refuse), so the runner
+      // goes on to the rows after it, a stop among them.
       early.push(command);
+      handOn();
       return { taken: true };
     },
     async stop(reason) {

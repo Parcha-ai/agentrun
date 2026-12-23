@@ -5015,6 +5015,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (command.kind === "pause" || command.kind === "resume") return { refused: AGENTIC_PAUSE_REFUSED };
       return { refused: `an adapter loop takes no ${command.kind} command` };
     },
+    opened: () => claimPhase.isOpen,
     keepsComputer: keeps,
     async stop(reason) {
       stopControl.move({ type: "stop", reason });
