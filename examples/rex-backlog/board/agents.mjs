@@ -88,7 +88,7 @@ export function brief(card, repo, teammates) {
 
 ${card.about}
 
-Get the code: git clone -q https://github.com/${repo}.git shop && cd shop && git checkout -q -b ${card.branch}
+Get the code: git clone -q -b main https://github.com/${repo}.git shop && cd shop && git checkout -q -b ${card.branch}
 Commit as yourself: git config user.name "${who.name}" && git config user.email "${who.handle}@example.com"
 1. Read README.md and the code the issue is about. See the problem for yourself before you change anything.
 2. Do what the issue asks and nothing else. Teammates are changing other parts at the same time, so keep your change small.

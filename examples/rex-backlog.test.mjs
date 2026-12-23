@@ -10,6 +10,7 @@ import { AgentRun } from "./rex-backlog/board/agentrun.mjs";
 import { BREAKS } from "./rex-backlog/board/agents.mjs";
 import { Board } from "./rex-backlog/board/board.mjs";
 import { Clone } from "./rex-backlog/board/clone.mjs";
+import { exec } from "./rex-backlog/board/exec.mjs";
 import { GitHub, parseDiff, readChecks, verdict } from "./rex-backlog/board/github.mjs";
 import { Lead } from "./rex-backlog/board/lead.mjs";
 import { checkPath } from "./rex-backlog/board/media.mjs";
@@ -138,7 +139,7 @@ function world(...titles) {
 test("start gives each ticket a run, pause stops it, and another start carries the same run on", async () => {
   const w = world("Cart", "Export");
   assert.equal(await w.board.start(), "#1, #2 in progress.");
-  assert.match(w.run("1").heard[0].content, /issue #1 of you\/mug-shop: Cart[^]*crumb\/issue-1/);
+  assert.match(w.run("1").heard[0].content, /issue #1 of you\/mug-shop: Cart[^]*clone -q -b main [^]*crumb\/issue-1/);
   assert.equal(await w.board.start(["1"]), "Nothing moved. #1: it is already in progress.");
 
   assert.equal(await w.board.pause(["1"]), "#1 back in the backlog.");
@@ -873,6 +874,11 @@ test("a pull request is read with its checks, its commits and its diff", POSIX, 
   assert.deepEqual(pull.files, [{ path: "cart.mjs", plus: 1, minus: 1, patch: "@@ -1 +1 @@\n-1\n+3" }]);
   await github.merge(pull);
   assert.match(calls().at(-1).join(" "), /^pr merge 12 --merge --match-head-commit abc /);
+});
+
+test("a program that hangs is stopped", async () => {
+  const hang = ["-e", "setInterval(() => {}, 1000)"];
+  await assert.rejects(exec(process.execPath, hang, { timeout: 200 }), /took too long/);
 });
 
 test("a diff's files keep their names, and checks are one word", () => {

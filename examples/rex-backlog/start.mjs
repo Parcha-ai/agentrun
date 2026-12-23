@@ -21,6 +21,7 @@ const WORK = join(HERE, ".work");
 const MEDIA = join(WORK, "media");
 const SOCKET = join(WORK, "rex.sock");
 const TICK_MS = 500;
+const END_MS = 30_000;
 
 const children = [];
 
@@ -63,7 +64,8 @@ async function openAgentRun() {
   rmSync(ready, { force: true });
   const args = ["--data", data, "--port", "0", "--max-runs", "12"];
   // Settings in your shell for another AgentRun server, such as its database, are not for this one.
-  const env = Object.entries(process.env).filter(([name]) => !name.startsWith("AGENTRUN_"));
+  // Whether it may report anonymous usage is.
+  const env = Object.entries(process.env).filter(([name]) => !/^AGENTRUN_(?!TELEMETRY$)/.test(name));
   start("agentrun", join(HERE, "node_modules/.bin/agentrun"), args, {
     ...Object.fromEntries(env),
     AGENTRUN_MCP_ALLOW_LOOPBACK: "1", // the agents' tools are the board's, on this machine
@@ -132,7 +134,7 @@ async function stop(problem) {
   if (stopping) return;
   stopping = true;
   if (problem) console.error(problem);
-  await board?.end();
+  if (board) await Promise.race([board.end(), sleep(END_MS)]);
   for (const child of children) child.kill();
   process.exit(problem ? 1 : 0);
 }
