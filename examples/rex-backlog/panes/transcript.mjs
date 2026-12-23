@@ -1,6 +1,6 @@
-// Prints what an agent said and did, for a run that has no terminal of its own any more.
+// Prints what an agent says and does, for a run that has no terminal of its own.
 import { setTimeout as sleep } from "node:timers/promises";
-import { questionOf } from "../board/agentrun.mjs";
+import { isBusy, questionOf } from "../board/agentrun.mjs";
 import { agentrun, plain } from "./client.mjs";
 
 /** Prints a run, and goes on as a message opens it again. Returns when it asks the person something. */
@@ -11,14 +11,17 @@ export async function printTranscript(run) {
     console.clear();
   });
   for (;;) {
-    for (const row of await agentrun.rows(run)) {
+    const now = await agentrun.run(run);
+    const rows = await agentrun.rows(run);
+    if (isBusy(now)) rows.pop(); // it is still being written
+    for (const row of rows) {
       const said = row.text ?? row.summary;
       if (printed.get(row.id) === said) continue;
       printed.set(row.id, said);
       const text = format(row);
       if (text) console.log(`${text}\n`);
     }
-    if (questionOf(await agentrun.run(run))) return;
+    if (questionOf(now)) return;
     await sleep(1000);
   }
 }

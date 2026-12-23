@@ -152,8 +152,8 @@ export class Board {
     }
     return this.each(cards, "back in the backlog", async (card) => {
       if (!["working", "blocked"].includes(card.column)) fail(`it is ${COLUMNS[card.column]}`);
-      this.move(card, "backlog", "paused");
       await this.stop(card);
+      this.move(card, "backlog", "paused");
     });
   }
 
@@ -305,7 +305,7 @@ export class Board {
         key,
         mcpAuth: { timeline: { headers: { authorization: `Bearer ${key}` } } },
         agent: KINDS[index % KINDS.length],
-        branch: `${who.handle}/issue-${issue.id}`,
+        branch: `${who.handle}/issue-${issue.id}-${this.batch}`,
         column: "backlog",
         steps: [],
         messages: 0,

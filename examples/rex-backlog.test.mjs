@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -85,7 +86,7 @@ class FakeGitHub {
   issues = async () => this.labelled;
 
   async open({ branch, title, body }) {
-    const number = 100 + Number(branch.split("-").pop());
+    const number = 100 + Number(/issue-(\d+)/.exec(branch)[1]);
     if (this.pulls.has(number)) return number;
     const checks = [{ name: "Tests", state: "pass" }];
     const files = [{ path: "src/cart.mjs", plus: 2, minus: 1, patch: "@@ -1 +1 @@" }];
@@ -104,7 +105,7 @@ class FakeGitHub {
 function world(...titles) {
   const w = { clock: 1_000_000, pushed: [], handed: { sha: "sha-1" } };
   const now = () => w.clock;
-  w.agentrun = new FakeAgentRun({});
+  w.agentrun = new FakeAgentRun({ url: "http://agentrun.test" });
   w.github = new FakeGitHub();
   w.clone = { take: async () => w.handed, catchUp: async () => w.handed.sha, push: async (branch) => w.pushed.push(branch) };
   w.timeline = new Timeline({ now, tell: (id, text) => w.board.mail(id, text) });
@@ -154,7 +155,7 @@ test("a fix gets a pull request, and merging that ends its ticket", async () => 
   await w.board.start();
   await w.handIn("1");
   assert.equal(w.card("1").column, "review");
-  assert.deepEqual(w.pushed, ["crumb/issue-1"]);
+  assert.deepEqual(w.pushed, ["crumb/issue-1-b1"], "no other board has this branch");
   assert.match(w.github.pulls.get(101).body, /Fixes #1/);
 
   await w.tick();
@@ -255,7 +256,7 @@ test("two fixes approved together are merged one at a time, the second with the 
     merged.push([number, sha]);
     w.github.set(number, { state: "merged" });
   };
-  w.clone.catchUp = async (branch) => (branch.endsWith("-2") && merged.length ? "sha-1-and-main" : "sha-1");
+  w.clone.catchUp = async (branch) => (branch.includes("issue-2") && merged.length ? "sha-1-and-main" : "sha-1");
   assert.equal(await w.board.approve("1", "Main agent"), "#1 merged.");
   await w.board.approve("2", "Main agent");
   assert.deepEqual(merged, [[101, "sha-1"]]);
@@ -293,6 +294,17 @@ test("a cancel that AgentRun refuses can be given again", async () => {
   w.agentrun.cancel = cancel;
   assert.equal(await w.board.cancel(["1"]), "#1 cancelled.");
   assert.equal(w.run("1").status, "cancelled");
+});
+
+test("a pause that AgentRun refuses can be given again", async () => {
+  const w = world("Cart");
+  await w.board.start();
+  const { stop } = AgentRun.prototype;
+  w.agentrun.stop = async () => refuse(503);
+  assert.match(await w.board.pause(["1"]), /Nothing moved\. #1: refused: 503/);
+  w.agentrun.stop = stop;
+  assert.equal(await w.board.pause(["1"]), "#1 back in the backlog.");
+  assert.equal(w.run("1").pending.kind, "stopped");
 });
 
 test("a question becomes a poll the team votes in, and the person's vote is the answer", async () => {
@@ -482,7 +494,7 @@ test("more than a page of runs is read whole", async () => {
 });
 
 test("the main agent is one run, and is woken with its keys when its terminal opens again", async () => {
-  const agentrun = new FakeAgentRun({});
+  const agentrun = new FakeAgentRun({ url: "http://agentrun.test" });
   const mcpAuth = { backlog: { headers: { authorization: "Bearer lead" } } };
   const lead = new Lead({ agentrun, batch: "b1", mcpAuth });
   assert.equal(await lead.tell("Anybody?"), false);
@@ -621,6 +633,44 @@ test("an agent posts as itself, with a picture from its own run", async (t) => {
   assert.match(posts[0].media.files[0], /\.png$/);
 });
 
+test("a server's address is taken with or without its /v2", () => {
+  for (const url of ["http://agentrun.test", "http://agentrun.test/", "http://agentrun.test/v2", "http://agentrun.test/v2/"]) {
+    assert.equal(new AgentRun({ url }).url, "http://agentrun.test/v2");
+  }
+});
+
+test("Pi's pane shows what it does as it goes", POSIX, async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "rex-backlog-"));
+  const card = { id: "1", title: "Cart", agent: "pi", run: "run-1", who: { name: "Crumb" } };
+  const rows = [{ id: "a", kind: "text_block", text: "The total is wrong" }, { id: "b", kind: "text_block", text: "I w" }];
+  const answers = {
+    "/board": { cards: [card] },
+    "/v2/runs/run-1": { status: "working", state: "running" },
+    "/v2/runs/run-1/timeline": { rows, has_more: false },
+  };
+  const server = createServer((request, response) => {
+    response.end(JSON.stringify(answers[request.url.split("?")[0]]));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  writeFileSync(join(work, "board.json"), JSON.stringify({ url, key: "k", agentrun: { url, token: "t" } }));
+  const env = { ...process.env, BACKLOG_WORK: work };
+  const pane = spawn(process.execPath, [join(EXAMPLE, "panes/agent.mjs"), "1"], { env });
+  t.after(() => {
+    pane.kill();
+    server.closeAllConnections();
+    server.close();
+    rmSync(work, { recursive: true, force: true });
+  });
+  let shown = "";
+  for await (const text of pane.stdout) {
+    shown += text;
+    if (shown.includes("The total is wrong")) break;
+  }
+  assert.match(shown, /The total is wrong/);
+  assert.doesNotMatch(shown, /I w/, "a sentence is shown once it is whole");
+});
+
 test("a view's action that fails says why", async (t) => {
   const w = world("Cart");
   const ask = await served(t, w);
@@ -668,6 +718,10 @@ const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encodi
 
 function commit(dir, files, message) {
   for (const [path, text] of Object.entries(files)) {
+    if (text === null) {
+      rmSync(join(dir, path));
+      continue;
+    }
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), text);
   }
@@ -676,11 +730,11 @@ function commit(dir, files, message) {
 }
 
 /** A repository with one commit, and a function that bundles what an agent committed on top of it. */
-function repository(home, name) {
+function repository(home, name, files = {}) {
   const remote = join(home, `${name}.git`);
   const start = join(home, "start");
   execFileSync("git", ["init", "-q", "-b", "main", start]);
-  commit(start, { "cart.mjs": "export const total = 1;\n" }, "The shop");
+  commit(start, { "cart.mjs": "export const total = 1;\n", ...files }, "The shop");
   execFileSync("git", ["clone", "-q", "--bare", start, remote]);
   let count = 0;
   const bundle = (files) => {
@@ -707,7 +761,8 @@ test("a bundle becomes a branch on GitHub, and nothing of it is checked out here
 
 test("a bundle with no commits, nothing new, or a change to the checks is refused", POSIX, async (t) => {
   const { home } = fakeGitHub(t, {});
-  const { bundle } = repository(home, "you/shop");
+  const workflow = "on: pull_request\n";
+  const { bundle } = repository(home, "you/shop", { ".github/workflows/test.yml": workflow });
   const clone = new Clone("you/shop", join(home, "clone.git"));
   await clone.open();
   const refused = async (handed) => (await clone.take("crumb/issue-1", handed)).refused;
@@ -715,6 +770,8 @@ test("a bundle with no commits, nothing new, or a change to the checks is refuse
   assert.match(await refused(bundle({})), /nothing is committed/);
   const checks = bundle({ ".github/workflows/test.yml": "on: push\n" });
   assert.match(await refused(checks), /\.github is not part of a ticket/);
+  const moved = bundle({ ".github/workflows/test.yml": null, "old.yml": workflow });
+  assert.match(await refused(moved), /\.github is not part of a ticket/);
 
   const stranger = join(home, "stranger");
   execFileSync("git", ["init", "-q", stranger]);
@@ -798,7 +855,7 @@ test("seeding fills an empty repository, starts the shop over, and leaves any ot
   const { home, calls } = fakeGitHub(t, {
     "repo view": "", "label create": "", "issue create": "filed", "issue close": "", "pr close": "",
     "issue list": [{ number: 3 }],
-    "pr list": [{ number: 70, headRefName: "crumb2/issue-10" }, { number: 71, headRefName: "mine" }],
+    "pr list": [{ number: 70, headRefName: "crumb2/issue-10-b1" }, { number: 71, headRefName: "mine" }],
   });
   const remote = (name) => join(home, `you/${name}.git`);
   for (const name of ["shop", "other"]) execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote(name)]);

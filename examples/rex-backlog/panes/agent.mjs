@@ -1,5 +1,5 @@
 // `node agent.mjs TICKET` is an agent's pane: its own terminal while it works, the question it waits on,
-// or what it did once its run is over.
+// or what it did once its run is over. AgentRun has no terminal for Pi, so its pane shows what it does as it goes.
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -80,7 +80,7 @@ for (;;) {
     await ask(card);
   } else if (questionOf(run)) {
     await sleep(500); // the board has yet to hear of it
-  } else if (run.status === "completed" || isDead(run)) {
+  } else if (card.agent === "pi" || run.status === "completed" || isDead(run)) {
     await printTranscript(card.run);
   } else {
     const code = await attach(card.agent, card.run);

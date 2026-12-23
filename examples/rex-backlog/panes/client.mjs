@@ -24,7 +24,7 @@ export async function askBoard(path, body) {
   return said;
 }
 
-/** Opens Claude Code, Codex or Pi on a run, in this terminal. Resolves when the person leaves it. */
+/** Opens Claude Code or Codex on a run, in this terminal. Resolves when the person leaves it. */
 export function attach(agent, run) {
   const env = { ...process.env, AGENTRUN_BASE_URL: agentrun.url, AGENTRUN_API_KEY: agentrun.token };
   const child = spawn(CLI, [agent, "--run", run], { stdio: "inherit", env });

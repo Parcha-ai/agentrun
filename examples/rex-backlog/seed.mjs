@@ -27,7 +27,7 @@ async function seed(repo) {
 
   await gh("label", "create", LABEL, "--color", "fbca04", "--force");
   for (const { number, headRefName } of await list("pr", "list", "--json", "number,headRefName")) {
-    if (/^\w+\/issue-\d+$/.test(headRefName)) await gh("pr", "close", String(number));
+    if (/^\w+\/issue-\d+/.test(headRefName)) await gh("pr", "close", String(number));
   }
   for (const { number } of await list("issue", "list", "--label", LABEL, "--json", "number")) {
     await gh("issue", "close", String(number), "--reason", "not planned");

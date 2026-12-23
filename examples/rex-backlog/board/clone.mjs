@@ -56,7 +56,7 @@ export class Clone {
     await this.fetchMain();
     let changed;
     try {
-      changed = await this.git("diff", "--name-only", "-z", `main...${branch}`);
+      changed = await this.git("diff", "--name-only", "--no-renames", "-z", `main...${branch}`);
     } catch {
       return { refused: "its commits do not start from main" };
     }
@@ -90,7 +90,7 @@ export class Clone {
     });
   }
 
-  /** Puts the branch on GitHub. It is the board's own branch, so an older go at it is replaced. */
+  /** Puts the branch on GitHub. Its name is this board's alone, so what it replaces is an older go at the fix. */
   push(branch) {
     return this.git("push", "-q", "--force", this.url, `${branch}:refs/heads/${branch}`);
   }

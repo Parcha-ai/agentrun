@@ -38,7 +38,7 @@ spent. Ctrl+C stops everything, and `npm run seed` again starts the shop over.
 | --- | --- |
 | `alt+1` | **Timeline.** What the agents do and what they say to each other. Their questions to you are polls: the team votes, and your vote is the answer. |
 | `alt+2` | **Issues.** A card for each issue, with its agent's latest steps, that moves from Backlog to Merged. |
-| `alt+3` | **Grid.** Every agent's terminal at once. |
+| `alt+3` | **Grid.** Every agent's terminal at once. Pi has none on AgentRun, so you read what it does there, and talk to it in the timeline. |
 | `alt+m` | **The main agent**, over any view. Try "pause everything", "back to work" or "this sprint is cancelled". |
 | `alt+p` | **The pull request** of the agent whose terminal you are in: description, checks, files, commits and diff. `m` merges it. |
 | `alt+b` | Back to the view. |
