@@ -21,7 +21,13 @@ export function openShop(from, to) {
   git(to, "init", "-q", "-b", "main");
   git(to, "add", "-A");
   git(to, "commit", "-q", "-m", "The shop");
+  mark(to);
 }
+
+/** Remembers main as it is now: the tests it has are what every fix is held to. */
+const START = "refs/backlog/start";
+export const mark = (shop) => git(shop, "update-ref", START, "main");
+const isTest = (path) => /(^|\/)tests?\/|\.test\.\w+$/.test(path);
 
 /** The shop with its history as one file, for an agent to clone. */
 export function pack(shop) {
@@ -74,6 +80,8 @@ export async function propose(shop, t, bundle) {
   // The project's checks are what the fix is held to, so a fix does not change them.
   const off = files.find((f) => f.path.startsWith(".github/") || f.path === ".gitattributes");
   if (off) return { ok: false, line: `${off.path} is not part of a ticket: take it out` };
+  const own = new Set(git(shop, "ls-tree", "-r", "--name-only", START).split("\n").filter(isTest)), held = files.find((f) => own.has(f.path));
+  if (held) return { ok: false, line: `${held.path} is one of the shop's own tests: put it back as it was, and test your fix in a file of your own` };
   const result = await tested(shop, t), { plus, minus } = count(files);
   return result.ok ? { ok: true, line: `+${plus} −${minus}, ${result.line}`, tests: result.passed, commits, files } : result;
 }
@@ -117,7 +125,7 @@ Get the code: git clone -q ${repo ? `https://github.com/${repo}.git` : "inputs/s
 Commit as yourself: git config user.name "${t.who?.name ?? "Agent"}" && git config user.email "${t.who?.handle ?? "agent"}@example.com"
 1. Read README.md and the code the issue is about. See the problem for yourself before you change anything.
 2. Do what the issue asks and nothing else. Teammates are changing other parts of the shop at the same time, so keep your change small.
-3. Add tests for it in a test file of your own, then run npm test. Leave .github alone and add no dependencies.
+3. Add tests for it in a test file of your own, then run npm test. Leave the tests that are there and .github alone and add no dependencies.
 4. Commit in one to three commits with short, plain messages.
 5. Write the pull request's description in /workspace/pr.md: what was wrong, what you changed, how you tested it. Under 120 words.
 6. Hand it in: ${HAND}

@@ -7,7 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { check, conflicts, git, merge, moved, openShop, pack, prompt, propose } from "./rex-backlog/backlog.mjs";
-import { Board, keep, mcp, plainPath, spoken, steps, tools } from "./rex-backlog/board.mjs";
+import { Board, keep, mcp, once, plainPath, spoken, steps, tools } from "./rex-backlog/board.mjs";
 import { openGitHub } from "./rex-backlog/github.mjs";
 import { MOST, persona, social, Timeline } from "./rex-backlog/timeline.mjs";
 
@@ -63,7 +63,15 @@ test("a fix that is wrong, empty, no bundle or edits the project's checks is not
   assert.match(await line(hand(shop, {})), /nothing is committed/);
   assert.match(await line(Buffer.from("hello")), /no commits git can read/);
   assert.match(await line(hand(shop, { ...RIGHT, ".github/workflows/test.yml": "on: push\n" })), /\.github.* is not part of a ticket/);
+  assert.match(await line(hand(shop, { ...RIGHT, "test/shop.test.mjs": 'import { test } from "node:test";\ntest("fine", () => {});\n' })), /test\/shop\.test\.mjs is one of the shop's own tests/);
   assert.equal(has(shop, "src/slugs.mjs"), false);
+});
+
+test("a teammate's test may change with the code it is about; the shop's own may not", async (t) => {
+  const shop = shopCopy(t);
+  assert.equal((await propose(shop, slug, hand(shop, RIGHT))).ok, true);
+  merge(shop, slug);
+  assert.equal((await propose(shop, money, hand(shop, { "test/slugs.test.mjs": `${RIGHT["test/slugs.test.mjs"]}// and more\n` }))).ok, true);
 });
 
 test("a fix cannot write files or start programs while it is tested", async (t) => {
@@ -275,6 +283,62 @@ test("a view gets what an agent last said whole, and when", async (t) => {
   assert.equal(w.board.view().cards[0].said_at, at, "the same words again are not news");
 });
 
+/** A board whose tickets 8 and 9 are both in review: each has a test that passes alone, and fails beside the other's. */
+async function rivals(t, more) {
+  const w = world(t, { fix: async (card) => ({ bundle: hand(w.shop, { [`src/only-${card.id}.mjs`]: "export {};\n", [`test/only-${card.id}.test.mjs`]: `import assert from "node:assert/strict";\nimport { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("alone", () => assert.equal(existsSync("src/only-${card.id === "8" ? 9 : 8}.mjs"), false));\n` }), body: "Mine." }), ...more });
+  w.board.start();
+  await w.board.tick();
+  for (const run of w.runs.values()) run.status = "completed";
+  await w.board.tick(); await w.board.tick();
+  assert.deepEqual(w.columns(), ["review", "review"]);
+  return w;
+}
+
+test("two fixes merged at once are tested with each other, not only with what main had before", async (t) => {
+  const w = await rivals(t);
+  const said = await Promise.all([w.board.approve("8"), w.board.approve("9")]);
+  assert.match(said[0], /#8 merged/);
+  assert.match(said[1], /#9 was not merged: 2 failing: alone; alone/);
+  assert.deepEqual([w.columns(), has(w.shop, "src/only-8.mjs"), has(w.shop, "src/only-9.mjs")], [["done", "working"], true, false]);
+  assert.equal((await check(w.shop)).ok, true, "main still passes");
+});
+
+test("a merge that fails lets the next one through", async (t) => {
+  const w = await rivals(t);
+  git(w.shop, "update-ref", "-d", "refs/heads/ticket-8");
+  const said = await Promise.allSettled([w.board.approve("8"), w.board.approve("9")]);
+  assert.deepEqual([said[0].status, said[1].value], ["rejected", "#9 merged."]);
+});
+
+for (const [verb, column] of [["cancel", "cancelled"], ["pause", "backlog"]]) test(`${verb} while a fix is tested for its merge stops the merge`, async (t) => {
+  const w = await rivals(t), merging = w.board.approve("8", "You");
+  assert.match(w.board[verb](["8"]), /^#8 /);
+  await assert.rejects(merging, /#8 was not merged/);
+  assert.deepEqual([w.columns()[0], has(w.shop, "src/only-8.mjs")], [column, false]);
+});
+
+test("cancel says so when a fix is already on its way into main", async (t) => {
+  let go, there;
+  const asked = new Promise((r) => { there = r; }), w = await handed(t, { github: (shop) => { const h = hub()(shop), { merge: real } = h; return Object.assign(h, { merge: async (card) => { there(); await new Promise((r) => { go = r; }); return real(card); } }); } });
+  await w.board.tick();
+  const merging = w.board.approve("8", "You");
+  await asked;
+  assert.match(w.board.cancel(["8"]), /Nothing moved\. #8 .*being merged/);
+  go();
+  assert.equal(await merging, "#8 merged.");
+  assert.equal(w.columns()[0], "done");
+});
+
+test("two panes that ask for the main agent at once get one run", async () => {
+  let made = 0;
+  const open = once(async () => { await null; return `run-${++made}`; });
+  assert.deepEqual(await Promise.all([open(), open()]), ["run-1", "run-1"]);
+  assert.equal(await open(), "run-2", "asked again later, it looks again");
+  const fails = once(async () => { throw new Error(`no ${++made}`); });
+  await assert.rejects(fails(), /no 3/);
+  await assert.rejects(fails(), /no 4/);
+});
+
 /** A GitHub that is only its pull requests and issues. `at.checks` is what it lists for the last push it knows of. */
 const PASS = [{ name: "test", state: "pass" }], RUNNING = [{ name: "test", state: "running" }];
 const hub = (over = {}) => (shop) => {
@@ -430,17 +494,24 @@ test("a fix goes to its agent's branch and one pull request, and what other apps
   const shop = shopCopy(t);
   assert.throws(() => openGitHub(shop, "you/shop/x"), /OWNER\/REPOSITORY/);
   const pull = { number: 12, url: "https://github.com/you/shop/pull/12", title: "Links", body: "Links work.<!-- app -->\n<sup>An app</sup>", state: "OPEN", mergeable: "MERGEABLE", createdAt: "2027-01-04T10:00:00Z", baseRefName: "main", headRefName: "slug/issue-8", headRefOid: "abc", commits: { nodes: [] }, comments: { nodes: [] },
-    last: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2027-01-04T10:00:09Z", completedAt: "2027-01-04T10:00:08Z" }] } } } }] } };
+    last: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2027-01-04T10:00:09Z", completedAt: "2027-01-04T10:00:08Z" }, ...["SUCCESS", "PENDING", "EXPECTED", "FAILURE", "ERROR"].map((state) => ({ __typename: "StatusContext", context: `ci/${state}`, state, targetUrl: "https://ci.example" }))] } } } }] } };
   const calls = fakes(t, { git: "", gh: `case "$*" in *graphql*) cat <<'E'\n${JSON.stringify({ data: { repository: { pullRequest: pull } } })}\nE\n;; *"-X POST"*) echo '{"number":12}';; *"-X PUT"*) echo '{}';; *) echo '[]';; esac` });
   const github = openGitHub(shop, "you/shop"), card = { ...slug, body_pr: "Links work.", head: "abc" };
   card.pr = await github.open(card);
   assert.deepEqual([card.pr.number, card.pr.sha, card.pr.body, card.pr.state], [12, "abc", "Links work.", "open"]);
-  assert.deepEqual(card.pr.checks.map(({ name, state, seconds }) => ({ name, state, seconds })), [{ name: "test", state: "pass", seconds: 0 }]);
+  assert.deepEqual(card.pr.checks.map(({ name, state, seconds }) => ({ name, state, seconds })), [{ name: "test", state: "pass", seconds: 0 }, ...[["SUCCESS", "pass"], ["PENDING", "running"], ["EXPECTED", "running"], ["FAILURE", "fail"], ["ERROR", "fail"]].map(([name, state]) => ({ name: `ci/${name}`, state, seconds: undefined }))], "a status counts like a check");
   await github.open(card);
   await github.merge(card);
   assert.deepEqual(calls("git").filter((l) => / push /.test(l)).map((l) => l.split(" ").pop()), ["ticket-8:refs/heads/slug/issue-8", "ticket-8:refs/heads/slug/issue-8"]);
   assert.deepEqual(calls("gh").filter((l) => /-X P/.test(l)).map((l) => /-X (\S+ \S+)/.exec(l)[1]), ["POST repos/you/shop/pulls", "PUT repos/you/shop/pulls/12/merge"]);
   assert.match(calls("gh").find((l) => /-X PUT/.test(l)), /-f sha=abc/, "GitHub merges that commit or none");
+});
+
+test("every open issue is read, however many there are", { skip: process.platform === "win32" }, async (t) => {
+  const page = (from, n) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ number: from + i, title: "One", body: "", labels: [{ name: "backlog" }] })));
+  fakes(t, { gh: `case "$*" in *"page=1") echo '${page(1, 100)}';; *"page=2") echo '${page(101, 3)}';; *) echo '[]';; esac` });
+  const issues = await openGitHub("unused", "you/shop").issues();
+  assert.deepEqual([issues.length, issues[0].id, issues.at(-1).id], [103, "1", "103"]);
 });
 
 test("seeding writes to an empty repository or to the shop, and to nothing else", { skip: process.platform === "win32" }, (t) => {

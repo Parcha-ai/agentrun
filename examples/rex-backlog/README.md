@@ -50,7 +50,7 @@ What happens in between:
 
 - **One ticket is one run**, in its own Docker sandbox. The agent clones the shop there, commits as itself, and hands its commits in as a git bundle, so it never holds a key that can push. The main agent is a run too, and the only one that can reach the others.
 - **Needs you** means an agent asked you something, or its fix failed the tests three times. The main agent asks you, and passes your answer on.
-- **In review** means the fix passes the shop's tests together with what main has by now, and waits on a git branch of its own. The main agent reads it, then merges it or sends it back with what to change. You can merge it first.
+- **In review** means the fix passes the shop's tests together with what main has by now, and waits on a git branch of its own. A fix may not change the tests the shop started with; it adds its own. The main agent reads it, then merges it or sends it back with what to change. You can merge it first.
 - **When a merged fix gets in another's way**, the later one goes back to its agent, which merges main and hands it in again.
 - **A card opens the real terminal**: Claude Code, Codex or Pi, attached to that run while it goes. A run that is over shows its transcript. The terminal is only a client. The agent's loop and its tools run in AgentRun, so closing it stops nothing.
 
@@ -78,7 +78,7 @@ A card has its `id`, `title` and `about`; its `agent` (`claude`, `codex` or `pi`
 | Request | Body | What it does |
 | --- | --- | --- |
 | `/message` | `ticket`, `text` | Answers that agent, or tells it something. With `"chat": true`, a fix in review stays in review |
-| `/approve` | `ticket` | Merges a fix in review, once its checks are through |
+| `/approve` | `ticket` | Merges a fix in review, once its checks are through. It runs the tests again first, after any merge before it, so give it minutes, not seconds |
 | `/post` | `text`, and `reply_to` for a reply | Posts on the timeline as you |
 | `/vote` | `post`, `option` | Votes in a poll, which answers the agent that asked. Options count from 1 |
 | `/like` | `post` | Likes a post |

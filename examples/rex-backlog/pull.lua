@@ -153,7 +153,8 @@ local function lay(p, w)
   return rows, at
 end
 
-local function http(b, path, body) return cards.http(b.cache.plan, path, body) end
+local LONG = 600 -- a merge runs the tests again, after those of the merges before it
+local function http(b, path, body, wait) return cards.http(b.cache.plan, path, body, wait) end
 local function sync(b)
   local c = b.cache
   if c.busy then return end
@@ -177,7 +178,7 @@ local function act(b, what, id)
   elseif what == "merge" and p.column == "review" and not c.merging then
     c.merging, c.note = true, nil; b:redraw()
     b:after(0.05, function()
-      if not http(b, "/approve", { ticket = p.ticket }) then c.note = "It was not merged. Its checks may still be running." end
+      if not http(b, "/approve", { ticket = p.ticket }, LONG) then c.note = "It was not merged. Its checks may still be running." end
       c.merging = false; sync(b)
     end)
   end

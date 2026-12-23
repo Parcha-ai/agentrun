@@ -461,8 +461,8 @@ function work_(p, tile, cards) {
 
 const setup = JSON.parse(readFileSync(join(work, "board.json"), "utf8"));
 const authorization = readFileSync(join(work, "header"), "utf8").trim().slice("Authorization: ".length);
-async function ask(path, body) {
-  const res = await fetch(setup.url + path, { method: body ? "POST" : "GET", body: body && JSON.stringify(body), headers: { authorization }, signal: AbortSignal.timeout(20_000) });
+async function ask(path, body, wait = 20_000) {
+  const res = await fetch(setup.url + path, { method: body ? "POST" : "GET", body: body && JSON.stringify(body), headers: { authorization }, signal: AbortSignal.timeout(wait) });
   const said = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(said.error ?? `the board said ${res.status}`);
   return said;
@@ -503,7 +503,7 @@ async function act({ what, id }) {
   else if (what === "poll") Object.assign(state, { page: undefined, tab: "all", scroll: 0, list: [] });
   else if (what === "like" && !card) { await ask("/like", { post: id }); await fresh(); }
   else if (what === "link") await run("open", id);
-  else if (what === "like" && card?.column === "review") { await ask("/approve", { ticket: id }); await fresh(); }
+  else if (what === "like" && card?.column === "review") { await ask("/approve", { ticket: id }, 600_000); await fresh(); } // it is tested again first, after the merges before it
   else if (what === "lead" || what === "compose") await terminal("Main agent", [process.execPath, join(here, "lead.mjs")], { BACKLOG_WORK: work, BACKLOG_CLI: cli });
   else if (what === "open" && !card?.run) state.page = id;
   else if (what === "open") { state.opened = id; await terminal(`#${id} ${card.title}`, [process.execPath, join(here, "agent.mjs"), id], { BACKLOG_WORK: work, BACKLOG_CLI: cli }); }

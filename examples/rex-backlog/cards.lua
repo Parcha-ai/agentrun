@@ -19,9 +19,9 @@ function M.plan()
   return rex.json.decode(text)
 end
 
--- What the board answers, or nil. The token is in a file curl reads, never in its arguments.
-function M.http(plan, path, body)
-  local argv = { "curl", "-sf", "-m", "5", "-H", "@" .. WORK .. "/header", plan.url .. path }
+-- What the board answers, or nil after `wait` seconds. The token is in a file curl reads, never in its arguments.
+function M.http(plan, path, body, wait)
+  local argv = { "curl", "-sf", "-m", tostring(wait or 5), "-H", "@" .. WORK .. "/header", plan.url .. path }
   if body then argv[#argv + 1] = "-d"; argv[#argv + 1] = rex.json.encode(body) end
   local r = rex.exec(argv)
   if r.code ~= 0 or not r.stdout or r.stdout == "" then return nil end

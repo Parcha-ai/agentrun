@@ -12,19 +12,20 @@ const signed = ["-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-
 const PULL = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
   number url title body state mergeable createdAt mergedAt baseRefName headRefName headRefOid
   commits(last:30){nodes{commit{abbreviatedOid messageHeadline author{name}}}}
-  last:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:20){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt detailsUrl}}}}}}}
+  last:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}
   comments(last:30){nodes{author{login} body createdAt}}}}}`;
 
 /** What a person reads of a text on GitHub: its hidden comments, and the buttons other apps add, left out. */
 const plain = (text) => (text ?? "").replace(/<!--[^]*?-->/g, "").replace(/<(a|picture|details|sup)\b[^]*?<\/\1>/g, "").replace(/<[^>\n]*>/g, "").replace(/(\n\s*-{3,}\s*)+$/, "").trim();
 
-/** A check as a view shows it. */
-const checked = (c) => ({ name: c.name, state: c.status !== "COMPLETED" ? "running" : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion) ? "pass" : "fail", seconds: c.completedAt && Math.max(0, Math.round((Date.parse(c.completedAt) - Date.parse(c.startedAt)) / 1000)), url: c.detailsUrl });
+/** A check, or a commit status, as a view shows it. */
+const checked = (c) => c.__typename === "StatusContext" ? { name: c.context, state: c.state === "SUCCESS" ? "pass" : ["PENDING", "EXPECTED"].includes(c.state) ? "running" : "fail", url: c.targetUrl } : ({ name: c.name, state: c.status !== "COMPLETED" ? "running" : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion) ? "pass" : "fail", seconds: c.completedAt && Math.max(0, Math.round((Date.parse(c.completedAt) - Date.parse(c.startedAt)) / 1000)), url: c.detailsUrl });
 
 export function openGitHub(shop, repo) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("BACKLOG_GITHUB is OWNER/REPOSITORY");
   const url = `https://github.com/${repo}.git`, [owner, name] = repo.split("/"), known = new Map();
   const api = async (method, path, fields = {}) => JSON.parse(await said("gh", ["api", "-X", method, `repos/${repo}/${path}`, ...Object.entries(fields).flatMap(([key, value]) => ["-f", `${key}=${value}`])]) || "null");
+  const every = async (path) => { const all = []; for (let page = 1; ; page++) { const some = await api("GET", `${path}&per_page=100&page=${page}`); all.push(...some); if (some.length < 100) return all; } };
   const pull = async (number) => {
     const { data } = JSON.parse(await said("gh", ["api", "graphql", "-f", `query=${PULL}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`])), p = data.repository.pullRequest;
     const files = known.get(number)?.sha === p.headRefOid ? known.get(number).files : (await api("GET", `pulls/${number}/files?per_page=100`)).map((f) => ({ path: f.filename, plus: f.additions, minus: f.deletions, patch: f.patch ?? "" }));
@@ -32,14 +33,14 @@ export function openGitHub(shop, repo) {
     return {
       number, sha: p.headRefOid, url: p.url, title: p.title, body: plain(p.body), state: p.state.toLowerCase(), clash: p.mergeable === "CONFLICTING", at: Date.parse(p.createdAt), merged_at: p.mergedAt && Date.parse(p.mergedAt), base: p.baseRefName, branch: p.headRefName, files,
       commits: p.commits.nodes.map(({ commit: c }) => ({ sha: c.abbreviatedOid, by: c.author?.name, title: c.messageHeadline })),
-      checks: (p.last.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).filter((c) => c.__typename === "CheckRun").map(checked),
+      checks: (p.last.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []).map(checked),
       comments: p.comments.nodes.map((c) => ({ by: c.author?.login ?? "ghost", text: plain(c.body), at: Date.parse(c.createdAt) })),
     };
   };
   return {
     repo, pull,
     /** Open issues that carry the label, oldest first. */
-    issues: async () => (await api("GET", `issues?state=open&labels=${LABEL}&sort=created&direction=asc&per_page=30`)).filter((i) => !i.pull_request).map((i) => ({ id: String(i.number), title: i.title, about: (i.body ?? "").trim(), url: i.html_url, agent: i.labels.map((l) => l.name).find((l) => ["claude", "codex", "pi"].includes(l)) })).sort((a, b) => a.id - b.id),
+    issues: async () => (await every(`issues?state=open&labels=${LABEL}&sort=created&direction=asc`)).filter((i) => !i.pull_request).map((i) => ({ id: String(i.number), title: i.title, about: (i.body ?? "").trim(), url: i.html_url, agent: i.labels.map((l) => l.name).find((l) => ["claude", "codex", "pi"].includes(l)) })).sort((a, b) => a.id - b.id),
     clone: () => said("git", ["clone", "-q", ...signed, url, shop]),
     /** Brings the board's own main up to GitHub's. */
     async sync() {

@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { changes, conflicts, count, git, merge, moved, openShop, pack, prompt, propose, tested } from "./backlog.mjs";
+import { changes, conflicts, count, git, mark, merge, moved, openShop, pack, prompt, propose, tested } from "./backlog.mjs";
 import { LABEL, openGitHub } from "./github.mjs";
 import { breaks, persona, social, Timeline } from "./timeline.mjs";
 
@@ -25,10 +25,13 @@ const CHECKS_MS = 60_000; // a push whose checks GitHub has not listed by then n
 const over = (run) => run.status === "completed" || (run.status === "working" && run.state === "idle");
 const ended = (run) => ["completed", "failed", "cancelled"].includes(run.status);
 
+/** Callers that come while it is still being done share the one that is on its way. */
+export const once = (make) => { let doing; return () => (doing ??= make().finally(() => { doing = undefined; })); };
+
 export class Board {
   /** `api(method, path, body)` answers AgentRun's JSON; `fix(card)` reads what its agent handed in, { bundle, body }; `tell(text)` is a message to the main agent; `github`, if there is one, has the issues and the pull requests; `enlist(issues)` makes tickets of new ones; `timeline` is where the agents post. */
   constructor({ tickets, shop, batch, api, fix, tell, github, enlist, timeline, now = Date.now }) {
-    Object.assign(this, { shop, batch, api, fix, tell, github, enlist, timeline, now, news: [], runs: new Map(), since: null, cards: [], looked: now() });
+    Object.assign(this, { shop, batch, api, fix, tell, github, enlist, timeline, now, news: [], runs: new Map(), since: null, cards: [], looked: now(), landed: Promise.resolve() });
     this.add(tickets);
   }
 
@@ -101,10 +104,11 @@ export class Board {
   /** An agent whose fix is merged may be on a break: it stops too, until the next start. */
   hush(ids) { for (const card of this.pick(ids, ["done"])) card.quiet = card.stage === "done"; }
   want(cards, want, words) {
-    const moved = cards.filter((c) => c.stage !== "done" && c.want !== "cancelled");
+    const landing = cards.filter((c) => c.landing); // past the point where it can be called back
+    const moved = cards.filter((c) => c.stage !== "done" && c.want !== "cancelled" && !c.landing);
     for (const card of moved) card.want = want;
-    const kept = cards.filter((c) => !moved.includes(c));
-    return `${moved.length ? `${list(moved)} ${words}.` : "Nothing moved."}${kept.length ? ` ${list(kept)} already done or cancelled.` : ""}`;
+    const kept = cards.filter((c) => !moved.includes(c) && !c.landing);
+    return `${moved.length ? `${list(moved)} ${words}.` : "Nothing moved."}${kept.length ? ` ${list(kept)} already done or cancelled.` : ""}${landing.length ? ` ${list(landing)} being merged at this moment.` : ""}`;
   }
 
   /** Sends to an agent's run, as it was when it was read: an answer goes to that question alone, and nothing else is ever taken as one. */
@@ -199,14 +203,22 @@ export class Board {
       fail(`#${card.id} is not ready to merge: its checks on GitHub ${checks === "fail" ? "failed and it goes back to its agent" : `are ${this.late(card) ? `not here: ${this.late(card)}` : "still running. You will hear when they are through"}`}`);
     }
     card.merging = true;
+    // One at a time: each is tested with everything that was merged before it.
+    const before = this.landed;
+    let through;
+    this.landed = new Promise((done) => { through = done; });
     try {
-      // Others were merged since it was tested, so it is tested again with what main has now.
+      await before;
+      const wanted = () => { if (this.column(card) !== "review") fail(`#${card.id} was not merged: it is ${this.column(card)} now`); };
+      wanted();
       const still = await tested(this.shop, card);
+      wanted(); // it may have been cancelled, paused or sent back while its tests ran
       if (!still.ok) {
         await this.back(card, still);
         return `#${card.id} was not merged: ${still.line}. Its agent is sorting that out, and you will hear when it is ready again.`;
       }
       card.made = changes(this.shop, card);
+      card.landing = true;
       await this.note(card, comment, by);
       if (card.pr) {
         await this.github.merge(card);
@@ -214,8 +226,8 @@ export class Board {
         Object.assign(card.pr, { state: "merged", merged_at: this.now() });
         card.looked = 0;
       } else merge(this.shop, card);
-    } finally { card.merging = false; }
-    this.merged(card, by);
+      this.merged(card, by);
+    } finally { card.merging = card.landing = false; through(); }
     return `#${card.id} merged.`;
   }
 
@@ -490,6 +502,7 @@ async function main() {
   const shop = join(work, "shop");
   const batch = randomBytes(4).toString("hex"), github = repo && openGitHub(shop, repo);
   if (github) { await github.clone(); await github.sync(); } else openShop(join(here, "shop"), shop);
+  mark(shop);
   const listed = github ? await github.issues() : JSON.parse(readFileSync(join(here, "tickets.json"), "utf8"));
   if (!listed.length) throw new Error(`${repo} has no open issue with the label ${LABEL}: node seed.mjs ${repo} opens some`);
   const upload = async (path, raw) => (await (await call("POST", `/files?path=${encodeURIComponent(path)}`, { raw })).json()).file.file_id;
@@ -516,11 +529,11 @@ async function main() {
 
   // The main agent's run starts blank and waits for its terminal. A run that ended has lost its key, so it is handed again.
   let lead;
-  const openLead = async () => {
+  const openLead = once(async () => {
     const run = lead && (await api("GET", `/runs/${lead}`));
     if (!run || ended(run)) lead = (await api("POST", "/agents/backlog-lead/runs", { input: { content: HELLO }, mcp_auth: key })).run_id;
     return lead;
-  };
+  });
   const file = async (run, path) => Buffer.from(await (await call("GET", `/runs/${run}/files/${path}`)).arrayBuffer());
   const timeline = new Timeline({
     people, tell: (id, text) => board.mail(id, text), keep: (post, bytes) => keep(join(work, "media"), post.id, bytes),
