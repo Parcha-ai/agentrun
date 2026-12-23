@@ -167,7 +167,7 @@ test("the gate's spellings of a path are pi's own: piToolPaths answers every pat
     return paths;
   };
   const spaces = ["\u00A0", ...Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x2000 + i)), "\u202F", "\u205F", "\u3000"];
-  const cases = ["stripe/pages/a.json", "@stripe/pages/a.json", "@@stripe/a.json", "@", "", "~/a.json", "\u200Bstripe/a.json", "Shot 9.41 AM.png", "Shot\u00A09.41 pm.png", "caf\u00E9/l'\u00E9t\u00E9.txt", "/Users/Zo\u00EB's\u3000files/a.json", ...spaces.map((space) => `stripe${space}pages/a.json`)];
+  const cases = ["stripe/pages/a.json", "@stripe/pages/a.json", "@@stripe/a.json", "@", "", "~/a.json", "\u200Bstripe/a.json", "Shot 9.41 AM.png", "Shot\u00A09.41 pm.png", "caf\u00E9/l'\u00E9t\u00E9.txt", "/work/Zo\u00EB's\u3000files/a.json", ...spaces.map((space) => `stripe${space}pages/a.json`)];
   for (const given of cases) {
     assert.deepEqual(piToolPaths(given), await tried(given), JSON.stringify(given));
     assert.equal(piToolPaths(given)[0], await resolveWriteToolPath({ absolutePath: async (path) => ({ ok: true, value: path }) }, given, {}), `write ${JSON.stringify(given)}`);
@@ -177,7 +177,7 @@ test("the gate's spellings of a path are pi's own: piToolPaths answers every pat
 });
 
 test("a run whose own folder has an accent, an apostrophe or a no-break space in its name: the filed folder is refused by each spelling pi would find it by", async () => {
-  for (const [root, given] of [["/home/Zoe\u0308/run", "/home/Zo\u00EB/run"], ["/home/Zoe\u2019s/run", "/home/Zoe's/run"], ["/home/my files/run", "/home/my\u00A0files/run"]]) {
+  for (const [root, given] of [["/work/Zoe\u0308/run", "/work/Zo\u00EB/run"], ["/work/Zoe\u2019s/run", "/work/Zoe's/run"], ["/work/my files/run", "/work/my\u00A0files/run"]]) {
     const gate = gateOn("pi", FILED, [root]);
     const path = `${given}/stripe/pages/a.json`;
     for (const [tool, args] of [["read", { path }], ["edit", { path, edits: [] }]]) assert.equal(await verdictOf(gate, tool, args), refusal(tool, path), `${tool} ${JSON.stringify(path)}`);
