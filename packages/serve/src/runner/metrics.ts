@@ -36,8 +36,9 @@ import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
 /** `stopped`: of its requests with a known figure, those our side stopped part way (bookRequest's rule `stopped`: a person's
  *  cancel or stop, the cap) and the sum of their figures, in `usd`: each its estimate of what streamed (its input, its
  *  output so far) at its price, or its hold. A provider's meter keeps no usage for such a request on some routes, so a
- *  host that bills by its meter reads these to bill what the meter lacks. Absent when there is none. */
-export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number } };
+ *  host that bills by its meter reads these to bill what the meter lacks. `cachedTokens`: of their input, what counted as
+ *  read from the cache (the kernel's stoppedCachedOf). Absent when there is none. */
+export type BookedSpend = { readonly usd: number | null; readonly known: number; readonly bounded: number; readonly unpriced: number; readonly atMost: number; readonly requests: number; readonly unmetered: number; readonly models: Readonly<Record<string, number>>; readonly tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; readonly priced: { readonly reported: number; readonly estimated: number }; readonly plan: { readonly requests: number; readonly tokens: number }; readonly free?: true; readonly stopped?: { readonly requests: number; readonly usd: number; readonly cachedTokens: number } };
 
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
@@ -181,7 +182,7 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
   let estimated = 0;
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const plan = { requests: 0, tokens: 0 };
-  const stopped = { requests: 0, usd: 0 };
+  const stopped = { requests: 0, usd: 0, cachedTokens: 0 };
   // Each request is booked once, as the kernel's sessionSpendOf reads it: a second runner.turn of a turn already booked
   // (two bookings of one session that each read it open, a cut written twice) counts no money and no request again.
   const booked = new Set<string>();
@@ -199,7 +200,7 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     }
     if (e.kind !== RUNNER_RECORDS.turn) continue;
     if (rebooked(booked, typeof (e.data as { turn?: unknown } | undefined)?.turn === "number" ? turnOf(e) : undefined)) continue;
-    const d = (e.data ?? {}) as { usd?: unknown; bookedUsd?: unknown; rule?: unknown; cut?: unknown; atMost?: unknown; givenBack?: unknown; unsent?: unknown; free?: unknown; billing?: unknown; estimated?: unknown; aggregate?: unknown; tableUsd?: unknown; usage?: Partial<Record<keyof typeof tokens, unknown>> };
+    const d = (e.data ?? {}) as { usd?: unknown; bookedUsd?: unknown; rule?: unknown; cut?: unknown; atMost?: unknown; givenBack?: unknown; unsent?: unknown; free?: unknown; billing?: unknown; estimated?: unknown; aggregate?: unknown; tableUsd?: unknown; stoppedCachedTokens?: unknown; usage?: Partial<Record<keyof typeof tokens, unknown>> };
     if (d.givenBack === true || d.unsent === true) continue;
     requests += 1;
     count(e);
@@ -212,7 +213,11 @@ export function bookedSpend(entries: readonly EntryLike[], which: "model" | "pai
     else if (own.atMost) (bounded += own.usd), (atMost += 1);
     else known += own.usd;
     // One our side stopped part way, at a figure: counted apart too (BookedSpend.stopped). A plan's costs the run nothing.
-    if (own.usd !== null && d.rule === "stopped" && d.billing !== "plan") (stopped.requests += 1), (stopped.usd += own.usd);
+    if (own.usd !== null && d.rule === "stopped" && d.billing !== "plan") {
+      stopped.requests += 1;
+      stopped.usd += own.usd;
+      if (Number.isSafeInteger(d.stoppedCachedTokens) && (d.stoppedCachedTokens as number) > 0) stopped.cachedTokens += d.stoppedCachedTokens as number;
+    }
     // How its figure was reached (costBasisOf): a price table's (the proxy's `estimated`, or a hold), or the provider's own
     // (the proxy keeps the table's figure beside a reported one, `tableUsd`). A native or SDK task's one booking for the whole
     // task (`aggregate`, native-loop.ts and sdk-loop.ts) carries its harness's own figure, an estimate. A plan's request

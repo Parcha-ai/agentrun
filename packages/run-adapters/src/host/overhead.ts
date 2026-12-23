@@ -447,7 +447,8 @@ export async function messagesLocalInputTokens(body: Record<string, unknown>): P
 /** An earlier request of a session and the input tokens its provider billed for it (input, cache reads and cache writes
  *  together), as its answer reported them. `cacheRead` and `cacheWrite`: the parts of them its answer reported read from
  *  and written to its provider's cache; `at`: when its answer was read, in ms since the epoch (the proxy's clock). Each
- *  absent where it was not kept: a later request reads no cache from it (`messagesCachedAfter`, `responsesCachedAfter`). */
+ *  absent where it was not kept: a later request reads no cache from it (`messagesCachedAfter`, `responsesCachedAfter`,
+ *  `responsesReportedCachedAfter`). */
 export interface BilledRequest {
   readonly body: Record<string, unknown>;
   readonly inputTokens: number;
@@ -567,9 +568,15 @@ const tokens = (count: unknown): count is number => Number.isSafeInteger(count) 
  */
 export function messagesCachedAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body)) return undefined;
+  return reportedCached(earlier, (before) => messagesShared(before, body) === list(before.messages).length);
+}
+
+/** What a request that carries `earlier` whole is expected to read from the cache, by what `earlier`'s answer reported:
+ *  what it read and wrote, or, where the request carries only the client's body of it (`clientBody`), what it read.
+ *  `carries`: whether the request holds that body whole. */
+function reportedCached(earlier: BilledRequest, carries: (before: Record<string, unknown>) => boolean): number | undefined {
   const read = tokens(earlier.cacheRead) ? earlier.cacheRead : 0;
   const cached = read + (tokens(earlier.cacheWrite) ? earlier.cacheWrite : 0);
-  const carries = (before: Record<string, unknown>) => messagesShared(before, body) === list(before.messages).length;
   if (cached > 0 && carries(earlier.body)) return cached;
   // The earlier request carried the host's note in its last user message (clientBody): its cache write ends past the
   // note, which this one does not carry. What it read came from the request before it, ending before its own last
@@ -603,6 +610,21 @@ export function responsesCachedAfter(earlier: BilledRequest, body: Record<string
   }
   if (prefix === undefined || prefix < OPENAI_CACHE_LEAST_TOKENS) return undefined;
   return Math.floor(prefix / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
+}
+
+/**
+ * Of a Responses `body`'s input, the tokens its provider is expected to read from its cache after `earlier`, the session's
+ * last request on the same model that the provider billed: what `earlier`'s answer reported read from and written to the
+ * cache, when `body` is `earlier` with input items appended (as `responsesInputAfter` reads it). Where `earlier` carried
+ * the host's note (`clientBody`) and `body` carries the client's own body whole, what `earlier` read alone, as
+ * `messagesCachedAfter` reads it. Undefined (none of it priced as cached) otherwise, or when `earlier` reported none.
+ *
+ * For a route that need not cache a prompt whole, as OpenAI does (`responsesCachedAfter`): a Responses client may reach
+ * any provider through a gateway, and only what an answer reported says what that provider cached.
+ */
+export function responsesReportedCachedAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
+  if (!plain(earlier?.body) || !plain(body)) return undefined;
+  return reportedCached(earlier, (before) => responsesAppended(before, body) !== undefined);
 }
 
 /** The fields of a Responses body that bill no input, as `UNBILLED_FIELDS` for a Messages body: how much it may answer,

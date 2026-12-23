@@ -139,6 +139,9 @@ export type RunUsageLine = {
    *  bills a request it was streaming when the stop cut it, and a meter may keep no usage for it. Absent with none. */
   stopped_requests?: number;
   stopped_usd?: number;
+  /** On `tokens`: of the `stopped_requests`' input, the tokens counted as read from the provider's cache: as an answer
+   *  reported before its stop, else as the provider was expected to read. A count, never a price. Absent with none. */
+  stopped_cached_tokens?: number;
   not_metered_calls?: number;
 } & CostWords;
 
@@ -424,10 +427,10 @@ type Group = { meter: UsageMeter; billing?: "plan"; name: string | null; provide
 export type DecisionReceiptLike = { model?: unknown; provider?: unknown; cost_basis?: unknown; usage?: unknown };
 
 /** Two bookings as one: their requests, tokens and figures summed; their cost parts kept for the join. */
-function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests: number; unmetered: number; tokens: BookedSpend["tokens"]; priced: BookedSpend["priced"]; stopped: { requests: number; usd: number } } {
+function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests: number; unmetered: number; tokens: BookedSpend["tokens"]; priced: BookedSpend["priced"]; stopped: { requests: number; usd: number; cachedTokens: number } } {
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const priced = { reported: 0, estimated: 0 };
-  const stopped = { requests: 0, usd: 0 };
+  const stopped = { requests: 0, usd: 0, cachedTokens: 0 };
   let requests = 0;
   let unmetered = 0;
   for (const part of parts) {
@@ -435,6 +438,7 @@ function joined(parts: readonly BookedSpend[]): { parts: BookedSpend[]; requests
     unmetered += part.unmetered;
     stopped.requests += part.stopped?.requests ?? 0;
     stopped.usd += part.stopped?.usd ?? 0;
+    stopped.cachedTokens += part.stopped?.cachedTokens ?? 0;
     priced.reported += part.priced.reported;
     priced.estimated += part.priced.estimated;
     for (const key of Object.keys(tokens) as (keyof typeof tokens)[]) tokens[key] += part.tokens[key];
@@ -764,7 +768,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const unmetered = Math.max(0, booked.unmetered - told.filter((turn) => noUsage.has(turn)).length);
       // A decision's booking keeps no price table's mark: its receipt says how its cost was reached.
       const priced = { reported: booked.priced.reported + turns.filter((turn) => reported.has(turn)).length, estimated: booked.priced.estimated + turns.filter((turn) => estimated.has(turn)).length };
-      lines.push({ meter: "tokens", ...(group.billing && { billing: group.billing }), model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12 } : {}) });
+      lines.push({ meter: "tokens", ...(group.billing && { billing: group.billing }), model: group.name, provider: group.provider ?? null, charged_by: group.chargedBy?.provider ?? null, ...(group.chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: input + output + cacheRead + cacheWrite, unit: "token", basis: costBasisOf({ priced }), ...group.at, ...costWordsOf(booked.parts), requests: booked.requests, tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite }, unmetered_requests: unmetered, ...(booked.stopped.requests > 0 ? { stopped_requests: booked.stopped.requests, stopped_usd: Math.round(booked.stopped.usd * 1e12) / 1e12, ...(booked.stopped.cachedTokens > 0 ? { stopped_cached_tokens: booked.stopped.cachedTokens } : {}) } : {}) });
     } else if (group.meter === "tools") {
       // `reported` when every charge with a figure was settled at its provider's own (monid's answer says what it
       // charged); `estimate` when any was settled at a price this server holds (an MCP tool's owner's, Parallel's, a
