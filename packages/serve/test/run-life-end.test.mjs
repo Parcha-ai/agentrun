@@ -95,7 +95,10 @@ async function record(d) {
   }
 }
 
-// Digests of the original calls, including SQL whitespace, ordered binds,
+// The turn a guarded reopen takes, whole: a completed one, or one the run's model login stopped under one of these two codes.
+const FOLLOWABLE = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped' AND (substr(summary, 1, 24) = 'model_login_plan_limit: ' OR substr(summary, 1, 27) = 'model_login_token_refused: ')))";
+
+// Digests of the calls with only completed turns taken, as they first were (that clause is asserted apart, exact), including SQL whitespace, ordered binds,
 // both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
 for (const [dialect, expected] of [
   [SQLITE, "9108bbfc4df48dd9828e871c7de4d500854591a90768c4bfb3ac2664f4ac54f4"],
@@ -104,8 +107,8 @@ for (const [dialect, expected] of [
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);
     const updates = calls.filter(([op]) => op === "counted");
-    assert.match(updates[2][1], / AND epoch = \? AND state = 'ended'$/);
-    assert.match(updates[3][1], / AND ended_at = \? AND epoch = \? AND state = 'ended'$/);
+    assert.ok(updates[2][1].endsWith(` AND epoch = ? AND ${FOLLOWABLE}`), updates[2][1]);
+    assert.ok(updates[3][1].endsWith(` AND ended_at = ? AND epoch = ? AND ${FOLLOWABLE}`), updates[3][1]);
     assert.deepEqual(updates[3].slice(2), [runId, T0, 4], "bind the end time before the epoch");
     const order = [];
     for (const [op, sql] of calls) {
@@ -140,7 +143,8 @@ for (const [dialect, expected] of [
       "begin", "commit", "wake", "begin", "commit", "wake", "begin", "rollback",
       "begin", "commit", "begin", "commit", "wake",
     ]);
-    assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+    const before = calls.map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'") : part)));
+    assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 }
 
