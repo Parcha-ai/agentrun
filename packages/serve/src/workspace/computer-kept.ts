@@ -69,18 +69,23 @@ export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
  *  for its clients (idle-pause.ts), or its runner's shutdown
  *  (`shutdown`: the run handed back for another runner's claim, which takes the computer back with what runs on it; a
  *  computer only this runner reaches is never kept for it, computer-for-claim.ts park). */
-export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "workflow" | "delivery" | "idle" | "shutdown";
+export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "stale" | "workflow" | "delivery" | "idle" | "shutdown";
 
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
 export type ParkedEnd = { readonly parked: ParkCause; readonly until: number };
+
+/** A refusal's words, said of a `stale` park too (usage too old to admit a request): that one asks for no raise, so a
+ *  stop keeps nothing for one. */
+const REFUSED_WAIT = "Paused: the next step doesn't fit the spend cap. Waiting for you to raise it.";
 
 /** What the person is waited for, by the park's cause. */
 const WAITING: Record<ParkCause, string> = {
   approval: "Waiting for your approval.",
   answer: "Waiting for your answer.",
   cap: "Waiting for you to raise the spend cap.",
-  refusal: "Paused: the next step doesn't fit the spend cap. Waiting for you to raise it.",
+  refusal: REFUSED_WAIT,
+  stale: REFUSED_WAIT,
   workflow: "Waiting for your approval of the workflow's step.",
   delivery: "Collecting fal output.",
   idle: "Paused with nothing to do.",

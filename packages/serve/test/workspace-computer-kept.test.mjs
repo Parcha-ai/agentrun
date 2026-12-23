@@ -3722,12 +3722,13 @@ for (const [what, given] of [
 
 /** A run of the `sandbox` setting parked (`cause`) at claim 3, then ended at claim 5 by a person's stop, as a runner
  *  writes it: the run stopped, its end's computers asked (run-end-computers.ts). `processes`: what runs on its machine. */
-async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped" } = {}) {
+async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", features } = {}) {
   const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
   const setting = { kind: "sandbox", provider: mode === 1 ? "docker" : "e2b" };
   const one = await server({ setting, groups: ["exec", "files", "processes"], mode, ...(archil ? { archil } : {}), parks: "pause" });
   const first = await one.claim(3);
   one.account.computers.get("c1").processes = ["a server the agent started"];
+  if (features) one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" }, host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features } });
   assert.equal(await first.park(cause), true, "kept");
   await first.release();
   const stop = async (epoch = 5, restore = true) => {
@@ -3847,3 +3848,11 @@ test("a stop at the cap after the keep's time ends the sandbox at once", async (
   await one.stop();
   assert.deepEqual(deletes(one.account), ["c1"]);
 });
+
+for (const [name, cause, features] of [["a run with live usage", "cap", { live_usage_v1: true }], ["a park for stale usage", "stale", undefined]]) {
+  test(`a stop of ${name} ends its sandbox at the stop`, async () => {
+    const one = await stoppedAtPark(cause, { features });
+    await one.stop();
+    assert.deepEqual(deletes(one.account), ["c1"]);
+  });
+}

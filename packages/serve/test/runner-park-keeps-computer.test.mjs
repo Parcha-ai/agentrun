@@ -102,7 +102,7 @@ function fauxVendor() {
  *  computer-live.ts openComputerView). `turnOff`: once the model's first answer is made, and before the call in it is
  *  decided, the owner sets the desktop to deny, so that call turns the desktop off for the rest of the run, after the
  *  claim's spec was built and its desktop started. */
-async function parkedRun(t, { asks, views, turnOff, capped } = {}) {
+async function parkedRun(t, { asks, views, turnOff, capped, live } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-park-keeps-"));
   // The keep's end is stamped and judged on the store's clock, so the test moves the stores' clock and the runner's together.
   const clock = { offset: 0 };
@@ -117,7 +117,7 @@ async function parkedRun(t, { asks, views, turnOff, capped } = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, ...(asks?.body ?? { tools: ["read"], ...(capped ? {} : { toolSettings: { desktop: { permission: "ask" } } }) }) } });
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", ...(capped ? { max_cost_usd: 0.5 } : {}), model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", ...(capped ? { max_cost_usd: 0.5 } : {}), ...(live ? { host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features: { live_usage_v1: true } } : {}), model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
   // Someone can answer an ask (server-approvers.ts APPROVERS_KEY), so it parks.
   await server.settings.put("approvers", { approvers: true });
   await server.flush?.();
@@ -281,4 +281,14 @@ test("a stop of a run parked at its cap keeps its desktop: the follow-up that ra
   assert.ok(JSON.stringify(one.requests.at(-1)).includes("Go on."), "the follow-up reaches the model");
   assert.deepEqual(notes(one.requests).filter(Boolean), [], "no server note of a new computer");
   await deleted(one.vendor, ["d1"], "let go at the run's end");
+});
+
+test("a stop of a run with live usage parked at its cap ends its desktop at once, so no open computer holds up its delete", { timeout: 120_000 }, async (t) => {
+  const one = await parkedRun(t, { capped: true, live: true });
+  assert.deepEqual(deletes(one.vendor), [], "kept at the park");
+  await one.server.command(RUN, { kind: "stop" });
+  await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
+  await deleted(one.vendor, ["d1"], "let go at the stop");
+  const rows = await one.server.computerIntervals.forRun(RUN);
+  assert.ok(rows.length === 1 && rows[0].endedAt !== null, JSON.stringify(rows));
 });
