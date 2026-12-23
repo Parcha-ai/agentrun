@@ -77,10 +77,10 @@ test("a park whose computer was turned off by then keeps nothing, and says nothi
 
 test("a park whose keep's own copy of the folder failed or ran out of time says so on the run before it is let go, and nothing of a keep; one refused for another reason says neither", async (t) => {
   const KEPT = "The sandbox is kept for 10 minutes while you decide.";
-  const parked = async (code) => {
+  const parked = async (lost) => {
     const script = [{ say: "never sent" }];
     const releases = [];
-    const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => (code ? { code } : undefined) } });
+    const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => lost } });
     const specOf = (sent) => {
       const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
       return async (claim, run) => {
@@ -94,8 +94,9 @@ test("a park whose keep's own copy of the folder failed or ran out of time says 
     assert.equal(JSON.stringify(await rootEntries(store)).includes(KEPT), false);
     return (await rootEntries(store, FOLDER_SYNC_FAILED)).map((data) => [data.code, data.timed_out]);
   };
-  assert.deepEqual(await parked("unavailable"), [["unavailable", false]]);
-  assert.deepEqual(await parked("timeout"), [["timeout", true]]);
+  assert.deepEqual(await parked({ code: "unavailable" }), [["unavailable", false]]);
+  assert.deepEqual(await parked({ code: "timeout", late: true }), [["timeout", true]], "it had not answered in time");
+  assert.deepEqual(await parked({ code: "timeout" }), [["timeout", false]], "it answered `timeout` itself: it failed");
   assert.deepEqual(await parked(undefined), []);
 });
 
