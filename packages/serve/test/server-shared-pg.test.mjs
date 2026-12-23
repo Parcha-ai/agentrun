@@ -32,11 +32,11 @@ const call = async (server, method, path, body, headers = {}) => {
 const holders = (schema) => admin(`SELECT l.mode, l.pid FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
   AND l.classid::bigint = (hashtext($1)::bigint & 4294967295) AND l.objid::bigint = (hashtext('owner')::bigint & 4294967295)`, [schema]);
 
-async function sharing(t, names, env = {}) {
+async function sharing(t, names, env = {}, args = []) {
   const d = await deployment(t, { ...SHARED, ...env });
   await d.migrate();
   const servers = [];
-  for (const name of names) servers.push(await d.start(name));
+  for (const name of names) servers.push(await d.start(name, {}, args));
   for (const server of servers) await until(`server ${server.name} serving`, () => serving(server));
   return { d, servers };
 }
@@ -216,7 +216,11 @@ test("a script's calls are answered through either server, and either stops it",
   const jail = join(await scratch(t), "jail");
   await writeFile(jail, '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n');
   await chmod(jail, 0o755);
-  const { servers: [a, b] } = await sharing(t, ["a", "b"], { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: jail });
+  const { d, servers: [a, b] } = await sharing(t, ["a", "b"], { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: jail }, ["--listen", "0.0.0.0"]);
+  const inside = await d.start("inside");
+  await until("a server on loopback alone serving", () => serving(inside));
+  const refused = await call(inside, "POST", "/scripts", { code: "return 1;", calls: [{ name: "echo", input_schema: { type: "object" } }] });
+  assert.deepEqual([refused.status, refused.body.error.code], [501, "unsupported_here"], "the others could not pass it its answers");
   const open = async (server, code) => {
     const res = await fetch(`${base(server)}/scripts`, { method: "POST", headers: json, body: JSON.stringify({ code, calls: [{ name: "echo", input_schema: { type: "object" } }] }) });
     assert.equal(res.status, 200, res.status === 200 ? "" : await res.text());

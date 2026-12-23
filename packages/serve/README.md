@@ -897,7 +897,8 @@ run. One that stops or dies leaves the others serving.
   with the migrations applied before the start. A start that lacks one is refused, and says which.
 - **Scripts** (`POST /v2/scripts`). A script runs on the server that took it, and its id says which: another that gets
   its answer or its stop passes the request on, over plain HTTP to that server's own address (the one it is bound to, or
-  its IPv4 address, one in `AGENTRUN_RUNNER_HOSTS` first). The servers must reach each other on their port. The limits on
+  its IPv4 address, one in `AGENTRUN_RUNNER_HOSTS` first). The servers must reach each other on their port, so one
+  that listens on loopback alone refuses a script, 501 `unsupported_here`: start it with `--listen 0.0.0.0`. The limits on
   how many run at once are each server's. A server that stops takes its scripts with it, past its drain.
 - **Deploys.** Set `AGENTRUN_HANDOFF=1` too. A server sent SIGTERM drains as above, and leaves its callers to
   another server once that one answers them, not while it still starts.
