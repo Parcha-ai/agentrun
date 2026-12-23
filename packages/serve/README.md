@@ -3532,12 +3532,15 @@ The check runs on the server's TypeSafe key, or the operator's on a hosted servi
 such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
 `gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
 
-A run on a host's own model login (`model_access`) with Jev off has its reads checked on the server's key where the page
-guard is on (`shadow` is the default). That key is never handed to the run: the runner makes its checks, and with the
+On a run on a host's own model login (`model_access`), Jev never ranks search results or picks passages, whatever its
+agent's tool settings say: the run is taken with `web_search`, `web_fetch` and `browser`, and its read (`GET /runs/{id}`)
+says so under `web_ranking`. Its reads are still checked on the server's key where the page guard is on (`shadow` is the
+default). That key is never handed to the run: the runner makes its checks, and with the
 page guard on holds its page and MCP result checks to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run, on TypeSafe's key too. On
 TypeSafe's key with the page guard off, its MCP results are not held to that ceiling: a key saved on the server checks
 them without one, and with the key in the server's environment alone Jev does not check them (the host's own result check
-still runs). With Jev on, such a run with web tools is refused on a server that would rank on its own key, as before.
+still runs). A runner of a release from before the check was separated from ranking makes no page check for such a run:
+under `gate` it withholds the page, and under `shadow` and `warn` it delivers it unchecked.
 
 The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.

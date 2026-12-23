@@ -403,6 +403,7 @@
         "Run.budget_refused_calls",
         "Run.tool_quotas",
         "Run.tool_settings",
+        "Run.web_ranking",
         "Run.github",
         "Run.egress",
         "Run.cap_pricing",
@@ -67123,7 +67124,7 @@
                   },
                   "jev": {
                     "const": "off",
-                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it.",
+                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it, except on a run on a model login its host supplies (RunCreate `model_access`), where it ranks and picks nothing (Run `web_ranking`).",
                     "x-agentrun-serve": "agentjev/1"
                   }
                 }
@@ -67154,7 +67155,7 @@
                   },
                   "jev": {
                     "const": "off",
-                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it.",
+                    "description": "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it, except on a run on a model login its host supplies (RunCreate `model_access`), where it ranks and picks nothing (Run `web_ranking`).",
                     "x-agentrun-serve": "agentjev/1"
                   }
                 }
@@ -69124,7 +69125,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
@@ -71153,6 +71154,35 @@
             },
             "description": "On the run read alone, never a list's: the run's own denies its start gave (RunCreate.tool_settings), a settings key to `{\"permission\": \"deny\"}` each. Absent for a run started with none.",
             "x-agentrun-serve": "runtooldenies/1"
+          },
+          "web_ranking": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "enabled",
+              "reason",
+              "message"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "enum": [
+                  false
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "host_login"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Why, in words to show."
+              }
+            },
+            "description": "On the run read alone, never a list's: that Jev ranks no search results and picks no passages for this run's web tools, whatever its agent's `tool_settings` say. `host_login`: the run is on a model login its host supplies (RunCreate `model_access`). The page safety check is not part of it. Absent for any other run: its agent's `jev` and the server decide, as they say.",
+            "x-agentrun-serve": "webranking/1"
           },
           "github": {
             "type": "string",
@@ -76888,7 +76918,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`), `model_access_paid_tool` (the fal tool) and `model_access_web_model` (web tools whose page checks or ranking spend a model on a key the server holds). A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it. Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
