@@ -112,7 +112,7 @@ async function chatgptServer(t, { env = {}, plan, openai: fake = {}, definition 
   };
   const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
   const handed = () => readFileSync(keys, "utf8");
-  return { ...made, api, openai, lines, post, start, end, close, codexSaw, handed };
+  return { ...made, api, openai, lines, known, post, start, end, close, codexSaw, handed };
 }
 
 /** What the host was asked, one line per ask: what it answered, and the refused token named. */
@@ -176,7 +176,7 @@ test("a request whose ask is out when another request's second refusal ends the 
 });
 
 test("a Codex run on its host's ChatGPT login and a follow-up run to their ends on a server with no ChatGPT sign-in and no key: OpenAI gets the host's token, usage is billed to the plan at no price, and nothing but the run's own proxy ever holds it", { timeout: 180_000 }, async (t) => {
-  const { api, start, end, openai, host, markers, rows, lines, data, runnerData, codexSaw, close } = await chatgptServer(t, { openai: { replies: [{ call: "no_such_tool" }, { text: "Forty-two." }] } });
+  const { api, start, end, openai, host, markers, rows, lines, data, runnerData, known, codexSaw, close } = await chatgptServer(t, { openai: { replies: [{ call: "no_such_tool" }, { text: "Forty-two." }] } });
   const runId = await start("conn-ok");
   const first = await end(runId);
   assert.equal(first.view.status, "completed", JSON.stringify(first.view.error));
@@ -186,6 +186,8 @@ test("a Codex run on its host's ChatGPT login and a follow-up run to their ends 
   assert.deepEqual([ask.ask.run_id, ask.ask.provider, ask.ask.connection_id, ask.ask.generation], [runId, "chatgpt", "conn-ok", 5]);
   assert.deepEqual(openai.requests.map((one) => [one.path, one.token, one.body.model]), [["POST /v1/responses", "a", "gpt-6.1-sol"], ["POST /v1/responses", "a", "gpt-6.1-sol"]]);
 
+  // The runner says its own version again at each beat, and a message waits on it as a start does.
+  await known();
   const said = await api("POST", `/runs/${runId}/messages`, { content: "And again?" });
   assert.equal(said.status, 202, JSON.stringify(said.body));
   const second = await end(runId);
