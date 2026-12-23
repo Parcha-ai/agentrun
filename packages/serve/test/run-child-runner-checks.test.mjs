@@ -286,6 +286,13 @@ test("the runner honors a direct denial even when the workflow card covers the s
   assert.match(await check(sent), /needs a person's approval/);
 });
 
+test("the runner never substitutes a workflow approval for a different direct approval", async () => {
+  const args = { ...sent.args, to: "other@example.com" };
+  const check = learnedCheck({ answers: [approve(sent.callId, { tool: send.tool, args })] });
+  assert.match(await check(sent), /needs a person's approval/);
+  assert.equal(await check({ ...sent, args }), undefined);
+});
+
 test("the runner requires the named workflow and that step's own argument template", async () => {
   let flows = [];
   const check = learnedCheck({ workflows: () => flows });
@@ -297,32 +304,50 @@ test("the runner requires the named workflow and that step's own argument templa
   assert.match(await learnedCheck({ actions: [{ tool: send.tool, args: { to: "{to}", channel: "{channel}" } }] })(sent), /needs a person's approval/);
 });
 
-test("the runner accepts each item of a composed learned map only within its approved input", async () => {
+test("a composed static call needs its exact prefixed label and path", async () => {
+  const doc = { ...notify, name: "batch", root: { node: "workflow", label: "notify", workflow: notify, input: { to: "{to}" }, as: "result", out: "Any" } };
+  const check = learnedCheck({ doc });
+  assert.match(await check(sent), /needs a person's approval/);
+  assert.match(await check({ ...sent, callId: "w1/notify_send-0000000000000000" }), /needs a person's approval/);
+  assert.equal(await check({ ...sent, callId: "w1/notify_send-638bdc0c33b28478" }), undefined);
+});
+
+test("a composed map over a runtime list uses the original workflow approval for each item", async () => {
+  const { runLearned } = await import("../dist/learned-workflow.js");
+  const list = { tool: "mcp:acme/note", args: {} };
   const action = { tool: send.tool, args: { to: "{item}" } };
   const child = { ...notify, root: { node: "map", label: "each", itemsPath: "items", as: "result", body: { ...sendNode, ...action } } };
   const doc = { ...notify, name: "batch", root: { node: "chain", steps: [
+    { ...sendNode, ...list, label: "list", as: "recipients" },
     { node: "workflow", label: "notify", workflow: child, input: { items: "{recipients}" }, as: "result", out: "Any" },
   ] } };
-  const input = { recipients: ["first", "second"] };
-  const check = learnedCheck({ doc, input, actions: [action] });
-  // notify/send at /root/steps/0/workflow/root/items/<index>/body.
-  const item = (key, to) => ({ catalog: send.tool, args: { to }, callId: "w1/notify_send-" + key });
-  assert.equal(await check(item("c7b2dcf234bd9524", "first")), undefined);
-  assert.equal(await check(item("8866a2c0f348148c", "second")), undefined);
-  assert.match(await check(item("1db34c2f96e4de46", "third")), /needs a person's approval/);
+  const check = learnedCheck({ doc, input: {}, actions: [list, action] });
+  const flow = { name: doc.name, workflow: JSON.stringify(doc) };
+  const tools = [list.tool, send.tool];
+  const run = { workflows: [flow], granted: tools, env: {}, modelOf: () => undefined, policy: () => "ask", denyFrom: () => "default", mcpTools: new Map(tools.map(tool => [tool, tool])) };
+  const result = await runLearned(run, flow, {}, undefined, undefined, [], {
+    call: async (catalog, args, key) => {
+      const refused = await check({ catalog, args, callId: "w1/" + key });
+      if (refused) return { text: refused, refused: true };
+      return { text: JSON.stringify(catalog === list.tool ? ["first", "second"] : args.to), fresh: true };
+    },
+  });
+  assert.equal(result.isError, false, result.text);
+  assert.deepEqual(JSON.parse(result.text), ["first", "second"]);
+  for (const key of ["other-0000000000000000", "notify_send-short", "notify_send-0000000000000000-1"]) {
+    assert.match(await check({ catalog: send.tool, args: { to: "third" }, callId: "w1/" + key }), /needs a person's approval/);
+  }
 });
 
-test("the runner admits only the occurrences declared by a learned loop, retry or poll", async () => {
+test("the runner accepts loop positions and numbered retry and poll keys", async () => {
   const until = { predicate: "field_equals", path: "result", value: true };
   const loop = learnedCheck({ doc: { ...notify, root: { node: "loop", label: "repeat", maxIters: 2, until, body: sendNode } } });
-  // send at /root/iterations/<index>/body.
   for (const id of ["0390516a2e2bb0d3", "e4c431999584e55d"]) assert.equal(await loop({ ...sent, callId: "w1/send-" + id }), undefined);
-  assert.match(await loop({ ...sent, callId: "w1/send-75038901732434be" }), /needs a person's approval/);
   for (const repeat of [{ retry: { attempts: 2 } }, { poll: { until, deadline_s: 60, interval_s: 30 } }]) {
     const check = learnedCheck({ doc: { ...notify, root: { ...sendNode, ...repeat } } });
     assert.equal(await check(sent), undefined);
     assert.equal(await check({ ...sent, callId: sent.callId + "-1" }), undefined);
-    for (const suffix of ["-01", "-2"]) assert.match(await check({ ...sent, callId: sent.callId + suffix }), /needs a person's approval/);
+    assert.match(await check({ ...sent, callId: sent.callId + "-01" }), /needs a person's approval/);
   }
 });
 

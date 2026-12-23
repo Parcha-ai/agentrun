@@ -51,7 +51,7 @@ import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
 import { canonicalArgs } from "./approval-card.js";
 import { isObject } from "./validate.js";
-import { type DecisionProvider, type WorkflowNode, getPath, inspectWorkflow, MAP_LIMITS, placeholdersOf, placeholderValue } from "@parcha/agentrun-dsl";
+import { type DecisionProvider, type WorkflowNode, inspectWorkflow, placeholdersOf } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
@@ -147,17 +147,9 @@ export const learnedCardCovers = (card: unknown, tool: string, args: unknown, te
   cardActions(card).some((one) => one.tool === tool && one.args !== undefined
     && (template === undefined || canonicalArgs(one.args) === canonicalArgs(template)) && fillsShape(one.args, args ?? {}));
 
-/** Only a whole placeholder can carry a list into a composed workflow's map. */
-function childInput(value: unknown, state: Record<string, unknown>): unknown {
-  if (Array.isArray(value)) return value.map((one) => childInput(one, state));
-  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, childInput(v, state)]));
-  if (typeof value !== "string") return value;
-  const [one] = placeholdersOf(value);
-  return one && value === `{${one.path}${one.optional ? "?" : ""}}` ? placeholderValue(state, one.path) : value;
-}
-
-/** Check the key runLearned would issue for this step. Inspection gives the static paths. A child workflow
- *  prefixes the label, and maps and loops insert an index before /body. Never run a node to recover a list. */
+/** A composed workflow prefixes the label. Outside maps and loops the inspection path is also the execution
+ *  path, so the runner can check the exact key. At runtime-only positions it can check the label and key
+ *  format, but the digest cannot establish which item or iteration ran. */
 export function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unknown, key: string, tool: string, args: unknown): boolean {
   if (!isObject(card) || !isObject(card.input) || !isMcpName(tool)) return false;
   const flow = flows.find((one) => one.name === card.name);
@@ -165,50 +157,24 @@ export function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unk
   const doc = JSON.parse(flow.workflow);
   const inspection = inspectWorkflow(doc);
   const nodes = workflowNodes(doc, inspection) as WorkflowNode[];
-  const byPath = new Map(inspection.nodes.map((entry, i) => [entry.path, { ...entry, node: nodes[i]! }]));
-  for (const step of byPath.values()) {
-    const call = step.node;
+  const byPath = new Map(inspection.nodes.map((step) => [step.path, step]));
+  for (const [i, step] of inspection.nodes.entries()) {
+    const call = nodes[i]!;
     if (call.node !== "call" || call.via !== "tool" || call.tool !== tool) continue;
     if (!learnedCardCovers(card, tool, args, call.args ?? {})) continue;
-    const parents: (typeof step)[] = [];
-    for (let p = step.parent; p;) {
-      const parent = byPath.get(p)!;
-      if (parent.kind === "workflow" || parent.kind === "map" || parent.kind === "loop") parents.unshift(parent);
-      p = parent.parent;
+    let label = call.label;
+    let dynamic = false;
+    for (let path = step.parent; path;) {
+      const parent = byPath.get(path)!;
+      if (parent.kind === "workflow") label = `${parent.label}/${label}`;
+      if (parent.kind === "map" || parent.kind === "loop") dynamic = true;
+      path = parent.parent;
     }
-    const label = parents.filter((p) => p.kind === "workflow").map((p) => p.label).concat(call.label).join("/");
-    // Only retries and polls issue numbered keys at the same location.
-    const checks = call.poll ? Math.ceil(call.poll.deadline_s / call.poll.interval_s) : 1;
-    const attempts = checks * (call.retry?.attempts ?? 1);
-    // Bound the search even for nested maps over the same list.
-    let remaining = MAP_LIMITS.items;
-    function matches(depth: number, path: string, state: Record<string, unknown>, item?: { index: number }): boolean {
-      const parent = parents[depth];
-      const here = path + (parent ?? step).path.slice(parents[depth - 1]?.path.length ?? 0);
-      if (!parent) {
-        const base = nestedKey(label, here, item);
-        if (key === base) return true;
-        const n = Number(key.slice(base.length + 1));
-        return Number.isSafeInteger(n) && n > 0 && n < attempts && key === `${base}-${n}`;
-      }
-      const { node } = parent;
-      if (node.node === "workflow") return matches(depth + 1, here, childInput(node.input, state) as Record<string, unknown>, item);
-      if (node.node === "loop") {
-        for (let i = 0; i < node.maxIters && remaining-- > 0; i++) {
-          if (matches(depth + 1, `${here}/iterations/${i}`, state, item)) return true;
-        }
-      }
-      if (node.node === "map") {
-        const items = getPath(state, node.itemsPath);
-        if (!Array.isArray(items) || items.length > MAP_LIMITS.items) return false;
-        for (let i = 0; i < items.length && remaining-- > 0; i++) {
-          const next = parents[depth + 1] ? { ...state, item: items[i], item_index: i } : state;
-          if (matches(depth + 1, `${here}/items/${i}`, next, { index: i })) return true;
-        }
-      }
-      return false;
-    }
-    if (matches(0, "", card.input)) return true;
+    const prefix = nestedLabel(label) + "-";
+    if (!key.startsWith(prefix)) continue;
+    const parts = /^([0-9a-f]{16})(?:-([1-9][0-9]*))?$/.exec(key.slice(prefix.length));
+    if (!parts || (parts[2] && !call.poll && (call.retry?.attempts ?? 1) <= 1)) continue;
+    if (dynamic || prefix + parts[1] === nestedKey(label, step.path, undefined)) return true;
   }
   return false;
 }
@@ -763,12 +729,14 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   }
 }
 
+const nestedLabel = (label: string): string => label.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+
 /** A node's key among the calls and values of its learned_workflow call (NestedCalls: `<callId>/<key>`), the same in
  *  every rerun of the call: its label, then a digest of its label, its execution path and its item in a map, which no
  *  other node shares. Only letters, digits, `_` and `-`, so a `/` of its path never reads as another level of nesting
  *  and its call id passes whole through a URL (an approval's). */
 const nestedKey = (label: string, executionPath: string | undefined, item: { index: number } | undefined): string =>
-  `${label.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40)}-${createHash("sha256").update(JSON.stringify([label, executionPath ?? "", item?.index ?? null])).digest("hex").slice(0, 16)}`;
+  `${nestedLabel(label)}-${createHash("sha256").update(JSON.stringify([label, executionPath ?? "", item?.index ?? null])).digest("hex").slice(0, 16)}`;
 
 /** The draft check's decisions for `run` (learn/workflow-draft.ts DraftDecisions): its providers, and the gate's setting of each
  *  provider `text` asks (its bare id as the settings key) where it is not allow, with where a deny was set. A run handed
