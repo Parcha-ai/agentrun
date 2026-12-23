@@ -20,13 +20,13 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { CODEX_STANDIN_ENV } = await import("../dist/adapters.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { Fenced } = await import("../dist/store/index.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
 
@@ -78,81 +78,166 @@ const TOOLS = {
   },
 };
 
-for (const harness of Object.keys(TOOLS)) {
-  test(`${harness}: a message, then a Stop while the new computer starts: the message is never run, the run reads stopped, no computer stays up, and a new message is answered once and alone`, { timeout: 240_000 }, async (t) => {
-    const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-before-turn-"));
-    const server = await openSqliteStore({ dataDir: dir, role: "server" });
-    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-    let runner;
-    t.after(async () => {
-      await runner?.close().catch(() => {});
-      await store.close().catch(() => {});
-      await server.close().catch(() => {});
-      rmSync(dir, { recursive: true, force: true });
-    });
-    const tool = await TOOLS[harness](t, dir);
-    await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
-    await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: tool.model, ...(harness === "pi" ? { max_cost_usd: 5 } : {}) } });
-    await server.flush?.();
+const SENT_AGAIN = "Your message was sent again after the runner restarted";
 
-    // The computer: made at each claim; from `holding` on, its start waits for the test.
-    const computers = { made: 0, released: 0, starting: 0 };
-    let holding = false;
-    let letGo;
-    const gate = new Promise((resolve) => (letGo = resolve));
-    const deps = {
-      env: tool.env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 7),
-      routeOf: async () => tool.route ?? assert.fail("a CLI run takes no pi route"),
-      // The start waits for the test, and a Stop ends the wait at once, as a real start's signal does (a first image pull).
-      computerForClaim: async (_run, _store, options) => {
-        if (holding) {
-          computers.starting += 1;
-          const cut = new Promise((resolve) => (options?.signal?.aborted ? resolve("cut") : options?.signal?.addEventListener("abort", () => resolve("cut"), { once: true })));
-          if ((await Promise.race([gate, cut])) === "cut") throw Object.assign(new Error("the start was cut by the Stop"), { name: "AbortError" });
+/** One tool's run through a runner: its stores and tool, the claim's computer (counted; from `hold` on, its start waits for
+ *  the test, and ends only on the claim's signal or `letGo`), and `start(name)` for a runner of its own. `lose`: a hook
+ *  that makes the runner's commit of a message entry (the take of a CLI's follow-up) fail once, as a lost runner leaves it. */
+async function world(t, harness, { lose = false } = {}) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-before-turn-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const runners = [];
+  t.after(async () => {
+    for (const one of runners) await one.close().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const tool = await TOOLS[harness](t, dir);
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: tool.model, ...(harness === "pi" ? { max_cost_usd: 5 } : {}) } });
+  await server.flush?.();
+  const computers = { made: 0, released: 0, starting: 0, cut: 0 };
+  const state = { hold: false, losing: false, lost: 0 };
+  let letGo;
+  const gate = new Promise((resolve) => (letGo = resolve));
+  const wrap = (claim) => {
+    const journal = store.journal(claim);
+    if (!lose) return journal;
+    return new Proxy(journal, { get(target, key) {
+      if (key !== "commit") return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+      return async (batches, ...rest) => {
+        if (state.losing && batches.some((batch) => batch.some((write) => write.type === "entry" && write.value.kind === "agentrun.message"))) {
+          state.losing = false;
+          state.lost += 1;
+          // The runner is gone before its commit: nothing is stored, and its claim is let go to run out.
+          throw new Fenced(claim.runId);
         }
-        computers.made += 1;
-        return { release: async () => void (computers.released += 1) };
-      },
-    };
-    const start = (name) => startRunner({ store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (given_, given) => (given_ === harness ? createAdapterLoop((claim, run) => tool.spec(given, run, deps, claim)) : undefined) }) });
-    runner = start("runner-a");
-    const settled = (what, after = 0) => until(async () => { const row = await server.runs.get(RUN); return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && (row.endedAt ?? 0) > after && row; }, what);
+        return target.commit(batches, ...rest);
+      };
+    } });
+  };
+  // The runner's store, its journal the one that can lose a commit.
+  const runnerStore = new Proxy(store, { get(target, key) {
+    if (key === "journal") return wrap;
+    const value = target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const deps = {
+    env: tool.env, data: dir, store: runnerStore, sealKey: Buffer.alloc(32, 7), journal: wrap,
+    routeOf: async () => tool.route ?? assert.fail("a CLI run takes no pi route"),
+    // The start waits for the test; a Stop ends the wait through the claim's signal, as a real start's does.
+    computerForClaim: async (_run, _store, options) => {
+      if (state.hold) {
+        computers.starting += 1;
+        const cut = new Promise((resolve) => (options?.signal?.aborted ? resolve("cut") : options?.signal?.addEventListener("abort", () => resolve("cut"), { once: true })));
+        if ((await Promise.race([gate, cut])) === "cut") {
+          computers.cut += 1;
+          throw Object.assign(new Error("the start was cut by the Stop"), { name: "AbortError" });
+        }
+      }
+      computers.made += 1;
+      return { release: async () => void (computers.released += 1) };
+    },
+  };
+  const start = (name, leaseMs = 30_000) => {
+    const running = startRunner({ store: runnerStore, name, leaseMs, renewEveryMs: Math.min(10_000, leaseMs / 6), stopMarginMs: Math.min(5_000, leaseMs / 3), createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (given_, given) => (given_ === harness ? createAdapterLoop((claim, run) => tool.spec(given, run, deps, claim)) : undefined) }) });
+    runners.push(running);
+    return running;
+  };
+  const settled = (what, after = 0) => until(async () => { const row = await server.runs.get(RUN); return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && (row.endedAt ?? 0) > after && row; }, what);
+  const rowOf = async (id) => (await server.commands(RUN, 0)).find((one) => one.id === id);
+  const idle = async () => {
+    for (const one of runners.splice(0)) await one.close().catch(() => {});
+  };
+  return { server, store, tool, computers, state, letGo: () => letGo(), start, settled, rowOf, idle };
+}
 
-    const first = await settled("the first turn's end");
-    assert.equal(first.state, "ended", JSON.stringify(first));
-    const asked = tool.requests();
+/** A new message after the stop opens the run, and is answered once, alone. */
+async function answeredOnce(w, previous, requests, withdrawn = true) {
+  w.state.hold = false;
+  await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "This one.", message_id: "m2" } });
+  await w.server.flush?.();
+  w.start("runner-last");
+  const second = await w.settled("the new message's end", previous.endedAt ?? 0);
+  assert.equal(second.state, "ended", JSON.stringify(second));
+  assert.equal(w.tool.requests(), requests + 1, "the new message was answered once");
+  if (withdrawn) assert.ok(!w.tool.asked().slice(requests).join("\n").includes("Not this one."), "the stopped message was never sent to the model");
+  await until(() => w.computers.released >= w.computers.made, "the last computer is released");
+  assert.equal(w.computers.released, w.computers.made, JSON.stringify(w.computers));
+}
 
-    // The message and the Stop both reach the store before any runner claims the run again (the computer's start, here, is
-    // what keeps it from the loop): the claim finds the message and the Stop together.
-    await runner.close();
-    const message = await server.runs.reopen(RUN, { kind: "steer", body: { text: "Not this one.", message_id: "m1" } });
-    await sendCommand(server, RUN, { kind: "stop" });
-    await server.flush?.();
-    holding = true;
-    runner = start("runner-b");
-    await until(() => computers.starting > 0, "the new computer's start is held");
-    letGo();
-    const stopped = await settled("the stopped run settles", first.endedAt ?? 0);
+for (const harness of Object.keys(TOOLS)) {
+  // The path a Stop takes with no loop: the run was made and its message and the Stop were written before any runner claimed
+  // it, so the runner ends it on the Stop's row alone (runner.ts endRetried, a claim from "queued": no loop, no computer, no
+  // tool) and the store's end decides what becomes of the message. (A Stop written while a claim's computer starts, with the
+  // message already waiting, is not delivered before the start ends: the runner hands rows over in order, and the message's
+  // delivery waits for the claim, adapter-loop.ts steer/readyOrOver, runner.ts delivery.)
+  test(`${harness}: a message and the Stop written before the run's first claim: the Stop ends the run alone, the message is withdrawn and never sent, and a new message is answered once and alone`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness);
+    const message = await w.server.command(RUN, { kind: "steer", body: { text: "Not this one.", message_id: "m1" } });
+    await sendCommand(w.server, RUN, { kind: "stop" });
+    await w.server.flush?.();
+    w.start("runner-a");
+    const stopped = await w.settled("the stopped run settles");
     assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
-    const row = (await server.commands(RUN, 0)).find((one) => one.id === message.id);
-    // Either order of the loop's two reads is fine, never a run after the Stop: the message withdrawn at the Stop's end, or
-    // taken as the turn began and stopped with it (no model request is made for it either way).
-    assert.ok(row.refused === WITHDRAWN_BY_STOP || (row.refused === null && row.takenAt !== null), `withdrawn, or taken and stopped: ${JSON.stringify(row)}`);
-    assert.equal(tool.requests(), asked, "the message never reached the tool: no model request since the first turn");
-    await until(() => computers.released >= computers.made, "every computer made is released");
-    assert.equal(computers.released, computers.made, `no computer stays up: ${JSON.stringify(computers)}`);
+    assert.equal((await w.rowOf(message.id)).refused, WITHDRAWN_BY_STOP, "the message is withdrawn");
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    const later = await w.server.runs.get(RUN);
+    assert.deepEqual([later.state, later.outcome, later.runner, later.epoch], [stopped.state, stopped.outcome, null, stopped.epoch], "no second claim: the run is as it was");
+    assert.equal(w.tool.requests(), 0, "no model request at all");
+    assert.equal(w.computers.made, w.computers.released, JSON.stringify(w.computers));
+    await answeredOnce(w, stopped, 0);
+  });
 
-    // A new message after it opens the run and is answered once, alone.
-    holding = false;
-    await server.runs.reopen(RUN, { kind: "steer", body: { text: "This one.", message_id: "m2" } });
-    await server.flush?.();
-    const second = await settled("the new message's end", stopped.endedAt ?? 0);
-    assert.equal(second.state, "ended", JSON.stringify(second));
-    assert.equal(tool.requests(), asked + 1, "the new message was answered once");
-    const said = (await runTimeline(server, RUN, ctx)).filter((one) => one.kind === "user_message").map((one) => one.text);
-    assert.deepEqual(said, row.refused === null ? ["Say hello.", "Not this one.", "This one."] : ["Say hello.", "This one."], `the withdrawn message is nowhere on the timeline: ${JSON.stringify(said)}`);
-    if (row.refused !== null) assert.ok(!tool.asked().slice(asked).join("\n").includes("Not this one."), "the withdrawn message was never sent to the model");
-    await until(() => computers.released >= computers.made, "the last computer is released");
-    assert.equal(computers.released, computers.made, JSON.stringify(computers));
+  // The Stop is already there when the runner claims: the loop reads the message and the Stop in either order. Never a run
+  // after the Stop.
+  test(`${harness}: a message and a Stop already together at the claim: withdrawn, or taken and stopped, never run`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness);
+    const runnerA = w.start("runner-a");
+    const first = await w.settled("the first turn's end");
+    const asked = w.tool.requests();
+    await runnerA.close();
+    const message = await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Not this one.", message_id: "m1" } });
+    await sendCommand(w.server, RUN, { kind: "stop" });
+    await w.server.flush?.();
+    w.start("runner-b");
+    const stopped = await w.settled("the stopped run settles", first.endedAt ?? 0);
+    assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
+    const row = await w.rowOf(message.id);
+    assert.ok(row.refused === WITHDRAWN_BY_STOP || (row.refused === null && row.takenAt !== null), JSON.stringify(row));
+    assert.equal(w.tool.requests(), asked, "no model request for it");
+    await until(() => w.computers.released >= w.computers.made, "every computer is released");
+    await answeredOnce(w, stopped, asked, row.refused !== null);
   });
 }
+
+// A CLI's follow-up on a reopened run is marked before it is sent and taken after (the record's message entry). A runner lost
+// between the two leaves the mark and the row untaken.
+for (const harness of ["claude-agent", "codex"]) {
+  test(`${harness}: a runner lost after the send was marked and before its row was taken: the next claim sends the message again, once, and says so`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness, { lose: true });
+    const runnerA = w.start("runner-a");
+    const first = await w.settled("the first turn's end");
+    const asked = w.tool.requests();
+    await runnerA.close();
+    w.state.losing = true;
+    const message = await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Say it again.", message_id: "m1" } });
+    await w.server.flush?.();
+    w.start("runner-b", 2_000);
+    await until(() => w.state.lost === 1, "the take is lost with the runner");
+    w.start("runner-c", 2_000);
+    const second = await w.settled("the message's end", first.endedAt ?? 0);
+    assert.equal(second.state, "ended", JSON.stringify(second));
+    const row = await w.rowOf(message.id);
+    assert.ok(row.takenAt !== null && row.refused === null, JSON.stringify(row));
+    const said = (await runTimeline(w.server, RUN, ctx)).map((one) => `${one.kind}:${one.text ?? one.summary ?? ""}`);
+    assert.ok(said.some((line) => line.includes(SENT_AGAIN)), `the run says it was sent again: ${JSON.stringify(said)}`);
+    assert.equal(said.filter((line) => line === "user_message:Say it again.").length, 1, "its words once on the timeline");
+    assert.ok(w.tool.requests() > asked, "the message was answered");
+  });
+}
+// A Stop in that same window is the store's rule (stop-before-turn.test.mjs e2: STOPPED_WHILE_SENDING). With a row already
+// delivered to the loop, a Stop behind it is not delivered before the claim is ready (adapter-loop.ts steer/readyOrOver), so
+// no runner-level case reaches it.

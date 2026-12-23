@@ -384,14 +384,14 @@ async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all"
     AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL AND ${dialect.jsonNotFalse(body, ["reopens"])}`;
   if (!(await tx.get(`SELECT 1 AS one FROM commands WHERE ${waiting} LIMIT 1`, runId, stop.id))) return;
   // A message whose send was marked on the root (KINDS.messageSending, written and flushed before the send) and whose row is
-  // still untaken may be in the tool already: refused, never run a second time. Such a mark means a turn began.
+  // still untaken may be in the tool already: refused, never run a second time. Such a mark means the message was handed over, so the turn began.
   const rows = await tx.all<{ id: number | string }>(`SELECT commands.id AS id FROM commands WHERE ${waiting}`, runId, stop.id);
   const marked = await sendingMarks(tx, runId, dialect);
   const sending = rows.filter((row) => marked.has(Number(row.id))).map((row) => row.id);
   if (sending.length > 0) {
     await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE id IN (${sending.map(() => "?").join(", ")}) AND run_id = ? AND taken_at IS NULL`, now, STOPPED_WHILE_SENDING, ...sending, runId);
   }
-  if (await turnBegan(tx, runId, dialect, endEntry)) return;
+  if (sending.length > 0 || (await turnBegan(tx, runId, dialect, endEntry))) return;
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE ${waiting}`, now, WITHDRAWN_BY_STOP, runId, stop.id);
 }
 

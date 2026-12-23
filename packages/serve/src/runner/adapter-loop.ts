@@ -1561,6 +1561,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
       taken.catch(() => undefined);
       reopen.sent = (async () => {
+        // A CLI is handed the text before its row is taken, so its intent mark is stored and flushed first (as sendAfterTurn
+        // does): a stop in between refuses the row as "may have started", and a runner lost in between sends it again, said.
+        if (theRecord && command.id !== undefined) {
+          await theRecord.sending(command.id);
+          await deps.flush();
+        }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
         // A CLI's record: the original input as its writer's (the launch's origin, else the person's), then the message.
         if (first?.input.trim()) {
