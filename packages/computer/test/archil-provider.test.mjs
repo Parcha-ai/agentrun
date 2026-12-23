@@ -223,7 +223,13 @@ test("a kept sandbox whose helper never answers a sync is not taken back, code n
 		assert.match(said.error.message, /not exclusive/);
 	}
 	// What is mounted there is told as it is, whatever the helper does.
-	Object.assign(box, { served: true, syncSilent: true, mounted: undefined });
+	Object.assign(box, { served: true, syncSilent: true, mounted: { ...box.mounted, folder: "another/folder" } });
+	const elsewhere = await provider.attach({ id: computer.id });
+	assert.equal(elsewhere.ok, false);
+	assert.equal(elsewhere.error.code, "refused", "another folder is a mismatch, not a slow helper");
+	assert.match(elsewhere.error.message, /another\/folder/);
+	assert.doesNotMatch(elsewhere.error.message, /not exclusive/);
+	box.mounted = undefined;
 	const bare = await provider.attach({ id: computer.id });
 	assert.equal(bare.ok, false);
 	assert.equal(bare.error.code, "refused", "nothing mounted is a refusal, not a slow helper");

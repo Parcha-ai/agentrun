@@ -191,7 +191,7 @@ test("a computer made and not ready in time is tried again on a new one, only on
 
 test("a computer not ready in time whose delete is not proven is never tried again: never two writers of one folder", async () => {
   const { made, record } = await claim({ creates: [{ ...NOT_READY, left: true }] });
-  await assert.rejects(made, /did not get ready in time\. Start a new run to try again\./);
+  await assert.rejects(made, /did not get ready in time\. Try again\./);
   assert.deepEqual(record.requests, [REQUEST]);
   const stuck = await claim({ creates: [NOT_READY], listed: [shared("slow", 3, HERE)], releaseOk: false });
   await assert.rejects(stuck.made, /did not get ready in time/);
@@ -200,7 +200,7 @@ test("a computer not ready in time whose delete is not proven is never tried aga
 
 test("past its tries, a computer never ready in time ends the start in those words, not as the provider's error", async () => {
   const { made, record } = await claim({ creates: [NOT_READY, NOT_READY, NOT_READY] });
-  await assert.rejects(made, (error) => /the sandbox did not get ready in time\. Start a new run to try again\./.test(error.message) && !/answered with an error|refused/.test(error.message));
+  await assert.rejects(made, (error) => /the sandbox did not get ready in time\. Try again\./.test(error.message) && !/answered with an error|refused/.test(error.message));
   assert.equal(record.requests.length, 3);
 });
 

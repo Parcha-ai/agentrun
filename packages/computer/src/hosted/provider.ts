@@ -2198,7 +2198,8 @@ export class HostedProvider implements ComputerProvider {
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
 		ended("inside.mount");
-		if (!mount.ok) return mount;
+		// What the rest of the check found stands, whether or not the folder's helper answered in time.
+		if (!mount.ok) return mount.error.code === "not_ready" && drift.length > 0 ? this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`) : mount;
 		drift.push(...mountDrift(folder.expected, mount.value));
 		const read = mount.value === undefined ? {} : { mount: mount.value };
 		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);

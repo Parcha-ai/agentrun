@@ -52,7 +52,7 @@ const SENTENCE = {
   // This server's own parts on two releases, never the provider's doing, and no retry finds a match until they're on one.
   release: (_p, kind) => `this server's parts are on different AgentRun releases (usually an update still rolling out), so the daemon every ${kind} computer runs didn't match and nothing started. Starting the run again won't help until they're on one release.`,
   // The computer was made and was only slow: no refusal, no error of the provider's, and its run takes no other message.
-  unready: (_p, kind) => `the ${kind} did not get ready in time. Start a new run to try again.`,
+  unready: (_p, kind) => `the ${kind} did not get ready in time. Try again.`,
 };
 
 /** One row per class, each told by its structure alone (the computer package's code), and an unknown one: a code that
