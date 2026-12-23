@@ -2713,6 +2713,9 @@ above the bound. From then on every `PATCH` of the run's cap sends `after_messag
 without it: a raise written for an earlier turn never changes the cap a message set. The run's read gives
 `after_message_id` (the newest message's `message_id`, null while the start alone has opened its turns); a message may
 send it back too, and is refused the same way once the run has taken a later message. `capabilities.features.message_sets_cap` says the server does all of this.
+A host that lost the answer to a message naming `after_message_id` (null too) repeats it with `resolve_only: true` and
+the same Idempotency-Key: it gets the original acknowledgement, or a 412 after which that key can never send. An
+API-only server keeps this for seven days (`features.messages.durable_after_message`).
 
 **The revoke contract: `learning_work`.** The write that ends a run's turn erases its key from the store. Every model
 request tied to the turn finishes before then: the job, its subagents, its learned workflows' nodes, its end-of-run

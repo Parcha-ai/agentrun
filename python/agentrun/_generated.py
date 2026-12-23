@@ -11802,6 +11802,7 @@ class Features(_FeaturesRequired, total=False):
     caller: bool
     caller_revoke: bool
     model_key_spent_wait: bool
+    message_sets_cap: bool
     replay_only: bool
     tool_quotas: bool
     run_tool_denies: bool
@@ -11868,6 +11869,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_after_message: bool
     durable_answer: bool
     durable_follow_up: bool
     durable_steer: bool

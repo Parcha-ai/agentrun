@@ -1903,6 +1903,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    durable_after_message?: boolean;
     durable_answer?: boolean;
     durable_follow_up?: boolean;
     durable_steer?: boolean;
@@ -1947,6 +1948,7 @@ export type Features = {
   caller?: boolean;
   caller_revoke?: boolean;
   model_key_spent_wait?: boolean;
+  message_sets_cap?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
   run_tool_denies?: boolean;

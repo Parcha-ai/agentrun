@@ -636,3 +636,37 @@ for (const end of ["stop", "cancel"]) {
     assert.deepEqual([done.status, done.cost.cap_usd, done.after_message_id, at.posts().length], ["completed", 2, next.body.message_id, 3], JSON.stringify(done));
   });
 }
+
+// A host that lost the answer to a message looks it up (resolve_only) by what the message named: after_message_id.
+test("a lost message that names after_message_id is looked up: its receipt, or a fence a delayed send cannot pass", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  const written = async () => (await at.store.commands(runId, 0)).length;
+  const before = await written();
+  const body = { after_message_id: null, max_cost_usd: 8 };
+  // The lookup carries no secret: what a message hands is no part of what names it.
+  const look = (key, extra = {}) => at.send(runId, { ...body, model_key: undefined, resolve_only: true, ...extra }, { "idempotency-key": key });
+
+  for (const lookup of await Promise.all([look("never-sent"), look("never-sent")])) assert.equal(lookup.status, 412, JSON.stringify(lookup.body));
+  const delayed = await at.send(runId, body, { "idempotency-key": "never-sent" });
+  assert.equal(delayed.status, 412, JSON.stringify(delayed.body));
+  assert.equal(await written(), before, "a fenced key writes nothing");
+
+  // A lookup while the send is on its way: one of them wins, and both say the same.
+  const [raced, during] = await Promise.all([at.send(runId, body, { "idempotency-key": "raced" }), look("raced")]);
+  assert.equal(raced.status, during.status, JSON.stringify([raced.body, during.body]));
+  assert.equal(await written(), before + (raced.status === 202 ? 1 : 0));
+
+  const after = (await at.read(runId)).after_message_id;
+  if (raced.status === 202) await at.settle(runId, () => at.posts().length === 3);
+  const next = { after_message_id: after };
+  const sent = await at.send(runId, next, { "idempotency-key": "kept" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const count = await written();
+  const found = () => at.send(runId, { ...next, model_key: undefined, resolve_only: true }, { "idempotency-key": "kept" });
+  assert.deepEqual([(await found()).status, (await found()).body], [202, sent.body]);
+  await at.api("POST", `/runs/${runId}/stop`);
+  await at.settle(runId);
+  assert.deepEqual([(await found()).status, (await found()).body], [202, sent.body], "a Stop in between changes nothing");
+  assert.equal(await written(), count + 1, "the Stop's row alone");
+});
