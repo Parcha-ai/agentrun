@@ -65,7 +65,8 @@ export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | 
 /** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
  *  its root says; undefined when every one landed. A later copy that lands takes none back: a park whose copy failed
  *  keeps no computer, so what only that computer held is gone. An entry in the end-of-run turn's range counts too: that
- *  range runs to the run's end, where the last copy is made, and the folder is the run's. `at`: when,
+ *  range runs to the run's end, where the last copy is made, and the folder is the run's. A copy is made before that turn
+ *  too, so a run read as ended while it looks back names one that failed (final-sync.ts registerComputerRelease). `at`: when,
  *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
  *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {

@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { capRun, quiet, rootEntries, SONNET, specCap } from "./adapter-pi-cap-support.mjs";
-import { timelineOf } from "../dist/timeline/index.js";
+import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
+import { keepOf } from "../dist/runner/final-sync.js";
 
 after(closeOpenSessions);
 const ROOM = "spend_cap_reached (out of budget): ";
@@ -70,6 +71,30 @@ test("a park whose computer was turned off by then keeps nothing, and says nothi
   assert.deepEqual(releases, [{}], "released with no park cause: the computer goes, as at the run's end");
   const rows = timelineOf(await rootEntries(store), { settled: true });
   assert.equal(rows.some((r) => String(r.summary ?? "").includes(KEPT)), false, JSON.stringify(rows.map((r) => [r.kind, r.summary])));
+});
+
+test("a park whose keep's own copy of the folder failed or ran out of time says so on the run before it is let go, and nothing of a keep; one refused for another reason says neither", async (t) => {
+  const KEPT = "The sandbox is kept for 10 minutes while you decide.";
+  const parked = async (code) => {
+    const script = [{ say: "never sent" }];
+    const releases = [];
+    const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => (code ? { code } : undefined) } });
+    const specOf = (sent) => {
+      const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
+      return async (claim, run) => {
+        const spec = await base(claim, run);
+        return { ...spec, keptWords: () => KEPT, keep, release: async (how) => { releases.push(how); await spec.release?.(how); } };
+      };
+    };
+    const { row, store } = await capRun(t, { script, specOf, cap: specCap(CAP), runCap: ({ capUsd: () => CAP, modelOf: () => SONNET }) });
+    assert.equal(row.state, "parked", JSON.stringify(row));
+    assert.deepEqual(releases, [{}], "the computer goes, as at the run's end");
+    assert.equal(JSON.stringify(await rootEntries(store)).includes(KEPT), false);
+    return (await rootEntries(store, FOLDER_SYNC_FAILED)).map((data) => [data.code, data.timed_out]);
+  };
+  assert.deepEqual(await parked("unavailable"), [["unavailable", false]]);
+  assert.deepEqual(await parked("timeout"), [["timeout", true]]);
+  assert.deepEqual(await parked(undefined), []);
 });
 
 test("a park for having nothing to do says its computer is kept, and asks no one to decide", async (t) => {

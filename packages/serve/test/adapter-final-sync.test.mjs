@@ -13,6 +13,7 @@ const { suiteTools, MAX_RESTARTS } = await import("../dist/runner/conformance/ha
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
 const { FOLDER_SYNC_FAILED } = await import("../dist/timeline/index.js");
+const { viewOverStore } = await import("../dist/store-view.js");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
@@ -67,6 +68,62 @@ test("a final sync that hangs is cut at its deadline: said as timed out, and the
   assert.equal(hung.said[0].data.timed_out, true);
   assert.ok(hung.tookMs < 5_000, `ended ${hung.tookMs} ms after the sync began: the hung sync held nothing`);
   assert.deepEqual(outcomeOf(hung.row), outcomeOf(clean.row));
+});
+
+/** A run with a look-back, its computer's synced folder answering `copy()` before the job's end is kept and landing at its
+ *  final sync: what a reader is served during the look-back, the order of the copies, and the ended row. */
+async function lookedBack(t, copy, endOfRun = true) {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const suite = suiteTools();
+  const spec = piAdapterSpec({ script: [{ say: "done" }], tools: suite.tools, hooks: quiet });
+  const order = [];
+  let during;
+  const loop = createAdapterLoop(async (claim, run) => {
+    const life = hostLifecycle();
+    const state = async () => (await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] })).status;
+    const finalSync = {
+      provider: "daytona",
+      copy: async () => { order.push(["copy", await state()]); return copy(); },
+      sync: async () => { order.push(["sync", await state()]); return { ok: true, value: undefined }; },
+    };
+    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, deadlineMs: 200 });
+    const step = async () => {
+      during = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
+      return undefined;
+    };
+    return { ...(await spec(claim, run)), agentId: "agent-1", ...(endOfRun ? { endOfRun: step } : {}), lifecycle: life };
+  }, { restartLimit: MAX_RESTARTS });
+  const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
+  t.after(() => runner.close());
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return now.state === "ended" && now.runner === null && now;
+  }, "the run ended and released", 15_000);
+  const after = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
+  return { row, during, order, after };
+}
+
+test("a run read as completed while it looks back names a copy of its folder that failed already: the copy is made while the run still reads working, and the final sync after the look-back", async (t) => {
+  const failed = await lookedBack(t, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
+  assert.equal(failed.during.status, "completed", "read as ended during the look-back");
+  assert.ok(!("completed_turn" in failed.during), "and not settled yet");
+  assert.equal(failed.during.folder_sync_failed?.reason, "failed");
+  assert.deepEqual(failed.order, [["copy", "working"], ["sync", "completed"]]);
+  assert.equal(failed.after.folder_sync_failed?.reason, "failed", "still named once settled");
+  assert.ok("completed_turn" in failed.after);
+  const late = await lookedBack(t, () => new Promise(() => {}));
+  assert.equal(late.during.folder_sync_failed?.reason, "timeout");
+  const landed = await lookedBack(t, () => ({ ok: true, value: undefined }));
+  assert.equal(landed.during.status, "completed");
+  assert.ok(!("folder_sync_failed" in landed.during));
+  assert.ok(!("folder_sync_failed" in landed.after));
+});
+
+test("a run with no look-back makes its final sync alone", async (t) => {
+  const plain = await lookedBack(t, () => assert.fail("no copy before it"), false);
+  assert.deepEqual(plain.order, [["sync", "working"]]);
+  assert.ok(!("folder_sync_failed" in plain.after));
 });
 
 /** A run that captures a moved project at its end, its synced folder's syncs through the real queue (synced-folder.ts

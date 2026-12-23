@@ -24,6 +24,7 @@
 //   the disk (storedFolder, holdSynced).
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
+import { logLine } from "../print.js";
 import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -452,16 +453,24 @@ export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>)
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
 
-/** Whether `sync` landed within `ms`: false when it failed or had not answered by then. A sync still running then is
- *  left; its caller goes on without it (a park's keep keeps nothing, and the release lets the computer go). */
-export async function syncedWithin(sync: () => Promise<Result<void>>, ms: number): Promise<boolean> {
+/** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words. */
+export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
+  logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
+
+/** A copy of the run's folder that did not land: the code of why, `timeout` for one that had not answered in time. */
+export type LostCopy = { readonly code: string };
+
+/** `sync`, waited for `ms` at most: undefined when it landed, else why not (one that throws answers `failed`). A sync
+ *  still running then is left; its caller goes on without it (a park's keep keeps nothing, and the release lets the
+ *  computer go). */
+export async function lostWithin(sync: () => Promise<Result<void>>, ms: number): Promise<LostCopy | undefined> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), ms);
+  const late = new Promise<LostCopy>((resolve) => {
+    timer = setTimeout(() => resolve({ code: "timeout" }), ms);
     timer.unref?.();
   });
   try {
-    return await Promise.race([sync().then((synced) => synced.ok, () => false), late]);
+    return await Promise.race([sync().then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" })), late]);
   } finally {
     clearTimeout(timer);
   }
