@@ -3,7 +3,7 @@
 // Command agentrun-jail starts a codemode script's host confined, on the runner, with no keys, no network and no way
 // to reach another process:
 //
-//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- PROGRAM [ARGS...]
+//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] [--hold-stops] -- PROGRAM [ARGS...]
 //
 // On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
 // caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
@@ -16,12 +16,13 @@
 // contents), and the program's own stdio. The parent-death signal holds for a program inside its engine; one past it
 // can drop it (an exec from another thread), and its CPU limit then ends it if it loops.
 //
-// Three flags fit it to a program its caller can't start as a script host is started, a code-mode host (the Codex
-// adapter's wrapper, which passes all three): --group-leader-ok runs a program its caller made a process-group leader
+// Four flags fit it to a program its caller can't start as a script host is started, a code-mode host (the Codex
+// adapter's wrapper, which passes all four): --group-leader-ok runs a program its caller made a process-group leader
 // of its own (setsid then answers EPERM) in its caller's session, only with no controlling terminal, its filter
 // refusing TIOCSTI and TIOCLINUX; --unix-pairs lets its filter make an AF_UNIX socketpair, and no socket of any other
 // kind; --threads-hard-ok holds RLIMIT_NPROC to the hard limit in force where the uid's tasks plus --threads pass it
-// (which an unprivileged jail can't raise), where without it the jail refuses.
+// (which an unprivileged jail can't raise), where without it the jail refuses; --hold-stops starts it with SIGTERM,
+// SIGINT and SIGHUP blocked (holdStops). A probe takes that flag and changes nothing for it.
 //
 //	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR] [exec's limits and flags]
 //
@@ -81,8 +82,8 @@ const (
 )
 
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N]" +
-	" [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR] [--cpu SECONDS]" +
-	" [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok]" +
+	" [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] [--hold-stops] -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR] [--cpu SECONDS]" +
+	" [--memory BYTES] [--data BYTES] [--files N] [--threads N] [--group-leader-ok] [--unix-pairs] [--threads-hard-ok] [--hold-stops]" +
 	" | pane [--network-only | [--terminal-session ID] --pane-uid UID] [--listen N] --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
 	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
 
@@ -143,6 +144,8 @@ func policySwitch(p *policy, flag string) bool {
 		p.unixPairs = true
 	case "--threads-hard-ok":
 		p.threadsHardOK = true
+	case "--hold-stops":
+		p.holdStops = true
 	default:
 		return false
 	}
@@ -236,6 +239,12 @@ func cmdExec(args []string, stderr io.Writer) int {
 	if _, err := confine(p); err != nil {
 		say(stderr, "%v; nothing ran", err)
 		return exitRefused
+	}
+	if p.holdStops {
+		if err := holdStops(); err != nil {
+			say(stderr, "hold-stops: %v; nothing ran", err)
+			return exitRefused
+		}
 	}
 	err := syscall.Exec(program, args, []string{})
 	say(stderr, "exec %s: %v", program, err)
