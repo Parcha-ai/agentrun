@@ -41,6 +41,8 @@ interface ChildRecord {
   parent?: string;
   callId?: string;
   title?: string;
+  /** What its caller named it: a message may be sent to it by this too. */
+  name?: string;
   /** It ended with an answer the CLI hands on as a message of its own, not as its call's result. */
   unread?: true;
   /** The main conversation was told that it was cut, or that its answer never came. */
@@ -85,6 +87,7 @@ export class Children<T> {
     const records = new Map(deps.journal.records<ChildRecord>(CHILD_STREAM).map((r) => [r.data.id, r.data] as const));
     for (const record of records.values()) {
       this.known.set(record.id, { record, talk: deps.open(record.id), state: record.working ? 'unknown' : 'idle', background: false });
+      if (record.name) this.names.add(record.name);
       if (record.working) this.say(record.id);
       if (record.told) continue;
       if (record.working) this.cut.push(record.id);
@@ -192,7 +195,7 @@ export class Children<T> {
     const parent = str(m.parent_task_id);
     let child = this.known.get(id);
     // Sent more work, it keeps who started it, by which call, and as what.
-    if (!child) this.known.set(id, (child = { record: { id, run: '', working: true, ...(parent ? { parent } : {}), ...(callId ? { callId } : {}), ...(str(m.description) ? { title: str(m.description)! } : {}) }, talk: this.deps.open(id), state: 'running', background: false, ...(asked?.effort ? { effort: asked.effort } : {}) }));
+    if (!child) this.known.set(id, (child = { record: { id, run: '', working: true, ...(parent ? { parent } : {}), ...(callId ? { callId } : {}), ...(str(m.description) ? { title: str(m.description)! } : {}), ...(asked?.name ? { name: asked.name } : {}) }, talk: this.deps.open(id), state: 'running', background: false, ...(asked?.effort ? { effort: asked.effort } : {}) }));
     const { unread: _unread, told: _told, ...kept } = child.record;
     child.record = kept;
     child.state = 'running';

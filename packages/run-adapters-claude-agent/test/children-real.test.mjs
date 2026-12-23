@@ -231,6 +231,51 @@ test('a message that comes while the main conversation rests reaches it, and the
   await a.close();
 });
 
+test('a main turn that fails while a sub-agent works fails the turn, and ends the sub-agent', { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (who, k) => {
+    if (who === MAIN && k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+    if (who === MAIN) {
+      if (w.over) return { text: 'main goes on' };
+      await until(() => w.bodies.some((one) => one.who !== MAIN));
+      return { error: { status: 400, type: 'invalid_request_error', message: 'no such thing' } };
+    }
+    return new Promise(() => {});
+  });
+  const a = await w.open();
+  await a.send('go');
+  const end = await a.turnEnd();
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, /no such thing/);
+  assert.equal(a.state, 'idle');
+  const spent = w.bodies.length;
+  w.over = true;
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(w.bodies.length, spent, 'nothing is asked after the end');
+  await a.send('what now');
+  await completed(a);
+  assert.ok(system(w.bodies.at(-1)).includes(w.children().get('a').id), 'the sub-agent is named as cut');
+  assert.equal(w.children().get('a').state, 'unknown');
+  await a.close();
+});
+
+test('a sub-agent is sent a message by its name after a restart', { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (who, k, { text }) => {
+    if (who !== MAIN) return { text: `child ${k}` };
+    if (k === 0) return { tools: [spawn('a', { name: 'helper' })] };
+    if (text.includes('again please') && !w.followed) return ((w.followed = true), send('helper'));
+    return { text: 'main' };
+  });
+  const a = await w.open();
+  await a.send('go');
+  await completed(a);
+  await a.close();
+  const b = await w.open();
+  await b.send('again please');
+  await completed(b);
+  assert.ok(w.bodies.some((one) => one.who === 'CHILD-a' && one.text.includes('go on please')), w.bodies.at(-1).text.slice(-900));
+  await b.close();
+});
+
 test('a message goes to this session\'s own sub-agents alone, and none works outside its workspace', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (_who, k) => [
     send('someone-else'),

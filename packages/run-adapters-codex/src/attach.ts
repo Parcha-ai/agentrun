@@ -169,6 +169,8 @@ export class CodexAttachHub implements AttachPoint {
   private readonly unsubscribes = new Map<AttachClient, number>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
+  /** The sub-agents of the last app-server, while none is linked. */
+  private rested: ReadonlyMap<string, boolean> | undefined;
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void; reject: (error: Error) => void };
   private leftAt = -Infinity;
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -222,6 +224,7 @@ export class CodexAttachHub implements AttachPoint {
   unlink(link: AttachLink, drive?: AbortSignal): void {
     if (this.live !== link) return;
     this.live = undefined;
+    this.rested = link.children?.();
     // That app-server's turn went with it (a halted drive, or its death): its clients are told it ended, so none waits on a
     // turn no one will end. A halt that is no stop (abortedOutcome) failed it, with why; anything else is interrupted, as
     // Codex tells them of a turn it stops. A recovered one is announced anew.
@@ -405,7 +408,7 @@ export class CodexAttachHub implements AttachPoint {
   /** The sub-agent whose thread a request names. */
   private childOf(params: unknown): string | undefined {
     const id = (params as { threadId?: unknown } | null | undefined)?.threadId;
-    return typeof id === 'string' && this.live?.children?.().has(id) ? id : undefined;
+    return typeof id === 'string' && (this.live ? this.live.children?.() : this.rested)?.has(id) ? id : undefined;
   }
 
   private async answer(method: string, raw: unknown, door: AttachDoor, own: Set<string>, took: () => void): Promise<unknown> {

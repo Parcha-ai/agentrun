@@ -934,6 +934,21 @@ test("a client's turn that comes while an attach's app-server starts, after a st
   assert.deepEqual(Object.values(after.outputs), [['found']]);
 });
 
+test('a sub-agent is sent no turn while no app-server is linked', async () => {
+  const hub = new CodexAttachHub({ log: () => {} });
+  const link = { init: {}, threadId: 'run-thread', children: () => new Map([['child-thread', false]]), request: async () => ({}) };
+  hub.link(link);
+  hub.unlink(link);
+  const sent = [];
+  let answered;
+  const answer = new Promise((resolve) => (answered = resolve));
+  const tui = hub.join({ send: (m) => m.id === 1 && answered(m) }, { submit: async (text) => void sent.push(text), interrupt: async () => {} });
+  tui.receive({ id: 1, method: 'turn/start', params: { threadId: 'child-thread', input: [{ type: 'text', text: 'to the sub-agent' }] } });
+  assert.match((await answer).error.message, /sub-agent takes its work/);
+  assert.deepEqual(sent, [], 'nothing goes to the run');
+  tui.close();
+});
+
 test("a person's command's record goes into the run's thread as Codex keeps one, once a drive is linked; no client method reaches it", async () => {
   const asked = [];
   const hub = new CodexAttachHub({ wake: () => {} });
