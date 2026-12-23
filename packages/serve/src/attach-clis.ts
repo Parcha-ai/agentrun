@@ -3,7 +3,7 @@
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import type { Revision } from "./agent-rows.js";
-import type { ComputerKind } from "./computer-setting.js";
+import { type ComputerKind, computerOfPlace, type Definition, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import type { InputIssue } from "./errors.js";
 import type { AttachCli } from "./store/store.js";
 
@@ -51,13 +51,24 @@ export function paneModelRevision<R extends Revision>(revision: R, pane: string 
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
 
 /** The CLIs whose TUI is a client of a regular run of its harness, through the run's front (runner/codex-run-front.ts):
- *  Codex's on a codex run, Claude Code's on a claude-agent run. None of them is a pane: a run's `pane` takes ATTACH_CLIS
- *  alone. */
-export const RUN_ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, CLAUDE_CLI];
+ *  Codex's on a codex run, Claude Code's on a claude-agent run, pi's on a pi run whose computer is a sandbox
+ *  (runAttachCliOf). None of them is a pane: a run's `pane` takes ATTACH_CLIS alone. */
+export const RUN_ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, CLAUDE_CLI, PI_CLI];
 /** The harness whose runs take `cli`'s TUI as a client (RUN_ATTACH_CLIS), or undefined. */
-export const runAttachHarnessOf = (cli: string): string | undefined => (cli === CODEX_CLI ? codexFacts.id : cli === CLAUDE_CLI ? CLAUDE_HARNESS : undefined);
-/** The CLI whose TUI a run of `harness` takes as a client, or undefined. */
-export const runAttachCliOf = (harness: string | undefined): AttachCli | undefined => RUN_ATTACH_CLIS.find((cli) => harness !== undefined && runAttachHarnessOf(cli) === harness);
+export const runAttachHarnessOf = (cli: string): string | undefined => (cli === CODEX_CLI ? codexFacts.id : cli === CLAUDE_CLI ? CLAUDE_HARNESS : cli === PI_CLI ? PI_CLI : undefined);
+/** The CLI whose TUI a run takes as a client, or undefined: the one rule every place that decides it reads (the run's
+ *  create, which lets such a run start blank; its runner's listening socket and hand-over; its spec's front; the attach
+ *  route). A run of `harness`, on its revision's `body`, with its launch's `place`: Codex's on a codex run, Claude Code's
+ *  on a claude-agent run, and pi's only on a pi run whose computer is a sandbox, as its claim resolves that computer (the
+ *  revision's computer, else its place, else the launch's place: workspace/computer-for-claim.ts settingOf). pi is the
+ *  default harness: a pi run on no computer, or on any other kind, takes no terminal and never waits for one. */
+export function runAttachCliOf(harness: string | undefined, body: unknown, place: unknown): AttachCli | undefined {
+  const cli = RUN_ATTACH_CLIS.find((one) => harness !== undefined && runAttachHarnessOf(one) === harness);
+  if (cli !== PI_CLI) return cli;
+  const said = typeof body === "object" && body !== null ? settingOfDefinition(body as Definition)?.computer : undefined;
+  const computer = said ?? (typeof place === "object" && place !== null ? computerOfPlace(place as PlaceView) : undefined);
+  return computer?.kind === "sandbox" ? cli : undefined;
+}
 
 /** An older run can still be viewed after its CLI is retired, but cannot be started again. */
 export function requireAttachCli(cli: string): AttachCli {

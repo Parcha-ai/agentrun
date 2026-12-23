@@ -151,6 +151,43 @@ test("retention deletes only files older than it that no run names: a run in the
   assert.deepEqual(await uploads.sweep(retention, hasRun, now + MARK_GRACE_MS), [starting.file_id]);
 });
 
+test("a sweep told to stop leaves a disk read that never answers, and deletes nothing more", { timeout: 10_000 }, async () => {
+  for (const stuck of ["file.json", "runs/run-gone"]) {
+    const { disk, uploads, send } = uploadsOn();
+    const file = await send("old.txt", Buffer.from("1"));
+    const now = Date.now() + 8 * DAY;
+    await uploads.mark([file.file_id], "run-gone", now - 3 * DAY);
+    const reading = Promise.withResolvers();
+    const getRange = disk.getRange.bind(disk);
+    disk.getRange = (key, ...rest) => {
+      if (!key.endsWith(stuck)) return getRange(key, ...rest);
+      reading.resolve();
+      return new Promise(() => {});
+    };
+    const stop = new AbortController();
+    const swept = uploads.sweep(7 * DAY, async () => false, now, stop.signal);
+    await reading.promise;
+    stop.abort();
+    assert.deepEqual(await swept, [], `stopped while ${stuck} is read`);
+    assert.deepEqual(await uploads.ids(), [file.file_id], "a file it could not finish checking is kept");
+  }
+});
+
+test("a sweep told to stop during a deletion finishes that one and starts no other", async () => {
+  const { disk, uploads, send } = uploadsOn();
+  const sent = [await send("a.txt", Buffer.from("1")), await send("b.txt", Buffer.from("2"))];
+  const stop = new AbortController();
+  const deleteObjects = disk.deleteObjects.bind(disk);
+  disk.deleteObjects = async (...args) => {
+    stop.abort();
+    return deleteObjects(...args);
+  };
+  const deleted = await uploads.sweep(7 * DAY, async () => false, Date.now() + 8 * DAY, stop.signal);
+  assert.equal(deleted.length, 1);
+  assert.deepEqual(await uploads.ids(), sent.map((file) => file.file_id).filter((id) => id !== deleted[0]));
+  assert.ok(![...disk.files.keys()].some((key) => key.includes(deleted[0])), "the one under way is gone whole");
+});
+
 test("AGENTRUN_UPLOAD_RETENTION: 7 days unset, a duration with its unit, or off; anything else is refused naming the variable", () => {
   assert.equal(uploadRetentionMs(undefined), DEFAULT_UPLOAD_RETENTION_MS);
   assert.equal(DEFAULT_UPLOAD_RETENTION_MS, 7 * DAY);

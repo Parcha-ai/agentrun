@@ -23,20 +23,23 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:net";
 import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
+import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, attachPath, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, REFUSED, RUN_PAUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
- *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard. */
+ *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
+ *  nor the invisible marks that reorder or hide what a line says (bidi marks, embeddings, overrides and isolates, zero-width
+ *  spaces, the byte-order mark). The joiners stay: they are part of the text (Persian, joined emoji). */
 const terminalSafe = (text) =>
   text
     .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|$)/g, "")
     .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
     .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b[\s\S]?/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
 
 /** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
  *  stdout, its status and console link, and how to go on with it: a message opens it again (an ended run has no session
@@ -286,12 +289,13 @@ const REFUSED_CLOSES = new Set([1008, 4401, 4403]);
  *  end (RUN_ENDED), and `onRefused(reason, unattached)` at one refusing the attach (REFUSED_CLOSES), its reason as the
  *  server gave it, `unattached` when the close came before any message of the session's on that connection; and
  *  `onHeard()` at each message of the session's. Bytes that are not WebSocket end the reading, and nothing is said. */
-export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}, onPaused = () => {}) {
+export function runEndTap(onEnd, onRefused = () => {}, onHeard = () => {}, onPaused = () => {}, onPing = () => {}) {
   let heard = false;
   return textMessages(() => {}, {
     handshake: true,
     wanted: () => ((heard = true), onHeard(), false),
     lost: () => {},
+    onPing: () => onPing(),
     onClose: (code, reason) => {
       if (code === RUN_ENDED.code && reason === RUN_ENDED.reason) onEnd();
       else if (code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) onPaused();
@@ -396,9 +400,35 @@ export function textMessages(onText, { handshake = false, wanted = () => true, l
   };
 }
 
+/** Whether a close the server sent is one the TUI is to have (the run ended or paused, the attach refused). Any other is
+ *  its session going away: a gap (codex-gap.mjs). */
+export const serversClose = (code, reason) => [RUN_ENDED, RUN_PAUSED].some((close) => code === close.code && reason === close.reason) || REFUSED_CLOSES.has(code);
+
+/** A refusal of a redial that no later dial changes: a 4xx but 404 (a session not up yet, or a run that is gone: the
+ *  run's read says which), 408 and 429. */
+const finalRefusal = (status) => status >= 400 && status < 500 && status !== 404 && status !== 408 && status !== 429;
+
+/** One dial of run `runId`'s session while it is away (codex-gap.mjs): "up", "away", or "over", the TUI then closed
+ *  through `onRefused(words)`, or `onCap(run)` with the read of a run that waits at its cap. A run that ended is the run
+ *  watch's to close. */
+function sessionDial({ cli, target, io, runId, path, onRefused, onCap }) {
+  const base = new URL(target.base);
+  return async (signal) => {
+    const { status, message } = await probe(base, path, target.token, signal, { refusal: finalRefusal });
+    if (signal.aborted || status === 101) return "up";
+    if (finalRefusal(status)) return onRefused(attachRefusal(status, message), false), "over";
+    const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.any([signal, AbortSignal.timeout(WATCH_MS)]) }).catch(() => undefined);
+    if (read?.refused && [401, 403, 404, 410].includes(read.refused.status)) return onRefused(read.refused.status === 404 ? `Run ${runId} was not found.` : read.refused.message, false), "over";
+    // Paused at its cap, it has no session until the cap is raised: said, never waited out.
+    if (atCap(read?.answer, runId, "")) return onCap(read.answer), "over";
+    return "away";
+  };
+}
+
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. What the server sends is
- *  read for the run's end (runEndTap: `onEnd`), never changed. */
-function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused) {
+ *  read for the run's end (runEndTap: `onEnd`), never changed. While the run's session is away the TUI's connection is
+ *  held (codex-gap.mjs `gaps`). */
+function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gaps, silentMs) {
   const server = createServer((local) => {
     let head = Buffer.alloc(0);
     const onData = (chunk) => {
@@ -414,16 +444,24 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused) {
       remote.once(ready, () => {
         remote.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, ...kept, "", ""].join("\r\n"));
         if (rest.length) remote.write(rest);
-        remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused));
-        remote.pipe(local);
-        local.pipe(remote);
+        // Bytes from the server alone (our own writes say nothing of the line). Once it has pinged, silence for `silentMs` (a
+        // sleep's clock jump counts) is a lost line: destroyed, which is the drop of any other (link.dropped, redialed).
+        let heard = Date.now();
+        let pinged = false;
+        remote.on("data", () => (heard = Date.now()));
+        remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused, () => (pinged = true)));
+        // Not read because the TUI reads slowly (codex-gap.mjs pass pauses `remote` till the TUI drains): the line is not quiet.
+        const watch = setInterval(() => (remote.isPaused() ? (heard = Date.now()) : pinged && Date.now() - heard >= silentMs && remote.destroy()), Math.max(1, silentMs / 4)).unref();
+        remote.once("close", () => clearInterval(watch));
+        remote.on("data", link.fromServer);
+        local.on("data", link.fromClient);
         local.resume();
       });
-      const end2 = () => (local.destroy(), remote.destroy());
-      remote.on("error", end2);
-      local.on("error", end2);
-      remote.on("close", () => local.destroy());
-      local.on("close", () => remote.destroy());
+      const link = gaps.link(local, remote);
+      remote.on("error", () => remote.destroy());
+      local.on("error", () => local.destroy());
+      remote.on("close", () => link.dropped());
+      local.on("close", () => link.gone());
     };
     local.on("data", onData);
   });
@@ -502,7 +540,8 @@ export const CODEX = {
     starting?.also(() => rmSync(dir, { recursive: true, force: true }));
     const sock = join(dir, "codex.sock");
     // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why. At the server's close for it
-    // (RUN_ENDED), at once, its status read after; or at a read of the run that finds it ended.
+    // (RUN_ENDED), at once, its status read after; or at a read of the run that finds it ended, or that finds it waiting at
+    // its cap (`run`, that read).
     let ended;
     let end = () => {};
     // A refusal the server closes the TUI's socket with (its reason): the TUI is closed, never left to attach again, and
@@ -517,11 +556,16 @@ export const CODEX = {
     let refuse = () => {};
     // The run paused with nothing to do: the TUI is closed, and started again in this terminal once it is woken.
     let pause = () => {};
-    const server = await relay(sock, base, path, target.token, () => end(), (reason, unattached) => {
+    const onRefused = (reason, unattached) => {
       if (refusedWith === undefined) refusedUnattached = unattached && !heardOnce;
       refusedWith ??= reason;
       refuse();
-    }, () => void (heardOnce = true), () => pause());
+    };
+    const gaps = codexGaps({
+      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onCap: (run) => end(undefined, run) }),
+      over: serversClose,
+    });
+    const server = await relay(sock, base, path, target.token, () => end(), onRefused, () => void (heardOnce = true), () => pause(), gaps, silentMsOf(env));
     // The TUI is a client alone: a CODEX_HOME of its own (none of this machine's config or sign-in), and no token of ours.
     const home = join(dir, "home");
     mkdirSync(home, { mode: 0o700 });
@@ -540,6 +584,8 @@ export const CODEX = {
     let left;
     for (let again = false; ; again = true) {
       const asked = again ? wakeArgs(args) : args;
+      // A gap the TUI before this one was closed in is not this one's to be told of.
+      gaps.fresh();
       room = leaveRoom(io.stdout, asked, sock, env.AGENTRUN_CODEX_HOME !== undefined);
       // The terminal as Codex found it, put back when a signal ends Codex (it puts back nothing itself).
       terminal = keptTerminal(io.stdout);
@@ -549,9 +595,9 @@ export const CODEX = {
       signals = childSignals(codex);
       starting?.off();
       paused = false;
-      end = (status) => {
+      end = (status, run) => {
         if (ended) return;
-        ended = { status };
+        ended = { status, run };
         endChild(codex);
       };
       refuse = () => endChild(codex);
@@ -632,8 +678,15 @@ export const CODEX = {
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
-      const status = ended.status ?? endOf((await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
+      const read = ended.status ? undefined : (ended.run ?? (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
+      const status = ended.status ?? endOf(read);
       if (capLine) io.stderr.write(`${capLine}\n`);
+      // Stopped at its cap, it waits there: its session is closed as at a run's end.
+      const waits = atCap(read, runId, targetFlags(values));
+      if (waits) {
+        io.stderr.write(`agentrun codex: run ${runId} ${waits}\n  To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
+        return 1;
+      }
       io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it${goOn(status, runId, targetFlags(values))}\n`);
       return 0;
     }

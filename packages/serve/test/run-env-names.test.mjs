@@ -38,7 +38,7 @@ const DYNAMIC = {
   "serve/src/decisions.ts pathToFileURL(env[name]).href": "a faux decision provider's module, a test's",
   "serve/src/tools.ts pathToFileURL(faux).href": "a faux tool's module, a test's",
   "serve/src/web-run.ts pathToFileURL(faux).href": "the faux web's module, a test's",
-  "serve/src/runner/meta-tools.ts new URL(\"./search.js\", import.meta.resolve(\"@earendil-works/pi-durable\")).href": "pi-durable's search module, an npm package",
+  "serve/src/runner/meta-tools.ts new URL(\"./ranking.js\", import.meta.resolve(\"@earendil-works/pi-codemode\")).href": "pi-codemode's ranking module, an npm package",
 };
 
 /** Each workspace package's name, to its folder and exports. */

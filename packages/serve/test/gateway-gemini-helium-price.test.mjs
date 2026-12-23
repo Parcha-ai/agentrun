@@ -1,6 +1,6 @@
 // The model gateway serves Gemini Helium (gemini-helium, released 2026-12-18, Gemini 4 Hydrogen's successor), which
-// pi-ai 1.8.0's catalog does not list, and serve prices a gateway model from its catalog (model.ts gatewayPrices,
-// local-models.ts ADDED_MODELS). So Helium has Google's price: the list price on google and OpenRouter, Vertex's
+// pi-ai 1.11.0's catalog lists on google and OpenRouter alone, and serve prices a gateway model from its catalog (model.ts
+// gatewayPrices; google-vertex's row is local-models.ts ADDED_MODELS). So Helium has Google's price: the list price on google and OpenRouter, Vertex's
 // non-global price on google-vertex, and, named bare or under the gateway's prefix (agent-model/), the higher of the two,
 // as a gateway's id names no provider. A capped run on it is let through the launch check (unpricedModels, blockersOf)
 // instead of refused with "has no price here". No network: the gateway is a stand-in on loopback
@@ -50,7 +50,8 @@ test("Gemini Helium through the gateway, bare and under agent-model/, is priced 
 test("on Google's providers and OpenRouter's, Gemini Helium has Google's price and limits and takes Gemini 4 Hydrogen's wire and thinking levels", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const models = withLocalModels(builtinModels());
-  const shape = (m) => [m?.api, m?.baseUrl, m?.reasoning, m?.input, m?.thinkingLevelMap, m?.compat];
+  // Its thinking levels are Hydrogen's, but that pi-ai lists `minimal` for Helium on google.
+  const shape = (m) => [m?.api, m?.baseUrl, m?.reasoning, m?.input, { ...m?.thinkingLevelMap, minimal: undefined }, m?.compat];
   for (const [provider, id, sibling, price] of [
     ["google", ID, "gemini-4-hydrogen", LIST],
     ["google-vertex", ID, "gemini-4-hydrogen", VERTEX],

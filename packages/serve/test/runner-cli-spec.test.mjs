@@ -38,7 +38,7 @@ const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runFolder, runKey, scratchFolder } = await import("../dist/workspace/paths.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
-const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { sealColumn, sealedAt, sealRunLaunch } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 const { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } = await import("./cli-process-start.mjs");
@@ -157,7 +157,7 @@ const OWN_MACHINE = () => ({});
  *  over that disk fake, Archil's control plane the fake as a fetch function (`control`: no port, every request recorded). `env`: more of the
  *  runner's environment; `model`: the launch's model; `crashed`: a first claim died with its folder in place (deadClaim);
  *  `body`: more of the revision's body. `ownProcess`: build through the runner-held seam, as a per-run process does. */
-async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, skills, ownProcess = false } = {}) {
+async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, sealed, skills, ownProcess = false } = {}) {
   const control = archil ? archilControlFetch() : undefined;
   // A second net: in Mode 2, any fetch to a host other than this machine's loopback is refused and recorded (`outbound`).
   const outbound = [];
@@ -192,7 +192,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   await configure?.({ server, store, dir });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness, tools: ["read", "write", "bash"], ...body }, ...(skills ? { skills } : {}) });
   const launch = { input: { content: "Write a file." }, title: "t", place: { mode: "runner" }, harness, model, ...moreLaunch };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch, ...(sealed ? { sealed } : {}) });
   // Mode 2: the server's Archil settings row, and its account key sealed under the runner's seal key, as the server saves
   // them. No disk token is kept: a computer's mount credential is minted per run from the account key.
   if (archil) {
@@ -448,6 +448,24 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
     assert.equal(built.session.system[0], environmentLine(), "the date line first");
     assert.match(built.session.system[0], /^Today is [A-Z][a-z]+ \d{1,2} [A-Z][a-z]+ \d{4} \([A-Za-z_\/]+\)\./);
     assert.equal(built.session.system[1], "Answer.", "then the revision's instructions");
+  });
+}
+
+// A run that carries its own 1Password token is told once, after its instructions, how to use it without showing a value: the
+// runner cuts the token itself from what a run writes, never a value the 1Password CLI fetched with it.
+for (const harness of ["claude-agent", "codex"]) {
+  test(`the ${harness} session of a run with its own 1Password token is told to keep secret values out of what it writes; one whose commands get no token is not`, async (t) => {
+    const { RUN_TOKEN_NOTE } = await import("../dist/onepassword/run-token.js");
+    const onepassword = `not-a-secret-${"onepassword-run"}`;
+    const model = harness === "claude-agent" ? { model: { provider: "anthropic", modelId: "claude-haiku-5-5" }, env: { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` } } : {};
+    const of = async (more) => (await specOn(t, harness, { prepare: (data) => linkHarnesses(data), ...model, ...more })).spec.session.system;
+    const sealed = sealRunLaunch(SEAL_KEY, RUN, { onepassword });
+    const [told, none, policy] = [await of({ sealed }), await of({}), await of({ sealed, body: { toolSettings: { bash: { policy: "read-only" } } } })];
+    assert.equal(told[1], `Answer.\n\n${RUN_TOKEN_NOTE}`);
+    assert.equal(told.join("\n").split(RUN_TOKEN_NOTE).length, 2, "told once");
+    assert.ok(!told.join("\n").includes(onepassword), "the prompt holds no token");
+    assert.ok(!none.join("\n").includes(RUN_TOKEN_NOTE), "a run with no token");
+    assert.ok(!policy.join("\n").includes(RUN_TOKEN_NOTE), "a bash policy's commands get no token");
   });
 }
 
@@ -772,15 +790,16 @@ test("a CLI claim whose scratch hold stays taken past its wait is refused: the r
   assert.equal(gateway.seen.length, 0, "no model request: the harness never started");
 });
 
-// A run whose effort is above its harness's highest level (a revision's or the host's "max"; OpenCode's and Codex's
-// reasoning stops at xhigh) thinks at that highest, and its metrics name the level it ran at, never the one it asked for.
-test("a CLI run's effort above its harness's highest runs at that highest, and its metrics name the level it ran at", async (t) => {
-  const gateway = await responsesGateway(t, "Done.");
-  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
-  const { row } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, launch: { effort: "max" } });
-  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
-  assert.equal(row.metrics?.effort, "xhigh", `the metrics name the level it ran at: ${JSON.stringify(row.metrics)}`);
-});
+// A launch saved before unsupported overrides were rejected may still carry a level the CLI cannot use.
+for (const [effort, expected] of [["max", undefined], ["xhigh", "xhigh"]]) {
+  test(`a CLI launch with ${effort} records only an effort that the harness used`, async (t) => {
+    const gateway = await responsesGateway(t, "Done.");
+    const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+    const { row } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, launch: { effort } });
+    assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+    assert.equal(row.metrics.effort, expected, `the metrics name the level it ran at: ${JSON.stringify(row.metrics)}`);
+  });
+}
 
 // A run a trigger started: its launch names the trigger and the first input's origin (run-launch.ts, as the server writes
 // it at the firing), a schedule's with owner true (its owner wrote the words) and a webhook's with owner false. The CLI's

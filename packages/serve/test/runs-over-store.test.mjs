@@ -76,7 +76,7 @@ test("archiveRun sets the run's own archive time; unarchive clears it", async ()
 test("stop writes one stop command and returns true for a live run", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
-  assert.equal(await stop(store, moment({ id })), true);
+  assert.deepEqual(await stop(store, moment({ id })), { stopped: true });
   const rows = await commandsOf(store, id);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, "stop");
@@ -88,7 +88,7 @@ test("stop returns false and writes nothing for an imported run", async () => {
     id: "imp-1", agentId: "a1", revisionId: "r1", importedFrom: { source: "codex", session: "s1" },
     launch: { body: { input: { content: "hi" }, title: "t", place: { mode: "runner" } } }, startedAt: Date.now(), transcript: [],
   });
-  assert.equal(await stop(store, await momentOverStore(store, "imp-1")), false);
+  assert.deepEqual(await stop(store, await momentOverStore(store, "imp-1")), { stopped: false });
   assert.equal((await commandsOf(store, "imp-1")).length, 0);
 });
 
@@ -97,7 +97,7 @@ test("stop returns false and writes nothing for a run that reads ended", async (
   const id = await queuedRun(store);
   const claim = await store.claim(id, "runner-a");
   await store.runs.update(claim, { state: "ended" });
-  assert.equal(await stop(store, await momentOverStore(store, id)), false);
+  assert.deepEqual(await stop(store, await momentOverStore(store, id)), { stopped: false });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 
@@ -106,7 +106,7 @@ test("stop returns false and writes nothing for a run its moment read going on t
   const id = await queuedRun(store);
   const claim = await store.claim(id, "runner-a");
   await store.runs.update(claim, { state: "ended" });
-  assert.equal(await stop(store, moment({ id })), false);
+  assert.deepEqual(await stop(store, moment({ id })), { stopped: false });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 
@@ -260,7 +260,7 @@ test("a message that declined a parked approval, then lost to a cancel that won 
   assert.deepEqual([deny.kind, deny.body.by, deny.body.message_id], ["deny", "message", answer.messageId]);
   // A deny a person's approval answer wrote is no message, and is never listed, refused or not.
   await sendCommand(store, id, { kind: "deny", body: { approval: "call-8" } });
-  assert.equal(await cancel(store, moment({ id })), true);
+  assert.deepEqual(await cancel(store, moment({ id })), { requested: true });
 
   await store.runs.update(claim, { state: "ended" });
 
@@ -702,8 +702,21 @@ test("startRun inserts a queued run and its launch body with the run's cap", asy
   assert.deepEqual(launch.model, { provider: "anthropic", modelId: "claude" });
 });
 
+test("a fixed-level harness accepts legacy requests without forcing its highest level or a saved override", async () => {
+  const revision = revisionOf({ harness: "agy", model: "gemini-4-neon", thinking: "high" });
+  const deps = startDeps({
+    pinnedOf: async () => ({ revision, version: 1 }),
+    modelOf: () => ({ provider: "agent-model", modelId: "gemini-4-neon" }),
+  });
+  for (const effort of ["low", "medium", "high"]) {
+    const store = await freshStore();
+    const run = await startRun(store, deps, { ...entryOf(), revision }, { input: { content: "hi" }, effort });
+    assert.equal(readLaunchBody((await store.runs.launch(run.id)).body).effort, effort === "high" ? "high" : undefined);
+  }
+});
+
 // A run's effort is its own (the start body's), else its revision's thinking, else the host's AGENT_THINKING: the level its
-// harness thinks at, its guidance and its metrics name. A saved setting is never dropped; nothing saved, no effort.
+// harness thinks at. Missing catalog metadata alone does not invalidate a saved revision or host setting.
 test("startRun's effort: the run's own, else its revision's thinking, else the host's AGENT_THINKING; none of them, none", async () => {
   const effortOf = async (body, { thinking, env = {} } = {}) => {
     const store = await freshStore();
@@ -714,6 +727,7 @@ test("startRun's effort: the run's own, else its revision's thinking, else the h
   };
   assert.equal(await effortOf({ effort: "low" }, { thinking: "high", env: { AGENT_THINKING: "max" } }), "low", "the run's own wins");
   assert.equal(await effortOf({}, { thinking: "high", env: { AGENT_THINKING: "max" } }), "high", "else its revision's thinking");
+  assert.equal(await effortOf({}, { thinking: "max", env: { AGENT_THINKING: "low" } }), "max", "a model missing from the catalog keeps the revision setting");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: "xhigh" } }), "xhigh", "else the host's AGENT_THINKING");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: " high " } }), undefined, "a host setting that names no level exactly is no effort");
   assert.equal(await effortOf({}, { env: { AGENT_THINKING: "off" } }), undefined, "nor is off: thinking is never off");
@@ -1145,7 +1159,7 @@ test("a launch's seedFailed outside its list is read as none", () => {
 test("cancel writes one cancel command and returns true for a live run", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
-  assert.equal(await cancel(store, moment()), true);
+  assert.deepEqual(await cancel(store, moment()), { requested: true });
   const rows = await commandsOf(store, id);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].kind, "cancel");
@@ -1157,15 +1171,15 @@ test("cancel returns false and writes nothing for an imported run", async () => 
     id: "run-1", agentId: "a1", revisionId: "r1", importedFrom: { source: "pi", session: "s1" },
     launch: { body: { input: { content: "hi" }, title: "t", place: { mode: "runner" } } }, startedAt: Date.now(), transcript: [],
   });
-  assert.equal(await cancel(store, moment({ importedSource: "pi" })), false);
+  assert.deepEqual(await cancel(store, moment({ importedSource: "pi" })), { requested: false });
   assert.equal((await commandsOf(store, "run-1")).length, 0);
 });
 
 test("cancel returns false and writes nothing for a run already ended or ending", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);
-  assert.equal(await cancel(store, moment({ terminal: true, terminalKind: "completed" })), false);
-  assert.equal(await cancel(store, moment({ cancelled: true })), false);
+  assert.deepEqual(await cancel(store, moment({ terminal: true, terminalKind: "completed" })), { requested: false });
+  assert.deepEqual(await cancel(store, moment({ cancelled: true })), { requested: false });
   assert.equal((await commandsOf(store, id)).length, 0);
 });
 
@@ -1299,8 +1313,8 @@ test("launchless run controls preserve message, stop and cancel commands", async
     if (action === "message") {
       sent = await message(store, moment({ id }), "Keep going.");
       assert.equal(sent.mode, "steer");
-    } else if (action === "stop") assert.equal(await stop(store, moment({ id })), true);
-    else assert.equal(await cancel(store, moment({ id })), true);
+    } else if (action === "stop") assert.deepEqual(await stop(store, moment({ id })), { stopped: true });
+    else assert.deepEqual(await cancel(store, moment({ id })), { requested: true });
     const rows = await commandsOf(store, id);
     assert.deepEqual(rows.map(({ kind, body }) => [kind, body]), [action === "message" ? ["steer", { text: "Keep going.", message_id: sent.messageId }] : [action, {}]]);
   }

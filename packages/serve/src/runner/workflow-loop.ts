@@ -136,6 +136,9 @@ export interface WorkflowHostHooks {
    *  large a state or result), in its words. Once the workflow fails, the run ends with the first one's code, in its
    *  words (codeNodeEnd). */
   codeNodeFailed(code: CodeNodeEndCode, words: string): void;
+  /** A call node's MCP write whose outcome is not known (workflow-mcp.ts unknownOutcomeText), in words that name the step
+   *  and its tool. Once the workflow fails, the run ends in the first one's words. */
+  outcomeUnknown(words: string): void;
   /** The claim's GenAI trace (loop-trace.ts), none when tracing is off: the host's model requests are its chat spans,
    *  and its call nodes and its model nodes' tool calls its execute_tool spans. */
   readonly trace?: RunTrace;
@@ -471,6 +474,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     parkWithout = () => parkController.abort();
     let heldRefusal: CapRefusal | undefined;
     let codeFailed: { readonly code: CodeNodeEndCode; readonly words: string } | undefined;
+    let unknownOutcome: string | undefined;
     const context = withAbortSignal(AbortSignal.any([deps.signal, parkController.signal]), BACKGROUND_CONTEXT);
     spec = await specOf(claim, { redact: deps.redact, journal: () => deps.journal(claim), signal: deps.signal, ...(deps.handBack ? { handBack: deps.handBack } : {}) });
     claimNow = claim;
@@ -506,6 +510,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       paused: pauseInForce,
       pause: requestPause,
       codeNodeFailed: (code, words) => { codeFailed ??= { code, words }; },
+      outcomeUnknown: (words) => { unknownOutcome ??= words; },
       ...(trace ? { trace } : {}),
     };
     const { extensions, host } = spec.build(hooks);
@@ -577,6 +582,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // A run failed where a code node stopped short of an outcome ends in that node's words: which step, and which limit
     // stopped it. A run that went on past one (a map that collects its items' failures) ends as its workflow did.
     if (carry.state === "failed" && codeFailed !== undefined) return await writeEnd(endJournal, context, { state: "failed", summary: codeNodeEnd(codeFailed.code, codeFailed.words) });
+    // A run failed at an MCP write no answer came back for says which step and tool, and that it was not sent again.
+    if (carry.state === "failed" && unknownOutcome !== undefined) return await writeEnd(endJournal, context, { state: "failed", summary: unknownOutcome });
     // A completed run's output, read as main's server read it once the workflow completed (runs.ts workflowEnd:
     // readWorkflowRun's `output`, null when it has none), kept on its end for result.output.
     if (carry.state === "completed") {

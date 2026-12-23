@@ -32,7 +32,7 @@ import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from
 import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { JailedCodemodeSandbox, missetWords, SCRIPT_READY_MS, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
+import { JailedCodemodeSandbox, missetWords, SCRIPT_JAIL_ENV, SCRIPT_READY_MS, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { imagesIn } from "./script-values.js";
 
 export { CODEMODE, imagesIn, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH };
@@ -52,10 +52,10 @@ export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true; jailUnavailable?: true };
 
 export type SearchDocument = { readonly name: string; readonly text: string };
-/** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools') and the words it reads a text as (stop
- *  words left out, each in its singular form), the same file its own tools rank with: the package exports its tools but
- *  not the ranker, so it is read from beside the package's entry. */
-export const { rankDocuments, tokenize } = (await import(new URL("./search.js", import.meta.resolve("@earendil-works/pi-durable")).href)) as {
+/** pi-codemode's BM25 ranking (pi-durable's tool_search and code mode's searchTools rank with it) and the words it reads a
+ *  text as (stop words left out, each in its singular form), the same file its own tools rank with: the package exports
+ *  its tools but not the ranker, so it is read from beside the package's entry. */
+export const { rankDocuments, tokenize } = (await import(new URL("./ranking.js", import.meta.resolve("@earendil-works/pi-codemode")).href)) as {
   rankDocuments: (query: string, documents: readonly SearchDocument[], limit: number) => string[];
   tokenize: (text: string) => string[];
 };
@@ -127,6 +127,9 @@ export interface MetaToolsOptions {
   /** The run's desktop or phone as a script gets it (RunTools.computer): a script's `computer`, bound to its card, each of
    *  whose calls is a nested call of the run's computer tools (scriptComputer). Absent: no `computer` in a script. */
   computer?: ScriptComputer;
+  /** A script runs jailed or not at all, on a runner whose AGENTRUN_SCRIPT_JAIL is off too: a run on a model login its
+   *  host supplies, whose process holds the login's token. */
+  jailedOnly?: true;
 }
 
 /** A script's `computer` (the computer package's bindComputer, over its card) as one expression of the script's isolate
@@ -236,6 +239,7 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
+      if (options.jailedOnly && scriptJailOf().mode === "off") return { text: unjailedWords(CODEMODE, `${SCRIPT_JAIL_ENV} is off, and this run is on a model login its host supplies`), isError: true };
       if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
       return runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
     },

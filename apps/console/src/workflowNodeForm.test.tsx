@@ -676,6 +676,170 @@ describe("NodeForm, choices from the server", () => {
     drop(odd);
     expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
   });
+  it("takes a list or an object an app's tool needs, typed as JSON and drawn again, and refuses one that is not", async () => {
+    const LABELS_IN = { type: "object", required: ["labels"], properties: { labels: { type: "array", items: { type: "string" } }, extra: { type: "object" }, cc: { title: "Copy to", anyOf: [{ type: "array" }, { type: "null" }] } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: LABELS_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const typed = async (name: string, text: string) => {
+      await pick(picker(fieldOf(host, "args"), `${name} argument`)!, "*");
+      await type(labelled(host, `${name} argument, typed`) as HTMLInputElement, text);
+      await enter(labelled(host, `${name} argument, typed`)!);
+    };
+    await typed("labels", "INBOX");
+    expect(errorOf(host, "args")).toBe("labels takes a JSON array.");
+    expect(onDoc).not.toHaveBeenCalled();
+    await typed("labels", '["INBOX", "{topic}"]');
+    await typed("extra", '{"kind": "{topic}"}');
+    // An argument the schema titles is asked for by its title, and written by its name.
+    await typed("Copy to", '["a@example.com"]');
+    const next = setField(doc, CALL, "args", { labels: ["INBOX", "{topic}"], extra: { kind: "{topic}" }, cc: ["a@example.com"] }).doc;
+    expect(onDoc.mock.calls.at(-1)![0]).toEqual(next);
+    await typed("extra", '{"kind": ');
+    expect(errorOf(host, "args")).toBe("extra takes a JSON object.");
+    drop(host);
+    // Null is a value of its own where the schema allows it, apart from an argument not set.
+    const onNull = vi.fn<Edit>();
+    const nulls = mount(next, CALL, { onDoc: onNull, options: { capabilities: served } });
+    await type(labelled(nulls, "Copy to argument, typed") as HTMLInputElement, "null");
+    await enter(labelled(nulls, "Copy to argument, typed")!);
+    expect(errorOf(nulls, "args")).toBeNull();
+    const unset = onNull.mock.calls.at(-1)![0];
+    expect(unset).toEqual(setField(next, CALL, "args", { labels: ["INBOX", "{topic}"], extra: { kind: "{topic}" }, cc: null }).doc);
+    await type(labelled(nulls, "labels argument, typed") as HTMLInputElement, "null");
+    await enter(labelled(nulls, "labels argument, typed")!);
+    expect(errorOf(nulls, "args")).toBe("labels takes a JSON array.");
+    drop(nulls);
+    const drawn = mount(unset, CALL, { options: { capabilities: served } });
+    expect((labelled(drawn, "Copy to argument, typed") as HTMLInputElement).value).toBe("null");
+    drop(drawn);
+    const again = mount(next, CALL, { options: { capabilities: served } });
+    expect(fieldOf(again, "args").getAttribute("data-choice")).toBe("args");
+    expect((labelled(again, "labels argument, typed") as HTMLInputElement).value).toBe('["INBOX","{topic}"]');
+  });
+  it("keeps text as text where an argument takes a list too, and types the list as JSON", async () => {
+    const TO_IN = { type: "object", properties: { to: { anyOf: [{ type: "string" }, { type: "array" }] }, note: { type: "string" } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: TO_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    let doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const argsNow = () => at(doc, CALL).args;
+    const step = async (act: (host: HTMLElement, onDoc: ReturnType<typeof vi.fn>) => Promise<void>) => {
+      const onDoc = vi.fn<Edit>();
+      const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+      await act(host, onDoc);
+      doc = onDoc.mock.calls.at(-1)?.[0] ?? doc;
+      const said = errorOf(host, "args");
+      drop(host);
+      return said;
+    };
+    const write = (choice: string, label: string, text: string) => step(async (host) => {
+      await pick(picker(fieldOf(host, "args"), "to argument")!, choice);
+      await type(labelled(host, label) as HTMLInputElement, text);
+      await enter(labelled(host, label)!);
+    });
+    await write("*", "to argument, typed", '["a"]');
+    expect(argsNow()).toEqual({ to: '["a"]' });
+    // The text drawn again is the text's, and JSON is a choice that reads it as the list it holds.
+    await step(async (host) => {
+      expect((labelled(host, "to argument, typed") as HTMLInputElement).value).toBe('["a"]');
+      await pick(picker(fieldOf(host, "args"), "to argument")!, "#");
+    });
+    expect(argsNow()).toEqual({ to: ["a"] });
+    await write("#", "to argument, JSON", '["a", "b"]');
+    expect(argsNow()).toEqual({ to: ["a", "b"] });
+    expect(await write("#", "to argument, JSON", "a and b")).toBe("to takes a JSON array.");
+    expect(argsNow()).toEqual({ to: ["a", "b"] });
+    // Text that is no JSON stays drawn under JSON, for it is what the step still sends.
+    await write("*", "to argument, typed", "alice");
+    await step(async (host) => {
+      await pick(picker(fieldOf(host, "args"), "to argument")!, "#");
+      expect((labelled(host, "to argument, JSON") as HTMLInputElement).value).toBe("alice");
+    });
+    expect(argsNow()).toEqual({ to: "alice" });
+    // An argument of text alone has no such choice.
+    await step(async (host) => {
+      const values = async (name: string) => (await optionsOf(picker(fieldOf(host, "args"), `${name} argument`)!)).map((option) => option.value);
+      expect([(await values("to")).includes("#"), (await values("note")).includes("#")]).toEqual([true, false]);
+    });
+  });
+  it("keeps what was refused as JSON when it is chosen as text, and starts another tool's arguments afresh", async () => {
+    const EITHER = { type: "object", properties: { to: { anyOf: [{ type: "string" }, { type: "array" }] } } };
+    const TEXT = { type: "object", properties: { to: { type: "string" } } };
+    const tools = [{ ...capabilities.tools!.find((tool) => tool.name === "pdf_pages")!, input_schema: EITHER }, { ...capabilities.tools!.find((tool) => tool.name === "web_fetch")!, input_schema: TEXT }];
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", undefined).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: { ...capabilities, tools } } });
+    const refuse = async () => {
+      await pick(picker(fieldOf(host, "args"), "to argument")!, "#");
+      await type(labelled(host, "to argument, JSON") as HTMLInputElement, '["a", ');
+      await enter(labelled(host, "to argument, JSON")!);
+      expect(errorOf(host, "args")).toBe("to takes a JSON array.");
+    };
+    await refuse();
+    await pick(picker(fieldOf(host, "args"), "to argument")!, "*");
+    expect((labelled(host, "to argument, typed") as HTMLInputElement).value).toBe('["a", ');
+    expect(errorOf(host, "args")).toBeFalsy();
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ to: '["a", ' });
+    await pick(picker(fieldOf(host, "args"), "to argument")!, "");
+    await refuse();
+    await pick(picker(fieldOf(host, "tool"), "Tool")!, "web_fetch");
+    expect(errorOf(host, "args")).toBeFalsy();
+    expect(labelled(host, "to argument, JSON")).toBeNull();
+    await pick(picker(fieldOf(host, "args"), "to argument")!, "*");
+    await type(labelled(host, "to argument, typed") as HTMLInputElement, "alice");
+    await enter(labelled(host, "to argument, typed")!);
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ to: "alice" });
+  });
+  it("draws an argument whose schema gives no type or bound a form can read, as one that takes anything", async () => {
+    const ODD_IN = { type: "object", properties: { free: { type: null, minimum: null }, mixed: { type: [null, "integer"] }, either: { anyOf: [{ type: null }, { type: "array" }] } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: ODD_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", { free: "x", mixed: 2, either: "y" }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    expect(["free", "mixed", "either"].map((name) => (labelled(host, `${name} argument, typed`) as HTMLInputElement).value)).toEqual(["x", "2", "y"]);
+    expect(fieldOf(host, "args").textContent).not.toContain("null");
+    await pick(picker(fieldOf(host, "args"), "free argument")!, "#");
+    // A number no save can keep is no value, on its own or in a list.
+    for (const large of ["1e400", "[1, -1e400]"]) {
+      await type(labelled(host, "free argument, JSON") as HTMLInputElement, large);
+      await enter(labelled(host, "free argument, JSON")!);
+      expect(errorOf(host, "args")).toBe("Write free as JSON or remove it.");
+    }
+    expect(onDoc).not.toHaveBeenCalled();
+    await type(labelled(host, "free argument, JSON") as HTMLInputElement, "-1");
+    await enter(labelled(host, "free argument, JSON")!);
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ free: -1, mixed: 2, either: "y" });
+  });
+  it("holds a number to its argument's type and bounds however it is given, and an argument of null alone to null", async () => {
+    const COUNT_IN = { type: "object", properties: { count: { type: ["string", "integer"], minimum: 1, maximum: 9 }, none: { type: "null" } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: COUNT_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "pdf_pages").doc, CALL, "args", { count: "0" }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const write = async (label: string, text: string) => {
+      await type(labelled(host, label) as HTMLInputElement, text);
+      await enter(labelled(host, label)!);
+      return errorOf(host, "args");
+    };
+    // A text of 0 is no count the argument takes, so choosing JSON leaves it the text it is.
+    await pick(picker(fieldOf(host, "args"), "count argument")!, "#");
+    expect(onDoc).not.toHaveBeenCalled();
+    expect((labelled(host, "count argument, JSON") as HTMLInputElement).value).toBe("0");
+    const said = [await write("count argument, JSON", "-1"), await write("count argument, JSON", "10"), await write("count argument, JSON", "1.5")];
+    expect(said).toEqual(["count takes a number of at least 1.", "count takes a number of at most 9.", "count takes a whole number."]);
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(await write("count argument, JSON", "3")).toBeNull();
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ count: 3 });
+    await pick(picker(fieldOf(host, "args"), "none argument")!, "*");
+    expect(await write("none argument, typed", "nothing")).not.toBeNull();
+    expect(await write("none argument, typed", "null")).toBeNull();
+    expect(at(onDoc.mock.calls.at(-1)![0], CALL).args).toEqual({ count: 3, none: null });
+  });
   it("saves a typed path argument on Enter, a stray trailing line break dropped: never `inputs/x.pdf\\n`", async () => {
     const PAGES_IN = { type: "object", required: ["path"], properties: { path: { type: "string", description: "The document." } } };
     const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "pdf_pages" ? { ...tool, input_schema: PAGES_IN } : tool) };
@@ -2147,5 +2311,55 @@ describe("conditions and required fields in the step panel", () => {
     await leave(textControl(host, "when"));
     await press(buttonNamed(when, "Use controls"));
     expect(onDoc).not.toHaveBeenCalled();
+  });
+});
+
+describe("an app's tools on a node", () => {
+  const GMAIL = "mcp:gmail/SEND_EMAIL";
+  const DRIVE = "mcp:drive/FIND_FILE";
+  const doc: WorkflowDocument = {
+    v: 2, name: "apps", schemas: { In: { type: "object", properties: { to: { type: "string" } } }, Out: { type: "object", properties: {} } }, input: { schemaId: "In" }, output: { schemaId: "Out", path: "sent" },
+    root: { node: "chain", steps: [
+      { node: "agent", label: "look", instructions: "Look.", tools: [DRIVE], out: "Out", as: "found" },
+      { node: "call", label: "send", via: "tool", tool: GMAIL, args: { to: "{to}" }, out: "Out", as: "sent", deadline_s: 30 },
+    ] },
+  } as unknown as WorkflowDocument;
+  // What a host hands on: the server's own tools, the app's tools it knows by their titles, and its own way to find one.
+  const options: NodeFormOptions = {
+    capabilities: {
+      tools: [{ name: "web_fetch", available: true, calls: true }, { name: GMAIL, title: "Send email", blurb: "Gmail", available: true, calls: true, input_schema: { type: "object", required: ["to"], properties: { to: { type: "string" } } } }],
+      workflows: { node_tools: ["web_fetch", GMAIL] },
+    },
+    findTool: ({ named, onPick }) => createElement("button", { type: "button", "data-find": named.join(","), onClick: () => onPick("mcp:slack/POST") }, "Find an app's tool"),
+  };
+
+  it("reads by its title and its app, never its address; one the host does not know says its server", () => {
+    const call = mount(doc, "/root/steps/1", { options });
+    expect(fieldOf(call, "tool").textContent).toContain("Send email");
+    expect(fieldOf(call, "tool").textContent).not.toContain("SEND_EMAIL");
+    expect(fieldOf(call, "args").getAttribute("data-choice"), "its arguments are fields").toBe("args");
+    drop(call);
+    const look = mount(doc, "/root/steps/0", { options });
+    const words = fieldOf(look, "tools").textContent;
+    expect(words).toContain("Send email");
+    expect(words).toContain("FIND_FILE");
+    expect(words).toContain("A tool of the MCP server drive.");
+    expect(words).not.toContain("Not a tool this server lets a node name.");
+  });
+
+  it("is found with the host's own control: added to an agent node's tools once, and made a call node's one tool", async () => {
+    let last = doc;
+    const onDoc: Edit = (next) => { last = next; };
+    const look = mount(doc, "/root/steps/0", { options, onDoc });
+    expect(fieldOf(look, "tools").querySelector("[data-find]")!.getAttribute("data-find")).toBe(DRIVE);
+    await press(buttonNamed(fieldOf(look, "tools"), "Find an app's tool"));
+    await press(buttonNamed(fieldOf(look, "tools"), "Find an app's tool"));
+    expect(at(last, "/root/steps/0").tools).toEqual([DRIVE, "mcp:slack/POST"]);
+    drop(look);
+    const call = mount(doc, "/root/steps/1", { options, onDoc });
+    await press(buttonNamed(fieldOf(call, "tool"), "Find an app's tool"));
+    expect(at(last, "/root/steps/1").tool).toBe("mcp:slack/POST");
+    drop(call);
+    expect(mount(doc, "/root/steps/1", { options, readOnly: true }).querySelector("[data-find]"), "none in a form that only shows").toBeNull();
   });
 });

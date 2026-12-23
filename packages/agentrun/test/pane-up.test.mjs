@@ -101,6 +101,96 @@ test("a refusal past 16 KiB is cut at the bound, never waited out, and says the 
   assert.ok(Date.now() - started < 1_900, `took ${Date.now() - started} ms`);
 });
 
+/** A phase, a refusal and a failure reason as a hostile server would say them: an OSC that retitles the terminal, a bell, a
+ *  screen clear, a right-to-left override, a line break, a right-to-left mark and more than a line's worth of words. */
+const HOSTILE = `boot\u001b]0;PWNED\u0007\u001b[2J‮evil\nnext line‏ ${"x".repeat(1000)}`;
+/** Every character a terminal would act on, or that reorders or hides a line, but the line break ending each line. */
+const ACTED_ON = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f؜​-‏‪-‮⁦-⁩﻿]/;
+
+/** A server whose run read answers `read` (its status, its body) every time; the attach route opens once it has been read,
+ *  unless the read ends the wait first. */
+async function saying(t, status, body) {
+  let reads = 0;
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return (reads += 1), res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    res.writeHead(404).end();
+  });
+  server.on("upgrade", (_req, socket) => socket.end(reads ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" : "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}/v2`;
+}
+
+const waitAs = (name) => ({
+  command: ["wait"], pathParams: [], help: [], options: {}, summary: "", route: "",
+  run: async ({ values, env, io, cli }) => {
+    await paneUp({ cli, target: cli.targetOf(values, env), io, runId: "run-9", path: `/v2/runs/run-9/attach/${name}`, name, label: `${name} session` });
+    return 0;
+  },
+});
+
+for (const name of ["codex", "claude", "pi"]) {
+  test(`agentrun ${name}'s wait for its session says the server's words on one line, cut of every control and invisible mark, at most 300 characters: the run's phase, a refused read, a failed run's reason`, { timeout: 30_000 }, async (t) => {
+    const { env } = scratch(`pane-up-hostile-${name}`);
+    const said = [];
+    const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+    const wait = (base) => runLocal(waitAs(name), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+    const cases = [
+      // The phase the default `say` prints while the session comes up.
+      [0, 200, { run_id: "run-9", status: "running", phase: HOSTILE }, `agentrun ${name}: boot ]0;PWNED [2J evil next line x`],
+      [1, 409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } }, "GET /runs/run-9: conflictboot ]0;PWNED [2J evil next line x"],
+      [1, 200, { run_id: "run-9", status: "failed", error: { message: HOSTILE } }, `Run run-9 has ended (failed): it has no ${name} session to attach to: boot ]0;PWNED [2J evil next line x`],
+    ];
+    for (const [code, status, body, line] of cases) {
+      said.length = 0;
+      assert.equal(await wait(await saying(t, status, body)), code, said.join(""));
+      const text = said.join("");
+      assert.ok(text.includes(line), `${JSON.stringify(line)} in ${JSON.stringify(text.slice(0, 400))}`);
+      assert.doesNotMatch(text, ACTED_ON, "no control or invisible mark reaches the terminal");
+      assert.doesNotMatch(text, /next line\n|x{301}/, "each of the server's words on one line, cut at 300 characters");
+    }
+  });
+}
+
+/** Text whose joiners are part of it: a Persian word and a joined emoji. */
+const JOINED = "\u0645\u06cc\u200c\u0631\u0648\u0645 \u{1f469}\u200d\u{1f4bb}";
+
+test("a TUI command's refused start says the server's words on one line, cut, at most 300 characters; a run ended before its TUI has its answer printed cut of every control and invisible mark, its lines kept", { timeout: 30_000 }, async (t) => {
+  const { startPane } = await import("../lib/pane.mjs");
+  const { endedFirst } = await import("../lib/codex.mjs");
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    const json = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    if (req.method === "POST" && req.url === "/v2/agents/box/runs") return json(409, { error: { code: `conflict${HOSTILE}`, message: HOSTILE } });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return json(200, { run_id: "run-9", status: "completed", result: { final_answer: `first‮ line‏\n${HOSTILE}\n${JOINED}` } });
+    json(404, { error: { code: "not_found", message: "no such thing" } });
+  });
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => server.close());
+  const { env } = scratch("pane-up-hostile-start");
+  const out = [];
+  const err = [];
+  const io = { stdout: { write: (text) => (out.push(String(text)), true) }, stderr: { write: (text) => (err.push(String(text)), true) } };
+  const command = (run) => ({ command: ["go"], pathParams: [], help: [], options: {}, summary: "", route: "", run: async ({ values, env, io, cli }) => (await run(cli, cli.targetOf(values, env), io), 0) });
+  const base = `http://127.0.0.1:${server.address().port}/v2`;
+  const go = (run) => runLocal(command(run), ["go", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+
+  assert.equal(await go((cli, target, io) => startPane({ cli, target, io, say: "agentrun pi", agent: "box", body: { input: { content: "" } } })), 1);
+  assert.ok(err.join("").includes("agentrun pi: the run was not started: conflictboot ]0;PWNED [2J evil next line x"), err.join(""));
+  assert.doesNotMatch(err.join(""), ACTED_ON);
+  assert.doesNotMatch(err.join(""), /next line\n|x{301}/);
+
+  err.length = 0;
+  assert.equal(await go((cli, target, io) => endedFirst({ cli, target, io, runId: "run-9", status: "completed", flags: "", say: "agentrun claude" })), 0);
+  const answer = out.join("");
+  assert.ok(answer.startsWith("first line\nbootevil\nnext line x"), JSON.stringify(answer.slice(0, 80)));
+  assert.ok(answer.includes(`\n${JOINED}`), "the joiners are part of the text");
+  assert.doesNotMatch(answer.replace(JOINED, "").replace(/\n/g, ""), ACTED_ON, "the answer's lines kept, nothing a terminal acts on");
+});
+
 test("a wait for a session says once why the run's read says it waits, and goes on until the session is up", { timeout: 30_000 }, async (t) => {
   let reads = 0;
   const server = createServer((req, res) => {

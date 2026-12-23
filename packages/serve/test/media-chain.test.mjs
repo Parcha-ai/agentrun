@@ -17,7 +17,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
 import { storeOn } from "./store-helpers.mjs";
 import { mediaEffects } from "../dist/runner/media-effects.js";
-import { mediaFailureCause, mediaRunError } from "../dist/runner/media-failure.js";
+import { MEDIA_MAX_CALLS, mediaFailureCause, mediaRunError } from "../dist/runner/media-failure.js";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import web, { PNG } from "./fixtures/faux-web-files.mjs";
@@ -190,6 +190,7 @@ test("a message cannot request a media launch and admission requires the run's o
     runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
     inputIssuesOf: async () => [], explainRun: async issues => issues,
     told: error => error, readyFiles: async () => {}, mediaReady: async () => false,
+    fallbackPlace: async () => ({ mode: "runner" }),
   };
   const launch = { media_program: program, input: { content: "Media program" } };
   const capped = { ...launch, max_cost_usd: 1 };
@@ -203,13 +204,92 @@ test("the VM budget survives a lost claim and a paid wait does not consume anoth
   const first = await f.claim(chain);
   const passes = () => f.history.filter(e => e.type === "script").length;
   assert.ok(passes() > 0);
-  f.history.push({ type: "script", remaining: 0 });
+  const { allowance } = f.history.findLast(e => e.type === "script");
+  f.history.push({ type: "script", remaining: 0, allowance });
   const consumed = passes();
   const waiting = await f.claim(chain, first.wakeAt - 1);
   assert.equal(waiting.state, "parked");
   assert.equal(passes(), consumed);
-  await assert.rejects(f.claim(chain, first.wakeAt), /time exhausted/);
+  const spentAt = finished => error => {
+    assert.deepEqual(error.reason, { kind: "time_limit", seconds: allowance / 1000, finished });
+    return true;
+  };
+  const answered = f.history.filter(e => e.type === "answer").length;
+  await assert.rejects(f.claim(chain, first.wakeAt), spentAt(answered + 1));
   assert.equal(f.submits.length, 1);
+  assert.deepEqual(f.bookings.map(([action]) => action), ["admit", "settle"]);
+  // The last of its time runs out inside a pass, before that pass's script can end.
+  f.history.push({ type: "script", remaining: 5, allowance });
+  await assert.rejects(f.claim(chain, first.wakeAt), spentAt(answered + 1));
+});
+
+// Several paid jobs, each with its file saved, then plain calls up to the limit: the call past it is never made, and no
+// replay of the stopped program, from its end or from before its last pass, pays for a job again.
+test("a program with several paid jobs that passes the call limit keeps every file and one charge a job, resumed too", async () => {
+  const f = fixture();
+  const jobs = 4;
+  const code = `const file = await media.upload({file_id: "photo"})
+    for (let i = 1; i <= ${jobs}; i++) {
+      const made = await media.run({model: i === 1 ? "demo/edit" : "demo/upscale/v2", input: {frame: file}})
+      await media.save({file: made.files[0], path: "shot-" + i + ".png"})
+    }
+    for (let i = ${1 + 2 * jobs}; i <= ${MEDIA_MAX_CALLS}; i++) await media.list({})
+    return "done"`;
+  const atLimit = error => {
+    assert.deepEqual(error.reason, { kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: MEDIA_MAX_CALLS });
+    return true;
+  };
+  const stopped = async () => {
+    assert.equal(f.history.filter(e => e.type === "answer").length, MEDIA_MAX_CALLS);
+    assert.equal(f.submits.length, jobs);
+    const ids = f.bookings.filter(([action]) => action === "admit").map(([, id]) => id);
+    assert.equal(new Set(ids).size, jobs);
+    assert.deepEqual(f.bookings, ids.flatMap(id => [["admit", id], ["settle", id, 0.125]]));
+    for (let i = 1; i <= jobs; i++) assert.deepEqual(new Uint8Array(await f.work.read(`media/shot-${i}.png`)), PNG);
+  };
+  let at;
+  for (let i = 0; i < jobs; i++) {
+    const waiting = await f.claim(code, at);
+    assert.equal(waiting.state, "parked");
+    at = waiting.wakeAt;
+  }
+  await assert.rejects(f.claim(code, at), atLimit);
+  await stopped();
+  const sent = [f.queries.length, f.uploads.length, f.polls.length];
+  await assert.rejects(f.claim(code, at), atLimit);
+  // The claim was lost before its last pass was recorded.
+  f.history.splice(f.history.findLastIndex(e => e.type === "answer") + 1);
+  await assert.rejects(f.claim(code, at), atLimit);
+  await stopped();
+  assert.deepEqual([f.queries.length, f.uploads.length, f.polls.length], sent);
+});
+
+// A run started by a build that recorded no allowance, and allowed 32 calls in 90 s, resumes on this one: its answers
+// replay, its used time stays used, and it gets the rest of today's allowance once, however often it is claimed again.
+test("a program started under the smaller allowance resumes past its old limit and gains the difference once", async () => {
+  const f = fixture();
+  const code = `const file = await media.upload({file_id: "photo"})
+    await media.run({model: "demo/edit", input: {frame: file}})
+    for (let i = 2; i < 40; i++) await media.list({})
+    return "done"`;
+  const first = await f.claim(code);
+  assert.equal(first.state, "parked");
+  const allowance = f.history.findLast(e => e.type === "script").allowance;
+  const used = 89_000;
+  for (const entry of f.history) if (entry.type === "script") delete entry.allowance;
+  f.history.push({ type: "script", remaining: 90_000 - used });
+  const from = f.history.length;
+  assert.deepEqual(await f.claim(code, first.wakeAt), { state: "ended", output: "done" });
+  assert.equal(f.history.filter(e => e.type === "answer").length, 40);
+  assert.equal(f.submits.length, 1);
+  const spent = f.history.slice(from).filter(e => e.type === "script");
+  assert.ok(spent[0].remaining <= allowance - used && spent[0].remaining >= allowance - used - 10_000, JSON.stringify(spent[0]));
+  assert.ok(spent.every((e, i) => e.allowance === allowance && e.remaining <= allowance - used - Math.floor(i / 2)));
+  // Claimed again from its middle, and once more after an entry of the older build: nothing is granted twice.
+  const middle = f.history.slice(0, from + spent.length);
+  middle.push({ type: "script", remaining: 0 });
+  f.history.splice(0, f.history.length, ...middle.filter(e => e.type !== "answer" || e.record.index < 20));
+  await assert.rejects(f.claim(code, first.wakeAt), error => error.reason?.kind === "time_limit");
 });
 
 

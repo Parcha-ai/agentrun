@@ -50,6 +50,8 @@ import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
+import { REDACTED } from "./secret-cut.js";
+import { withholdsPart } from "./key-refusal.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
 import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
@@ -58,6 +60,9 @@ import { type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/in
 /** The longest answer the model reads whole; past it, the rest is filed in the run's work/ as lines read pages through
  *  (filed-answer.ts). Within the host's result bound (HOST_RESULT_MAX_CHARS), so every harness passes it whole. */
 export const MCP_CLIP = 60_000;
+/** The longest answer a workflow's call node takes (McpGateway.call's `whole`): its value is the next node's input, so it
+ *  is given whole or refused, never cut. */
+export const MCP_WHOLE_MAX = 500_000;
 /** The longest one upstream call may take, and its first connection. */
 export const CALL_MS = 120_000;
 export const CONNECT_MS = 30_000;
@@ -290,13 +295,14 @@ export function expandMcpGrants(grants: readonly string[], pin: McpPin | undefin
 }
 
 /** An HTTP answer's facts a call's error reads: its status, and the wait its Retry-After names (filed-tool.ts errorLine). */
-/** What a call's own requests met: the last one's status and wait, and whether any of them left (`left`: past its
- *  address check, sent, whatever came back). */
+/** What a call's own requests met: the last one's status and wait, whether any of them left (`left`: past its address
+ *  check, sent, whatever came back), and whether the server took one (`taken`: a POST it answered with a 2xx, whose answer
+ *  may yet be cut short). */
 type Answered = {
   submitting?: boolean;
   target?: string;
   checkRead?: (body: RequestInit["body"]) => Promise<boolean>;
-  last?: number; retryAfter?: number; left?: true };
+  last?: number; retryAfter?: number; left?: true; taken?: true };
 
 /** A request's address refused by the guarded fetch below, before anything left: thrown only there, and told apart by
  *  its class, never by its words. A server's error answer can carry the same words after it ran the call (the SDK puts
@@ -337,6 +343,44 @@ function unreachable(error: unknown): string {
 const said = (text: string, isError = false): McpCallResult => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
 /** The results result moderation withheld, so nothing is added that says to make their calls again (mcp-run.ts). */
 export const withheldResults = new WeakSet<McpCallResult>();
+/** The results of calls that left for their server and were never answered (a lost connection, a server error, a call out
+ *  of time): whether each took effect is not known. An answer that says the call failed is no such result. */
+export const unansweredResults = new WeakSet<McpCallResult>();
+const unanswered = (result: McpCallResult): McpCallResult => {
+  unansweredResults.add(result);
+  return result;
+};
+/** A text of an answer for a workflow's step: cut by the run's redactor (`text`), as the server sent it (`sent`), and
+ *  whether the redactor withheld a part of what the server sent. */
+type WholeText = { text: string; sent: string; withheld: () => boolean };
+/** A tool's answer as a workflow node's value (McpGateway.call's `whole`): its `text`, else, where that is no JSON, its
+ *  structured content; a failed call's is its own words. Its `other` blocks (an image, a file) are no part of a value, so
+ *  an answer that has some and no JSON is refused, as is one past MCP_WHOLE_MAX, in words that say the call ran. Each is
+ *  read as the server sent it (`sent`) as well as cut by the run's redactor: its length is the longer of the two, and one
+ *  the redactor withheld a part of (`withheld`: more than a value or a secret cut where it stands), or whose JSON it cut
+ *  into no JSON (a held value of digits, in a number), is refused too, never handed on as what is left. */
+function wholeAnswer(server: string, tool: string, { text, sent, withheld, other }: WholeText & { other: number }, structured: (() => WholeText) | undefined, isError: boolean): McpCallResult {
+  const given = structured !== undefined && !isError && !isJson(text) ? structured() : { text, sent, withheld };
+  const value = given.text;
+  const name = mcpToolName(server, tool);
+  const tooLong = (chars: number) => said(`${name} ran, and its answer is ${chars} characters, more than the ${MCP_WHOLE_MAX} a workflow's step takes: ask it for less, a smaller page or fewer fields.`, true);
+  if (!isError) {
+    const chars = Math.max(given.sent.length, value.length);
+    if (chars > MCP_WHOLE_MAX) return tooLong(chars);
+    if (value.includes(REDACTED) && (given.withheld() || (isJson(given.sent) && !isJson(value)))) return said(`${name} ran, and the run withheld its answer from the step: it holds a value the run keeps secret, or encoded data too long to check for one. Ask it for fewer fields, without the encoded data.`, true);
+  }
+  if (other > 0 && !isError && !isJson(value)) return said(`${name} ran, and its answer is not JSON and holds ${other} block${other === 1 ? " that is" : "s that are"} not text, which a workflow's step can't read: call a tool that answers in text or JSON.`, true);
+  if (value.length <= MCP_WHOLE_MAX) return said(value, isError);
+  return tooLong(value.length);
+}
+const isJson = (text: string): boolean => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
 /** The refusal of a call of a tool whose stored file setting does not read (filed-tool.ts UNREADABLE). */
 const unreadableFile = (server: string, tool: string): string => `${mcpToolName(server, tool)} can't be called: its file setting in the agent's tool settings does not read, so no call is let through until the owner sets it again or removes it (Settings → Tools). Nothing was sent.`;
 
@@ -458,7 +502,9 @@ export type McpGateway = {
   servers: readonly { name: string; tools: readonly McpTool[] }[];
   /** `sending`: runs right before the call leaves, after it is priced and held (forward's `sending`); a text it answers
    *  keeps the call from leaving, refused in those words. A call refused before that point never runs it. */
-  call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string; sending?: (quote?: McpApproval) => Promise<string | undefined>; releaseApproval?: () => Promise<void> }): Promise<McpCallResult>;
+  /** `whole`: the answer is a workflow node's value, not a model's reading: its JSON whole (MCP_WHOLE_MAX at most), the
+   *  structured content where its text is no JSON. */
+  call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string; whole?: boolean; sending?: (quote?: McpApproval) => Promise<string | undefined>; releaseApproval?: () => Promise<void> }): Promise<McpCallResult>;
   /** The credential values the calls in flight hold for their scrub, every call's together (none when idle). */
   heldValues(): string[];
   /** Settles each step still open (a job its submit left running that no answer since said had ended) at its jobs'
@@ -566,7 +612,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     status.retryAfter = retryAfterHeader(response.headers.get("retry-after"));
     // And the call's own, when a call sent it (answeredBy).
     const own = answeredBy.getStore();
-    if (own) Object.assign(own, { last: status.last, retryAfter: status.retryAfter });
+    if (own) Object.assign(own, { last: status.last, retryAfter: status.retryAfter, ...(response.ok && init.method === "POST" ? { taken: true as const } : {}) });
     if (response.status >= 300 && response.status < 400) throw new Error(`it answered a redirect (HTTP ${response.status}), which is never followed`);
     return capped(response);
   };
@@ -594,8 +640,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return upstream;
   };
 
-  /** The answer's text, as textOf reads it before any clip, scrubbed: `other`, how many blocks of it are not text. */
-  const answerOf = (result: Record<string, unknown>, clean: (text: string) => string): { text: string; other: number } => {
+  /** The answer's text, as textOf reads it before any clip, scrubbed: `sent`, the same as the server sent it; `other`, how
+   *  many blocks of it are not text. */
+  const answerOf = (result: Record<string, unknown>, clean: (text: string) => string): { text: string; sent: string; other: number } => {
     const blocks = Array.isArray(result.content) ? (result.content as { type?: unknown; text?: unknown; resource?: { uri?: unknown; mimeType?: unknown; text?: unknown } }[]) : [];
     const texts = blocks.flatMap((block) => {
       if (block?.type === "text" && typeof block.text === "string") return [block.text];
@@ -604,9 +651,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const about = [typeof resource.uri === "string" ? resource.uri : "", typeof resource.mimeType === "string" ? `(${resource.mimeType})` : ""].filter(Boolean).join(" ");
       return [`[resource${about ? ` ${about}` : ""}]\n${resource.text}`];
     });
-    let text = clean(texts.join("\n\n"));
-    if (!text && result.structuredContent !== undefined) text = clean(JSON.stringify(result.structuredContent));
-    return { text, other: blocks.length - texts.length };
+    let sent = texts.join("\n\n");
+    let text = clean(sent);
+    if (!text && result.structuredContent !== undefined) text = clean((sent = JSON.stringify(result.structuredContent)));
+    return { text, sent, other: blocks.length - texts.length };
   };
 
   /** `result` as the JSON filed for an answer with blocks that are not text, every text in it cut by `clean`. An image's
@@ -720,7 +768,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
    *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
    *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; whole?: true; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"], original?: Record<string, unknown>, project?: FalProjection, admission?: { bridge: McpTools; call: string; left(): void; approve: (quote: McpApproval) => Promise<string | undefined> }): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     // The name the server listed it by: a gateway server's after its gateway's prefix, every other's as recorded.
@@ -735,6 +783,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // neither. The one place each of those texts passes.
     const own = back ? (text: string) => back(scrubbed(text)) : scrubbed;
     const clean = (text: string) => runCut(own(text));
+    // Whether that cut withholds a part of `text`. A redactor that names no list of its values can't say what it cut, so
+    // any change it makes counts.
+    const withheldOf = (text: string) => () => {
+      const values = runCut.heldValues?.();
+      const scrubbedText = own(text);
+      if (scrubbedText === REDACTED && text !== REDACTED) return true;
+      return values === undefined ? runCut(scrubbedText) !== scrubbedText : values.length > 0 && withholdsPart(scrubbedText, values);
+    };
     const filedAs = (whole: Record<string, unknown>) => filedJson(whole, clean, own, runCut.heldValues?.());
     // Only a result the run receives needs a check. Settlement reads are private to the meter.
     const moderation = outcome.quiet ? undefined : options.resultGuard;
@@ -753,6 +809,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       // A cut result has no whole file. Keep file-only metadata out of the answer.
       if (moderation.mode === "gate" && checked.sentChars > 0 && checked.sentChars < candidate.length) {
+        // A workflow step's value is whole or refused.
+        if (outcome.whole && !isError) return said(`${mcpToolName(server, tool.name)} ran, and its answer is ${candidate.length} characters, more than the ${checked.sentChars} checked here before a run reads an answer: ask it for less, a smaller page or fewer fields.`, true);
         const note = checked.text.slice(checked.sentChars);
         return said(text.slice(0, checked.sentChars) + note + suffix, isError);
       }
@@ -790,11 +848,15 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
       const answer = answerOf(result, clean);
+      // Read of what the server sent, before a projection below puts its own bodies in place.
+      const answerWithheld = withheldOf(answer.sent);
+      const structuredWithheld = result.structuredContent === undefined ? undefined : withheldOf(JSON.stringify(result.structuredContent));
       if (moderation && moderation.mode !== "off") {
-        // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer.
+        // Mixed blocks file the scrubbed JSON too. A meter can file a structured body beside a text answer, and a workflow's
+        // step may be given it in the text's place (wholeAnswer).
         const meter = meters.get(server);
         const extra = answer.other ? filedJson(result, clean, own, undefined, true)
-          : meter?.results && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
+          : (meter?.results || (outcome.whole && !isJson(answer.text))) && result.structuredContent !== undefined ? clean(JSON.stringify(result.structuredContent)) : undefined;
         const distinct = extra === answer.text ? undefined : extra;
         const parts = !answer.other && result.isError !== true && meter ? receiptEndpoints(server, tool.name, args, {
           text: answer.text, extra: distinct, gate: moderation.mode === "gate", localRejections: project?.localRejections,
@@ -807,7 +869,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const primary = parts?.primary.projected;
         const structured = extra === answer.text ? primary : parts?.secondary?.projected;
         if (primary) {
-          answer.text = JSON.stringify(primary);
+          answer.text = answer.sent = JSON.stringify(primary);
           result = { ...result, content: [{ type: "text", text: answer.text }] };
         }
         if (structured) result = { ...result, structuredContent: structured };
@@ -817,6 +879,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const filing = options.filed?.(server, tool.name);
       // UNREADABLE never gets here (unsendable refuses it unsent); never answered unfiled either way.
       if (filing === UNREADABLE) return said(unreadableFile(server, tool.name), true);
+      // A workflow node's value is its step's to read, so a file setting never puts a summary in its place.
+      if (outcome.whole) {
+        const structured = result.structuredContent === undefined ? undefined : JSON.stringify(result.structuredContent);
+        return wholeAnswer(server, tool.name, { ...answer, withheld: answerWithheld },
+          structured === undefined ? undefined : () => ({ text: clean(structured), sent: structured, withheld: structuredWithheld ?? withheldOf(structured) }), result.isError === true);
+      }
       if (filing) {
         // An error answer's status is the transport's (200), so it names none; its wait is its own response's Retry-After
         // (answeredBy), when that names one, else one of its own fields (errorLine).
@@ -824,7 +892,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       return said(await textOf(server, tool.name, result, filedAs, answer), result.isError === true);
     } catch (error) {
-      if (signal.aborted) return said(`The call to the MCP server ${server} was stopped.`, true);
+      if (signal.aborted) return answered.left ? unanswered(said(`The call to the MCP server ${server} was stopped.`, true)) : said(`The call to the MCP server ${server} was stopped.`, true);
       if (boundedSignal.aborted) return said(`The resource operation on the MCP server ${server} exceeded its deadline.`, true);
       // The next call connects again (a server that dropped its session, say); this one is never sent again.
       clients.delete(server);
@@ -841,29 +909,35 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       // Its own request's status and wait once it was connected; before that, its connect's (the server's connection).
       const seen = connected ? answered : (statuses.get(server) ?? {});
-      const status = seen.last;
+      // The server took the call: a later status answers the client's try to read the dropped answer again, never the call.
+      const taken = connected && !operation && answered.taken === true;
+      const status = taken ? undefined : seen.last;
+      // A refusal of the server's own (a JSON-RPC error, a 4xx) is its answer: anything else once the call left (no status,
+      // a 5xx, an answer cut short) says nothing of what the call did.
+      const { ProtocolError } = await import("@modelcontextprotocol/client");
+      const lost = answered.left === true && !ProtocolError.isInstance(error) && !(status !== undefined && status >= 400 && status < 500);
       // An OAuth token that expired mid-run is not refreshed here (no channel to serve for it): the next launch does.
       if (status === 401 || status === 403) return said(`The MCP server ${server} refused its credential (its sign-in expired or was revoked, or its key changed): ${SIGN_IN_AGAIN}, or update its credential there.`, true);
       // It never answered at all: its connection failed before any HTTP status, so nothing reached it.
       if (!connected && status === undefined) return said(`The MCP server ${server} could not be reached at ${URL.parse(url)?.origin ?? "its address"} (${clean(unreachable(error))}); nothing was sent.`, true);
       // A filed tool's protocol error (a JSON-RPC error, an HTTP error answer) is the server's words as an answer is: filed
-      // whole and answered with its summary and what its structure says, none of its words shown.
-      const filing = outcome.quiet ? undefined : options.filed?.(server, tool.name);
+      // whole and answered with its summary and what its structure says, none of its words shown. A call nothing answered
+      // has none to file, and what its error quotes of a cut answer is not shown either.
+      const filing = outcome.quiet || outcome.whole ? undefined : options.filed?.(server, tool.name);
+      if (filing && filing !== UNREADABLE && lost && status === undefined) return unanswered(said(`The MCP server ${server} failed before its answer came whole, so nothing of it was filed.`, true));
       if (filing && filing !== UNREADABLE) {
-        const { ProtocolError } = await import("@modelcontextprotocol/client");
         const thrown = error as { code?: unknown; message?: unknown; data?: unknown };
         const code = ProtocolError.isInstance(error) && Number.isInteger(thrown.code) ? (thrown.code as number) : undefined;
         const body = { error: { ...(code !== undefined ? { code } : {}), message: String(thrown?.message ?? error), ...(thrown?.data !== undefined ? { data: thrown.data } : {}) } };
         const retryAfterS = seen.retryAfter;
         const text = filedAs(body);
-        const checked = await replacement(text, true);
-        if (checked) return checked;
-        return await filedOf(filing, tool.name, text, { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) });
+        const failure = (await replacement(text, true)) ?? (await filedOf(filing, tool.name, text, { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}), ...(retryAfterS !== undefined ? { retryAfterS } : {}) }));
+        return lost ? unanswered(failure) : failure;
       }
       const why = clean(String((error as Error)?.message ?? error)).slice(0, 300);
       const checked = await replacement(why, true);
-      if (checked) return checked;
-      return said(`The MCP server ${server} failed${status && status >= 400 ? ` (HTTP ${status})` : ""}: ${why}`, true);
+      const failure = checked ?? said(`The MCP server ${server} failed${status && status >= 400 ? ` (HTTP ${status})` : ""}: ${why}`, true);
+      return lost ? unanswered(failure) : failure;
     } finally {
       held.release();
     }
@@ -1014,7 +1088,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   };
 
   /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
-  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: (quote?: McpApproval) => Promise<string | undefined>, bridge?: McpTools, releaseApproval?: () => Promise<void>): Promise<McpCallResult> => {
+  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: (quote?: McpApproval) => Promise<string | undefined>, bridge?: McpTools, releaseApproval?: () => Promise<void>, whole?: boolean): Promise<McpCallResult> => {
     const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
@@ -1036,7 +1110,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // takes over, even a lost reply leaves its approval consumed.
     let unusedApproval: (() => Promise<void>) | undefined;
     const call = async (unpricedJobs?: number, project?: FalProjection) => {
-      const outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; waitedMs?: number } = {};
+      const outcome: { unsent?: true; raw?: Record<string, unknown>; jobs?: Map<string, Submission>; waitedMs?: number; whole?: true } = whole ? { whole: true } : {};
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
       const input = keys ? keys.out(tool, leaving) : leaving;
@@ -1253,7 +1327,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         if (!(await settleStep(step))) await settleStep(step);
       }
     },
-    async call(server, tool, args, { signal, callId, sending, releaseApproval }) {
+    async call(server, tool, args, { signal, callId, whole, sending, releaseApproval }) {
       // Only what no sign-in can change is refused here: the rest (a credential that did not open, a server since removed)
       // is read by sent() after beforeCall, which opens the row again, so a call after the owner signs in again goes.
       if (!pins.get(server)?.tools.some((t) => t.name === tool)) return said(`${tool} is not a tool of the MCP server ${server} in this run.`, true);
@@ -1266,7 +1340,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         const { key, host, journal, log } = bridge;
         turns.set(key.turn_id, { key, host, journal, log });
       }
-      return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal, sending, bridge, releaseApproval);
+      return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal, sending, bridge, releaseApproval, whole);
     },
   };
   return gateway;

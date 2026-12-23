@@ -31,6 +31,10 @@ export const MCP_ALLOW_LOOPBACK_ENV = "AGENTRUN_MCP_ALLOW_LOOPBACK";
 export const WEBHOOK_PRIVATE_TARGETS_ENV = "AGENTRUN_WEBHOOK_PRIVATE_TARGETS";
 /** The operator's Docker image override. Unset, Docker builds the package's recipe on first use. */
 export const DOCKER_IMAGE_ENV = "AGENTRUN_DOCKER_IMAGE";
+/** The images an agent's own computer setting may name for a Docker sandbox, comma-separated, each optionally followed by
+ *  its size (`ref cpus=8 memory=24g pids=8192`; computer-deps.ts listedImagesOf). Unset or blank: none, and every Docker
+ *  sandbox starts from AGENTRUN_DOCKER_IMAGE or the recipe. */
+export const DOCKER_IMAGES_ENV = "AGENTRUN_DOCKER_IMAGES";
 /** A Docker computer's size (workspace/computer-deps.ts dockerLimitsOf, which reads them by these names). */
 export const BOX_CPUS_ENV = "AGENTRUN_BOX_CPUS";
 export const BOX_MEMORY_ENV = "AGENTRUN_BOX_MEMORY";
@@ -63,7 +67,7 @@ export function startSwitches(env: NodeJS.ProcessEnv, { mcpLoopback, webhookPriv
     [MCP_ALLOW_LOOPBACK_ENV]: flag(mcpLoopback, `An MCP server on this machine's loopback (127.0.0.1, localhost), for every caller of this server's API: ${ALONE_WORDS}.`),
     [WEBHOOK_PRIVATE_TARGETS_ENV]: flag(webhookPrivateTargets, `The outbound webhook (Settings → Webhook) sending to a private network or this machine, which any caller who may set it then reaches: ${ALONE_WORDS}.`),
     [PRIVATE_HOSTS_ENV]: ((value) => ({ on: value !== null, value, allows: "The private-network hosts an owner may allow an MCP server or a calendar on (Settings → MCP servers): unset, the owner's list; none, no private host at all (set it on a server or runner many customers share); or a comma list of address ranges every listed host's address must also fall in. Set it on the server and on each runner: each process holds to its own." }))(privateHostsSwitchValue(env)),
-    [BOX_ALLOW_ENV]: { on: boxAllowSetIn(env), value: boxAllowSetIn(env) ? (allow === "none" ? "none" : allow.join(",")) : null, allows: "The hosts a run's computer may reach: a comma list of host names, or none for no network. Unset, the package registries and GitHub (capabilities' places.allow)." },
+    [BOX_ALLOW_ENV]: { on: boxAllowSetIn(env), value: boxAllowSetIn(env) ? (allow === "none" ? "none" : allow.join(",")) : null, allows: "The hosts a run's computer may reach: a comma list of host names, or none for no network. Unset, the package registries, GitHub and 1Password (capabilities' places.allow)." },
     [BOX_CPUS_ENV]: size(BOX_CPUS_ENV, "A Docker computer's CPUs, such as 2 or 1.5. Unset, the Docker provider's default."),
     [BOX_MEMORY_ENV]: size(BOX_MEMORY_ENV, "A Docker computer's memory, swap included, such as 512m or 4g. Unset, the Docker provider's default."),
     [BOX_PIDS_ENV]: size(BOX_PIDS_ENV, "How many processes and threads a Docker computer may hold at once, such as 1024. Unset, the Docker provider's default."),

@@ -41,8 +41,8 @@ import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { answeredCalls, releasedSearches, resumeDanglingCalls, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
 import { JournalSessionStore, type BarrierTimers } from './store.js';
-import { MCP_SERVER, TranscriptBuilder, type TurnEnd } from './transcript.js';
-import { NOTE, type AttachTap } from './attach.js';
+import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
+import { NOTE, RUNNER_ID, type AttachTap } from './attach.js';
 import { CLI_OOM_KILLED, cgroupOomKills, oomKilledCli } from './oom.js';
 import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
@@ -94,7 +94,7 @@ type UserMessage = import('@anthropic-ai/claude-agent-sdk').SDKUserMessage;
 /**
  * A user message as the harness hands it to the CLI: always `client_composed`, so the CLI delivers its text as written.
  * Without it the CLI reads a message that starts with "/" as one of its own commands (`/heapdump` writes its heap, env
- * and all, into HOME; `/plugin-types` writes into the run folder) and expands an `@path` in it into that file, wherever
+ * and all, into HOME) and expands an `@path` in it into that file, wherever
  * it is: each in the CLI's own process, outside the session's tools. The input takes no other kind of message, so a new
  * way of sending can't leave the flag off.
  */
@@ -250,7 +250,7 @@ export interface ClaudeCodeHarnessOptions {
    * The person's own login the CLI runs on (login.ts), in place of the model route: the drive asks its machine for no
    * proxy, the CLI's environment holds no model URL, key or token, and each response is booked from the CLI's stream
    * through `models`, billed to the plan. `credential` and `gatewayUrl` are not read. A login handed as a token
-   * (ClaudeLoginToken) is asked for its token at each drive, and again when the CLI asks for a newer one on a 401.
+   * (ClaudeLoginToken) is asked for its token at each drive; a token refused mid-turn ends that drive for another.
    */
   login?: { at: ClaudeAgentLogin | ClaudeLoginToken; models: Pick<ModelPort, 'beforeRequest' | 'afterRequest'> };
   /** The CLI's path in the VM. Default `CLAUDE_VM_EXECUTABLE` (the base image's pinned build). Tests on the stand-in VM pass the host build. */
@@ -413,7 +413,7 @@ export const CLAUDE_SAFE_BUILTINS = ['Read', 'Glob', 'Grep', 'LS', 'NotebookRead
  * deferred (the kernel's defersCatalog: more than DEFER_CATALOG_OVER of them; the host's own tools_search and tools_call
  * are never offered beside it), `true`: the CLI's own tool search is on, its ToolSearch among its tools, and those tools are
  * deferred (served through `hands`, the rest of the session's tools listed to load always: tool-server.ts listedTools),
- * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.286) leaves it off behind a
+ * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.355) leaves it off behind a
  * proxy unless told, and its `auto` defers only past a tenth of the model's context (on a 1M-token model, never in
  * practice); set either way, so a CLI that changes that default changes nothing here. The session's proxy admits what the
  * CLI sends with it on (anthropicPolicy `toolSearch`).
@@ -534,6 +534,22 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
       loading.catch(() => (sdk = undefined));
     }
     return sdk;
+  };
+
+  // A login's token Anthropic refused, until the model answers on the one that replaced it: kept across this session's
+  // drives, as the CLI is started again on the new one.
+  let refusedToken: string | undefined;
+  /** The login's token for a start of the CLI, or the drive's stop, whichever is first. After a refusal it is a new one: the
+   *  host's own refusal, or the refused token handed again, ends the turn. */
+  const startToken = async (login: ClaudeLoginToken, signal: AbortSignal): Promise<string> => {
+    try {
+      const token = await unlessStopped(login.token(), signal);
+      if (token === refusedToken) throw new Error(LOGIN_TOKEN_REFUSED);
+      return token;
+    } catch (error) {
+      refusedToken = undefined;
+      throw error;
+    }
   };
 
   return {
@@ -812,7 +828,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // A login handed as a token: its token as the host reads it now, for this start of the CLI (a token the host
         // refuses, one near its end say, fails the drive in the host's words before the CLI starts).
         const byToken = login && loginByToken(login.at) ? login.at : undefined;
-        let sentToken = byToken ? await byToken.token() : undefined;
+        let sentToken = byToken ? await startToken(byToken, ctx.signal) : undefined;
         // The CLI's environment in the VM (the SDK gets it with the Function's config dir; `sandboxSpawn` swaps the VM's back in).
         const vmEnv = durableEnv({
           home: machine.dirs.home,
@@ -833,7 +849,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';
         const sdkEnv = { ...vmEnv, CLAUDE_CONFIG_DIR: configDir };
-        const disallowed = [...CLAUDE_BUILTINS_OFF, ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(options.disallowedTools ?? [])].filter((name) => !(skills && name === 'Skill'));
+        const disallowed = [...CLAUDE_BUILTINS_OFF, ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(toolSearch ? [] : [CLAUDE_TOOL_SEARCH]), ...(options.disallowedTools ?? [])].filter((name) => !(skills && name === 'Skill'));
         const sessionId = uuidFrom(ctx.runId);
         // A host-tool call the transcript left dangling that never started (a park held it, or the process died before
         // its intent): it runs now, the host's gate first, and its result is in the transcript before the CLI resumes it.
@@ -863,10 +879,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           ctx.state().effectOrder.some((e) => e.name === DATE_EFFECT && (e.input as { day?: unknown } | undefined)?.day === day && store.hasUser(e.key.slice(DATE_EFFECT.length + 1)));
         // On a login handed as a token, the CLI's ask for a newer one when Anthropic refuses it (the SDK's
         // `getOAuthToken`, answering the CLI's `oauth_token_refresh`; the pins test holds that the pinned SDK takes it,
-        // as its typings do not say): the host told which token was refused (`refused`, so a host that renews renews
-        // it), then its token read once more, answered when it is another than the one the CLI holds. Else null, and
-        // the drive halts in words (the host's, or LOGIN_TOKEN_REFUSED), so the CLI fails the request at once
-        // (CLAUDE_CODE_OAUTH_401_WAIT_MS=0) and the turn ends: never a wait.
+        // as its typings do not say). The pinned CLI makes it under other entry points than the SDK's own; under that one
+        // its turn ends instead (`tokenRefused`). The host is told which token was refused (`refused`, so a host that
+        // renews renews it), then its token is read once more, answered when it is another than the one the CLI holds.
+        // Else null, and the drive halts in words (the host's, or LOGIN_TOKEN_REFUSED), so the CLI fails the request at
+        // once (CLAUDE_CODE_OAUTH_401_WAIT_MS=0) and the turn ends: never a wait.
         const askToken = byToken
           ? async (): Promise<string | null> => {
               try {
@@ -905,6 +922,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // the SDK's callbacks, which these settings leave on.
           // includeCoAuthoredBy off: the CLI adds no co-author or generated-with line of its own to a commit or pull request.
           // Under confineReads, the CLI's own reads of its host's files (a skill's `@path`) are denied (CLAUDE_READS_OFF).
+          settingsDelivery: 'argv',
           settings: { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
           persistSession: true,
           sessionStore: store,
@@ -953,11 +971,13 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await placeSubmissions(ctx, placed);
           // The message's id is derived from the first submission it carries
           // (the key of its placement), so a recovery can find it in the
-          // transcript (`lostPrompts`).
-          const first = placed[0]?.id;
+          // transcript (`lostPrompts`). One that carries only words sent before
+          // (`covers`) goes under the first a person sent, whose terminal drew it.
+          const first = placed[0]?.id ?? how.covers?.find((id) => !RUNNER_ID.test(id)) ?? how.covers?.[0];
           const uuid = !first ? randomUUID() : how.synthetic ? uuidFrom(`note:${first}`) : uuidFrom(first);
           // A recovery message carries placed prompts' words: which, under its uuid, before it goes (lostPrompts reads it).
-          if (how.covers?.length) await ctx.effect(`covers:${uuid}`, { name: 'covers', replay: 'safe', input: { ids: how.covers } }, async () => true);
+          // Each try records its own: a second one, under the same uuid, can carry more than the first did.
+          if (how.covers?.length) await ctx.effect(`covers:${uuid}:${randomUUID()}`, { name: 'covers', replay: 'safe', input: { ids: how.covers } }, async () => true);
           // The first message on a day the model was not told carries that day (dateLine), the session's recorded first
           // day aside. Recorded under the message's uuid: the day counts as told once the transcript holds the message.
           const at = now();
@@ -976,7 +996,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           outstanding.add(uuid);
           input.push(cliUserMessage(text, uuid, how.priority));
           // Its clients see the turn's user message as the CLI got it, whoever sent it (the CLI does not echo it).
-          options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined));
+          options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
           if (placed.length) ctx.live({ type: 'message_sent', ids: placed.map((p) => p.id) });
         };
@@ -1018,8 +1038,28 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           return new Error(message);
         };
 
+        /**
+         * Anthropic refused the login's token (the turn's result says HTTP 401, and nothing else is read so: the CLI's
+         * `authentication_failed` covers a 403 too). The pinned CLI asks the SDK for no newer token under the SDK's own entry
+         * point, so the host is told which token was refused and the turn goes on in a new CLI, on the token the host hands
+         * then (`LoginRestart`; startToken). It is refused at a request's start, so every call before it has its result.
+         * One new token per refusal: one refused before the model answered on it ends the turn.
+         */
+        const tokenRefused = async (login: ClaudeLoginToken, sent: string): Promise<Error> => {
+          await login.refused?.(sent);
+          const again = refusedToken !== undefined;
+          refusedToken = again ? undefined : sent;
+          log('claude-agent: the provider refused the login\'s token', { again });
+          if (again) return login.refusedAgain?.() ?? new Error(LOGIN_TOKEN_REFUSED);
+          return new LoginRestart('the provider refused the login\'s token; the turn goes on with a new one');
+        };
+
         /** Read messages until a turn ends. */
         const nextTurnEnd = async (): Promise<TurnEnd> => {
+          // The CLI's own words for a refused token, kept from the clients until its result says whether the turn goes on.
+          let refusal: Record<string, unknown> | undefined;
+          // The words the turn ends in when the token that replaced a refused one was refused too.
+          let refusedWords: string | undefined;
           for (;;) {
             let r: IteratorResult<unknown>;
             try {
@@ -1040,13 +1080,31 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
             store.heard(m);
-            options.attach?.message(m as Record<string, unknown>);
+            if (byToken && sentToken !== undefined) {
+              const { api_error_status: status, is_error: failed, result } = m as { api_error_status?: unknown; is_error?: unknown; result?: unknown };
+              if (m.type === 'result' && failed === true && status === 401) {
+                const error = await tokenRefused(byToken, sentToken);
+                if (error instanceof LoginRestart) {
+                  transcript.goOn(result);
+                  throw error;
+                }
+                refusedWords = error.message;
+              }
+              // The model answered on this token, streamed or whole (the CLI's own words are no answer of its).
+              if (m.type === 'stream_event' || (m.type === 'assistant' && (m as { message?: { model?: unknown } }).message?.model !== SYNTHETIC_MODEL)) refusedToken = undefined;
+            }
+            if (byToken && m.type === 'assistant' && m.error === 'authentication_failed') refusal = m;
+            else {
+              if (refusal) options.attach?.message(refusal);
+              refusal = undefined;
+              options.attach?.message(m as Record<string, unknown>);
+            }
             booking?.observe(m);
             const end = transcript.observe(m);
             // A turn on a login ends once its responses are booked.
             if (end) {
               await booking?.settle();
-              return end;
+              return refusedWords === undefined ? end : { ...end, error: refusedWords };
             }
           }
         };
@@ -1084,6 +1142,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               try {
                 ended = await nextTurnEnd();
               } catch (error) {
+                // The CLI is let end on its own, so the last lines of its transcript are in the log before the next one resumes it.
+                if (error instanceof LoginRestart) {
+                  await stopSteering();
+                  input.end();
+                  await drain(messages, CLI_EXIT_WAIT_MS);
+                }
                 // Cut before its result (a stop, a close, the CLI exiting): what the CLI said itself is said as it said it.
                 transcript.sayHeld();
                 // A stop, a close or an abort: clients are told the turn ended at once, while its calls wind down. A CLI that
@@ -1178,6 +1242,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
     },
   };
 }
+
+/** The turn goes on in another CLI, on a new token of its login: a `Restart` no crash caused, so it counts against no limit
+ *  of them (each comes after an answer on the token before it: `tokenRefused`). */
+export class LoginRestart extends Restart {}
 
 /** Refuse a missing session attachment or a machine without the factory brand. */
 function sandboxRequired(): Unavailable {
@@ -1300,7 +1368,7 @@ const RECOVERY_STATUS: Record<NonNullable<ReturnType<typeof recoveryNote>>['call
 export function lostPrompts(state: SessionState, placed: string[], store: Pick<JournalSessionStore, 'hasUser'>): string[] {
   const said = new Set(state.submissions.filter((s) => s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp').map((s) => s.id));
   // A prompt a recovery message carried (its cover, by the message's uuid) is recorded once the transcript holds that message.
-  const covered = new Set(state.effectOrder.filter((e) => e.name === 'covers' && e.key.startsWith('covers:') && store.hasUser(e.key.slice('covers:'.length))).flatMap((e) => (e.input as { ids?: string[] } | undefined)?.ids ?? []));
+  const covered = new Set(state.effectOrder.filter((e) => e.name === 'covers' && e.key.startsWith('covers:') && store.hasUser(e.key.split(':')[1]!)).flatMap((e) => (e.input as { ids?: string[] } | undefined)?.ids ?? []));
   return placed.filter((id) => {
     if (!said.has(id) || covered.has(id)) return false;
     const placement = state.effectOrder.find((e) => e.name === 'place' && e.key.startsWith('place:') && e.placed.includes(id));
@@ -1322,6 +1390,16 @@ function nap(ctx: DriveContext, ms: number, signal: AbortSignal): Promise<void> 
       signal.removeEventListener('abort', done);
       resolve();
     }
+  });
+}
+
+/** What `asked` answers, or `signal`'s reason once it aborts. */
+function unlessStopped<T>(asked: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) stop();
+    signal.addEventListener('abort', stop, { once: true });
+    asked.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
   });
 }
 

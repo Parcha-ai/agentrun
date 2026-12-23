@@ -63,7 +63,7 @@ import { deleteDisk } from "./archil-disks.js";
 import { archilAccount, archilKeyEnv, regionalArchilKey, withArchilKey } from "./archil-key.js";
 import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
+import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptForRaise, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
@@ -355,13 +355,20 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
       unread.set(info.ref.id, error instanceof Error ? error.message : String(error));
     }
   };
+  /** Whether `info` is the machine a stop at the run's cap left for its raise, its keep's time still ahead. */
+  const forRaise = async (info: ComputerInfo, run: RunRow): Promise<boolean> => {
+    if (!settings) return false;
+    const row = keptOf(await settings.get(keptKeyOf(run.id)).catch(() => undefined));
+    if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptForRaise(settings, run, run.id, row))) return false;
+    return (await store.sealedKeys.clock()) < row.until;
+  };
   const recoverTerminal = terminalRecovery ? async (info: ComputerInfo): Promise<boolean> => {
     if (scopedList && candidates.size > 0) return false;
     const owner = ownerOf(info.labels);
     const epoch = epochOf(info.labels);
     if (info.owned || info.owner || !owner.ok || owner.value !== undefined || !epoch.ok || !info.labels[RUN_LABEL]) return false;
     const run = await runOf(store, info.labels, ours);
-    if (!run) return false;
+    if (!run || (await forRaise(info, run))) return false;
     const runId = run.id;
     const candidate = { runId, epoch: epoch.value, startedAt: run.startedAt, endedBefore: releasedBy(at) };
     if (!(await stillTerminal(store, candidate))) return false;
@@ -428,7 +435,8 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
         const mine = await sweepable(store, info, ours, ownerServer, at);
         if (!mine) continue;
         // Its run's kept row, read before any delete: whether it keeps this machine.
-        const run = keeps && await runOf(store, info.labels, ours);
+        const run = (keeps || mine === "over") && await runOf(store, info.labels, ours);
+        if (run && mine === "over" && (await forRaise(info, run))) continue;
         if (run) await rememberKept(info, run);
         const label = ownerOf(info.labels);
         const owner = info.owner ?? (label.ok ? label.value : undefined);
@@ -623,8 +631,9 @@ export function keptMountRevoke(deps: {
  *  for good) no longer keeps the row ending and said at every pass. The removes a claim that kept nothing left at its
  *  end (mount-revoke-left.ts) are asked the same way, each row removed once its remove answers, the pass over them
  *  bounded as a whole by `deleteMs` and started where `leftStart` (the janitor's, kept across its passes) says.
+ *  `only`: that run's row alone, the left removes not asked.
  *  Undefined without the store's settings, where none is kept. Never throws. */
-export async function sweepKeptComputers(deps: Pick<JanitorDeps, "store" | "computers" | "env" | "sealKey" | "mountControl" | "now" | "self" | "deleteMs"> & { readonly log?: (line: string) => void; readonly leftStart: MountRevokeStart }, secrets?: Set<string>): Promise<KeptSweep | undefined> {
+export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "env" | "sealKey" | "mountControl" | "now" | "self" | "deleteMs"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings" | "computerIntervals" | "runners">> & { readonly runs: Pick<Store["runs"], "get"> }; readonly log?: (line: string) => void; readonly leftStart: MountRevokeStart; readonly only?: string }, secrets?: Set<string>): Promise<KeptSweep | undefined> {
   const { store, computers } = deps;
   const writes = intervalWrites(store, deps.log, deps.now);
   const { settings } = store;
@@ -645,7 +654,8 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "store" | "comp
     return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
   };
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
-  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}) });
+  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
+  if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.
   const left = await sweepMountRevokes({ settings, revoke: revokeMount, start: deps.leftStart, ...bound });

@@ -508,18 +508,23 @@ export async function githubSaid(response) {
   return words ? `: ${words}`.slice(0, 1000) : '';
 }
 
+/** What GitHub says when it can't find an object it made a moment before (a tree's blob, a commit's tree), or asks for the same
+ *  request again: the next attempt is taken. */
+const NOT_SEEN_YET = /tree\.sha [0-9a-f]{40} is not a valid blob|Tree SHA does not exist|Please try resubmitting your request/;
+
 /**
- * POSTs JSON to the GitHub API: three attempts 10 s apart on an answer of 5xx or none; anything else that is not 2xx throws. The
- * error names the status and what GitHub said (githubSaid), so a refusal such as a 422 on a tree says why.
+ * POSTs JSON to the GitHub API: three attempts 10 s apart on an answer of 5xx or none, or one that says NOT_SEEN_YET; anything else
+ * that is not 2xx throws. The error names the status and what GitHub said (githubSaid), so a refusal such as a 422 on a tree says why.
  */
 export async function post(path, body, { token, fetchImpl, wait, retry = true }) {
   const headers = { accept: 'application/vnd.github+json', 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   for (let attempt = 1; ; attempt += 1) {
     const response = await fetchImpl(`https://api.github.com/${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) }).catch(error => ({ ok: false, status: error.name }));
     if (response.ok) return response.status === 204 ? null : response.json();
-    const transient = typeof response.status !== 'number' || response.status >= 500;
+    const said = await githubSaid(response);
+    const transient = typeof response.status !== 'number' || response.status >= 500 || NOT_SEEN_YET.test(said);
     if (!retry || !transient || attempt === 3) {
-      const error = new Error(`GitHub answered ${response.status} for POST ${path}${await githubSaid(response)}`);
+      const error = new Error(`GitHub answered ${response.status} for POST ${path}${said}`);
       error.status = response.status;
       throw error;
     }

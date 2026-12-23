@@ -214,7 +214,7 @@ async function sessionTools(instance: any, listed: FakeSdk['listed']): Promise<M
 const recordedPrompts = new Map<string, string>();
 
 /**
- * The system prompt a launch sends, by the CLI's snapshot rule (measured on the real CLI, Agent SDK 0.3.286, in five
+ * The system prompt a launch sends, by the CLI's snapshot rule (measured on the real CLI, Agent SDK 0.3.355, in five
  * cases: a later launch's own append dropped under a record; sent fresh with `snapshot: false`; a first or resumed
  * launch with snapshot on recording its prompt when the session has none; a `false` launch recording nothing): with
  * snapshot on (or omitted), the session's record, made from this launch's prompt if there is none yet; with it off,

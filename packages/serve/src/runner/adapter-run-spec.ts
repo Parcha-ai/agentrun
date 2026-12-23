@@ -13,6 +13,7 @@ import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // run's revision's tool settings, read through runGate (approvals "never" among them), the adapter loop asking it.
 import { createPublicKey } from "node:crypto";
 import { dirname, join } from "node:path";
+import { backgroundWatched } from "@parcha/agentrun-kernel/kernel";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -54,7 +55,6 @@ import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { environmentLine, runZone } from "../environment.js";
-import { effortGuidance } from "../effort-guidance.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
@@ -86,7 +86,11 @@ import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
-import { DEFAULT_HARNESS } from "../harness.js";
+import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";
+import { codexStandIn } from "../adapters.js";
+import { PI_CLI, runAttachCliOf } from "../attach-clis.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, type RunFront } from "./codex-run-front.js";
+import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { agentEntriesOf, type BoundTimer } from "./loop.js";
 import { routedSubagentTiers, SUBAGENT_TOOL, type SubagentTier, subagentTool } from "./subagent.js";
 import { type Claim, ClaimRefused, type Journal } from "./loop-contract.js";
@@ -881,10 +885,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // test reaches the real control plane. MOUNT_TTL_MS is the credential's safety net (its computer's 24 h bound), not its lifetime.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimGone ? { claimGone: run.claimGone } : {}), leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
   const noExec = noExecRegionOf(archil);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go.
-  holds.hold({ archil });
+  // Keys a runner's close left for the park (archil-claim.ts RunnerClosing) go with the claim's release.
+  holds.hold({ archil, ...(archil ? { keys: { release: () => void (run.signal?.aborted && archil.release()) } } : {}) });
   // Its Archil settings and, in Mode 2, the claim's Archil disk held (the runner's, in a run's own process).
   mark("child.archil", at, { mode });
   at = stepNow();
@@ -1161,7 +1166,24 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, hold) } });
     await sweepAtStart(harnesses, claim.epoch, recorded, hold);
   }
-  const adapter = await runner.adapter({
+  // pi's terminal UI on the run's session (docs/pi-attach.md), for a run whose session takes one (attach-clis.ts
+  // runAttachCliOf: a pi run whose computer is a sandbox): its adapter made with its attach point (adapters/pi-attach.ts),
+  // and the run's front opened on its session once that is open (run-front-open.ts), as a codex run's is; the hold the
+  // front gives the loop between turns is the spec's `attached`. One front a session: a session closed takes its front
+  // and hand-over with it.
+  // pi's alone: a harness a module adds runs here too, and takes none.
+  const attachCli = runAttachCliOf(launch.harness ?? harnessOfBody(revisionRow.body as { harness?: string }), revisionRow.body, launch.place) === PI_CLI ? PI_CLI : undefined;
+  let front: RunFront | undefined;
+  // Its idle pause, as a CLI run's (idle-pause.ts). `pausedOnce` is the loop's, for pi: a turn a stop cut before the pause
+  // stays open in its session.
+  const { woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
+  let pausedIdle = false;
+  // The session the front is on, for the terminal's list of background commands.
+  let frontSession: AttachableSession | undefined;
+  const attached = attachCli
+    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, pausedOnce, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
+    : undefined;
+  const made = await runner.adapter({
     run,
     model: route.model,
     provider: route.provider,
@@ -1181,7 +1203,61 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // with each search it ran.
     ...(launch.plane?.web_search === "native" ? { webSearch: true } : {}),
     tiers: tierRoutes,
+    ...(attachCli ? { attach: true } : {}),
   });
+  const adapter: typeof made = !attachCli ? made : {
+    ...made,
+    open: async (spec, io) => {
+      const session = await made.open(spec, io);
+      if (!attachable(session)) return session;
+      // A test's shorter holds for clients, read as the CLI spec reads them (adapters.ts codexStandIn).
+      const bounds = codexStandIn(deps.env ?? {});
+      let opened: Awaited<ReturnType<typeof openRunFront>>;
+      try {
+        // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
+        // run.redact) cuts a client's words before they are written, and every frame a client is sent.
+        opened = await openRunFront(session, () => session.interrupt(), {
+          cli: attachCli,
+          claim,
+          deps,
+          redact: (text) => cut(text),
+          layers: [cut],
+          held: () => cut.heldValues?.() ?? [],
+          // Carried for the run, as a CLI run's front's token is (cli-run-spec.ts): the run's record is kept as the run
+          // wrote it, so a token the run prints is cut as the record is written.
+          hold: (values) => cut.carry(claim.runId, values),
+          endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
+          pausedIdle: () => pausedIdle,
+          options: {
+            screen: "pi",
+            ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
+            ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+            // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
+            alive: () => backgroundWatched(tools.hands),
+            ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
+            ...pauseBounds(bounds),
+            // No `onClients`: a runner that closes hands a run held for its clients on at once, its turn cut, and pi's
+            // next claim ends such a run failed. Not told of them, the runner drains the run: its turn finishes.
+          },
+          log,
+        });
+      } catch (error) {
+        await session.close().catch(() => undefined);
+        throw error;
+      }
+      front = opened.front;
+      frontSession = session;
+      const close = session.close.bind(session);
+      return Object.assign(session, {
+        close: async () => {
+          front = undefined;
+          frontSession = undefined;
+          await opened.close();
+          await close();
+        },
+      });
+    },
+  };
 
   // The gate before a call's intent: the run's revision's tool settings through runGate (approvals "never" turns the one
   // ask it leaves into an allow). The adapter loop asks `gate` and handles the ask/park/answer on the journal itself, so
@@ -1364,7 +1440,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const sessionTools = [...handTools, ...nonHandTools];
 
   // The shared system prompt builder orders the sections for every harness. This spec supplies the revision's
-  // instructions and skills, the learning section chosen for this claim and the launch record's effort guidance.
+  // instructions and skills, the learning section chosen for this claim.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
@@ -1374,7 +1450,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const skills = browsing ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
   const baseInstructions = promptOf(withDeviceSkill((body.instructions ?? "").trim(), computer.computer), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
   const instructions = withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny");
-  const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
@@ -1385,7 +1460,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
   // With the browser bound (its durable extension among the run's native ones), pi renders its section itself: the prompt
   // takes none of it, only the # Web line that points at it.
-  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded, guidance });
+  const system = systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, ...(browsing ? { browser: { section: undefined } } : {}), outputSchema: body.outputSchema, learned: seeded });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the
@@ -1434,7 +1509,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // through the run's Workspace (Mode 2: its inputs/ on the disk, never a folder of this machine).
   // A typed input's other fields follow its content as one json block (inputMessage).
   // An agent with no tool that reads files is told its files are out of its reach (opensFiles).
-  const input = await firstMessage(inputMessage(launch.input), ws.workspace, undefined, opensFiles(revision.kind, granted, undefined, (tool) => gate.permissions.policy(tool) === "deny"));
+  const input = await firstMessage(inputMessage(launch.input, launch.inputOrigin), ws.workspace, undefined, opensFiles(revision.kind, granted, undefined, (tool) => gate.permissions.policy(tool) === "deny"));
 
   // The run's end-of-run step, when it learns (learningEndOfRun from the launch's learning start; none otherwise): the
   // compile turn and the owner's correction over the run's store, asked in the end turn while the claim is held
@@ -1468,6 +1543,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(runner.record ? { record: runner.record } : {}),
     session,
     input,
+    // The hold pi's terminal UI clients give the run between turns (its front's), on a run whose session takes them.
+    // And its hands, which the loop looks at the run's background commands through (adapter-loop.ts).
+    ...(attached ? { attached, hands: tools.hands } : {}),
     ...modelRetryOf([route, ...tierRoutes.values()]),
     // A trigger's first input is its origin's, the launch's own owner flag kept (run-launch.ts keepInputOrigin).
     ...(launch.inputOrigin ? { inputOrigin: launch.inputOrigin } : {}),

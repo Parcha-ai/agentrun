@@ -488,6 +488,20 @@ export const AGENT_NAMED_PANES = `CREATE TABLE IF NOT EXISTS agent_named_panes (
     PRIMARY KEY (agent_id, name)
   ) STRICT`;
 
+/** The trigger firings a server has in hand (Triggers.hold): `drive`, being driven by it; `room`, given its trigger's room
+ *  by it, with what came of it not written yet; `start`, its host's start of the run being written there. A server that
+ *  goes down leaves its rows, which count for nothing past `held_until`. No foreign key, as on Postgres
+ *  (0051_trigger_holds.sql). A table no earlier build reads: in STORE_DDL, and made at a server open on a store an earlier
+ *  build made. */
+export const TRIGGER_HOLDS = `CREATE TABLE IF NOT EXISTS trigger_holds (
+    trigger_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    held_until INTEGER NOT NULL,
+    PRIMARY KEY (trigger_id, key, holder, kind)
+  ) STRICT`;
+
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
  *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
@@ -1153,6 +1167,7 @@ export const STORE_DDL: readonly string[] = [
   AGENT_ATTACHES,
   AGENT_PANES,
   AGENT_NAMED_PANES,
+  TRIGGER_HOLDS,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,

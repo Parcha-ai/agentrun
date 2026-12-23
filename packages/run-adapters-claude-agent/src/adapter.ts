@@ -13,7 +13,7 @@ import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
@@ -21,7 +21,7 @@ import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
-import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, lostPrompts } from "./harness.js";
+import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, LoginRestart, lostPrompts } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
@@ -102,7 +102,7 @@ export const CLAUDE_AGENT_ID = "claude-agent";
 
 /** The pinned CLI's sha256, per platform package, where it is recorded; any other platform is checked by its version. */
 export const CLAUDE_AGENT_DIGESTS: Readonly<Record<string, string>> = Object.freeze({
-  "linux-x64": "fe503f65c6289d59c23e5b21ae44f03583f997dd33a2cbfc75ab4f96fb8fc73f",
+  "linux-x64": "74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2",
 });
 
 /** A tool name the Agent SDK's in-process MCP server takes (the CLI calls it `mcp__hands__<name>`). */
@@ -427,7 +427,7 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 
-/** Root keywords the pinned CLI (2.1.286) drops a tool for, with no word to the model or the host: measured, a root
+/** Root keywords the pinned CLI (2.1.355) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
 const CLI_DROPS_ROOT = ["anyOf", "allOf", "oneOf"] as const;
 
@@ -662,7 +662,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           // cap limited that answer's output.
           let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
           capCuts.reset();
-          for (let attempt = 0; !outcome; attempt += 1) {
+          for (let attempt = 0; !outcome; ) {
             const current = drive;
             try {
               await harness.drive(current);
@@ -684,8 +684,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
                 // stop, and reads the session as it was: the turn is open now, its prompt pending, so it reads open_turn.
                 next = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
+              // The provider refused the login's token: the turn resumes the same way in a CLI on the new one.
+              else if (error instanceof LoginRestart) drive = await open(attempt);
               // The CLI exited mid-turn: the drive is rebuilt from the log and the turn resumes, a few times.
-              else if (error instanceof Restart && attempt < RESTARTS) drive = await open(attempt + 1);
+              else if (error instanceof Restart && attempt < RESTARTS) drive = await open((attempt += 1));
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }
@@ -704,11 +706,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       };
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
+      let opening: Promise<void> | undefined;
       const ready = async () => {
         if (session.phase === "closed") throw new Error("agentrun-harness-claude: the session is closed");
         // A turn a steer started meanwhile is waited for too.
         while (turning() && session.running) await session.running;
-        if (drive.signal.aborted && !io.signal.aborted) drive = await open();
+        // Two that wait here at once get one drive: a second would not hold what is written through the first.
+        if (drive.signal.aborted && !io.signal.aborted) await (opening ??= open().then((opened) => void (drive = opened)).finally(() => (opening = undefined)));
       };
 
       // The session's host port (AdapterSession.port): the host's own requests beside the CLI's (a learned workflow's node)
@@ -777,7 +781,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
               if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
             }
-            kick();
+            // What a stop left unsent starts nothing here, on the drive the stop halted: recover() sends it, or the next message.
+            if (!drive.signal.aborted) kick();
             return;
           }
           // A drive an interrupt halted is opened again before anything is written through it.
@@ -798,7 +803,12 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
+          const stops = session.haltEpoch;
           await ready();
+          // A message that came meanwhile started the turn: it carries what the stopped one left unread too.
+          if (turning()) return;
+          // Another stop, while the drive opened again, stops this turn too.
+          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();
         },
         async settleOpenTurn(options = {}) {

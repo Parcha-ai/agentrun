@@ -17,7 +17,9 @@
 //  - its sandbox probe pointed at a path that does not exist (TBH_LINUX_SANDBOX_EXE), so it starts no process of its
 //    own, and every request it would send through HTTP(S)_PROXY to a dead loopback port, loopback exempt; its own update
 //    off (MUSE_NO_AUTO_UPDATE);
-//  - its sessions in `$XDG_DATA_HOME/muse/sessions`, mirrored so another runner's Muse loads them (session/load).
+//  - its sessions in `$XDG_DATA_HOME/muse/sessions`, mirrored so another runner's Muse loads them (session/load),
+//    our MCP server under one name across a run's starts (mcpConfigs, server-name.ts): a resumed session's model may
+//    call our tools as its history spells them, and any other name ends the run.
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";
 import { MCP_SERVER } from "./calls.js";
@@ -75,7 +77,11 @@ export function museRecipe(options: MuseRecipeOptions): AcpRecipe {
   return recipe;
 }
 
-export interface MuseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart">, Omit<MuseProxyOptions, "log"> {
+/** The most UTF-8 bytes of a tool's result handed to Muse 1.5.1: past its own limit it gives its model a preview and the
+ *  name of a file no tool here reads, so our own note of the cut would never arrive. */
+const RESULT_MAX_BYTES = 30_000;
+
+export interface MuseAdapterOptions extends Omit<AcpAdapterOptions, "recipe" | "proxy" | "beforeStart" | "resultMaxBytes">, Omit<MuseProxyOptions, "log"> {
   /** The Muse binary, absolute. Its sha256 is checked when the adapter is made and again before every start of a Muse
    *  process (a restart included), and it is never run for the check. */
   binary: string;
@@ -94,6 +100,7 @@ export function museAdapter(options: MuseAdapterOptions): AgentAdapter {
   const proxy = museProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(contextLimit ? { contextLimit } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}) });
   return acpAdapter({
     ...rest,
+    resultMaxBytes: RESULT_MAX_BYTES,
     recipe: museRecipe({ command: binary, model }),
     // Checked again before each process starts: a binary replaced since the adapter was made never runs unchecked.
     beforeStart: (command) => verifyPinnedBinaryAsync(command, pinned),

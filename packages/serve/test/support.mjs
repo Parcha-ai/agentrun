@@ -518,6 +518,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       // Where each run is a user of its own, no more runs at once than its slots, as the CLI's runners hold them
       // (run-child-host.ts isolationLoops): a run that reads completed while its claim still gives its slot back leaves the
       // next run queued, never claimed onto the held slot and refused for it.
+      ...(childRuns ? { runsAs: childIsolation.kind } : {}),
       loops: isolationLoops(childIsolation, maxRunsOf(process.env, switches.maxRuns)),
       // And by memory, as the CLI's runners claim (memory-claim.ts): each waiting run weighed by its harness against this
       // host's memory, read now (a test's process.constrainedMemory stand-in, set before serve(), is its container limit).

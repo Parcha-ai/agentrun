@@ -9,6 +9,7 @@
 // connection_id:
 //   conn-ok        the first token (MARKER_A); after a refusal of it (refused_fingerprint), the second (MARKER_B)
 //   conn-same      MARKER_A, even after a refusal of it
+//   conn-cut       MARKER_A; after a refusal of it, the connection closed with no answer
 //   conn-revoked   {"error": "connection_revoked"}
 //   conn-old       422 {"code": "unknown_kind"}, as a host from before the kind answers
 //   conn-expired   MARKER_A, already expired
@@ -76,6 +77,10 @@ const server = createServer((req, res) => {
         return answerWith(ask.refused_fingerprint === fingerprint(MARKER_A) ? MARKER_B : MARKER_A);
       case "conn-same":
         return answerWith(MARKER_A);
+      case "conn-cut":
+        if (!ask.refused_fingerprint) return answerWith(MARKER_A);
+        say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered: "cut" });
+        return void req.socket.destroy();
       case "conn-revoked":
         return send(200, { error: "connection_revoked" }, "error");
       case "conn-old":

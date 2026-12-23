@@ -33,7 +33,7 @@ import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-
 import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
-import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
+import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -147,41 +147,68 @@ export async function archiveRun(store: RunsStore, runId: string, archived: bool
   await store.runs.archive(runId, archived);
 }
 
+/** What a stop or a cancel was sent with. `key`: its Idempotency-Key as its origin (hashed, never the key itself).
+ *  `lastMessageId`: the newest message its sender knew the run to hold ("none": none since its start). */
+export interface EndRequest {
+  readonly key?: string;
+  readonly lastMessageId?: string;
+}
+
+/** Writes a stop or a cancel, once for its key and only for the turn its sender saw. "replayed": a command of this kind
+ *  under the key is in the store already, written by a try whose answer was lost; a second one would stop whatever turn
+ *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
+ *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
+ *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId }: EndRequest, now = Date.now()): Promise<"written" | "replayed" | "final" | "ended"> {
+  for (let tries = 1; ; tries++) {
+    const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
+    const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
+    if (key !== undefined && commands.some((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000)) return "replayed";
+    // A run that reads over takes neither, whichever turn was meant.
+    if (moment.terminal || (kind === "cancel" && moment.cancelled)) return "ended";
+    if (lastMessageId !== undefined) {
+      const last = commands.findLast((command) => command.refused === null && isObject(command.body) && typeof command.body.message_id === "string");
+      const held = last === undefined ? NO_MESSAGE : ((last.body as Json).message_id as string);
+      if (held !== lastMessageId) {
+        throw new ApiError("precondition_failed", `The run holds a newer message than the one this ${kind} names, so nothing was sent to it. Read the run and send the ${kind} again if it still should end.`, { details: { reason: "newer_message", last_message_id: held } });
+      }
+    }
+    const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
+    try {
+      await sendCommand(store, moment.id, { kind, body: key === undefined ? {} : { key } }, after.length ? { after } : undefined);
+      return "written";
+    } catch (error) {
+      if (error instanceof RunFinal) return "final";
+      if (!(error instanceof CommandRaced) || tries >= PAUSE_TRIES) throw error;
+    }
+  }
+}
+
 /** Stops the run: one stop command row, which the run's runner reads and applies (it aborts the turn in flight, withdraws a
  *  tool call waiting for approval, and ends the run stopped). A stop always lands — one command, no second path. An imported
  *  run, or one that reads ended (`moment.terminal`: one looking back after its job's end among them, whose end its
- *  look-back never undoes), has none to stop: `false`, nothing written (and store.command refuses a final run, RunFinal). */
-export async function stop(store: RunsStore, moment: RunMoment): Promise<boolean> {
-  if (moment.importedSource !== undefined) return false;
+ *  look-back never undoes), has none to stop: `stopped` false, nothing written (and store.command refuses a final run,
+ *  RunFinal). `request`: its key and the message it was sent after (sendEnd). */
+export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; replayed?: true }> {
+  if (moment.importedSource !== undefined) return { stopped: false };
   await refuseSdkStop(store, moment.id);
-  if (moment.terminal) return false;
-  try {
-    await sendCommand(store, moment.id, { kind: "stop", body: {} });
-    return true;
-  } catch (error) {
-    if (error instanceof RunFinal) return false;
-    throw error;
-  }
+  const sent = await sendEnd(store, moment, "stop", request);
+  return { stopped: sent === "written" || sent === "replayed", ...(sent === "replayed" ? { replayed: true as const } : {}) };
 }
 
 /** Cancels the run: one cancel command row, which the run's runner reads and applies (it ends the run cancelled, aborting
  *  the turn in flight and cancelling a tool call waiting for approval). Returns whether a cancel was requested — the old
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
- *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. */
-export async function cancel(store: RunsStore, moment: RunMoment): Promise<boolean> {
-  if (moment.importedSource !== undefined) return false;
-  await refuseSdkStop(store,moment.id);
-  // Already ended, or already ending (an outcome being written, or a cancel in flight): a run's first end is its last.
-  if (moment.terminal || moment.cancelled) return false;
-  try {
-    await sendCommand(store, moment.id, { kind: "cancel", body: {} });
-    return true;
-  } catch (error) {
-    // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
-    // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
-    if (error instanceof RunFinal) return await store.runs.cancelStopped(moment.id);
-    throw error;
-  }
+ *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
+ *  key and the message it was sent after (sendEnd). */
+export async function cancel(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: true }> {
+  if (moment.importedSource !== undefined) return { requested: false };
+  await refuseSdkStop(store, moment.id);
+  const sent = await sendEnd(store, moment, "cancel", request);
+  // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
+  // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
+  if (sent === "final") return { requested: await store.runs.cancelStopped(moment.id) };
+  return { requested: sent !== "ended", ...(sent === "replayed" ? { replayed: true as const } : {}) };
 }
 
 /** Older rows can lack launch metadata. Only that typed absence leaves their controls unchanged; a failed read
@@ -201,6 +228,9 @@ async function refuseSdkStop(store: RunsStore, runId: string): Promise<void> {
   if (isObject(launch) && launch.cli_learning) throw new ApiError("not_continuable", "This run belongs to your existing CLI session. Stop it in that session; AgentRun does not control its execution.");
   if (isObject(launch) && launch.sdk) throw new ApiError("not_continuable", "This agent runs in your backend SDK. Cancel it using the original application's cancellation signal; its wrapper will report that outcome here.");
 }
+
+/** What `last_message_id` names for a run that has taken no message since its start. */
+const NO_MESSAGE = "none";
 
 /** How many times a keyed pause or resume is read and written when another command of its kind keeps landing between its
  *  read and its write (CommandRaced): each try reads the run's commands again. */
@@ -305,7 +335,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, completed, questionMark, beside }: { beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, questionMark, beside }: { beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -339,10 +369,10 @@ export async function message(
   // approval): the message is then a message like any other, below.
   if (answers === true && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
     // A working run can already have an outstanding approval. A guarded steer cannot decline it.
-    if (receipt) throw modeNotExpected("answer");
+    if (receipt && !anyMode) throw modeNotExpected("answer");
     const messageId = newMessageId();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
-    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, launchSealed ? { launchSealed } : undefined).then(
+    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}) } : launchSealed ? { launchSealed } : undefined).then(
       () => true,
       (error: unknown) => {
         if (error instanceof AnswerTaken) return false;
@@ -413,7 +443,7 @@ export async function message(
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
-  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark);
+  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode);
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
@@ -428,10 +458,10 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
  *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered).
  *  `receipt`: a keyed message's receipt, for the mode it is written as (none: the moment's; follow_up where the reopen
  *  took it). Answers whether the reopen took it (`reopened`). */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: (mode?: MessageMode) => CommandReceipt, questionMark?: number): Promise<{ skipped?: string; reopened?: true }> {
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: (mode?: MessageMode) => CommandReceipt, questionMark?: number, anyMode = false): Promise<{ skipped?: string; reopened?: true }> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealedAs = (mode?: MessageMode) => (receipt ? { receipt: receipt(mode), ...(launchSealed ? { launchSealed } : {}) } : launchSealed ? { launchSealed } : undefined);
-  const sealed = sealedAs();
+  const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
   const sent = async (): Promise<{ skipped?: string }> => {
     const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, questionMark === undefined ? sealed : { ...sealed, questionMark }));
     return skipped === undefined ? {} : { skipped };
@@ -695,7 +725,7 @@ export interface StartDeps {
   /** The revision a run starts on (routes/run-input.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
   pinnedOf(entry: AgentEntry, body: Json): Promise<{ revision: Revision; version: number } | undefined>;
   /** A run's input against its revision's input schema (routes/run-input.ts inputIssuesOf). */
-  inputIssuesOf(revision: Revision, input: Json): Promise<InputIssue[]>;
+  inputIssuesOf(revision: Revision, input: Json, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   /** The issues told from the revision they would start on, with its hints (server.ts explainRun). */
   explainRun(issues: InputIssue[], body: Json, revision: Revision | null | undefined): Promise<InputIssue[]>;
   /** Marks an input refusal as told from a revision (server.ts told). */
@@ -1452,13 +1482,16 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ? inputIssues(input, { type: "object", properties: { content: { type: "string" } } })
     : await deps.inputIssuesOf(revision, input);
   if (wrong.length) throw deps.told(invalid(await deps.explainRun(wrong, body, revision)));
+  // The run's place: where its computer is when its revision says neither a computer nor a place (the claim reads it from
+  // the launch: workspace/computer-for-claim.ts settingOf).
+  const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A run a caller starts with an input that says nothing and no file has no message to work on (blankInputIssue): refused
-  // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane, or a run on a
-  // harness whose sessions take a TUI (Codex's, claude-agent's: RUN_ATTACH_CLIS, whose first turn its first client's
-  // message is, runner/codex-run-front.ts), is a session a person types into; a native job on one of them is not (its
-  // source's own session runs it, native-loop, with no front a terminal attaches to). A server-built media run already
-  // has its program, so even an empty input object is useful.
-  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string })) !== undefined);
+  // before anything is held or launched. A trigger's firing adds its own line to its content, and a pane, or a run whose
+  // session takes a TUI (attach-clis.ts runAttachCliOf: a codex or claude-agent run, a pi run on a sandbox; its first turn
+  // is its first client's message, runner/codex-run-front.ts), is a session a person types into; a native job on one of
+  // those harnesses is not (its source's own session runs it, native-loop, with no front a terminal attaches to). A
+  // server-built media run already has its program, so even an empty input object is useful.
+  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string }), revision.body, place) !== undefined);
   const blank = !inlineMedia && revision.kind === "agentic" && trigger === undefined && !typedInto && fileIds.length === 0 ? blankInputIssue(input) : undefined;
   if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.
@@ -1502,7 +1535,6 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (behind !== undefined) throw new ApiError("unavailable", behind, { retry_after_ms: PRESENCE_RENEW_MS });
   // Nor one whose own denies a runner of an earlier build would read the launch without, running the tools they deny.
   if (runSettings) await deps.refuseRunToolDenies?.();
-  const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
   const setting = settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place);
@@ -1595,10 +1627,25 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A round of its agent's still open (a follow-up being answered or kept): the run names it (`rounds`), and its claim
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
   const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined });
-  // The run's effort: its own, else its revision's saved thinking, else the host's AGENT_THINKING (each a thinking level,
-  // else none). Nothing set: none, so the run gets no effort note and its harness's own default. Kept in its launch, so
-  // its harness's thinking, its guidance and its metrics all read the one value.
-  const effort = native ? undefined : typeof body.effort === "string" ? body.effort : (thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING));
+  // Resolve precedence before checking support. An incompatible override must not fall through to a higher saved level.
+  const requestedEffort = thinkingLevel(body.effort);
+  const selectedEffort = native ? undefined : requestedEffort ?? thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING);
+  const modelRef = model ? `${model.provider}/${model.modelId}` : undefined;
+  const effortHarness = pane === undefined ? harness : paneHarnessOf(pane);
+  const checkEffort = revision.kind === "agentic" && !native;
+  // Older v2 clients and stored triggers send these three levels even on models that do not list them.
+  // Keep passing them to the harness for its native mapping (e.g. Pi maps Particle medium to high).
+  // A harness that cannot take the request keeps its own default. Never substitute its highest level.
+  const legacy = requestedEffort === "low" || requestedEffort === "medium" || requestedEffort === "high";
+  const advertised = checkEffort && selectedEffort
+    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), effortHarness, legacy ? undefined : modelRef)
+    : undefined;
+  if (checkEffort && requestedEffort && !legacy && !advertised?.includes(requestedEffort)) {
+    throw deps.told(invalid([{ field: "effort", reason: "not_an_option", message: advertised?.length
+      ? `Effort for this model and harness is one of ${advertised.join(", ")}.`
+      : "This model and harness only support default reasoning. Omit effort." }]));
+  }
+  const effort = selectedEffort && advertised && !advertised.includes(selectedEffort) ? undefined : selectedEffort;
   const nativeLaunch = native?.remote ? native : native ? await launchNative(native) : undefined;
   // The repository a person's run reaches (run-repo.ts): the one the body names when the agent is bound to it, else the
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.

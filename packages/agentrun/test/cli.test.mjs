@@ -280,8 +280,9 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   assert.match(help.out, /^ {2}runs +.*\bstart\b/m);
   assert.match(help.out, /^ {2}codex +/m);
   assert.match(help.out, /^ {2}claude +/m);
-  assert.doesNotMatch(help.out, /^ {2}(pi|agy) +/m);
-  for (const name of ["pi", "agy"]) {
+  assert.match(help.out, /^ {2}pi +/m);
+  assert.doesNotMatch(help.out, /^ {2}agy +/m);
+  for (const name of ["agy"]) {
     // A launcher flag first still reaches the CLI's refusal, never the launcher's help or a server start.
     for (const args of [[name, "--help"], ["--base-url", "http://127.0.0.1:9/v2", name, "--help"], ["--base-url", "http://127.0.0.1:9/v2", name]]) {
       const removed = cli(args, { extra: { PATH: "" } });
@@ -296,7 +297,8 @@ test("help: agentrun help lists the commands, a noun lists its verbs, a command'
   const guide = readFileSync(join(ROOT, "packages/agentrun/skills/agentrun-cli/references/commands.md"), "utf8");
   assert.match(guide, /\bagentrun codex\b/);
   assert.match(guide, /\bagentrun claude\b/);
-  assert.doesNotMatch(guide, /\bagentrun (?:pi|agy)\b/);
+  assert.match(guide, /\bagentrun pi\b/);
+  assert.doesNotMatch(guide, /\bagentrun agy\b/);
   assert.match(cli(["--help"]).out, /^Usage: npx @parcha\/agentrun \[--port N\]/);
 });
 

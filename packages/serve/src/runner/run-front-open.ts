@@ -2,13 +2,19 @@
 // (RUN_ATTACH_CLIS): where it listens, the run's door it gives its clients, its hand-over under the run's claim for the
 // attach route, and its close. What differs by harness (its screen, a person's `!command` shell and its row, its
 // bounds) is the spec's to say (cli-run-spec.ts).
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { putAgentAttach } from "../agent-attach.js";
+import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import type { AttachCli, Claim } from "../store/store.js";
+import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
-import { type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
+import { KINDS } from "./journal-kinds.js";
+import { entriesOf } from "./loop.js";
 import type { HeldRedact } from "./redact.js";
 import { cutAhead } from "./run-cut-pool.js";
 
@@ -32,7 +38,7 @@ export interface RunFrontOpen {
   /** Whether the run is parking idle: its clients are told it paused (RUN_PAUSED). */
   readonly pausedIdle: () => boolean;
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "alive" | "backgroundMs" | "notice">;
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
 }
 
@@ -91,5 +97,33 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       // attach again.
       await opened.close(open.endedByPerson() ? RUN_ENDED : open.pausedIdle() ? RUN_PAUSED : SESSION_GONE);
     },
+  };
+}
+
+/** The idle pause of a run whose session takes clients (idle-pause.ts, `attaches`), a CLI's and pi's alike. `woken`: this
+ *  claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
+export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, attaches: boolean) {
+  // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
+  // in it: such a run stays held (idle-pause.ts).
+  const pauses = run.checkout !== "pull_request";
+  const woken = run.summary === IDLE_PAUSED_WORDS;
+  // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
+  // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
+  // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
+  const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
+  // An earlier claim that died before it opened the run's conversation left none to read, and no pause.
+  const pausedSinceEnd = async () => {
+    const journal = deps.journal(claim);
+    if (!(await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT))) return false;
+    return (await entriesOf(journal, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
+  };
+  const pausedOnce = woken || (attaches && pauses && claim.epoch > 1 && (await pausedSinceEnd()));
+  return {
+    woken,
+    pausedOnce,
+    options: (bounds?: { readonly attachIdleMs?: number; readonly attachFirstMs?: number }) => ({
+      ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
+      ...(pausedOnce ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
+    }),
   };
 }

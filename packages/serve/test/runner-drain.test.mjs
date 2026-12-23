@@ -93,6 +93,8 @@ async function holding(t, drainMs, { clients, keeps, wrap = (createLoop) => crea
     return runner.close();
   });
   const loop = await until(() => turns.loops[0]?.claim && turns.loops[0], "run-1 claimed, its turn in flight");
+  // The claim's first read of its rows is over: a row a test sends next is found by what the test names, never by it.
+  await loop.deps.delivered;
   await settled();
   return { server, runner, loop, events };
 }

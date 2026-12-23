@@ -32,6 +32,7 @@ type sys interface {
 	Exec(program string, argv, env []string) error
 	Kill(pid int, sig syscall.Signal) error
 	LiveProcs(uid int) (int, error)
+	OpenIPC(table string) (io.ReadCloser, error)
 	Sleep(d time.Duration)
 	Getuid() int
 	Own(dir string, owned func(int) bool, runner, uid, gid int, stderr io.Writer) bool
@@ -192,6 +193,10 @@ func (realSys) LiveProcs(uid int) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+func (realSys) OpenIPC(table string) (io.ReadCloser, error) {
+	return os.Open("/proc/sysvipc/" + table)
 }
 
 func (realSys) Sleep(d time.Duration) { time.Sleep(d) }

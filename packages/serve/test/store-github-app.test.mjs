@@ -214,7 +214,7 @@ test("the GitHub API base has one way in, a test runner's option: no api_url (or
   // pane-loop.ts (EXPERIMENTAL) reads the same spec deps for a pane's clone and its push_branch / open_pull_request.
   // operator-github.ts takes the same spec deps (OperatorGithubDeps, a Pick of them) for where a run's operator tokens are
   // revoked at its claim's release: the option as the specs and the run-process host hand it, never read from anywhere else.
-  assert.deepEqual(githubApi, ["runner/adapter-run-spec.ts", "runner/cli-run-spec.ts", "runner/github-app.ts", "runner/operator-github.ts", "runner/pane-loop.ts", "runner/pr-checkout.ts", "runner/run-child-deps.ts", "runner/run-child-host.ts", "server.ts"], "the spec deps (a test runner's option, which github-app.ts's doc names), carried to a run's process, the checkout's revoke beside the mint, the operator tokens' revoke at release, a pane's clone and push, and the server's own test seam");
+  assert.deepEqual(githubApi, ["runner/adapter-run-spec.ts", "runner/cli-run-spec.ts", "runner/github-app.ts", "runner/operator-github.ts", "runner/pane-loop.ts", "runner/pr-checkout.ts", "runner/run-child-deps.ts", "runner/run-child-host.ts", "runner/workflow-mcp.ts", "server.ts"], "the spec deps (a test runner's option, which github-app.ts's doc names), carried to a run's process, the checkout's revoke beside the mint, the operator tokens' revoke at release, a pane's clone and push, and the server's own test seam");
   // GitHub's site a run's pull request is fetched from (pr-checkout.ts), and a pane's repository is cloned from and pushed
   // to (pane-loop.ts), likewise: the spec deps' test option alone.
   const githubWeb = files.filter((f) => /\bgithubWeb\b/.test(text[f])).sort();
@@ -227,7 +227,7 @@ test("the GitHub API base has one way in, a test runner's option: no api_url (or
   // githubMcpOrigin (test/support.mjs startInProcessRunner); the CLI and the runner's main never name it; no environment
   // variable or flag maps onto it; absent, GitHub's hosted MCP.
   const githubMcpOrigin = files.filter((f) => /\bgithubMcpOrigin\b/.test(text[f])).sort();
-  assert.deepEqual(githubMcpOrigin, ["mcp-servers-store.ts", "mcp-store.ts", "runner/adapter-run-spec.ts", "runner/cli-run-spec.ts", "runner/mcp-claim.ts", "runner/mcp-run.ts", "runner/run-child-deps.ts", "runner/run-child-host.ts", "server.ts"], "the claim step's and registries' seam, the spec deps and mcpForClaim that hand it on (to a run's process too), and the server's own test seam");
+  assert.deepEqual(githubMcpOrigin, ["mcp-servers-store.ts", "mcp-store.ts", "runner/adapter-run-spec.ts", "runner/cli-run-spec.ts", "runner/mcp-claim.ts", "runner/mcp-run.ts", "runner/run-child-deps.ts", "runner/run-child-host.ts", "runner/workflow-mcp.ts", "server.ts"], "the claim step's and registries' seam, the spec deps and mcpForClaim that hand it on (to a run's process too), and the server's own test seam");
   for (const f of ["cli.ts", "runner/main.ts"]) assert.ok(!/githubMcpOrigin|GITHUB_MCP_ORIGIN|mcp-origin/i.test(text[f]), `${f} maps nothing onto it`);
   const lines = Object.entries(text).flatMap(([f, body]) => body.split("\n").map((line) => [f, line]));
   assert.deepEqual(lines.filter(([, line]) => /githubMcpOrigin|GITHUB_MCP_ORIGIN/.test(line) && /process\.env|\benv\[|\bargv\b|--[a-z]/.test(line)), [], "no environment variable or flag names it");

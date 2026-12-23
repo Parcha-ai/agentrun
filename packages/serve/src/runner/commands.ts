@@ -41,6 +41,8 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
   switch (kind) {
     case "stop":
     case "cancel":
+      // Sent under an Idempotency-Key, it carries that key's origin (`key`), so a retry finds it in the store.
+      if (body.key !== undefined && !text(body.key)) return `a ${kind}'s key is text`;
       return body.reason === undefined || typeof body.reason === "string" ? undefined : `a ${kind}'s reason is text`;
     case "steer":
       if (!text(body.text)) return "a steer needs its text";

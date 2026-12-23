@@ -15,13 +15,13 @@ import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { harnessOffers } from "../dist/harness.js";
 import { HARNESS_INSTALLS, installLine } from "../dist/harness-install.js";
 import { linkHarnesses, scratch } from "./support.mjs";
+import { checkedOffer } from "./harness-offer-support.mjs";
 
 const pinned = verifyCodexBinary(findCodex());
 const skip = pinned instanceof Error && env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" ? pinned.message : false;
 // Its label and promises are harness-one-table.test.mjs's: each case here reads what the offer says of its run.
 const codexOf = async (given) => {
-  const { label: _label, promises: _promises, ...offer } = (await harnessOffers(given)).find((h) => h.id === "codex");
-  return offer;
+  return checkedOffer((await harnessOffers(given)).find((h) => h.id === "codex"));
 };
 
 /** An offer with its models cut to the featured ones (model-form.ts FEATURED, first in the picker): the catalog's other
@@ -44,7 +44,7 @@ test("codex is offered on the pinned build: available with a model key, unavaila
 test("a Codex that is not the pinned build is unavailable as that, with the install line, even with a model key", { skip }, async (t) => {
   const dir = await scratch(t);
   const bin = join(dir, "codex");
-  await writeFile(bin, "#!/bin/sh\necho codex-cli 0.174.0\n");
+  await writeFile(bin, "#!/bin/sh\necho codex-cli 0.179.0\n");
   await chmod(bin, 0o755);
   const data = join(dir, "data");
   await linkHarnesses(data, { codexBin: bin });
@@ -53,5 +53,5 @@ test("a Codex that is not the pinned build is unavailable as that, with the inst
   assert.match(offer.reason, /is not the pinned build: its binary sha256 is [0-9a-f]{64}, not [0-9a-f]{64}/);
   // The offers are the start's, so the reason ends saying to restart AgentRun once the pinned build is installed.
   const line = installLine(join(data, "harnesses", "codex"), HARNESS_INSTALLS.codex.lock);
-  assert.ok(offer.reason.endsWith(`. Install @openai/codex@0.174.0 again with: ${line}; once the pinned build is installed, restart AgentRun.`), offer.reason);
+  assert.ok(offer.reason.endsWith(`. Install @openai/codex@0.179.0 again with: ${line}; once the pinned build is installed, restart AgentRun.`), offer.reason);
 });

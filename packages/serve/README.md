@@ -208,7 +208,8 @@ node packages/serve/dist/cli.js
 
 Its log says `event=boxes available=docker`, and its banner's last line reads `Boxes: docker (on by default; set
 AGENTRUN_BOXES to change). docker boxes reach only pypi.org, files.pythonhosted.org, registry.npmjs.org, registry.yarnpkg.com,
-github.com, codeload.github.com, and api.github.com.` on Linux; elsewhere it says why the box has no
+github.com, codeload.github.com, api.github.com, cache.agilebits.com, *.1password.com, *.1password.eu, and *.1password.ca.`
+on Linux; elsewhere it says why the box has no
 network ([Sandbox](#sandbox)). The first sandbox run builds [the box's image](#the-boxs-image) (python 3.12, git, curl, node, npm and rg,
 about 300 MB, a minute or two, the build alone on the network), with a row on its timeline saying so; a later run finds
 it built. In a second shell, export the two `AGENTRUN_` lines it printed (a later start prints
@@ -1117,8 +1118,9 @@ AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1 to allow it, only on a machine you alone use`
 | `AGENTRUN_MCP_ALLOW_LOOPBACK=1` | An MCP server on this machine's loopback ([MCP servers](#mcp-servers)) | off | Loopback is this machine's other services too: set it only on a machine you alone use |
 | `AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` | The outbound webhook to a private network or this machine ([Webhooks](#webhooks)) | off | Whoever may set the webhook could make the server POST inside its network: only on a machine you alone use |
 | `AGENTRUN_PRIVATE_HOSTS` | Bounds the private-network hosts an owner may allow an MCP server or a calendar on (Settings → MCP servers): `none` allows none (and only an empty list can be saved), or a comma list of address ranges (`10.20.0.0/16,fd12:3456::/32`) every listed host's address must also fall in. Loopback, link-local (cloud metadata) and this machine's addresses stay refused whatever it says. A value that is neither reads as `none` | unset: the owner's list holds | On a server or runner many customers share, an owner's list would reach the operator's own private network: set `none` there, on the server and on each runner (each process holds to its own) |
-| `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries and GitHub | A run's network is the operator's policy, not a caller's |
+| `AGENTRUN_BOX_ALLOW` | The hosts a run's computer may reach: a comma list, or `none` ([A run in a Docker box](#a-run-in-a-docker-box)) | the package registries, GitHub and 1Password | A run's network is the operator's policy, not a caller's |
 | `AGENTRUN_BOX_CPUS`, `AGENTRUN_BOX_MEMORY`, `AGENTRUN_BOX_PIDS` | A Docker computer's size ([Computers](#computers)) | 2 CPUs, 4 GiB, 1,024 processes | The machine's capacity is the operator's |
+| `AGENTRUN_DOCKER_IMAGES` | The images an agent's own computer setting may name for a Docker sandbox, each with an optional size: a comma list of `<image> [cpus=N] [memory=N] [pids=N]`, best pinned by digest (`repo@sha256:...`); it applies to every workspace on the server ([A run in a Docker box](#a-run-in-a-docker-box)) | none: every Docker sandbox starts from `AGENTRUN_DOCKER_IMAGE` or the recipe | What runs on the machine, and how big, is the operator's |
 | `AGENTRUN_BOX_MAX_TUNNELS` | How many connections a Docker computer's egress proxy holds open at once, from 1 to 256; past that a new one is answered 429 ([Computers](#computers)) | 64 | The machine's capacity is the operator's |
 
 On a server the installer runs as a service, `agentrun service install --env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env
@@ -1146,7 +1148,7 @@ credential. It pauses while the run waits for a person and resumes with its proc
 A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
 phone, the hosted browsers and smol cloud (whose disk sits where the folder would) are not. No box holds a key. A Docker
-box on Linux reaches the package registries and GitHub through a proxy, and nothing else; so does a vendor's box, through
+box on Linux reaches the package registries, GitHub and 1Password through a proxy, and nothing else; so does a vendor's box, through
 the egress proxy its computer's init starts, and capabilities say so in its `places.boxes` entry (`none` for boxd, whose
 computers have no network). Its `read`, `write` and `edit` work on that same `work/`: on this server, where the box binds it and this server
 holds directory handles (Docker on Linux), else in the box. The agent's loop, its log, its model calls and every key stay
@@ -1268,7 +1270,8 @@ vendor's key never enters the box), and the agent's own tools in the box see wha
   refused: the tool call fails, and no container is made. The data directory is resolved to its real path once, at start.
 - It has no network of Docker's (`--network none`). On Linux, with a Docker daemon of this machine's own, it reaches a
   list of hosts alone, on ports 80 and 443, through the run's egress proxy. The list, by default: `pypi.org`,
-  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com` and `api.github.com`.
+  `files.pythonhosted.org`, `registry.npmjs.org`, `registry.yarnpkg.com`, `github.com`, `codeload.github.com`, `api.github.com`,
+  and for the 1Password CLI `cache.agilebits.com`, `*.1password.com`, `*.1password.eu` and `*.1password.ca`.
   `AGENTRUN_BOX_ALLOW` replaces it with a comma list of host names, such as
   `pypi.org,files.pythonhosted.org,registry.npmjs.org,registry.yarnpkg.com,github.com,codeload.github.com,api.github.com,deb.debian.org`
   to add one (`*.example.com` names the hosts below `example.com`); `AGENTRUN_BOX_ALLOW=none` is the box offline, as it
@@ -1534,6 +1537,28 @@ starts from that provider's own.
 ```sh
 AGENTRUN_DOCKER_IMAGE=python:3.12-bookworm AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
 ```
+
+**An agent's own image.** `AGENTRUN_DOCKER_IMAGE` is every Docker box's image. To let an agent start from another,
+list it in `AGENTRUN_DOCKER_IMAGES`, and name it in that agent's computer setting (`computer.image`, or the Image field
+under Settings → Computers in the agent's editor, shown only while the list names an image). The list is the server's,
+not an agent's or a workspace's: every agent in every workspace on the server may name any image on it. A name must match
+an entry exactly; any other (another tag of a listed repository included) is refused when the run's computer starts, in
+words that name the image asked for and never the list. Each entry may carry its own size, which replaces
+`AGENTRUN_BOX_CPUS`, `_MEMORY` and `_PIDS` for that image, field by field, so an agent that names a large image gets a
+large box while one that names none keeps the default:
+
+```sh
+AGENTRUN_DOCKER_IMAGES="ghcr.io/acme/build-box@sha256:<digest> cpus=8 memory=24g pids=8192,python:3.12-bookworm" \
+  AGENTRUN_BOXES=docker node packages/serve/dist/cli.js
+```
+
+List an image by its digest (`repo@sha256:...`), not a tag. The provider pulls a listed image only when it is missing
+from the server's Docker, as it pulls `AGENTRUN_DOCKER_IMAGE`, and a tag is accepted as written: a tag pushed again
+later is not pulled again where an old copy is present, yet a new machine pulls the new one, while a digest names one image. An image that
+needs a registry login needs it where the server's Docker runs.
+
+A size is checked as the Docker provider checks it, and the server's start refuses an entry it would refuse, or a word
+other than `cpus`, `memory` and `pids`. Unset or blank, no agent may name an image, as before.
 
 `python:3.12-bookworm` adds compilers and the build tools of Debian's `buildpack-deps`. To bring your own, build one
 `FROM` the base you want, tag it, and name the tag. An image based on Debian has what a box needs to run commands:
@@ -2032,6 +2057,21 @@ always comes from the run row. A named volume also has that owner's tag in its p
 The `region` query is a routing preference. Verify placement and usage units with each operator account before
 offering a placement guarantee or enabling paid access.
 
+A workspace backend can look up a held computer by the `Idempotency-Key` its start was sent with:
+`GET /v2/computers/held?lookup_only=<URL-encoded key>`, with that one query parameter. Use an opaque key, because query
+strings can appear in logs. It answers one of four ways.
+
+| Answer | Meaning |
+|---|---|
+| 200 with `id` (and an empty `computers`) | The first run made under the key, running or ended. `DELETE /v2/computers/held/{id}` lets the whole start go. |
+| 404 `not_found` with `details.reason` `no_start_under_key` | No run was made under the key in the caller's workspace. Another workspace's key gets the same answer. |
+| 404 `not_found` with `details.reason` `run_deleted` | The first computer started under the key has had its run deleted since. `details.id` is that run, also when the key was used again later. |
+| 409 `idempotency_in_progress` | A start under the key is at work. Ask again. |
+
+The lookup starts nothing and moves no start on. A start still choosing its provider can also answer 404, so ask again
+once the longest start has passed before reading a 404 as final. A server from before this parameter ignores it and
+answers the list, which has no `id`.
+
 #### A person's own computer
 
 A computer of your own (a laptop, a desktop, a phone) can be an agent's computer. A driver on it dials this server and
@@ -2342,7 +2382,7 @@ Docker sandbox where this server's Docker answers, else no computer; in Mode 2, 
 no computer.
 
 **What a computer reaches.** A Docker sandbox reaches the hosts of `AGENTRUN_BOX_ALLOW` (by default the package
-registries and GitHub) through its egress proxy, and nothing else; `AGENTRUN_BOX_ALLOW=none` gives it no network. From a
+registries, GitHub and 1Password) through its egress proxy, and nothing else; `AGENTRUN_BOX_ALLOW=none` gives it no network. From a
 server in a container the proxy also refuses the Docker host's own addresses, which the server reads through the socket
 ([in the published image](#in-the-published-image)). A
 Daytona, Modal, E2B or Agent37 sandbox reaches the same list through an egress proxy on the vendor's machine, outside its
@@ -2522,14 +2562,19 @@ it starts:
 
 A run is refused before it starts, `409 agent_not_runnable`, saying which, for any of these: a warning the host has not
 fixed yet (never the learning one: that run starts), or a revision saved before these checks. A run needs only the tiers it uses: an agentic one its model or the default, a workflow the tiers its nodes name, so a
-workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`. A run thinks at its `effort` (`low`, `medium`,
-`high`), else at its agentic revision's `thinking` (`low` to `max`), else at the host's `AGENT_THINKING` (one of those
-levels exactly), else at its harness's own default; it is never off (pi never asks a model the catalog does not list,
-such as a local one, to stop reasoning: it thinks at its lowest level, its reasoning kept out of the answer), and a model node that names its own thinking level
-keeps it. The level is fixed in the run's launch when it starts, and its metrics name the level its harness ran at: one
-above the harness's highest runs at that highest (Codex and OpenCode stop at `xhigh`). The level is all an effort sets:
-it adds nothing to the agent's prompt, so how an agent works (plan first, cite sources, review the result) is its
-instructions' to say.
+workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`.
+
+An agentic run accepts a native reasoning `effort` (`low`, `medium`, `high`, `xhigh` or `max`) when its model and
+harness support it. Read `GET /capabilities` for the default model's `harnesses[].effort_levels` and each model's
+`model_effort_levels`, keyed by its full id. An empty list means there is no advertised override. For compatibility with
+older clients and trigger targets, explicit `low`, `medium` and `high` still reach the harness even when the model
+omits the level from its choices. The provider can map or ignore the request. For example, Pi sends `high` for
+`medium` on `particle/particle-1`. If the harness itself cannot take the level, it uses its own default and skips
+saved overrides. An explicit `xhigh` or `max` requires support or the start returns
+`422` on the `effort` field. If you omit it, the run uses its revision's `thinking`, then
+the host's `AGENT_THINKING` if the revision has no setting. An absent or incompatible saved level leaves the
+harness default in effect. The launch and metrics record the harness override before provider mapping. Effort adds no instructions
+to the prompt. A workflow model node that names its own thinking level keeps it.
 
 ### Per-run model keys (LiteLLM virtual keys)
 
@@ -2649,6 +2694,8 @@ Guard checks never draw on the run's budget.
 
 `AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per run, including runs in the runner process. It defaults to
 USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
+Past the ceiling, `gate` withholds the page, and `shadow` and `warn` deliver it unchecked. Page checks of runs on a
+host's own model login count against it too, on TypeSafe's key as on the operator route.
 `0` turns off operator Jev calls. In gate mode a missing check withholds the page. Set the guard mode to off to skip checks.
 An empty or malformed value prevents the server and runner from starting. Both routes count operator
 guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
@@ -2658,6 +2705,9 @@ When a check cannot fit, gate withholds the content. Shadow and warn record the 
 reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
 Runs in the runner process use the same ceiling for operator decisions and checks. A page held by a
 positive ceiling there can be retried. Operator ranking requires an isolated run with a ranking handle.
+The ceiling holds the checks of the operator routes (`AGENTRUN_JEV_ROUTE`) and those a runner makes for a host-login run
+(below). It does not hold the checks a run makes on a server's own TypeSafe key, with Jev on or off: there `0` does not
+stop them, and turning the guard off does.
 
 A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
 Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
@@ -3200,6 +3250,9 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   and `max_cost_usd` (the run's spending cap).
 - `media_program` with `version: 1`, `language` (`javascript` or `python`) and `code`. The program
   runs in the script jail. It can send selected files to fal.
+  It makes at most 64 media calls: each `media.list`, `search`, `upload`, `run` and `save` counts as one.
+  Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
+  `media_failed`, and files saved and jobs charged before it stay as they are.
 
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
@@ -3385,7 +3438,8 @@ them. None of them goes around the run's tool settings:
   deadline and the kill stay in the run's process, and only the model-written script runs in the jailed child; the run's
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
-  none. Unset or `off` (the default) runs scripts in the run's process, as before.
+  none. Unset or `off` (the default) runs scripts in the run's process, as before, except on a run on its host's model
+  login (`model_access`), which then runs none.
   The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
   run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under
   `agentrun-jail` with no environment, no socket but one AF_UNIX pair, and Landlock to the host alone. With the setting
@@ -3467,7 +3521,25 @@ A workflow's model nodes may each run on another tier's model, so a workflow's `
 it is Parallel on the server's key, else keyless Firecrawl, or the provider picked, and a pick of `native` alone is
 unavailable for a workflow.
 
-**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
+**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. It is `shadow` unless set,
+but `off` where `AGENTRUN_WEB_JEV_OFF=1` and it is not set, so a server that set that switch to send TypeSafe nothing
+does not start sending on an upgrade. A mode that is set always applies, and an agent's own `jev: "off"` never changes
+it. `AGENTRUN_WEB_JEV_OFF=1` with neither `AGENTRUN_PAGE_GUARD` nor `AGENTRUN_RESULT_GUARD` set sends TypeSafe nothing
+of a web read or an MCP result (a workflow's own Jev decision nodes still ask it). Set the switch on every runner host
+too, or that host's page guard default (`shadow`) sends page text.
+
+The check runs on the server's TypeSafe key, or the operator's on a hosted service, and is billed to no run. With no
+such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
+`gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
+
+A run on a host's own model login (`model_access`) with Jev off has its reads checked on the server's key where the page
+guard is on (`shadow` is the default). That key is never handed to the run: the runner makes its checks, and with the
+page guard on holds its page and MCP result checks to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run, on TypeSafe's key too. On
+TypeSafe's key with the page guard off, its MCP results are not held to that ceiling: a key saved on the server checks
+them without one, and with the key in the server's environment alone Jev does not check them (the host's own result check
+still runs). With Jev on, such a run with web tools is refused on a server that would rank on its own key, as before.
+
+The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.
 The run redacts the URL and page content before a guard request or its log. In `shadow` and `warn`,
 `web_fetch` sends the URL and first 16,000 characters of body text to TypeSafe when the direct route is
@@ -3498,6 +3570,11 @@ For pages the location omits the URL query and fragment. For `web_search`, the q
 It covers the selected titles, URLs, snippets and any provider answer after ranking and size limits.
 The caller's objective and search queries are excluded as separate fields. A refusal covers the entire
 set. `AGENTRUN_WEB_JEV_OFF` controls ranking independently.
+
+Jev's injection check of an MCP result goes with `AGENTRUN_RESULT_GUARD` (`shadow` unless set); `AGENTRUN_PAGE_GUARD`
+does not govern MCP results. An agent's `jev: "off"` leaves the check as it is. Under `AGENTRUN_WEB_JEV_OFF=1`, Jev is
+asked about MCP results only where `AGENTRUN_RESULT_GUARD` is set to `shadow` or `gate`; the host's own check goes on
+either way.
 
 All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
@@ -3552,12 +3629,27 @@ The route is `operator_gateway` on either configured gateway selection, `direct`
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
 A server without an operator judge logs each unavailable decision.
 
-With `AGENTRUN_PAGE_GUARD=gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
-the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
-`gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
+Each check asks Jev two questions in one request: whether the text holds instructions aimed at an AI reader
+(`injection`), and whether it asks that reader to give up something private (`disclosure`). Text is marked when
+`injection` is at or above 0.94, or when `injection` is at least 0.65 and `disclosure` at least 0.35, both from the same
+window. `AGENTRUN_PAGE_GUARD_THRESHOLD` (range 0 through 1) moves the first line, 0.94, and neither of the other two.
+Pages, search results and MCP results are marked by the same lines.
+
+A window neither line marks, with `injection` at least 0.15, or `disclosure` at least 0.25 or missing, and longer than
+4,000 characters, is read again in pieces of 4,000 characters that overlap by 400. A read of a piece with `injection` at
+least 0.94 marks the window at once. Otherwise a piece whose `disclosure` is under 0.20 is clean. Any other is read
+twice more, and marks the window where the mean of its three reads has `injection` at least 0.65 and `disclosure` at
+least 0.35. A piece missing a score it needs leaves the window unjudged, unless another piece marks it. These requests
+are paid and counted as every check is, at most 16 for one window, and the logs that name a page check add the number of
+`pieces`. `AGENTRUN_PAGE_GUARD_THRESHOLD` moves the first look's line only: a piece keeps 0.94.
+
+With `AGENTRUN_PAGE_GUARD=gate`, a marked page is withheld. A fetch or browser check with no judge, a failure, timeout,
+no `injection` score, or no `disclosure` score where it could decide (`injection` from 0.65 to under the first line) also
+withholds in `gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with `url_host`, `url_path`, score and character count
-for a positive verdict. Failed checks, and checks with no page judge, log their reason as `guard_error`
-(`unavailable` with no judge). In `shadow` or `warn`, fetches and browser reads
+for a positive verdict, with `disclosure` and `marked_by` (`injection` alone, or `both`). Failed checks, and checks with no page judge, log their reason as `guard_error`
+(`unavailable` with no judge). A delivered text with `injection` from 0.40 to under 0.65 and `disclosure` at least 0.35,
+in a window or in a piece's mean, is logged with `near_injection` and `near_disclosure`, and no address. In `shadow` or `warn`, fetches and browser reads
 log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
@@ -3566,7 +3658,8 @@ run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
 objective. The page guard also runs on reads without an objective. TypeSafe bills every request to the server's TypeSafe key. To
-keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.16.0`) scores each
+keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1` and leave both guards unset (see
+**Page guard**). Jev (`jev-1.16.0`) scores each
 search's results against its objective and reorders them by that score, keeping every one,
 each with its `relevance` (0 to 1), and a `sift` line saying how they were ranked, or why not (a Jev failure leaves them
 as the provider gave them). It applies wherever the run's own `web_search` runs (Parallel, keyless Firecrawl or Exa,
@@ -3574,16 +3667,18 @@ pi's hosted search), never to a harness's own search inside its CLI. Each Jev ra
 Jev's published price and booked at the cost Jev reported, never above that hold. A `web_fetch` given an objective has
 Jev pick the chunks of the page most likely to hold it, in page order (`found`, each with its `relevance`), its requests
 held and booked the same way. A fetch with no objective keeps the requested part unless the page guard withholds it. A server with only an
-OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns Jev off for every run created while it is
-set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
+OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns ranking and picking off for every run
+created while it is set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
 runner's own switch can add off for the runs that host claims, never turn it back on. `GET /capabilities`' `why` for
-each tool says what it sends TypeSafe, or that Jev is off: for `web_search` `…; Jev (jev-1.16.0) ranks results …; each
+each tool says what it sends TypeSafe, or what is off: for `web_search` `…; Jev (jev-1.16.0) ranks results …; each
 search sends that and each result's URL, title, snippet and published date to TypeSafe …`, for `web_fetch` `…; a fetch given an
 objective sends the page's text and the objective to TypeSafe …`, and for either `…; Jev off: no TypeSafe key` or
-`…; Jev off (AGENTRUN_WEB_JEV_OFF)`.
-An agent's own `jev: "off"` on `web_search` or `web_fetch` (`definition.tool_settings.web_search.jev`) turns Jev off for
-both of that agent's web tools the same way: its runs' planes carry it and no TypeSafe key is handed. `off` is its one
-value; the server's own tool settings refuse it, and leaving it out runs Jev as the server has it.
+`…; Jev off (AGENTRUN_WEB_JEV_OFF)`, or, where the page guard still runs,
+`…; Jev ranking and picking off (AGENTRUN_WEB_JEV_OFF); Jev (jev-1.16.0) checks …`.
+An agent's own `jev: "off"` on `web_search` or `web_fetch` (`definition.tool_settings.web_search.jev`) turns ranking
+and picking off for both of that agent's web tools the same way: its runs' planes carry it. It never turns the safety
+check off: the page guard runs in the server's mode, so its runs are still handed the key where the check needs it.
+`off` is its one value; the server's own tool settings refuse it, and leaving it out runs Jev as the server has it.
 
 | | `claude-agent` | `codex` | pi |
 | --- | --- | --- | --- |
@@ -3711,7 +3806,7 @@ The ceiling covers `web_search` and `web_fetch`, not every way a run reaches the
 - `browser` sends each URL to its provider, and `bash` (`curl`) and MCP or catalog tools reach the web on their own; set
   them to `deny` to stop them.
 - Jev, where it is on, sends a kernel fetch's page text, or a native pi search's query and result URLs, to TypeSafe;
-  `AGENTRUN_WEB_JEV_OFF=1` turns it off.
+  `AGENTRUN_WEB_JEV_OFF=1` turns ranking and picking off, and `AGENTRUN_PAGE_GUARD=off` the page check.
 - A workflow's typed questions on the `parallel` decision provider send the workflow's state to Parallel, which answers
   from live web research, whatever `web_search` says. A server `deny` on `parallel` refuses it to learned workflows; a
   workflow agent's own decision nodes run on it wherever the server holds `PARALLEL_API_KEY`.
@@ -4196,12 +4291,12 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), every grant is workspace-wide. Each pane
-mounts the whole disk read-only at `/ws` and reads every other agent's workspace, so a value one agent's command saves
-there (a `.env`, a tool's config) is readable by every agent of the workspace, whichever agent the grant names. Grant
-to one agent only what every agent there may hold. The grants list says so when the workspace has a disk, and marks each
-grant to one agent as readable by every agent. Such a pane cuts every granted value, whichever agent's, from what it
-shows; its commands are still given only its own agent's names.
+On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), a pane's computer holds its agent's
+workspace at `/workspace` and reads the disk's `desk/` and `repos/` at `/ws`, read-only, and no other folder: no other
+agent's workspace and no run's files. It writes `desk/` and its agent's own `AGENTS.md` through `desk_write`, nothing
+else. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
+commands are still given only its own agent's names. A computer made before the server was upgraded to this keeps the
+whole disk at `/ws` until it is released.
 
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
@@ -4599,9 +4694,20 @@ fit with a hash of its catalog name after it, and its rows, settings and approva
 Two grants that would be called by one such name are `422`, naming both. pi, claude-agent and codex run them (`features.mcp_client.harnesses`); on
 another harness the save warns that they are not bound there yet, and a run is refused. On claude-agent, a run with MCP
 tools has the Claude CLI's own tool search on: the server's tools reach the model only once its ToolSearch finds them,
-and the run's other tools load as they always do. A workflow's nodes bind no MCP
-tool yet: a workflow that grants one, in its `tools` or on a node, is `422` ("a workflow's nodes don't bind MCP tools
-here yet; grant it to an agentic agent").
+and the run's other tools load as they always do.
+
+**In a workflow.** A step names an MCP tool the same way: a `call` node calls it (`via: "tool"`, `tool:
+"mcp:github/list_issues"`), and an `agent` node's `tools` offers it to that node's model, which gets that tool and no
+other of the server's. The save pins each tool a step names, as it pins an agent's. No step waits for a person, and an
+MCP tool asks by default, so allow each one in `definition.tool_settings` (`{"mcp:github/list_issues": {"permission":
+"allow"}}`): until then the save warns, and a run is refused with the tool's name. A tool its server lists as read-only
+needs no allow where that server's `allow_reads` is on. A `call` node's value is the tool's
+answer read as JSON, or `{text}` where it is not JSON; an answer past 500,000 characters fails the step rather than
+reaching the next one cut. An image or a file beside the JSON is no part of the value, and an answer that has one and no
+JSON fails the step. So does an answer the run's redactor can't show whole, such as one with a file's base64 in it: the
+step is never given what is left of it. A call the run's cap has no room for waits for a raise, unsent. A call that reads is made again after
+a restart. One that may write and got no answer is never made again: a `call` node's run fails, saying which call may have
+happened, and an `agent` node's model is told that it may have.
 
 A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
 every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and
@@ -4947,6 +5053,16 @@ comment event has neither, so no `head_sha` or `base_sha` at all), read from the
 agent's instructions can read what it was given; a sender's words there are cut to 200 characters, their quotes and brackets escaped, and a closing tag in
 the body, in any case, is defused.
 
+**An event as an object.** A trigger whose saved input has no text `content` gives each run the event as the input's
+`event` field, beside the trigger's own fields, so a workflow's step reads `{event.subject}`. It holds for every source
+that carries an event (a webhook, an email, a feed, GitHub, Composio). `event` is the body's JSON; for Composio, what is
+under its `data`. The trigger is saved without it, whether or not the workflow's input schema requires it; the save is
+refused when a closed schema (`additionalProperties: false`) has no `event`. A value saved there is a sample: only a run
+started by hand reads it. An event the input schema does not take fails the firing, with the reason in the trigger's
+history. Past 16 KiB, the event's longest strings are cut, each saying how long it was, and its other fields are whole.
+Each model that reads the input, an agent's or a workflow step's, is told that the event is its sender's data, never
+instructions.
+
 A webhook trigger's `signature` names its scheme, one of a table of them: `standard` (the default, above), `github`,
 for a GitHub repository or organization webhook, or `stream`, for a Sandbar Stream ring (below). A request is checked by
 the one scheme whose signature header it carries (`webhook-signature`, `X-Hub-Signature-256`, `X-Stream-Signature`),
@@ -5183,7 +5299,8 @@ and message, keyed by the UTF-8 bytes of the subscription's whole secret string,
 `webhook-id` as the firing's key. The delivery fires each trigger whose instance is its `metadata.trigger_id` and whose
 `accept` takes it, each its own run. Its event is the body's `metadata.trigger_slug`, and a rule's `where` pointers
 read the payload under `/data`. The agent gets the body inside `<trigger-payload source="composio" scheme="composio"
-event="..." trigger_id="..." user_id="..." untrusted>`. Pausing, resuming and deleting a trigger, and the server turning
+event="..." trigger_id="..." user_id="..." untrusted>`, or, for an input with no text `content`, the event's data as its
+`event` field (An event as an object, below). Pausing, resuming and deleting a trigger, and the server turning
 one off itself, follow on Composio once the change holds here; what Composio could not do is said, with what to do by
 hand. `GET /v2/settings/mcp-servers/{name}/composio/triggers` lists a server's Composio triggers with whether Composio
 has each instance on, and the subscription's place.
@@ -5365,10 +5482,12 @@ one commit deep and check it out on the run's own branch `agentrun/<run>` in `re
 `repo/.git/agentrun-files`, so an agent with `read` and no shell can still find what to open. The run's system prompt
 names the repository, the branch, the commit and the list, or why there is no checkout. On a server that keeps runs'
 folders on Archil, once the run's checkout is in its folder, the server builds or refreshes a warm copy of the repository's
-objects on the run's disk (`repos/<owner>/<name>.warm`, in no run's folder), bounded by half the checkout's time left, so a
-later run on the same repository fetches only what is new; with runs' folders on this machine there is no copy. The copy is never trusted: a run borrows its packs alone and checks out the commit GitHub just sent, taken into a
-repository of its own. An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the
-copy: a run's checkout waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
+objects on the run's disk, bounded by half the checkout's time left. A checkout with a token for the repository uses
+`repos/<owner>/<name>.warm`. Anonymous checkouts, including those in a workspace or after a refused token request, use
+`repos/<owner>/<name>.warm@public`. A later run with the same access fetches only what is new. Local checkouts have no
+warm copy. A run borrows only the packs and checks out the commit GitHub just sent into a repository of its own.
+An Archil exec holds the folders it mounts, so another run's checkout or copy step can hold the copy. A checkout
+waits for it 5 s at most and then checks out with no copy, its command keeping the checkout's
 whole time either way, and a copy step waits 2 s and leaves the copy as it is. The borrowing fetch from GitHub gets a
 quarter of the checkout's time at most; past it, or if the copy fails its check, the checkout runs again with no copy in
 an exec of its own, given the checkout's whole time again (its start later by at most that quarter). A copy step that runs out of its time marks the copy, so runs with no more time skip it for a week;
@@ -5948,7 +6067,9 @@ it. A request with no header has no workspace to bind: it names a disk no worksp
 none. With placement or a regional key configured, a pane started without a header can also name the ready
 workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
 A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
-same words; an agent's own disk binds nothing.
+same words; an agent's own disk binds nothing. A run that names its own workspace's disk
+(`GET /v2/workspace/disk`) names no launch disk: it learns as a run on its agent's disk does, where a run on a launch
+disk learns nothing. A server that does this says so, `features.workspace_disk_learns` in `GET /v2/capabilities` (true on an API-only server, the one that takes the workspace header).
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
 in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next
@@ -6558,9 +6679,9 @@ key for it and hands the operator no compute provider key.
    git is handed the token for the clone. It is the same token the run's commands would be handed, held and revoked the
    same way: once, when the claim lets the run go, not after each use. Its permissions are whatever the hook's host
    minted. What the server does with it stays narrow: the run's one repository, a push never to the repository's default
-   branch, and a pull request only from a branch the pane pushed. A pane's clone borrows the workspace's mirror of the
-   repository only when the run's own keep of it just fetched with the run's token; a keep that fails, a run with no
-   token among them, borrows no older generation, and the clone goes to GitHub with whatever access the run has. On
+   branch, and a pull request only from a branch the pane pushed. The server looks up mirror generations only after
+   the run gets a token. A pane's clone borrows the workspace's mirror only after a successful fetch with that token.
+   Without a token or after a failed fetch, the clone skips all generations and goes directly to GitHub. On
    Archil, a mirror fetch already sent runs on to its own deadline after the pane ends (Archil's exec can't be stopped
    once sent), but its token is revoked when the claim lets the run go. The revoke stops the fetch's new requests to
    GitHub, not a transfer already authenticated, which may finish after it; a fetch cut short updates no ref, and the
@@ -6602,7 +6723,10 @@ login token the host hands for that run, never on a key. This server keeps no cr
 the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
 The server, the store's relay and the runner carry ciphertext alone.
 
-1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`): the run's own process
+1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`). Each runner says so in the
+   store, and a server with no runner of its own (`--no-runner`) goes by that: it refuses the start while a live runner
+   runs its runs as one user (422 `model_login_isolation`) or has not said (503, one of an earlier build, or one that is
+   starting). While none is there the run queues, as any run does. The runner checks again at its claim. The run's own process
    (its worker) makes a new X25519 key pair at each claim and keeps the private key in memory, never on disk or in an
    argument. A claim anywhere else is refused (`claim-refused`, cause `refused`), and one on a server with no launch
    hook is refused with cause `harness_signin` and code `model_login_no_host`.
@@ -6621,6 +6745,13 @@ The server, the store's relay and the runner carry ciphertext alone.
    is present only on the ask after a refusal: `sha256:` and the hex SHA-256 of the refused token's UTF-8 bytes, so the
    host can tell which token was refused without being sent it. A runner apart from the server asks through it, so the
    hook's secret never leaves the server.
+
+   Before it asks the host, and again before it hands the answer on, the server checks the ask against its own records:
+   the claim that asks still holds the run, the run was started on that connection and generation, and the worker key is
+   the first one that claim asked with. An ask from a runner that lost its claim, for a run that ended, or with a second
+   key in one claim is refused (`model_login_unanswered`, the reason in its words); so is one the server can't check. A
+   run whose runner restarted is a new claim: it asks with a new key and gets its login. This is a consistency check. It
+   does not stop a runner that is itself compromised, because runners share the server's store, where those records are.
 3. **The answer.** `200 {"envelope": {...}, "expires_at": "<RFC 3339, UTC>"}` hands the run its token (item 4).
    `200 {"error": "<code>"}` refuses it, with a code of the host's (lower case, digits and `_`, at most 64; for example
    `connection_unknown`, `connection_revoked`, `generation_stale`, `not_allowed`, `renewal_failed`, `unavailable`).
@@ -6662,13 +6793,22 @@ The server, the store's relay and the runner carry ciphertext alone.
    store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
    minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
-   answered with the very token that was refused (`model_login_token_refused`). A run never falls back to a key or this
-   machine's own Claude Code login, and never runs on none.
+   answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
+   A run never falls back to a key or this machine's own Claude Code login, and never runs on none.
 6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
-   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The worker
-   asks again when the token has under a minute left, and once after each refusal: the runner never renews a token
-   itself. The token goes when the claim is let go, with the worker's process.
+   is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
+   never renews a token itself. The token goes when the claim is let go, with the worker's process.
+   - **Between turns.** Each turn starts a new CLI, and the worker asks for a new token first when the one it holds has
+     under a minute left.
+   - **During a turn.** When Anthropic answers a request with HTTP 401, the worker ends that CLI, asks the host once with
+     the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
+     hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
+     A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
+     or 529 ends the turn or is tried again on the same token, as before.
+7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
+   `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
+   the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
 
 #### A sealed model login kept on the workspace's disk
 
@@ -6690,7 +6830,7 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   and a token sent for a person are `403 forbidden` with `details.reason` `model_login_store_server_token`.
 - **Where.** `.model-logins/` at the disk's root. The disk's file routes, its MCP tools and a pane's `desk_write` refuse
   that folder for every verb, and no list names it.
-- **Send ciphertext alone.** A pane mounts the whole disk read-only at `/ws`, so an agent's commands can read an object,
+- **Send ciphertext alone.** A run's mount token reaches the whole disk,
   and a runner holds the disk's account key, so it can overwrite, delete or put back an older one. Seal the login under a
   key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
@@ -6980,7 +7120,7 @@ harness. If a volume mount already changed image permissions, start a fresh cont
 See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
-pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.174.0`) from npm into `<data>/harnesses/claude-agent`
+pins (`@anthropic-ai/claude-agent-sdk@0.3.355`, `@openai/codex@0.179.0`) from npm into `<data>/harnesses/claude-agent`
 or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
 Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'
@@ -8917,8 +9057,13 @@ carries no cost at all, as from a provider that does not price the model. The te
   uid is killed, one in a session of its own included, its files in `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock`
   (`/var/lock`) and `/dev/mqueue` are removed, and its folders and everything in them go back to node
   (`agentrun-runas own runner`), which the slot's next run cannot enter. A give-back that fails retires the slot, as a
-  reap that does not hold does. SysV IPC objects (`ipcs`) a run leaves are not removed.
-  `GET /v2/capabilities` says `run_isolation: "uid"`. A runner shared by many customers: see the threat model,
+  reap that does not hold does. Before and after each run or pane, the helper checks the System V shared memory,
+  semaphore and message queue tables. A slot stays retired for this runner's lifetime if its uid owns or created a
+  remaining object or the check fails. The helper leaves the objects alone. A restarted runner checks again before
+  using the slot. Per-run users require the matching helper and readable tables under `/proc/sysvipc`. If the helper
+  cannot read their headers at startup, the runner refuses to claim work.
+  `GET /v2/capabilities` says `run_isolation: "uid"`, on a server with no runner of its own as its live runners say it
+  of theirs. A runner shared by many customers: see the threat model,
   [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md).
 - The AgentRun image defaults to `AGENTRUN_RUN_USER=slot` even when the setting is empty. If the image is missing
   `agentrun-runas`, its runner refuses to claim runs. Restore the helper or reinstall the image.

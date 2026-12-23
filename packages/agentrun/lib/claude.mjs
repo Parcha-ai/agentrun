@@ -18,19 +18,19 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, cancelUnattached, CLOSE_MS, endOf, goOn, ID, paneUp, probe, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
  *  hold the Claude Code CLI it bundles, CLAUDE_VERSION (its CLAUDE_CODE_VERSION). A test holds the three equal. */
-export const CLAUDE_SDK_VERSION = "0.3.286";
-export const CLAUDE_VERSION = "2.1.286";
+export const CLAUDE_SDK_VERSION = "0.3.355";
+export const CLAUDE_VERSION = "2.1.355";
 /** Each platform package's npm integrity at CLAUDE_SDK_VERSION (`@anthropic-ai/claude-agent-sdk-<platform>`, the lockfile's). */
 export const CLAUDE_INTEGRITY = Object.freeze({
-  "linux-x64": "sha512-kNczbWhWJ1G8sPRZd4Nsx/Ozr/kx16lT2NGp/EEmTV4Hn732xfLkUOlg+tFcS78i6lOPBknjDB/cz/J5Ha4wDQ==",
-  "linux-arm64": "sha512-3h+WWGek9beZ6i1qbIjjwYEFbs46D6qumjSBc6cLsEvnufcoi7mc0iBwbFSh9yRb3upxoi4ZTJdl53T3gLTdUQ==",
-  "darwin-x64": "sha512-eMdni7sy1ud2IISI4QSsfVBCxotzSe62zCGdXISejL9MxDIwcRgEGZpO5OV+j7t8mNGMTe6Opl1t/3Z/1RUJaQ==",
-  "darwin-arm64": "sha512-gkxWcJ+Z23UxwghI1V3dL09PkELIZmB2vPelR8XsdfhS+yP1KvoW7FThvRLojcxXb3fj0ddYawjQSQYIkXFbxw==",
+  "linux-x64": "sha512-BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg==",
+  "linux-arm64": "sha512-jWqtzC2hGof1E0xSt5j8t0lpjmApx5vLRuRxDKcqvlb0cdoF8v25Zy6Cp4AAk8Y5USHQHj7VmbWOuso4vH6K/g==",
+  "darwin-x64": "sha512-rqrXcJsK7VEICMDGyyafbJzHvpYgY/NQn6y1ZwOBLZiVZdZUyPHOMPCS/nTQCNrnLRvhukvHzfN5Fs09exhRrQ==",
+  "darwin-arm64": "sha512-QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA==",
 });
 /** Where the pinned CLI for `platform` is kept: the package's one file, `package/claude`. */
 const pinnedDir = (env, platform) => join(cacheOf(env), "claude", `${CLAUDE_VERSION}-${platform}`);
@@ -82,9 +82,9 @@ function frameOf(op, payload) {
 }
 
 /** The run's socket on `socket`, past its 101 (`rest`, what came after it), as the shim reads one: `send`, `close`,
- *  `readyState`, and `message` and `close` events. Text messages in (codex.mjs textMessages), each ping answered, a close
- *  answered; text out. Read from the next turn, once the shim listens. Its `close()` ends the connection within CLOSE_MS,
- *  whatever the server does, so a server gone quiet never holds the CLI's exit. */
+ *  `readyState`, and `data` (bytes came), `message`, `ping` and `close` events. Text messages in (codex.mjs textMessages),
+ *  each ping answered, a close answered; text out. Read from the next turn, once the shim listens. Its `close()` ends the
+ *  connection within CLOSE_MS, whatever the server does, so a server gone quiet never holds the CLI's exit. */
 function socketOf(socket, rest) {
   const ws = new EventTarget();
   const fire = (type, fields) => ws.dispatchEvent(Object.assign(new Event(type), fields));
@@ -98,15 +98,15 @@ function socketOf(socket, rest) {
   ws.readyState = 1;
   ws.send = (text) => void (ws.readyState === 1 && socket.write(frameOf(1, Buffer.from(text))));
   ws.close = () => void (ws.readyState === 1 && shut());
-  const read = textMessages((data) => fire("message", { data }), { lost: () => socket.destroy(), onClose: (code, reason) => ((why = { code, reason }), shut()), onPing: (payload) => socket.write(frameOf(10, payload)) });
+  const read = textMessages((data) => fire("message", { data }), { lost: () => socket.destroy(), onClose: (code, reason) => ((why = { code, reason }), shut()), onPing: (payload) => (socket.write(frameOf(10, payload)), fire("ping", {})) });
   socket.on("error", () => {}).once("close", () => ((ws.readyState = 3), fire("close", why)));
   socket.pause();
-  setImmediate(() => (read(rest), socket.on("data", read).resume()));
+  setImmediate(() => (read(rest), socket.on("data", (chunk) => (fire("data", {}), read(chunk))).resume()));
   return ws;
 }
 
 /** A refusal of the run's socket, said in the server's words: a 4xx but 408 and 429, which pass. */
-const refusal = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+export const refusal = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429;
 
 /** The shim's `attach` (startClaudeShim) for the route at `path`: the run's WebSocket, its handshake pane.mjs probe's
  *  with this CLI's token in its header (the TUI never sees it), the socket kept. A refusal (a 4xx but 408 and 429) throws
@@ -204,7 +204,7 @@ export const CLAUDE = {
     try {
       // Claude Code's own id for it: a dotted version ("claude-opus-5.5") it would read as the model before (Opus 5).
       const readNow = async () => (await readRun(AbortSignal.any([attaching.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
-      shim = await startClaudeShim({ runId, attach: attachOf(target, path, { signal: attaching.signal }), idlePaused: async () => (await readNow())?.idle_paused === true, capped: async () => atCap(await readNow(), runId, targetFlags(values), "send your message here"), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
+      shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), idlePaused: async () => (await readNow())?.idle_paused === true, capped: async () => atCap(await readNow(), runId, targetFlags(values), "send your message here"), started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
       // The dials the shim was still making (a first history that never came in time): none goes on after.
       attaching.abort();
@@ -265,10 +265,11 @@ export const CLAUDE = {
     if (signal) terminal?.restore();
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand(say, values, runId, agent);
-    // A session closed for good: the run's end when its read says so (read for its words alone, END_READ_MS), or the
-    // server's close said it; else a run that waits at its cap.
+    // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
+    // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
     const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
-    if (closed) {
+    const waits = atCap(read, runId, targetFlags(values));
+    if (closed && !waits) {
       const status = endOf(read);
       if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };
     }
@@ -277,7 +278,6 @@ export const CLAUDE = {
       return 0;
     }
     if (closed) {
-      const waits = atCap(read, runId, targetFlags(values));
       io.stderr.write(`${say}: ${waits ? `run ${runId} ${waits}` : closedWords(closed)}\n  To attach again: ${back}\n`);
       return 1;
     }

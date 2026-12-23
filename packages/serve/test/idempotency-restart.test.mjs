@@ -158,3 +158,72 @@ test("a paid follow-up only reopens its completed turn, including after a lost r
   assert.equal((await post("late", body)).status, 412);
   assert.equal((await next.api("GET", path)).body.status, "completed");
 });
+
+/** A server started again on `data` with no kept answer: what one that went down between a create's commit and the save of
+ *  its answer leaves. */
+const restartedWithoutAnswers = async (t, server, data) => {
+  await server.close();
+  await rm(join(data, ".idempotency.json"), { force: true });
+  return serve(t, { data, runner: false });
+};
+
+test("an agent create retried after its answer was lost answers the agent it made, one the body names or not; another body is a mismatch; once deleted, the key makes one again", { timeout: 60_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const first = await serve(t, { data, runner: false });
+  const { id: _, ...definition } = agent("unnamed").definition;
+  const unnamed = { ...agent("unnamed"), definition };
+  const named = agent("named");
+  const one = await first.api("POST", "/agents", unnamed, { "idempotency-key": "one" });
+  const two = await first.api("POST", "/agents", named, { "idempotency-key": "two" });
+  assert.deepEqual([one.status, two.status], [201, 201], JSON.stringify([one.body, two.body]));
+
+  const second = await restartedWithoutAnswers(t, first, data);
+  const other = await second.api("POST", "/agents", { ...unnamed, note: "Another." }, { "idempotency-key": "one" });
+  assert.equal(other.body.error?.code, "idempotency_mismatch", JSON.stringify(other.body));
+  for (const [body, key, made] of [[unnamed, "one", one], [named, "two", two]]) {
+    const again = await second.api("POST", "/agents", body, { "idempotency-key": key });
+    assert.deepEqual([again.status, again.headers.get("idempotent-replayed"), again.body.agent_id, again.headers.get("etag")], [201, "true", made.body.agent_id, made.headers.get("etag")], JSON.stringify(again.body));
+  }
+  assert.equal((await second.api("GET", "/agents")).body.agents.length, 2);
+
+  assert.equal((await second.api("POST", `/agents/${one.body.agent_id}/archive`)).status, 200);
+  assert.ok((await second.api("DELETE", `/agents/${one.body.agent_id}`)).status < 300);
+  const third = await restartedWithoutAnswers(t, second, data);
+  const anew = await third.api("POST", "/agents", unnamed, { "idempotency-key": "one" });
+  assert.equal(anew.status, 201, JSON.stringify(anew.body));
+  assert.notEqual(anew.body.agent_id, one.body.agent_id);
+  assert.equal(anew.headers.get("idempotent-replayed"), null);
+});
+
+test("a trigger create retried after its answer was lost answers the trigger it made, never its secret; once deleted, the key makes no other", { timeout: 60_000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const first = await serve(t, { data, runner: false });
+  assert.equal((await first.api("POST", "/agents", agent("calc"))).status, 201);
+  const body = { source: { kind: "webhook" }, target: { kind: "start_run", agent_id: "calc", input: { content: "Read it." } } };
+  const key = { "idempotency-key": "hook" };
+  const made = await first.api("POST", "/triggers", body, key);
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+
+  const second = await restartedWithoutAnswers(t, first, data);
+  const again = await second.api("POST", "/triggers", body, key);
+  assert.deepEqual([again.status, again.headers.get("idempotent-replayed"), again.body.id], [201, "true", made.body.id], JSON.stringify(again.body));
+  assert.match(again.body.note, /shown once/);
+  assert.ok(!JSON.stringify(again.body).includes("whsec_"));
+  assert.equal((await second.api("GET", "/triggers")).body.triggers.length, 1);
+
+  assert.ok((await second.api("DELETE", `/triggers/${made.body.id}`)).status < 300);
+  const third = await restartedWithoutAnswers(t, second, data);
+  assert.equal((await third.api("POST", "/triggers", body, key)).status, 404);
+  assert.equal((await third.api("GET", "/triggers")).body.triggers.length, 0);
+});
+
+test("two creates under one key at once make one agent", async (t) => {
+  const { store } = await serve(t, { runner: false });
+  const receipt = { scope: "agents.create", key: "k", fingerprint: "f", lifetimeMs: 60_000 };
+  const make = (id) => store.agents.create({ id, name: id }, { id: `rev-${id}`, kind: "agentic", body: { instructions: "Answer." } }, receipt);
+  const [one, two] = await Promise.allSettled([make("a"), make("b")]);
+  const kept = [one, two].findIndex((r) => r.status === "fulfilled");
+  const refused = [one, two][1 - kept];
+  assert.equal(refused.reason?.result?.answer.body.id, ["a", "b"][kept]);
+  assert.deepEqual((await store.agents.list()).map((row) => row.id), [["a", "b"][kept]]);
+});

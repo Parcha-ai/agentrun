@@ -238,7 +238,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
   return {
     env: childJev(runEnv(process.env), init.jev && { ...init.jev, relayed: true,
       async guard(_url, _status, text, { signal }) {
-        const verdict = await channel.call("runner", "jevPage", [text.slice(0, GUARD_CHARS), signal]) as Pick<PageAnswers, "wall" | "injection">;
+        const verdict = await channel.call("runner", "jevPage", [text.slice(0, GUARD_CHARS), signal]) as Pick<PageAnswers, "wall" | "injection" | "disclosure">;
         return { ...verdict, model: null, tokens: null, cost: { usd: 0, basis: "none" }, questions_sha256: [], temperature_sent: null, temperature_applied: "unknown" };
       },
     }),

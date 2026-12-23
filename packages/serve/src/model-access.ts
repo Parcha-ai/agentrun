@@ -36,6 +36,10 @@ export const HOST_LOGIN_HARNESSES: Readonly<Record<string, string>> = Object.fre
 export const CONNECTION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const ACCESS_KEYS = ["kind", "provider", "connection_id", "generation"] as const;
 
+/** The settings row that keeps the worker key a run's claim asked for its login with (model-login-claim.ts). It goes with
+ *  the run's content. */
+export const modelLoginKeyOf = (runId: string): string => `model-login-key.${runId}`;
+
 /** A run's model access as its launch keeps it. */
 export interface ModelAccess {
   readonly kind: typeof HOST_LOGIN;
@@ -80,7 +84,7 @@ export const MODEL_LOGIN_FAILURES = {
   unopened: "model_login_unopened",
   /** The answer's expiry has passed, or comes too soon to start on. */
   expired: "model_login_expired",
-  /** The host answered with the very token the provider refused. */
+  /** The host answered with the very token the provider refused, or the provider refused the new one, too. */
   tokenRefused: "model_login_token_refused",
   /** What opened is not a token in its shape. */
   malformed: "model_login_malformed",
@@ -90,6 +94,10 @@ export const MODEL_LOGIN_FAILURES = {
   askInvalid: "model_login_ask_invalid",
   noTurn: "model_login_no_turn",
 } as const;
+
+/** Whether a turn's error is one of a host's login (MODEL_LOGIN_FAILURES, its first word): this server's own words, which
+ *  the run's error keeps at its start and whose cause is `harness_signin`, mid-turn as before its CLI starts. */
+export const endedOnModelLogin = (error: string | undefined): boolean => error !== undefined && Object.values(MODEL_LOGIN_FAILURES).some((code) => error.startsWith(`${code}: `));
 
 /** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
 export function modelAccessOf(value: unknown): ModelAccess | undefined {
@@ -105,6 +113,9 @@ export function modelAccessOf(value: unknown): ModelAccess | undefined {
 export const modelAccessBody = (access: ModelAccess): Json => ({ kind: access.kind, provider: access.provider, connection_id: access.connectionId, generation: access.generation });
 
 const issue = (code: string, message: string, reason = "not_allowed", fix?: string): InputIssue => ({ field: MODEL_ACCESS_FIELD, reason, code, message, ...(fix ? { fix } : {}) });
+
+/** The refusal where `why`: a run on its host's login would share its user with other runs. */
+export const isolationIssue = (why: string): InputIssue => issue(MODEL_ACCESS_CODES.isolation, `model_access needs each run to run as a user of its own (run isolation uid), so no other run reads its login, and ${why}.`, "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true.");
 
 /** What this server lacks to take a run on its host's login: its host (a launch hook) and a user of its own per run. */
 export type ModelLoginHost = { readonly launchHook: boolean; readonly isolation: "uid" | "process" };
@@ -122,7 +133,7 @@ export function modelAccessBodyIssues(body: Record<string, unknown>, host: Model
   }
   const out: InputIssue[] = [];
   if (!host.launchHook) out.push(issue(MODEL_ACCESS_CODES.noHost, "model_access runs the run on a model login its host supplies, and this server has no host to supply one (no launch hook: AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET).", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
-  if (host.isolation !== "uid") out.push(issue(MODEL_ACCESS_CODES.isolation, "model_access needs each run to run as a user of its own (run isolation uid), so no other run reads its login, and this server runs every run as one user.", "not_allowed", "Remove model_access, or start the run on a server where capabilities.features.model_login is true."));
+  if (host.isolation !== "uid") out.push(isolationIssue("this server runs every run as one user"));
   const modes = (["pane", "hold", "hold_minutes", "media_program", "trigger_firing"] as const).filter((field) => body[field] !== undefined);
   for (const field of modes) out.push(issue(MODEL_ACCESS_CODES.mode, `A run on its host's model login runs as one agent's run on the runner, so it takes no ${field}.`, "not_allowed", `Remove ${field}, or model_access.`));
   if (body.learning !== undefined) out.push(issue(MODEL_ACCESS_CODES.learning, "A run on its host's model login never learns: learning spends model requests on a key, never on the login.", "not_allowed", "Remove learning, or model_access."));
@@ -141,7 +152,8 @@ export interface ModelAccessRun {
   readonly mode?: string | undefined;
   readonly learns?: boolean;
   readonly tools?: readonly string[];
-  /** Its web tools would spend a model on the server's key (Jev's page checks and ranking on a key the server holds: decisions.ts webModelSpends). */
+  /** Its web tools would spend a model on the server's key (Jev's ranking and picking, with its page checks, on a key the
+   *  server holds: decisions.ts webModelSpends). False with Jev's ranking off, where only the page check spends it. */
   readonly webSpends?: boolean;
 }
 
@@ -183,7 +195,7 @@ export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: strin
   if (run.learns) out.push(issue(MODEL_ACCESS_CODES.learning, "This agent learns, and learning spends model requests on a key, never on its host's login.", "not_allowed", "Turn learning off for the agent, or remove model_access."));
   for (const tool of PAID_TOOLS) if (run.tools?.includes(tool)) out.push(issue(MODEL_ACCESS_CODES.paidTool, `The ${tool} tool spends on a key of the server's, never on its host's login.`, "not_allowed", `Remove ${tool} from the agent's tools, or model_access.`));
   const web = WEB_MODEL_TOOLS.filter((tool) => run.tools?.includes(tool));
-  if (run.webSpends && web.length) out.push(issue(MODEL_ACCESS_CODES.webModel, `This server checks and ranks web pages with a model on its own key, which ${web.join(" and ")} would spend.`, "not_allowed", `Remove ${web.join(" and ")} from the agent's tools, turn Jev off for web tools on this server, or remove model_access.`));
+  if (run.webSpends && web.length) out.push(issue(MODEL_ACCESS_CODES.webModel, `This server checks and ranks web pages with a model on its own key, which ${web.join(" and ")} would spend. With the ranking off the run is admitted, and only the safety check runs on that key.`, "not_allowed", `Turn Jev's ranking off (jev: "off" on the agent's web_search or web_fetch, or AGENTRUN_WEB_JEV_OFF=1 on the server), remove ${web.join(" and ")} from the agent's tools, or remove model_access.`));
   return out;
 }
 

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
+import { KEPT_METHODS } from "../dist/workspace/computer-kept.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { leaveComputer } from "../dist/workspace/computer-left.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -174,7 +175,7 @@ test("a failed local return falls back to the parked computer with its epoch and
   assert.equal(result.replaced, undefined);
   assert.equal(row(), undefined);
   assert.equal(await result.park("answer"), true);
-  assert.equal(row(), JSON.stringify({ ...kept, until: now + 600_000, disk }));
+  assert.equal(row(), JSON.stringify({ ...kept, until: now + 600_000, disk, daemon: "0", methods: KEPT_METHODS }));
 });
 
 // No journal or listing corroborates a previous launch. The receipt drives

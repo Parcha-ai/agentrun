@@ -249,4 +249,11 @@ describe("WorkflowEditor, an MCP call node", () => {
     expect(written).toBe(`  ${text}`);
     expect(JSON.parse(written).root.steps[0].tool).toBe("mcp:linear/create_issue");
   });
+  it("reads by the title the host gives the tool, and keeps its server", async () => {
+    const tool = { name: "mcp:linear/create_issue", title: "Create an issue", available: true, calls: true };
+    await mount({ text: JSON.stringify(flow), onText: () => {}, nodeFormOptions: { capabilities: { tools: [tool] } } });
+    const card = box.querySelector('svg g[data-path="/root/steps/0"]')!;
+    expect(card.querySelector(".kind")?.textContent).toBe("call · Create an issue on linear");
+    expect(card.textContent, "its hover words too").not.toContain("create_issue");
+  });
 });

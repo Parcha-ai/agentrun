@@ -34,7 +34,7 @@ test("the runner's log line names which refusal a refused submit was, and never 
 // Each kind's class, which a host reads as details.reason to tell the caller's own refusal from this server's failure.
 test("a media failure's class is the caller's for its program or input, and ours for the catalog, an output or a refused submit", () => {
   const refused = [
-    { kind: "program" }, { kind: "sequential" }, { kind: "inline_data" }, { kind: "arguments" }, { kind: "disk_path" },
+    { kind: "program" }, { kind: "sequential" }, { kind: "call_limit", limit: 5, finished: 5 }, { kind: "time_limit", seconds: 5, finished: 5 }, { kind: "inline_data" }, { kind: "arguments" }, { kind: "disk_path" },
     { kind: "model_unknown" }, { kind: "model_input" }, { kind: "content_policy" }, { kind: "prompt_empty" }, { kind: "catalog_query" },
     { kind: "submission" }, { kind: "submission", gate: "input_media_unreadable" }, { kind: "submission", gate: "moderation_blocked" },
     { kind: "model_not_listed", model: "demo/x" }, { kind: "input_fields", model: "demo/x" },
@@ -73,6 +73,30 @@ test("a media_failed error serves its class as details.reason, and a moderation 
   // This server's or its gateway's refusal keeps the run_failed it was: no media error of its own.
   assert.equal(mediaRunError({ kind: "gateway_refused" }), undefined);
   assert.equal(new MediaProblem({ kind: "gateway_refused" }).message, GATEWAY_REFUSED_WORDS);
+});
+
+test("the call limit's sentence says the limit and how many calls finished, and only from stored counts", () => {
+  const error = mediaRunError({ kind: "call_limit", limit: 7, finished: 7 });
+  assert.equal(error.code, "media_failed");
+  assert.equal(error.retryable, false);
+  assert.deepEqual(error.details, { reason: "refused" });
+  assert.match(error.message, /its limit of 7 media calls: 7 finished, and the next one was not made/);
+  assert.match(error.message, /list, search, upload, run and save counts as one call/);
+  for (const bad of [{}, { limit: "7", finished: 7 }, { limit: 7, finished: -1 }, { limit: 0, finished: 0 }, { limit: 7, finished: 1.5 }]) {
+    assert.equal(mediaRunError({ kind: "call_limit", ...bad }), undefined, JSON.stringify(bad));
+  }
+});
+
+test("the time limit's sentence says the limit and how many calls finished, and only from stored counts", () => {
+  const error = mediaRunError({ kind: "time_limit", seconds: 7, finished: 3 });
+  assert.equal(error.code, "media_failed");
+  assert.equal(error.retryable, false);
+  assert.deepEqual(error.details, { reason: "refused" });
+  assert.match(error.message, /all of its 7 seconds of script time: 3 media calls finished/);
+  assert.match(error.message, /Waiting for a model does not count/);
+  for (const bad of [{}, { seconds: "7", finished: 3 }, { seconds: 7, finished: -1 }, { seconds: 0, finished: 0 }, { seconds: 1.5, finished: 1 }]) {
+    assert.equal(mediaRunError({ kind: "time_limit", ...bad }), undefined, JSON.stringify(bad));
+  }
 });
 
 // The model id is the only caller text these sentences carry, and only where it reads as a model id: one stored that

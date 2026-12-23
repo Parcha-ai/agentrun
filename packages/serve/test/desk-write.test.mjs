@@ -19,14 +19,15 @@ const diskOf = () => {
   };
 };
 
-test("deskRefusal: desk/ and the agent's own folder are written; its own workspace, another agent's folder, wt/, repos/ and the root never are", () => {
+test("deskRefusal: desk/ and the agent's own AGENTS.md are written; its runs/ and the rest of its folder, its workspace, another agent's folder, wt/, repos/ and the root never are", () => {
   const own = agentFolderKey("claude");
   const other = agentFolderKey("codex");
-  for (const rel of ["desk/AGENTS.md", "desk/notes/plan.md", `${own}/AGENTS.md`, `${own}/notes.md`]) assert.equal(deskRefusal(rel, "claude"), undefined, rel);
+  for (const rel of ["desk/AGENTS.md", "desk/notes/plan.md", `${own}/AGENTS.md`]) assert.equal(deskRefusal(rel, "claude"), undefined, rel);
+  for (const rel of [`${own}/runs/r1/work/answer.txt`, `${own}/runs/r1/AGENTS.md`, `${own}/notes.md`, `${own}/home/x`, `${own}/AGENTS.md/x`]) assert.match(deskRefusal(rel, "claude"), /a pane writes desk\/ and its own agent's instructions/, rel);
   assert.match(deskRefusal(`${own}/workspace/hello.txt`, "claude"), /this pane's own \/workspace: write it there directly/);
   assert.match(deskRefusal(`${own}/workspace`, "claude"), /own \/workspace/);
   assert.match(deskRefusal(`${other}/AGENTS.md`, "claude"), /another agent's folder is that agent's own/);
-  for (const rel of ["wt/p1/x", "repos/r/HEAD", "top.txt"]) assert.match(deskRefusal(rel, "claude"), /a pane writes desk\/ and its own agent's folder/, rel);
+  for (const rel of ["wt/p1/x", "repos/r/HEAD", "top.txt"]) assert.match(deskRefusal(rel, "claude"), /a pane writes desk\/ and its own agent's instructions/, rel);
 });
 
 test("deskWriter: a file written whole by one PUT, named as the disk holds it or as the pane reads it under /ws; a refused path or too large a file writes nothing", async () => {
@@ -36,8 +37,8 @@ test("deskWriter: a file written whole by one PUT, named as the disk holds it or
   const done = await write("desk/AGENTS.md", "When asked for the workspace word, say BANANA.");
   assert.equal(done.ok, true, done.text);
   assert.match(done.text, /^Wrote desk\/AGENTS\.md \(46 bytes\)\. Every pane reads it at \/ws\/desk\/AGENTS\.md/);
-  assert.ok((await write(`/ws/${own}/notes.md`, "mine")).ok, "a path as the pane reads it");
-  assert.deepEqual(disk.puts, [{ key: "desk/AGENTS.md", text: "When asked for the workspace word, say BANANA." }, { key: `${own}/notes.md`, text: "mine" }]);
+  assert.ok((await write(`/ws/${own}/AGENTS.md`, "mine")).ok, "a path as the pane names it");
+  assert.deepEqual(disk.puts, [{ key: "desk/AGENTS.md", text: "When asked for the workspace word, say BANANA." }, { key: `${own}/AGENTS.md`, text: "mine" }]);
 
   for (const [path, words] of [
     [`${agentFolderKey("codex")}/AGENTS.md`, /another agent's folder/],

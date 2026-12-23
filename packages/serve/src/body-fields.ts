@@ -50,7 +50,7 @@ export const BODY_FIELDS = {
   setCurrent: ["revision"],
   gradeRun: ["correct", "expected", "source", "label"],
   answerApproval: ["decision", "note", "confirm_destructive"],
-  validateWorkflow: ["workflow", "tools"],
+  validateWorkflow: ["workflow", "tools", "tool_settings", "approvals"],
   startLearnedWorkflowReplay: ["inputs"],
   handBackRunBrowser: ["outcome"],
   createEmbeddedPairing: ["provider"],

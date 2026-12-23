@@ -518,3 +518,197 @@ test("the TUI ends as the person leaves (Ctrl+D: the socket closed, nothing sent
   const failure = new Error("agentrun: the run's attach was refused (403)");
   assert.deepEqual(await runPiTui({ runId: "run-7", attach: async () => Promise.reject(failure), terminal: terminal() }), { failed: failure });
 });
+
+const PAUSED_FOOTER = "paused, press Enter to wake it";
+/** The TUI on `hub`, its dials' `wake` noted, and a run's reads handed to it as the command does. */
+async function pausable(t, hub, options = {}) {
+  const wakes = [];
+  let tui;
+  const attach = async ({ wake }) => (wakes.push(wake), hub.attach());
+  const on = await tuiOf(t, hub, { attach, pausing: (handle) => (tui = handle), ...options });
+  const paused = () => until(async () => (await on.term.screen()).includes(PAUSED_FOOTER), "the paused footer");
+  return { ...on, wakes, paused, read: (answer) => tui.looking()(answer), looking: () => tui.looking() };
+}
+
+test("a run that pauses keeps the TUI: no dial, nothing sent, the typed text kept; Enter with text wakes it and sends the text once it is back", async (t) => {
+  const hub = await hubOf(t);
+  const { term, wakes, paused } = await pausable(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  await term.type("half a thought");
+  hub.drop(1000, "the run is paused");
+  await paused();
+  await settle();
+  assert.equal(hub.sockets.length, 1, "not dialed");
+  assert.deepEqual(wakes, [false]);
+  assert.match(await term.screen(), /half a thought/);
+  await term.type("\x1b");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  await settle();
+  assert.deepEqual(hub.got.map((frame) => frame.event), [{ type: "prompt", message: "half a thought" }], "once, and no abort");
+  assert.deepEqual(wakes, [false, true]);
+  assert.doesNotMatch(await term.screen(), new RegExp(PAUSED_FOOTER));
+
+  // A connection lost after it is dialed again with no wake.
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 3, "the redial");
+  assert.deepEqual(wakes, [false, true, false]);
+  await settle();
+  assert.equal(hub.got.length, 1, "never sent again");
+});
+
+test("Enter with no text wakes a paused run and sends it nothing; /help does not wake it; Ctrl+D leaves it paused", async (t) => {
+  const hub = await hubOf(t);
+  const first = await pausable(t, hub);
+  await until(async () => (await first.term.screen()).includes("Fixed add"), "the history");
+  hub.drop(1000, "the run is paused");
+  await first.paused();
+  await first.term.type("/help");
+  await first.term.type("\r");
+  await settle();
+  assert.deepEqual(first.wakes, [false]);
+  await first.term.type("\r");
+  await until(() => hub.sockets.length === 2, "the wake");
+  await settle();
+  assert.deepEqual(first.wakes, [false, true]);
+  assert.deepEqual(hub.got, [], "nothing for the run");
+
+  hub.drop(1000, "the run is paused");
+  await first.paused();
+  await first.term.type("\x04");
+  assert.deepEqual(await first.result, { left: "quit", paused: true });
+});
+
+test("a read says a pause the socket did not, or a run woken from elsewhere, which is dialed with no wake; a read begun before either says nothing", async (t) => {
+  const hub = await hubOf(t);
+  const { term, wakes, paused, read, looking } = await pausable(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  const early = looking();
+  read({ status: "input_required", idle_paused: true });
+  await paused();
+  await until(() => hub.closes.length === 1, "the open socket let go");
+  early({ status: "running" });
+  read({ status: "input_required", idle_paused: true });
+  await settle();
+  assert.equal(hub.sockets.length, 1, "not dialed");
+  const stale = looking();
+  read({ status: "queued" });
+  await until(() => hub.sockets.length === 2, "the dial");
+  await until(async () => !(await term.screen()).includes(PAUSED_FOOTER), "the footer");
+  stale({ status: "input_required", idle_paused: true });
+  await settle();
+  assert.doesNotMatch(await term.screen(), new RegExp(PAUSED_FOOTER));
+  assert.deepEqual(wakes, [false, false]);
+});
+
+test("a dial that finds the run paused (it resolves nothing) is followed by none; a message typed for a run that pauses again goes back to the editor, unsent", async (t) => {
+  const hub = await hubOf(t);
+  const wakes = [];
+  const { term, result } = await tuiOf(t, hub, { attach: async ({ wake }) => void wakes.push(wake) });
+  await until(async () => (await term.screen()).includes(PAUSED_FOOTER), "the paused footer");
+  await settle();
+  assert.deepEqual(wakes, [false]);
+  await term.type("try this");
+  await term.type("\r");
+  await until(() => wakes.length === 2, "the wake's dial");
+  await until(async () => (await term.screen()).includes(PAUSED_FOOTER), "paused again");
+  await settle();
+  assert.deepEqual(wakes, [false, true], "no dial by itself");
+  assert.match(await term.screen(), /try this/);
+  assert.deepEqual(hub.got, []);
+  // Ctrl+C clears the editor: Ctrl+D leaves an empty one alone, as pi's does.
+  await term.type("\x03");
+  await term.type("\x04");
+  assert.deepEqual(await result, { left: "quit", paused: true });
+});
+
+test("leaving while the run wakes says the typed message was not sent", async (t) => {
+  const hub = await hubOf(t);
+  let dials = 0;
+  // The wake's dial never answers.
+  const attach = async () => (dials++ ? new Promise(() => {}) : hub.attach());
+  const { term, result } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  hub.drop(1000, "the run is paused");
+  await until(async () => (await term.screen()).includes(PAUSED_FOOTER), "the paused footer");
+  await term.type("do this");
+  await term.type("\r");
+  await until(() => dials === 2, "the wake's dial");
+  await term.type("\x04");
+  assert.deepEqual(await result, { left: "quit", unsent: true });
+});
+
+test("a message typed before the first attach is sent once the run's history is drawn; a second one stays in the editor; leaving before says the first was not sent", async (t) => {
+  const hub = await hubOf(t);
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  const { term } = await tuiOf(t, hub, { attach: async () => (await gate, hub.attach()) });
+  await term.type("start here");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Attaching: your message is sent once the run is there."), "the line that says so");
+  await term.type("and then this");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Not attached: the text stays in the editor"), "the second kept");
+  open();
+  await until(() => hub.got.length === 1, "the message");
+  await settle();
+  assert.deepEqual(hub.got.map((frame) => frame.event), [{ type: "prompt", message: "start here" }], "once");
+  assert.match(await term.screen(), /and then this/);
+
+  const never = await tuiOf(t, hub, { attach: () => new Promise(() => {}) });
+  await never.term.type("do this");
+  await never.term.type("\r");
+  await until(async () => (await never.term.screen()).includes("Attaching: your message"), "the message waiting");
+  await never.term.type("\x04");
+  assert.deepEqual(await never.result, { left: "quit", unsent: true });
+
+  // An attach that fails, or a run that ends, before the message went.
+  for (const how of ["failed", "ended"]) {
+    const failure = new Error("agentrun: the run's attach was refused (403)");
+    let stop;
+    const stopped = new Promise((resolve) => (stop = resolve));
+    const on = await tuiOf(t, hub, how === "failed" ? { attach: async () => { await stopped; throw failure; } } : { attach: () => new Promise(() => {}), ended: stopped });
+    await on.term.type("do this");
+    await on.term.type("\r");
+    await until(async () => (await on.term.screen()).includes("Attaching: your message"), "the message waiting");
+    stop("stopped");
+    assert.deepEqual(await on.result, how === "failed" ? { failed: failure, unsent: true } : { ended: "stopped", unsent: true });
+  }
+});
+
+const tasks = (n) => ({ type: "background", tasks: Array.from({ length: n }, (_, i) => ({ task_id: `${i + 1}`, description: `sleep ${i}` })) });
+
+test("the footer counts the run's background commands: one, two, none at zero; a pause and a new history clear it, and a server that never says them shows none", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  // An older server sends a history alone.
+  assert.doesNotMatch(await term.screen(), /background command/);
+  const shows = (words) => until(async () => (await term.screen()).includes(words), words);
+  const none = () => until(async () => !(await term.screen()).includes("background command"), "no count");
+  hub.live(tasks(1));
+  await shows("1 background command");
+  assert.doesNotMatch(await term.screen(), /background commands/);
+  hub.live(tasks(2));
+  await shows("2 background commands");
+  hub.live(tasks(0));
+  await none();
+  hub.live(tasks(2));
+  await shows("2 background commands");
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2, "the redial");
+  await none();
+  hub.live(tasks(1));
+  await shows("1 background command");
+  hub.drop(1000, "the run is paused");
+  await shows("paused, press Enter to wake it");
+  await none();
+  // An event it does not know, as this one's count is to an older launcher, changes nothing.
+  await term.type("\r");
+  await until(() => hub.sockets.length === 3, "the wake");
+  await shows("Fixed add");
+  const before = await term.screen();
+  hub.live({ type: "something_newer", tasks: [{}] });
+  await settle();
+  assert.equal(await term.screen(), before);
+});

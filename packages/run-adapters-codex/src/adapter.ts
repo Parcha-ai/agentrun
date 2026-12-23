@@ -655,7 +655,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
+          // Another stop, while the drive opens again, stops this turn too.
+          const stops = session.haltEpoch;
           await ready();
+          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
           void run();
         },
         async settleOpenTurn(options = {}) {

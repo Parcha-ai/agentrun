@@ -134,6 +134,56 @@ test("a missed steer is re-placed with its origin and retained if the turn ends 
   assert.deepEqual(calls, [retry, "end", retry, "end"]);
 });
 
+for (const [name, by, has, want] of [
+  ["a person's message it never read starts the recovery of that turn", undefined, false, ["placed", "recovered"]],
+  ["a person's message it turns out to have read starts nothing", undefined, true, ["placed"]],
+  ["the runner's own text starts no recovery", { kind: "server" }, false, ["placed"]],
+]) {
+  test("after a stop that left the model's turn open, " + name, async () => {
+    const claim = createTurnMessages({});
+    await place(claim, async () => {}, id, session, by);
+    const calls = [];
+    const on = {
+      state: "open_turn",
+      async steer() { calls.push("placed"); if (has) claim.tookNow([id]); },
+      async recover() { calls.push("recovered"); on.state = "idle"; claim.tookNow([id]); },
+      turnEnd: async () => end,
+    };
+    assert.equal(claim.steerAfterStop(), id);
+    assert.equal(await claim.cliSteerAnswered(on, id), end);
+    assert.deepEqual(calls, want);
+  });
+}
+
+test("a run stopped while its unread message is placed again starts no turn for it", async () => {
+  const live = { stopped: false };
+  const claim = createTurnMessages(live);
+  await place(claim, async () => {});
+  const calls = [];
+  const stopped = { status: "interrupted" };
+  const on = { state: "open_turn", async steer() { calls.push("placed"); live.stopped = true; }, async recover() { calls.push("recovered"); }, turnEnd: async () => stopped };
+  assert.equal(claim.steerAfterStop(), id);
+  assert.equal(await claim.cliSteerAnswered(on, id), stopped);
+  assert.deepEqual(calls, ["placed"]);
+  assert.equal(claim.steerAfterStop(), undefined);
+});
+
+for (const [name, by, state, again] of [
+  ["a person's message is given back, to be the next turn", undefined, "open_turn", id],
+  ["the runner's own text is not", { kind: "server" }, "open_turn", undefined],
+  ["nor a message whose session holds no open turn", undefined, "idle", undefined],
+]) {
+  test("after another stop before the model read it, " + name, async () => {
+    const claim = createTurnMessages({});
+    await place(claim, async () => {}, id, session, by);
+    const stopped = { status: "interrupted" };
+    const on = { state: "open_turn", async steer() {}, async recover() {}, turnEnd: async () => ((on.state = state), stopped) };
+    assert.equal(claim.steerAfterStop(), id);
+    assert.equal(await claim.cliSteerAnswered(on, id), stopped);
+    assert.equal(claim.steerAfterStop(), again);
+  });
+}
+
 for (const during of [false, true]) {
   test("the answer waits for the write when receipt comes " + (during ? "as the turn ends" : "before the race"), async () => {
     const claim = createTurnMessages({});

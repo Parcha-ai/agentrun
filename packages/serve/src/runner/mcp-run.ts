@@ -23,17 +23,17 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
 import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearningJudge } from "../learning-judge.js";
-import { resultGuardFrom, webJevOff } from "../env-switch.js";
+import { resultGuardFrom, asksJevOfResults } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
 import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
 import { getSealedKey } from "../server-keys.js";
-import { mcpGateway, withheldResults, type McpGatewayOptions } from "../mcp-gateway.js";
+import { mcpGateway, unansweredResults, withheldResults, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
 import { hostedJev } from "../jev-operator.js";
-import { fetchOptions, hostedGuard, jevWebOf } from "../web-run.js";
+import { fetchOptions, hostedGuard, jevWebOf, keyedGuard } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import type { SaveSlots } from "../web-save.js";
 import { dialAt, mcpServerAt, type OAuthNetwork, publicMcpServerAt, systemNetwork } from "../mcp-oauth.js";
@@ -155,6 +155,14 @@ export function claimMetering(deps: { readonly store?: Pick<Store, "runs" | "set
     media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
 }
 
+/** What a call of a claim's MCP tool may say beside a host tool's own context: `whole`, a workflow's call node, whose value
+ *  is the whole answer (mcp-gateway.ts MCP_WHOLE_MAX). */
+export type McpCallContext = Parameters<HostTool["call"]>[1] & { readonly whole?: true };
+
+/** What a claim's MCP tool answers (ClaimMcp.tools' `call`). `unanswered`: the call left for its server and no answer
+ *  came back (mcp-gateway.ts unansweredResults), so whether it took effect is not known. */
+export type McpToolAnswer = { readonly text: string; readonly isError?: boolean; readonly unanswered?: true };
+
 /** A claim's MCP (AdapterRunSpec.mcp): what the loop reaches the gateway by, and the claim step's own hooks. */
 export interface ClaimMcp {
   recoverCuts?(steps: readonly string[]): Promise<void>;
@@ -251,14 +259,15 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Se
   const check = await connectorResultCheckOf(settings, options.data);
   if (!check) return undefined;
   const { agentId, labels } = await claimed();
+  const asksJev = asksJevOfResults(env);
   if (hostedJev(env)) {
-    return { runId, agentId, labels, mode, check, decider: hostedGuard(env), log: line => errLine(line, "info", runId) };
+    return { runId, agentId, labels, mode, check, decider: asksJev ? hostedGuard(env) : undefined, log: line => errLine(line, "info", runId) };
   }
   let judgeEnv = env;
   let kept = false;
   let unread = false;
   let noInjection = false;
-  if (env[JEV_KEY_ENV] === undefined && !webJevOff(env)) {
+  if (env[JEV_KEY_ENV] === undefined && asksJev) {
     const sealedKeys = { get: async (name: string) => { const row = await options.store.sealedKeys.get(name); kept = row !== undefined; return row; } };
     const saved = await getSealedKey({ sealedKeys }, options.sealKey, JEV_KEY_ENV).catch(() => {
       // In gate a failed read is not taken for no key, which would leave the claim without the injection check.
@@ -273,8 +282,9 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Se
       Object.defineProperty(judgeEnv, JEV_KEY_ENV, { value: saved, enumerable: false });
     }
   }
-  const judge = judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
-  const decider = typeof judge === "function" ? judge() : judge;
+  const judge = asksJev && judgeEnv[JEV_KEY_ENV] ? jevWebOf(judgeEnv)?.decider : undefined;
+  // With Jev ranking nothing for the run, the check still runs (keyedGuard).
+  const decider = (typeof judge === "function" ? judge() : judge) ?? (asksJev ? keyedGuard(judgeEnv) : undefined);
   // A failed read (shadow alone gets this far) serves this call, and the next one reads the key again.
   return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId), ...(noInjection ? { noInjection: true as const } : {}), ...(unread ? { unkept: true as const } : {}) };
 }
@@ -458,16 +468,16 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         replay: "never",
         call: async (args, context) => {
           // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
-          const { sending, releaseApproval } = context as {
-            sending?: () => Promise<string | undefined>; releaseApproval?: () => Promise<void>;
+          const { sending, releaseApproval, whole } = context as {
+            sending?: () => Promise<string | undefined>; releaseApproval?: () => Promise<void>; whole?: true;
           };
           // The claim's 1Password grants and refusals not yet on the run's root (made as it opened, before the root was):
           // written now, before the call they are for.
           await writeAudit([]);
           // Never cleared: a set up that failed (shadow) would take the check from another call still out.
           resultGuard = (await setUpGuard(server, tool.name)) ?? resultGuard;
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
-          const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(whole ? { whole } : {}), ...(sending ? { sending } : {}), ...(releaseApproval ? { releaseApproval } : {}) });
+          const answered = { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}), ...(unansweredResults.has(result) ? { unanswered: true as const } : {}) };
           if (withheldResults.has(result)) withheld.add(answered);
           return answered;
         },
@@ -539,8 +549,8 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: 
             // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
             // (its price past the cap, its credential, its address) keeps it.
             const approval = checked && "spend" in checked ? checked : undefined;
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(approval?.spend ? { sending: approval.spend, releaseApproval: approval.release } : {}) } as never);
-            return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(context.whole ? { whole: true } : {}), ...(approval?.spend ? { sending: approval.spend, releaseApproval: approval.release } : {}) } as never);
+            return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}), ...((answer as McpToolAnswer).unanswered ? { unanswered: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });
           }
@@ -566,7 +576,7 @@ export function claimMcpOfHeld(held: HeldMcp): ClaimMcp {
       description: tool.description,
       inputSchema: tool.inputSchema as HostTool["inputSchema"],
       replay: "never",
-      call: (args, context) => tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) }),
+      call: (args, context) => tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...((context as McpCallContext).whole ? { whole: true as const } : {}) }),
     })),
     unconnected: held.unconnected ?? [],
     catalogOf: (tool) => byWire.get(tool)?.catalog,

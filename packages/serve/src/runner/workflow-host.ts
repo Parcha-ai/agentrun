@@ -95,6 +95,8 @@ export interface WorkflowHostDeps {
   readonly nodeTool: (name: string) => NodeToolBinding | undefined;
   /** A call node's effect (the node-tool table's, with the run's ctx and the cap ledger). */
   readonly runEffect: RunEffect;
+  /** Whether a call node's tool only reads; absent: a built-in's class (read-tools.ts), every other a write. */
+  readonly effectOf?: (tool: unknown) => "read" | "write";
   /** The decision providers (runJudge) by id and the one a node that names none gets, and how a decision's images load;
    *  absent: the workflow runs no decision node. */
   readonly decisionProviders?: { readonly providers: Readonly<Record<string, unknown>>; readonly default: string };
@@ -200,7 +202,8 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         // A built-in that only reads (read-tools.ts) is abandoned when a stop or a sibling's failure cuts it, never left an
         // effect of unknown outcome; every other call is a write. withRecovery keeps it only on a run journal that can take
         // back a read's admission (driver.retracts): on one that cannot, every call stays a write.
-        effectOf: (node: { tool?: unknown }) => builtInEffect(node.tool),
+        // An MCP tool is what its listing in the run's pin marks it (workflow-mcp.ts mcpEffectClass).
+        effectOf: (node: { tool?: unknown }) => (deps.effectOf ?? builtInEffect)(node.tool),
         recordDecision: async (receipt: Parameters<typeof decisions.recordDecision>[0], exchange: Parameters<typeof decisions.recordDecision>[1]) => {
           if (unsent.delete(String((receipt as { id?: unknown }).id))) return;
           await decisions.recordDecision(receipt, exchange);
