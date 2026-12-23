@@ -106,6 +106,24 @@ test("a completed run's view reads the whole answer, cost and shape from the sto
   assert.equal(moment.live, false);
 });
 
+test("a completed run whose last copy of its files did not land says so in folder_sync_failed, its newest one, and keeps its status and result; one whose copies all landed has no such field", async (t) => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Write it." }, title: "Write it", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await conversation(store, claim, { ask: "Write it.", answer: "Written.", usd: 0.25 });
+  assert.ok(!("folder_sync_failed" in (await viewOverStore(store, "run-1", deps))), "nothing failed");
+  const journal = store.journal(claim);
+  const note = async (code, words) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.folder_sync_failed", data: { words, code, timed_out: code === "timeout", deadline_ms: 15_000, provider: "daytona" } } });
+  await commitWrites(journal, [await note("timeout", "It did not finish within 15 s."), await note("gone", "It failed.")], context);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Written.", costUsd: 0.25, endedAt: T0 + 5_000 });
+  const view = await viewOverStore(store, "run-1", deps);
+  assert.deepEqual(view.folder_sync_failed, { reason: "computer_gone", message: "It failed." });
+  assert.equal(view.status, "completed");
+  assert.equal(view.result.final_answer, "Written.");
+  assert.equal(view.error, null);
+});
+
 test("a queued run (created, not yet claimed) reads queued and working, its cost 0", async (t) => {
   const { store } = await storeOn(t);
   await agent(store);

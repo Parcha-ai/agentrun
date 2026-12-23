@@ -10,6 +10,7 @@ import { FINAL_SYNC_MS, finalSyncRelease, registerComputerRelease } from "../dis
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { hostLifecycle } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { folderSyncFailedOf } from "../dist/run-view.js";
 import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
 
 /** A run's root over an in-memory journal, its entries read back in order. */
@@ -59,6 +60,22 @@ test("a final sync that fails is said once on the run's root, under the claim, a
   const rows = timelineOf(await root.entries(), { settled: true }).filter((row) => row.origin === "server");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].text, said[0].data.words);
+});
+
+test("the run's view names the newest final sync that did not land by its reason, in the words its root says: out of time, its computer gone, or any other failure", async (t) => {
+  const root = await runRoot(t);
+  const release = (answer, deadlineMs) => finalSyncRelease(computer(answer).finalSync, { ...told([]), ...(deadlineMs ? { deadlineMs } : {}) })(root.harness);
+  const viewed = async () => folderSyncFailedOf(await root.entries());
+  await release(() => ({ ok: true, value: undefined }));
+  assert.equal(await viewed(), undefined, "one that lands is not named");
+  await release(() => new Promise(() => {}), 50);
+  assert.equal((await viewed()).reason, "timeout");
+  await release(() => ({ ok: false, error: { code: "gone", message: PROVIDER_WORDS } }));
+  assert.equal((await viewed()).reason, "computer_gone");
+  await release(() => ({ ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } }));
+  assert.deepEqual(await viewed(), { reason: "failed", message: (await root.said()).at(-1).data.words });
+  await release(() => ({ ok: true, value: undefined }));
+  assert.equal((await viewed()).reason, "failed", "a later one that lands takes none back");
 });
 
 test("a final sync that throws is said as a failure, never thrown on to the run's release", async (t) => {

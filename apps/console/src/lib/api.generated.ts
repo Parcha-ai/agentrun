@@ -1215,6 +1215,10 @@ export interface components {
       allowance: "none" | "short" | null;
       calls: number;
     }[];
+    folder_sync_failed?: {
+      reason: "timeout" | "computer_gone" | "failed";
+      message: string;
+    };
     refused_messages?: {
       message_id: string;
       reason: string;

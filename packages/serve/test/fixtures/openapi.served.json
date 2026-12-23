@@ -410,6 +410,7 @@
         "Run.idle_paused",
         "Run.waiting",
         "Run.paid_calls_refused",
+        "Run.folder_sync_failed",
         "Run.refused_messages",
         "Run.approvals",
         "Run.last_progress_at",
@@ -71257,6 +71258,30 @@
               }
             },
             "x-agentrun-serve": "paidrefused/1"
+          },
+          "folder_sync_failed": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason",
+              "message"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "timeout",
+                  "computer_gone",
+                  "failed"
+                ],
+                "description": "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason."
+              },
+              "message": {
+                "type": "string",
+                "description": "The same in words, to print."
+              }
+            },
+            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed.",
+            "x-agentrun-serve": "foldersync/1"
           },
           "refused_messages": {
             "type": "array",

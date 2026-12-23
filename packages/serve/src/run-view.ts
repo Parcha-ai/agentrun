@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, FOLDER_SYNC_FAILED, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
@@ -57,6 +57,20 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
     groups.set(key, group);
   }
   return [...groups.values()];
+}
+
+/** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
+export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string };
+
+/** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
+ *  its root says; undefined when every one landed. A later copy that lands takes none back: a park whose copy failed
+ *  keeps no computer, so what only that computer held is gone. An entry in the end-of-run turn's range counts too: that
+ *  range runs to the run's end, where the last copy is made, and the folder is the run's. The view's
+ *  `folder_sync_failed`; the run's own outcome is unchanged by it. */
+export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
+  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; words?: unknown } | null | undefined;
+  if (typeof data?.words !== "string") return undefined;
+  return { reason: data.code === "timeout" ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words };
 }
 
 /** The run's newest usage row, which carries its cost. */
