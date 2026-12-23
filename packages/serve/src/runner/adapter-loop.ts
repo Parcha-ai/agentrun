@@ -2032,7 +2032,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           amend: async (key, price, delivery) => checkAmend(await paid.amend?.(key, price, delivery)),
           ...(paid.queuedAmend && { queuedAmend: async (key, ready) => checkAmend(await paid.queuedAmend!(key, ready)) }),
           admit: async (request) => {
-            const admitted = await paid.admit({ ...request, under: spec.session.key });
+            const admitted = await paid.admit({ ...request, under: spec.session.key, ...(cliRecord && request.call !== undefined ? { within: cliRecord.within(request.call) } : {}) });
             if ((admitted as { booked?: unknown } | undefined)?.booked !== true) holds.set(request.id, { usd: request.holdUsd, provider: request.chargedBy });
             return admitted;
           },
@@ -2183,7 +2183,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // from here is never the model's message. Marked now, before the harness reads the refusal, and what the model said before
             // it is on the record before the pause. One over the cap
             // (overCap) is the cap's too.
-            if (!request.side && !request.unanswered && request.host === undefined) {
+            if (!request.side && !request.unanswered && request.host === undefined && (cliRecord === undefined || request.conversation === undefined)) {
               refusedOwn = true;
               await cliRecord?.refusedRequest(turnStopOf(answer, over ? SPEND_CAP_REACHED : undefined));
             }
@@ -2513,7 +2513,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (event.type === "request_start") {
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
-              await cliRecord?.flushSaid().catch(() => undefined);
+              await cliRecord?.flushSaid(event.conversation).catch(() => undefined);
               if (stoppedAdmission()) return;
               // A pi run's answers are its own entries, so a request that leaves is marked on the root before it does: one
               // with no answer by the time the run settles (a stop or cancel cut it mid-answer) was cut, and a cut request's
@@ -3105,6 +3105,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind, data: data as unknown as JsonValue }), context).catch(unlessSealed);
         };
         const sessionGate: typeof gateOf = async (call, hookContext) => {
+          if (record && call.conversation !== undefined) {
+            record.inChild(call.callId, call.conversation);
+            // A sub-agent's call that comes once the run is stopped is held, never asked about: its card could not be answered.
+            if (loopStop.snapshot.reason) return { park: true };
+          }
           const answer = await bridgeGate(call, hookContext);
           if (answer === "allow" || "deny" in answer) await learnedEntry(call, answer);
           return answer;
@@ -4855,8 +4860,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     try {
       await on.commit(async (tx) => {
         for (const answer of withdrawn) await tx.appendEntry(conversation.id, { kind: KINDS.answer, data: answer as unknown as JsonValue });
-        for (const callId of recordEnds) await tx.appendEntry(conversation.id, { kind: KINDS.callEnd, data: { callId, status: "refused", output: notRun, at: now() } as unknown as JsonValue });
-        for (const callId of cutOpen) await tx.appendEntry(conversation.id, { kind: KINDS.callEnd, data: { callId, status: "interrupted", withRun: true, at: now() } as unknown as JsonValue });
+        for (const callId of recordEnds) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "refused", output: notRun, at: now() } as unknown as JsonValue });
+        for (const callId of cutOpen) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "interrupted", withRun: true, at: now() } as unknown as JsonValue });
         // A turn the run ends while it is open (a stop or cancel cut it, or the run failed in it) ends with the run.
         if (cliRecord?.openTurn()) await tx.appendEntry(conversation.id, { kind: KINDS.turnEnd, data: { status: data.state === "failed" ? "failed" : data.state === "stopped" ? "interrupted" : "completed", stop: null } as unknown as JsonValue });
         if (failedWith !== undefined) await tx.appendEntry(conversation.id, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", failedWith, now())] as never });

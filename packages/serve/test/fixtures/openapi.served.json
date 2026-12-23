@@ -71802,6 +71802,10 @@
                     "description": "Why the call asks though its setting allows it, a clause to say as \"Asks because <why>.\": its tool's own ask, email_send past 5 sends in a run (\"this run has sent 5 emails\"), to anyone outside the thread of the email that started the run (\"<address> is outside this email's thread\"), or, on a run a trigger started, to an address the account has never sent to (\"<address>: this account has never sent to them\", or \"its recipients couldn't be checked against this account's sent mail (<error>)\" when its Sent folder can't be read); several reasons are joined with \"; \". Redacted as args_preview is. Absent on a call that asks by its setting.",
                     "x-agentrun-serve": "email/1"
                   },
+                  "child": {
+                    "type": "string",
+                    "description": "The sub-agent that made the call, by the title its harness gave it; absent for the main agent's own call."
+                  },
                   "requested_at": {
                     "type": "string",
                     "format": "date-time"
@@ -74346,6 +74350,10 @@
                     "type": "string",
                     "description": "Why the call asks though its setting allows it, a clause to say as \"Asks because <why>.\": its tool's own ask, email_send past 5 sends in a run (\"this run has sent 5 emails\"), to anyone outside the thread of the email that started the run (\"<address> is outside this email's thread\"), or, on a run a trigger started, to an address the account has never sent to (\"<address>: this account has never sent to them\", or \"its recipients couldn't be checked against this account's sent mail (<error>)\" when its Sent folder can't be read); several reasons are joined with \"; \". Redacted as args_preview is. Absent on a call that asks by its setting.",
                     "x-agentrun-serve": "email/1"
+                  },
+                  "child": {
+                    "type": "string",
+                    "description": "The sub-agent that made the call, by the title its harness gave it; absent for the main agent's own call."
                   },
                   "requested_at": {
                     "type": "string",
