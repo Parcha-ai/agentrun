@@ -236,6 +236,8 @@ export interface components {
       allow: string[];
     };
     harnesses: {
+      effort_levels?: components["Effort"][];
+      model_effort_levels?: Record<string, components["Effort"][]>;
       id: string;
       label: string;
       promises: {
@@ -649,7 +651,7 @@ export interface components {
     };
     max_requests?: number;
   };
-  Effort: "low" | "medium" | "high";
+  Effort: "low" | "medium" | "high" | "xhigh" | "max";
   Error: {
     error: components["ErrorBody"];
   };

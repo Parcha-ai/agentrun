@@ -623,6 +623,8 @@
         "Cost.basis.unpriced",
         "Usage.basis.reported",
         "Usage.basis.unpriced",
+        "Effort.xhigh",
+        "Effort.max",
         "RunStatus.paused",
         "InputIssue.reason.not_set_up_here",
         "InputIssue.reason.redirect",
@@ -64601,6 +64603,23 @@
                 "max_concurrent_runs"
               ],
               "properties": {
+                "effort_levels": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Effort"
+                  },
+                  "description": "Native reasoning levels for the default model, or the harness levels when there is no default model."
+                },
+                "model_effort_levels": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Effort"
+                    }
+                  },
+                  "description": "Native reasoning options keyed by exact provider/model-id. An empty list means no advertised override."
+                },
                 "id": {
                   "type": "string",
                   "pattern": "^[a-z][a-z0-9-]{0,39}$",
@@ -64744,7 +64763,7 @@
                 }
               }
             },
-            "x-agentrun-serve": "harness/6"
+            "x-agentrun-serve": "harness/7"
           },
           "tools": {
             "type": "array",
@@ -68825,13 +68844,16 @@
         }
       },
       "Effort": {
-        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note.",
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. Agentic runs accept low, medium and high with native provider mapping or the harness default if the harness lacks the level. Unsupported explicit xhigh or max returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions.",
         "type": "string",
         "enum": [
           "low",
           "medium",
-          "high"
-        ]
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "x-agentrun-serve": "effort/2"
       },
       "RunStatus": {
         "type": "string",

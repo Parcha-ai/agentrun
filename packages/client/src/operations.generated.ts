@@ -727,7 +727,7 @@ export type Cost = {
   };
 };
 
-export type Effort = "low" | "medium" | "high";
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export type RunError = {
   code: RunErrorCode;
@@ -1701,6 +1701,8 @@ export type Capabilities = {
     allow: Array<string>;
   };
   harnesses: Array<{
+    effort_levels?: Array<Effort>;
+    model_effort_levels?: Record<string, Array<Effort>>;
     id: string;
     label: string;
     promises: {
