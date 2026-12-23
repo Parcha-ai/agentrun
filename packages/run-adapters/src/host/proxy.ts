@@ -27,6 +27,7 @@ import { providerRefusalOf } from "./responses-end.js";
 import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf } from "../process/cap-cuts.js";
+import { ANSWER_BREAK_MS, type AnswerBreak, answerBrokenWords, answerEndReader, MODEL_ANSWER_BROKEN, type ProviderAnswer } from "./answer-break.js";
 import { type FinishEvent, initialFinish, moveFinish } from "./proxy-finish.js";
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
@@ -929,7 +930,8 @@ export interface ModelProxyOptions {
   gateway?: "litellm";
   /** The fetch the proxy forwards with: the host's route for a model it translates onto the wire (a test's recorder,
    *  too); absent, the network. Each request's init carries `heard` (ProviderHeard), for a route that holds back what its
-   *  provider sends, and `inputRead` (ProviderInputRead), for a route that writes its own start before its provider's. */
+   *  provider sends, `inputRead` (ProviderInputRead), for a route that writes its own start before its provider's, and
+   *  `providerAnswer` (ProviderAnswer), for one that writes its own stream over an answer that may break off. */
   fetch?: typeof fetch;
   /** Told, with CONTENT_FILTERED, once an answer the provider stopped on its content filter has been passed and booked
    *  (`ProviderPolicy.filtered`): the harness halts the turn with it, before its client asks for the answer again. */
@@ -942,8 +944,9 @@ export interface ModelProxyOptions {
   onCut?: (stop: { outputTokens?: number; capCut?: CapCut }) => void;
   /** Told, with its words and code, once the provider's error answer is one no retry mends (`ProviderPolicy.finalError`:
    *  a plan's limit reached), or once the proxy stopped an answer request the provider sent nothing on for `stallMs`
-   *  (MODEL_STALLED), as its client is answered those words: the harness ends the turn in them. Given, the turn's next
-   *  answer request after a stall is refused until the harness opens its next turn. */
+   *  (MODEL_STALLED) or whose answer broke off long after it began (MODEL_ANSWER_BROKEN), as its client is answered those
+   *  words: the harness ends the turn in them. Given, the turn's next answer request after either is refused until the
+   *  harness opens its next turn. */
   onFinal?: (message: string, code: string) => void;
   /** Told when the policy refuses a request of the session's own before it is sent (`ProviderPolicy.apply` threw), with
    *  the status and words its client is answered, and the body as its client sent it (parsed; undefined when it was no
@@ -1081,8 +1084,12 @@ const KEEPALIVE = ": keepalive\n\n";
 export const stalledWords = (ms: number): string => `the model sent nothing for ${Math.round(ms / 1000)} s, so the request was stopped`;
 /** That answer as the last event of a stream already begun, an error to a client of either API: Messages' `error` event
  *  reads its `error` object, Responses' `error` event its `code` and `message`. */
-const stalledEvent = (words: string): string =>
-  `event: error\ndata: ${JSON.stringify({ type: "error", code: MODEL_STALLED, message: words, error: { type: "agentrun_proxy", code: MODEL_STALLED, message: words } })}\n\n`;
+const endingEvent = (words: string, code: string): string =>
+  `event: error\ndata: ${JSON.stringify({ type: "error", code, message: words, error: { type: "agentrun_proxy", code, message: words } })}\n\n`;
+
+/** The start of a piece in which a host's route says its answer failed: Messages' error event, Responses' failed one, or
+ *  Gemini's error. A route writes each event as a piece of its own. */
+const ROUTE_FAILED = /^(?:event: (?:error|response\.failed)\n|data: \{"error":)/;
 
 /** What closes the event a client was left in, from the last characters it was written (`sentEnd`), so an event of the
  *  proxy's own after it is read as one of its own: nothing between two events (or before any), the blank line after an
@@ -1979,6 +1986,10 @@ function downstreamOf(res: ServerResponse, stallMs: number, onStall: (reason: Er
     waitProvider,
     heard,
     write,
+    /** Counts `out` as sent, for the booking, and never writes it. */
+    withhold: (out: string): void => {
+      sentBytes += Buffer.byteLength(out, "utf8");
+    },
   };
 }
 
@@ -2711,6 +2722,21 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const answeredError: ProviderAnsweredError = (read) => {
       answeredErrorRead = read ?? {};
     };
+    /** When this request left for the provider: a host's route says when its own did (ProviderAnswer). */
+    let leftAt: number | undefined;
+    const answerEnd = answerEndReader();
+    /** How the host's route said its provider's answer broke off, until its own failure is answered. */
+    let routeBroke: AnswerBreak | undefined;
+    /** How long the answer had been open when that failure was held back from the client. */
+    let withheldMs: number | undefined;
+    const providerAnswer: ProviderAnswer = {
+      sent: () => {
+        leftAt = clock();
+      },
+      broke: (how) => {
+        routeBroke = how;
+      },
+    };
     /** Whether the client closed before its answer was all written: a request cut by its client, not its provider. */
     let clientLeft = false;
     res.on("close", () => {
@@ -2826,15 +2852,44 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       if (event.data.length > 1) tellStops([...event.text.split("\n").filter((each) => !each.startsWith("data:")), `data: ${event.data.join(" ")}`].join("\n"));
     };
+    /** How long this answer has been open, when it is one the proxy ends if it breaks off now: begun, and past
+     *  ANSWER_BREAK_MS. Undefined for one that is younger, that this side ended (a stop, its client gone, a stall, a
+     *  closing proxy: each aborts the request), or that was stopped on its filter or its limit. */
+    const brokeLate = (): number | undefined => {
+      if (!eventStream || length === 0 || leftAt === undefined || controller.signal.aborted || closing || clientLeft || downstream.stalled || res.destroyed) return undefined;
+      if (finish.filter.kind !== "none" || finish.cut) return undefined;
+      const openMs = clock() - leftAt;
+      return openMs < ANSWER_BREAK_MS ? undefined : openMs;
+    };
+    /** Ends an answer that broke off late (brokeLate) in the proxy's own words, its stream's last event, so its client does
+     *  not ask again; a host that ends turns (onFinal) ends this one. Whether it did. It changes nothing of what the
+     *  request is booked at: the answer's end is read before its client can close on these words. */
+    const endBroken = (how: AnswerBreak, openMs = brokeLate()): boolean => {
+      if (openMs === undefined || controller.signal.aborted) return false;
+      const words = answerBrokenWords(openMs);
+      say(`model proxy (${policy.id}): the answer broke off and is not asked for again`, { code: MODEL_ANSWER_BROKEN, model: asked, seconds: Math.round(openMs / 1000), how });
+      downstream.stopKeepAlive();
+      res.end(`${downstream.eventSuffix()}${endingEvent(words, MODEL_ANSWER_BROKEN)}`);
+      if (answering && options.onFinal && stopTold === undefined) {
+        stopTold = `broken off after ${Math.round(openMs / 60_000)} minutes`;
+        try {
+          options.onFinal(words, MODEL_ANSWER_BROKEN);
+        } catch (error) {
+          say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
+      return true;
+    };
     try {
       // From here a paid request may be paid, so every way out below books it exactly once.
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
       downstream.waitProvider();
-      move({ kind: "send", at: clock() });
+      leftAt = clock();
+      move({ kind: "send", at: leftAt });
       if (options.gateway === "litellm") stopCount?.start();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError, providerAnswer } as RequestInit);
       downstream.waitProvider();
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
@@ -3010,7 +3065,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           if (upstream.ok && wholeBody && length + text.length <= window && text.trimEnd().endsWith("}")) tellStops(tail + text);
           // A client gone after the stop was told is written nothing more: the answer is read on for its usage alone.
           const out = relay.push(text);
-          await downstream.write(out);
+          if (eventStream) answerEnd.push(text);
+          // The failure a host's route wrote for an answer that broke off late is held back: the proxy's words end the
+          // stream in its place, once the route's stream is read to its end. It is booked as if it had gone.
+          if (routeBroke !== undefined && withheldMs === undefined && ROUTE_FAILED.test(text)) withheldMs = brokeLate();
+          if (withheldMs === undefined) await downstream.write(out);
+          else downstream.withhold(out);
           downstream.waitProvider();
           // The usage is at the start, the end, or both: keep those, not the whole answer.
           length += text.length;
@@ -3025,9 +3085,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const rest = relay.end();
         await downstream.write(rest);
         sentOf.push(rest);
+        // A stream that closed with no final event broke off, as one whose connection dropped does.
+        if (routeBroke !== undefined && withheldMs !== undefined) endBroken(routeBroke, withheldMs);
+        else if (answerEnd.known() && !answerEnd.final()) endBroken("closed");
       }
       downstream.stopKeepAlive();
-      res.end();
+      if (!res.writableEnded) res.end();
       move({ kind: "finish-read", end: "eof", aborted: controller.signal.aborted });
     } catch (error) {
       const phase = finish.phase;
@@ -3047,7 +3110,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // a host that ends turns (onFinal) ends this one, its client's next answer request refused until its next turn.
         const words = stalledWords(stallMs);
         if (!res.headersSent) refuse(res, refusedStatus, words, req, MODEL_STALLED);
-        else if (eventStream) res.end(`${downstream.eventSuffix()}${stalledEvent(words)}`);
+        else if (eventStream) res.end(`${downstream.eventSuffix()}${endingEvent(words, MODEL_STALLED)}`);
         else res.destroy();
         if (answering && options.onFinal) {
           stopTold = `stopped after ${Math.round(stallMs / 1000)} s with nothing from the model`;
@@ -3058,7 +3121,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           }
         }
       } else if (!res.headersSent) refuse(res, 502, "the provider did not answer", req);
-      else res.destroy();
+      else if (answerEnd.final() || !endBroken("dropped")) res.destroy();
     } finally {
       downstream.holdStall();
       downstream.stopKeepAlive();

@@ -1,4 +1,5 @@
 import { drainReportsFor } from "./end-reports.js";
+import { proxyLogLine } from "./proxy-log.js";
 import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
 // tools, model route, spend cap and end metrics to the adapter loop.
@@ -1202,6 +1203,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // proxy admits that search's one request (it goes through the session's port: buildToolHost's `search`) and books it
     // with each search it ran.
     ...(launch.plane?.web_search === "native" ? { webSearch: true } : {}),
+    answerBroken: (said: Readonly<Record<string, unknown>>) => log(proxyLogLine(`run ${claim.runId} model: `, "the answer broke off and is not asked for again", said)),
     tiers: tierRoutes,
     ...(attachCli ? { attach: true } : {}),
   });
