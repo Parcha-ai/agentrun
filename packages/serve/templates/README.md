@@ -116,9 +116,14 @@ instructions.
 
 - A workflow revision keeps no instructions, model, tools, input or output schema of its own: each node carries its
   own, and a run binds the tools its nodes name. So a workflow package has no body, no `skills/`, `rules/` or `evals/`,
-  and none of `harness`, `model`, `effort`, `tools`, `mcp`, `tool_policy`, `computer`, `needs`, `checkout`, `inputs`,
-  `output` or `learning`: each is refused in words. Its manifest keeps the rest (`parameters`, `secrets`, `budget`,
-  `approvals`, `triggers`, and what it is).
+  and none of `harness`, `model`, `effort`, `tools`, `tool_policy`, `computer`, `needs`, `checkout`, `inputs`,
+  `output` or `learning`: each is refused in words. Its manifest keeps the rest (`mcp`, `parameters`, `secrets`,
+  `budget`, `approvals`, `triggers`, and what it is).
+- A step uses an app's tool by the package's name for it, `mcp:<toolkit>/<tool>`, and `mcp` lists each one: a tool a
+  step names and `mcp` does not list is refused, and so is one listed that no step names, unless a trigger listens to its toolkit. Apply writes each on the
+  saved server it maps the toolkit to. Every toolkit is required, and `file` is refused: the next step reads the whole
+  answer. No step waits for a person, so apply writes a tool the owner grants as allowed (`tool_settings`), and one left
+  ungranted as denied: the agent's runs are refused, naming it, until the owner allows it.
 - The workflow is checked as a save checks one (the DSL's checks and the durable runner's refusal), compiled with a
   sample of each parameter, at the server's start, at an import or upload and by `agentrun template validate`, each
   problem at its path in the file (`router.workflow.json/root/steps/0: ...`). It is checked again with other samples,
