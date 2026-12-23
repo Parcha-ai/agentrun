@@ -51,7 +51,7 @@ function syncedComputer(root, epoch) {
 
 /** A claim of one Modal sandbox, or one Daytona desktop with the run's folder synced into it, at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd = 100 } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd = 100, parks } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -63,7 +63,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd =
   const paid = await runCap({ sessions, capUsd: () => capUsd, now: () => clock.now, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
   const vendor = kind === "desktop" ? "daytona" : "modal";
   const disk = new FakeArchilDisk();
-  const seen = { created: [], released: [], sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [] };
+  const seen = { created: [], released: [], hows: [], attaches: 0, sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [] };
   const machines = new Map();
   const newMachine = (id) => {
     const machine = { id, root: join(dir, id), computer: kind === "desktop" ? syncedComputer(join(dir, id), held.epoch) : fakeComputer(dir), up: true, live: new Set(), attach: undefined, connect: undefined, connecting: undefined, releaseFails: false,
@@ -75,7 +75,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd =
   const provider = {
     id: vendor, version: "0",
     ...(kind === "desktop" ? { watch: async () => ok({ input: async () => ok({ done: 0 }), close: async () => {} }) } : {}),
-    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, ...(parks ? { parks } : {}) }),
     check: () => [], prepareImage: async () => ok("prepared"), list: async () => ok([]),
     async create() { const id = `c${seen.created.length + 1}`; seen.created.push(id); newMachine(id); return ok({ id, name: id }); },
     async connect({ id }) {
@@ -103,31 +103,36 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd =
       return ok({ client, hello: kind === "desktop" ? { ...HELLO, kind, groups: [...HELLO.groups, "screen", "input.pointer", "input.keys"] } : HELLO, close: async () => { seen.closed += 1; end(); } });
     },
     async attach({ id }) {
+      seen.attaches += 1;
       const machine = machines.get(id);
       if (machine.attach) return typeof machine.attach === "function" ? machine.attach() : machine.attach;
       return ok({ id, name: id, spec: { image: "prepared", network: "none", mount: (await machine.computer.readBack()).value } });
     },
     async release({ id }, how) {
+      seen.hows.push(how);
+      if (how === "stop") return ok();
       seen.released.push(id);
       assert.equal(how, "delete");
       return machines.get(id).releaseFails ? err("vendor") : ok();
     },
   };
-  const answer = await computerForClaim({ runId: "run-1", server: "0123456789ab", startedAt: T0, epoch: held.epoch, computer: { kind, provider: vendor } }, { computerIntervals: store.computerIntervals }, {
+  /** The run's claim at `epoch`, by the same runner: a later one takes back what the one before kept or left. */
+  const claimAt = (epoch) => computerForClaim({ runId: "run-1", server: "0123456789ab", startedAt: T0, epoch, computer: { kind, provider: vendor }, holder: { runner: "runner", incarnation: "one" } }, store, {
     mode: 2, kinds: KINDS, startNow: true, now: () => clock.now, reconnect,
     keyOf: async () => "fixture", providers: { [vendor]: () => provider },
     spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "open", cpus: 2, memoryMb: 4096 }),
-    workspace: kind === "desktop" ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch: held.epoch }, revokeMount: async () => {},
+    workspace: kind === "desktop" ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch }, revokeMount: async () => {},
     compute: { env: { [`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_${vendor.toUpperCase()}`]: "0.001" }, ledger: { paid, pause: async (refusal) => void seen.paused.push(refusal) }, every: (tick) => (seen.ticks.push(tick), () => {}) },
     onComputerNote: (words) => void seen.notes.push(words), log: (line) => void seen.lines.push(line), ...(signal ? { signal } : {}),
   });
+  const answer = await claimAt(held.epoch);
   const client = answer.computer.computer.client;
   const call = (method, params, options) => bookedIn({ call: "tool", pause: async () => {} }, () => client.call(method, params, options));
   const booked = async () => Object.fromEntries((await store.computerIntervals.forRun("run-1")).map((one) => [one.providerId, one.bookedMs]));
   const charges = async () => (await sessions.read(TOOL_SESSION)).filter((row) => row.data.ref).map((row) => [row.data.charged_by, row.data.ref.replace(`compute:${vendor}:`, "").replaceAll(String(T0).slice(0, -6), "")]);
   const asked = () => seen.lines.filter((line) => line.includes("computer_reconnect"));
   const tick = async (n = 0) => { seen.ticks[n](); await pause(80); };
-  return { seen, answer, call, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk };
+  return { seen, answer, call, client, pass, machine: machines.get("c1"), machines, booked, charges, asked, paid, tick, store, disk, epoch: held.epoch, claimAt };
 }
 
 test("a connection that dies while a command runs: the command says it was cut and is never sent again, the next waits for the same computer, nothing is deleted, and the wait is charged once", async (t) => {
@@ -528,5 +533,78 @@ test("a release that makes the last copy itself, the connection dead: held for t
   const from = performance.now();
   await assert.rejects(answer.release(), /the final sync failed \(the connection to the computer did not come back in time\)/);
   assert.ok(performance.now() - from < FINAL_SYNC_MS + 5_000);
+  assert.deepEqual(seen.released, ["c1"]);
+});
+
+/** A claim that lets go of its computer and keeps it: `leave` for this runner's next claim, `park` for the run's resume. */
+const letGo = (one, how) => one.answer[how](how === "park" ? "person" : undefined);
+/** Nothing of a kept computer was touched since it had `connects` and `attaches`: past the whole wait, and a delete's turn. */
+const untouched = async ({ seen, answer }, { connects, attaches }) => {
+  await pause(BOUNDS.withinMs + 200);
+  assert.deepEqual({ connects: seen.connects, attaches: seen.attaches, released: seen.released, notes: seen.notes, asked: seen.lines.filter((line) => line.includes("computer_reconnect")) }, { connects, attaches, released: [], notes: [], asked: [] });
+  void answer;
+};
+
+for (const kind of ["sandbox", "desktop"]) for (const how of ["leave", "park"]) {
+  test(`a ${kind} kept by a ${how}: a call in flight then, and one that comes after, start no wait for it, and it is never called lost or deleted`, async (t) => {
+    const one = kind === "desktop" ? await desktop(t) : await claim(t);
+    const { seen, answer, call, client, pass, machine, booked } = one;
+    pass(10_000);
+    assert.equal((await call(...STAT)).ok, true);
+    await answer.settle();
+    if (how === "park" && answer.finalSync) assert.equal((await answer.finalSync.sync()).ok, true);
+    machine.hold = (method) => (method === "exec.run" ? new Promise(() => {}) : undefined);
+    const flying = client.call("exec.run", { argv: ["true"], timeoutMs: 1_000 });
+    await until(() => seen.sent.some(([, method, params]) => method === "exec.run" && params.argv[0] === "true"));
+    const before = { connects: seen.connects, attaches: seen.attaches };
+    assert.equal(await letGo(one, how), true, "it is kept");
+    assert.match((await flying).error.message, /let go of the computer c1 and it is kept, so this call has no answer/);
+    for (const late of [client.call(...STAT), call(...STAT), call(...RUN)]) assert.equal((await late).error.code, "gone");
+    await untouched(one, before);
+    assert.deepEqual(await booked(), { c1: 10_000 });
+  });
+}
+
+test("a sandbox whose connection dies while the claim is about to leave it: the wait ends with the claim, and it is left, not deleted", async (t) => {
+  const one = await claim(t, { reconnect: { ...BOUNDS, sayMs: 60_000 } });
+  const { seen, answer, call, machine } = one;
+  machine.cut();
+  const waiting = call(...STAT);
+  await until(() => seen.connects > 2);
+  assert.equal(await answer.leave(), true);
+  assert.equal((await waiting).ok, false);
+  const { connects } = seen;
+  await pause(BOUNDS.withinMs + 200);
+  assert.deepEqual([seen.connects, seen.released], [connects, []]);
+});
+
+test("a sandbox parked by a pause: a late call does not run it again", async (t) => {
+  const one = await claim(t, { parks: "pause" });
+  const { seen, call, answer, machine } = one;
+  await call(...STAT);
+  await answer.settle();
+  assert.equal(await answer.park("person"), true);
+  assert.deepEqual(seen.hows, ["stop"]);
+  machine.connect = err("gone", { standing: "paused" });
+  const before = { connects: seen.connects, attaches: seen.attaches };
+  assert.equal((await call(...STAT)).error.code, "gone");
+  await untouched(one, before);
+});
+
+test("a sandbox left and taken back by the runner's next claim: a late call of the old claim touches nothing, and the next claim's go on", async (t) => {
+  const one = await claim(t);
+  const { seen, answer, call, epoch, claimAt } = one;
+  await call(...STAT);
+  await answer.settle();
+  assert.equal(await answer.leave(), true);
+  const next = await claimAt(epoch + 1);
+  assert.deepEqual(seen.created, ["c1"], "the same one, taken back");
+  const nextCall = () => bookedIn({ call: "tool", pause: async () => {} }, () => next.computer.computer.client.call(...STAT));
+  assert.equal((await nextCall()).ok, true);
+  const before = { connects: seen.connects, attaches: seen.attaches };
+  assert.equal((await call(...STAT)).error.code, "gone");
+  await untouched(one, before);
+  assert.equal((await nextCall()).ok, true);
+  await next.release();
   assert.deepEqual(seen.released, ["c1"]);
 });

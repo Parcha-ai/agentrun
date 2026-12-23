@@ -67,7 +67,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, LOOK_AGAIN, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, LOOK_AGAIN, noNewOneWords, RESTARTED_WORDS, waitingWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -913,7 +913,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
 /** A run's computer of `provider` the claim holds, connected: its groups from its hello, its read-back the provider's
  *  own, its connection's `close` (a park keeps the machine), and its release, which deletes it. */
 type EndInterval = (confirm?: () => void) => Promise<void>;
-type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; close(): Promise<void> };
+type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly keep?: () => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; close(): Promise<void> };
 
 /** The computer `ref` just made, whose connect failed, let go (its interval ended once its delete answered ok): whether
  *  that delete answered ok (`released`), and its tripwire's refusal (`refused`). With a tripwire (`tripwire`, watched since
@@ -1494,6 +1494,13 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  has gone on without it. `told`: a call of the run's was answered that it was cut, never yet that it was lost. */
   type Cut = { readonly held: ProviderComputer; readonly stop: AbortController; readonly done: Promise<boolean>; told: "nothing" | "cut" | "lost" };
   let cut: Cut | undefined;
+  /** The claim keeps its computer for a later one, or closed its line: a dead connection is its own doing from here, or
+   *  the next claim's to find. Nothing waits for the computer, calls it lost or deletes it. */
+  let kept = false;
+  const keep = (): void => {
+    kept = true;
+    cut?.stop.abort();
+  };
   /** The last loss no call of the run's was answered yet: the next one is, before anything runs on a new computer. */
   let untold: Cut | undefined;
   const cutOf = (held: ProviderComputer): Cut | undefined => (cut?.held === held ? cut : undefined);
@@ -1512,6 +1519,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         ? { is: "lost", error: why }
         : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms) });
       clearTimeout(noted);
+      if (kept) {
+        cut = undefined;
+        return false;
+      }
       if (end.is === "back") renewal.note(CONNECTION_BACK);
       if (end.is === "lost" || end.is === "foreign") {
         untold = mine;
@@ -1552,7 +1563,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     }
     const answered = await sign.answer;
     if (answered?.ok || line.turn() !== turn || since() < FRESH_MS) return 0;
-    if (answered && !answered.ok && answered.error.code === "gone" && !state.released && !state.spent && !superseded(state, held)) recover(held, answered.error);
+    if (answered && !answered.ok && answered.error.code === "gone" && !kept && !state.released && !state.spent && !superseded(state, held)) recover(held, answered.error);
     return since();
   };
   /** The last sign of life each was asked for: when, its last answer before that, and what came. */
@@ -1579,6 +1590,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         const turn = held.line.turn();
         const answered = await held.client.call(method, params, options);
         if (answered.ok || state.spent || superseded(state, held) || answered.error.code !== "gone") return answered;
+        if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const unsent = answered.error.goneReason === "not_connected";
         const going = held.line.turn() === turn ? recover(held, answered.error) : undefined;
         if (unsent && tries < 2) continue;
@@ -1695,6 +1707,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         // other answer stands, and starts nothing.
         if (superseded(state, held)) return answered.error.code === "gone" ? { ok: false, error: cutBy(held, answered.error) } : answered;
         if (answered.error.code !== "gone") return answered;
+        if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const going = held.line.turn() === turn ? recover(held, answered.error) : undefined;
         // Never sent: it waits with the rest, and is sent once the connection is back.
         if (answered.error.goneReason === "not_connected" && renewal.may() && tries < 2) continue;
@@ -1730,10 +1743,13 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     },
     readBack,
     close: async () => {
-      // A wait for it ends here too: nothing connects to it again.
-      if (state.current) cutOf(state.current)?.stop.abort();
-      await state.current?.close();
+      // Asked before its line closes: one that still answers is booked up to when it is left, as at its delete.
+      const held = state.current;
+      keep();
+      if (held && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
+      await held?.close();
     },
+    keep,
     lost: () => state.current !== undefined && lost.has(state.current),
     cut: () => state.current !== undefined && cutOf(state.current) !== undefined,
     // A desktop's live view, which is the one machine's for the whole claim.
@@ -3014,6 +3030,7 @@ export async function computerForClaim(
         await release();
         return false;
       }
+      keeps.computer.keep?.();
       const ref = keeps.computer.ref;
       const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
       const region = regionOf(keeps.entry, resolved.folder);
@@ -3057,6 +3074,7 @@ export async function computerForClaim(
         await release();
         return false;
       }
+      keeps.computer.keep?.();
       const ref = keeps.computer.ref;
       const row: Kept = kept.row;
       /** The keep's end on this process's clock: its length from the stamp, its own timer and its live view count from it. */

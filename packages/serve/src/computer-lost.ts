@@ -34,6 +34,9 @@ export const cutInCallWords = (name: string): string =>
 /** The answer of a call outside the run's tool calls while the claim waits for the connection to `name`. */
 export const waitingWords = (name: string): string => `the connection to the computer ${name} was cut, and it is not back yet`;
 
+/** The answer of a call that was running, or came, when the claim left the computer for a later one. */
+export const keptWords = (name: string): string => `the run let go of the computer ${name} and it is kept, so this call has no answer: if it had begun it may have run in part`;
+
 /** Why a computer was given up once its connection had not come back in time: no one said what became of it, so no
  *  provider is named. */
 export const gaveUpWords = (withinMs: number): string => `its connection was cut and did not come back within ${Math.round(withinMs / 1000)} s. Try again, and a new one starts.`;
