@@ -2498,7 +2498,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           cutRequest: requestCut(deps.redact),
           // The gateway refused the run's own key on a run that waits for it: the turn's end below says so. A run that
           // holds no key of its own spends the server's, and its refusal ends it as before.
-          ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said: string) => void (spentKey = { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
+          ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said?: string) => void (spentKey = said === undefined ? undefined : { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
           // A request that took it and left before its admission gives it back: the next request may take it at once.
           noteReturned: (note) => {
             if (carried?.turn === undefined && carried?.words === note) carried = undefined;
@@ -3764,7 +3764,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           await record?.flushText();
           // The gateway's refusal of the run's key, told while this turn ran; a turn that completed all the same (a side
           // call's refusal) is not waiting on it.
-          const keyRefused = outcome.status === "completed" ? undefined : spentKey;
+          const keyRefused = spentKey;
           spentKey = undefined;
           // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
           // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live

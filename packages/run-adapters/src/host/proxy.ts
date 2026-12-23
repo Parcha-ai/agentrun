@@ -744,16 +744,18 @@ export function gatewayKeyRefusalOf(status: number, body: string): string | unde
   if (status < 400 || status >= 500) return undefined;
   const { words, type } = providerErrorOf(body);
   if (words.startsWith("litellm.")) return undefined;
-  const spent = type === "budget_exceeded" || /budget has been exceeded/i.test(words);
-  const blocked = status !== 429 && /\b(?:team=\S+|key) is blocked\b/i.test(words);
+  // Its words are read from their start only: an answer that merely mentions a budget or a block is someone else's.
+  const spent = type === "budget_exceeded" || /^(?:authentication error, )?budget has been exceeded/i.test(words);
+  const blocked = status !== 429 && /^(?:authentication error, )?(?:team=\S+|key) is blocked\b/i.test(words);
   return spent || blocked ? words || "Budget has been exceeded" : undefined;
 }
 
 export interface ModelProxyHooks {
   /** Given by a host whose run waits, rather than ends, when the gateway refuses the run's own key (gatewayKeyRefusalOf):
    *  told the gateway's words, the key cut from them. The refusal is then final: its client is answered those words and
-   *  never asks again. */
-  keySpent?(said: string): void;
+   *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when one of them
+   *  is answered, as a refusal before that answer no longer stands. */
+  keySpent?(said?: string): void;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
    *  (thinking included) to that many tokens, written into its body by the policy's `limitOutput` before it is sent. */
@@ -2846,6 +2848,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       downstream.waitProvider();
+      const turnsOwn = answering && host === undefined && !route.free && asked === model;
+      if (upstream.ok && turnsOwn) {
+        try {
+          hooks.keySpent?.(undefined);
+        } catch (error) {
+          say(`model proxy (${policy.id}): keySpent threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
       // The turn's answer to a request the run's cap limited, on a policy that ends such an answer in its client's words.
       const capCut = answering && host === undefined && upstream.ok && limit !== undefined && policy.capCutAnswer && typeof ticket === "object" && ticket !== null ? capCutTicketOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut && policy.capCutAnswer) {
@@ -2888,7 +2898,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           const refusedKey = hooks.keySpent ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
           if (refusedKey !== undefined) {
             final = { message: credential ? refusedKey.split(credential).join("[redacted]") : refusedKey, code: "model_key_spent" };
-            hooks.keySpent!(final.message);
+            if (turnsOwn) hooks.keySpent!(final.message);
           } else final = policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });

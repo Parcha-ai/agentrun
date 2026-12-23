@@ -33,6 +33,8 @@ test("only the gateway's own refusal of the key is read: a spent budget or a blo
     [401, body('Invalid proxy server token passed', 'auth_error')],
     [400, body('litellm.BadRequestError: AnthropicException - Budget has been exceeded for this organization')],
     [403, body('This content is blocked by policy')],
+    [400, body('Your request was rejected: the organization budget has been exceeded', 'invalid_request_error')],
+    [400, body('The tool says the key is blocked upstream')],
     [500, body('Budget has been exceeded', 'budget_exceeded')],
     [200, body('Budget has been exceeded', 'budget_exceeded')],
   ]) assert.equal(gatewayKeyRefusalOf(status, text), undefined, `${status} ${text}`);
@@ -74,4 +76,32 @@ test('a host that waits is told the words, the credential cut, and its client is
   const upstream = body('Insufficient credits');
   const other = await answered(t, 402, upstream, true);
   assert.deepEqual([other.status, other.told, other.text], [402, [], upstream]);
+});
+
+test("an answer to the turn takes back a refusal before it, so a harness that goes on past one does not leave the run waiting; a side call's refusal says nothing", async (t) => {
+  const told = [];
+  const booked = [];
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage), keySpent: (said) => void told.push(said) };
+  const spent = () => new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } });
+  const good = () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const answers = [async () => (await held, good()), async () => spent(), async () => spent()];
+  let asked = 0;
+  const p = await startModelProxy({ policy: { ...policy, modelOf: (sent) => sent.model }, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: () => 1, log: () => {}, fetch: async () => answers[asked++]() }, KEY);
+  t.after(() => p.close());
+  const send = async (model) => (await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model }) })).text();
+
+  // One request is still being answered while another is refused: the first is booked at its own cost, the refused one at nothing.
+  const running = send('m');
+  while (asked < 1) await new Promise((resolve) => setImmediate(resolve));
+  await send('m');
+  assert.deepEqual(told, ['Budget has been exceeded!']);
+  release();
+  await running;
+  assert.deepEqual(told, ['Budget has been exceeded!', undefined]);
+  assert.deepEqual(booked.map((usage) => usage.usd), [0, 1]);
+  await send('a-small-model');
+  assert.equal(told.length, 2, 'a side call');
+  assert.equal(asked, 3, 'nothing is asked again');
 });
