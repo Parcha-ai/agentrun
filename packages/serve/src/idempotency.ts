@@ -4,6 +4,7 @@ import type { IncomingMessage } from "node:http";
 import { AGENT_CREATES, AlreadyCommitted, messageScope, TRIGGER_CREATES, turnScope, type MutationKey, type MutationResult } from "./store/mutation-receipt.js";
 import type { RunOrigin } from "./agent-rows.js";
 import { ApiError } from "./errors.js";
+import { uuidv7 } from "./ids.js";
 import { idempotencyMismatch as mismatch, RUN_ID_RESERVATION_STALE_MS } from "./runs-over-store.js";
 import type { Store } from "./store/index.js";
 import type { ReplayAnswer, ReplayRecords, ReplayWindow } from "./store/replay-records.js";
@@ -20,6 +21,9 @@ const REPLAY_ONLY_HEADER = "agentrun-replay-only";
 /** The settings rows that mark a run create at work under a key (keyAtWork): `<prefix><origin>.<request>`. */
 const KEY_AT_WORK = "idempotency.at_work.";
 
+/** The id a keyed request gives what it makes, the same for each request that took the key after the last one's server went
+ *  down, so together they make one thing. `again`: one did before this one, so it may be there already. */
+export type Making = { readonly id: string; readonly again: boolean };
 type CreateAnswer = { status: number; body: unknown; headers?: Record<string, string> };
 export type Kept = { fingerprint: string; at: number; answer?: { status: number; body: unknown; headers: Record<string, string> } };
 
@@ -166,8 +170,9 @@ export function createIdempotency({
   };
 
   /** Replays the first answer to a create with the same key and body; another body is a mismatch. `work` gets the key's
-   *  origin (its slot and the body, hashed) for a create the agent store records with the run it starts. */
-  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
+   *  origin (its slot and the body, hashed) for a create the agent store records with the run it starts, and on Postgres
+   *  the id to give what it makes where no store row records that (Making). */
+  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin, making?: Making) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
     const key = keyOf(req);
     if (key === undefined) return work();
     // A scoped request's keys are its workspace's alone (workspace-scope.ts): another's key never replays here.
@@ -212,7 +217,7 @@ export function createIdempotency({
    *  and a retry anywhere replays its answer. The answer is kept in the store in one transaction once the work is done; a
    *  work that commits its own receipt with its effect (a run's origin, a pause's command, a guarded message's receipt)
    *  needs none to be recognized after a crash between the two. The map and the file are written after it, for a rollback, and the answer does not wait for the file. */
-  async function durably(req: IncomingMessage, path: string, slot: string, text: string, fingerprint: string, now: number, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
+  async function durably(req: IncomingMessage, path: string, slot: string, text: string, fingerprint: string, now: number, work: (origin?: RunOrigin, making?: Making) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
     const { records, kept } = replays!;
     const row = rowOf(slot);
     sweepStore(now);
@@ -259,7 +264,9 @@ export function createIdempotency({
     let outcome: "kept" | "lost" | "forgotten" | "failed";
     try {
       try {
-        answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) });
+        // Of the server's key too, so a caller's key does not tell the id.
+        const id = uuidv7({ at: take.first, bytes: Buffer.from(fingerprintOf(`id\n${slot}`), "hex") });
+        answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) }, { id, again: take.first !== take.started });
       } catch (error) {
         await records.release(row, take.owner).catch(said("release"));
         throw error;
@@ -387,34 +394,41 @@ export function createIdempotency({
     return keyAtWork(req, path, start);
   }
 
-  /** idempotent() for a create that makes an agent or a trigger. `make` writes `receipt` in the transaction that makes it,
+  /** idempotent() for a create that makes an agent (POST /agents, a template's apply) or a trigger. `make` writes `receipt` in the transaction that makes it,
    *  so a retry whose first answer was lost (the server went down before it kept it) finds what the first request made and
    *  answers it through `again`, as it reads now, marked replayed: never a second one. A key whose trigger was deleted since
-   *  answers what `again` throws for it (404), and makes no other. */
-  async function keyedMake(req: IncomingMessage, path: "/agents" | "/triggers", body: Json, make: (receipt?: MutationKey) => Promise<CreateAnswer>, again: (id: string) => Promise<CreateAnswer>) {
+   *  answers what `again` throws for it (404), and makes no other. `again` answers undefined for one that was undone (a
+   *  template's apply that failed after it made its agent): the key makes another, under a receipt of its own. */
+  async function keyedMake(req: IncomingMessage, path: string, body: Json, make: (receipt?: MutationKey) => Promise<CreateAnswer>, again: (id: string) => Promise<CreateAnswer | undefined>) {
     const key = keyOf(req);
     if (key === undefined) return make();
-    const receipt: MutationKey = {
-      scope: path === "/agents" ? AGENT_CREATES : TRIGGER_CREATES,
+    const first: MutationKey = {
+      scope: path === "/triggers" ? TRIGGER_CREATES : AGENT_CREATES,
       key: sha256Hex(scopedSlot(slotOf(path, key))),
       fingerprint: `v1:${fingerprintOf(stable(body))}`,
       lifetimeMs: IDEMPOTENCY_TTL_S * 1000,
     };
-    const replay = async (saved: MutationResult): Promise<CreateAnswer> => {
-      if (saved.fingerprint !== receipt.fingerprint) throw mismatch();
-      const answer = await again((saved.answer.body as { id: string }).id);
-      return { ...answer, headers: { ...answer.headers, "idempotent-replayed": "true" } };
+    const idOf = (saved: MutationResult) => (saved.answer.body as { id: string }).id;
+    const replay = async (saved: MutationResult): Promise<CreateAnswer | undefined> => {
+      if (saved.fingerprint !== first.fingerprint) throw mismatch();
+      const answer = await again(idOf(saved));
+      return answer && { ...answer, headers: { ...answer.headers, "idempotent-replayed": "true" } };
     };
     return idempotent(req, path, body, async () => {
-      const saved = await receiptOf(receipt);
-      if (saved) return replay(saved);
+      let receipt = first;
+      for (let saved = await receiptOf(receipt); saved; saved = await receiptOf(receipt)) {
+        const answer = await replay(saved);
+        if (answer) return answer;
+        receipt = { ...first, key: sha256Hex(`${receipt.key}\n${idOf(saved)}`) };
+      }
       try {
         return await make(receipt);
       } catch (error) {
         // Another server made it meanwhile, or this one did and failed after the commit: either way it is made. A store
         // that cannot be read now leaves the first failure as the answer.
         const made = error instanceof AlreadyCommitted ? error.result : await receiptOf(receipt).catch(() => undefined);
-        if (made) return replay(made);
+        const answer = made && await replay(made);
+        if (answer) return answer;
         throw error;
       }
     });

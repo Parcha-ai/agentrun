@@ -3941,7 +3941,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     digestOf: (parameters) => parametersDigest(sealKey, stable(parameters)),
   });
 
-  const applyTemplate = templateApply({
+  const { applyTemplate, resumeApply } = templateApply({
     prepareApply, twinsOf, updateDefinition, createAgentOf, reviseAgentOf, triggers,
     told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
@@ -4262,7 +4262,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
-    bodyOf, idempotent, applyTemplate, mayHoldSecrets,
+    bodyOf, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),

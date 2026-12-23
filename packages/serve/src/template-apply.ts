@@ -3,6 +3,7 @@ import type { AgentEntry } from "./agents-store.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { logLine } from "./print.js";
 import { NOT_SET_UP } from "./runnable.js";
+import type { MutationKey } from "./store/mutation-receipt.js";
 import type { TemplatePackage, TriggerRow } from "./store/store.js";
 import { appPermissionWarnings, type Held } from "./template-github-permissions.js";
 import { unpinnedWarnings } from "./template-prepare.js";
@@ -46,7 +47,7 @@ interface TemplateApplyDeps {
   prepareApply(template: Package, body: Json, options: { plan: false }): Promise<PreparedApply>;
   twinsOf(onto: AgentEntry | undefined, pkgId: string, digest: string): Promise<string[]>;
   updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
-  createAgentOf(body: Json, origin: TemplatePackage, options: { toolsUnnamed: boolean }): Promise<Saved>;
+  createAgentOf(body: Json, origin: TemplatePackage, options: { toolsUnnamed: boolean; receipt?: MutationKey }): Promise<Saved>;
   reviseAgentOf(entry: AgentEntry, body: Json, options: { template: TemplatePackage; fromPackage: true; ifCurrent: string | null; toolsUnnamed: boolean }): Promise<Saved>;
   readonly triggers: Pick<Triggers, "sourceAsKept" | "update" | "remove" | "create" | "agentArchived">;
   told(error: ApiError): ApiError;
@@ -80,10 +81,13 @@ export function templateApply({
    *  from its read of the agent to its last trigger removed, so two never reconcile the same triggers at once. And each
    *  writes its revision only onto the revision it read (ifCurrent): one whose read went stale meanwhile (an edit, or an
    *  apply on another server) is 412 precondition_failed before it touches a trigger. Across several servers sharing one
-   *  store the chain is per process, so the 412 is what holds there. */
-  async function applyTemplate(template: Package, body: Json) {
+   *  store the chain is per process, so the 412 is what holds there.
+   *
+   *  `receipt`: a fresh apply's key, kept with the agent it makes, so a retry whose first answer was lost finds the agent
+   *  and finishes it (resumeApply). */
+  async function applyTemplate(template: Package, body: Json, receipt?: MutationKey) {
     const id = typeof body.agent_id === "string" && body.agent_id.trim() ? body.agent_id.trim() : undefined;
-    if (id === undefined) return applyWith(template, body);
+    if (id === undefined) return applyWith(template, body, receipt);
     const turn = (applying.get(id) ?? Promise.resolve()).then(() => applyWith(template, body));
     const settled = turn.then(() => undefined, () => undefined);
     applying.set(id, settled);
@@ -105,7 +109,7 @@ export function templateApply({
 
   /** applyTemplate's work, in its turn on the agent where it has agent_id: prepareApply's reads and checks, then its
    *  writes. */
-  async function applyWith(template: Package, body: Json) {
+  async function applyWith(template: Package, body: Json, receipt?: MutationKey) {
     const { pkg, onto, workspace, saved, mapped, grants, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, grantFixFor, warned: prepared } = await prepareApply(template, body, { plan: false });
     // A fresh apply of what already made a live agent here (the same package and parameters) still makes one, and says
     // which is there: an apply with its agent_id updates that one instead. Read before this apply's agent is made.
@@ -119,7 +123,7 @@ export function templateApply({
         if (error instanceof ApiError && error.code === "precondition_failed") throw new ApiError("precondition_failed", `The agent ${onto.agent.id} changed while this apply of the ${pkg.name} template read it (an edit, or another apply, wrote a revision): nothing was changed. Apply it with agent_id again to update the agent as it is now.`);
         throw error;
       })
-      : await createAgentOf(made.agent, origin, { toolsUnnamed });
+      : await createAgentOf(made.agent, origin, { toolsUnnamed, ...(receipt ? { receipt } : {}) });
     // A fresh apply's grant warning names the agent it made, which prepareApply could not: its line updates this one.
     const warned = onto ? prepared : prepared.map((one) => (one.field === "grants" && one.reason === NOT_GRANTED ? { ...one, fix: grantFixFor(entry.agent.id) } : one));
     // An update's triggers are reconciled by name with the ones the agent has: the package's trigger of a name the agent
@@ -258,5 +262,12 @@ export function templateApply({
     return { applied, minted, updated: onto !== undefined };
   }
 
-  return applyTemplate;
+  /** A fresh apply whose server went down after it made agent `entry` and before its answer was kept, finished as an
+   *  update of that agent: the triggers it had made are kept, the rest are made. Answered as the fresh apply it is. */
+  async function resumeApply(template: Package, body: Json, entry: AgentEntry) {
+    const { applied, minted } = await applyTemplate(template, { ...body, agent_id: entry.agent.id });
+    return { applied: { ...applied, agent_change: "made" }, minted, updated: false };
+  }
+
+  return { applyTemplate, resumeApply };
 }

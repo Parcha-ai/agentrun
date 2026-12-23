@@ -12,9 +12,10 @@ let mintedInMs = 0;
  *  revision can be numbered first.
  *  `{ at }`: the id of that instant, outside the count: its time is `at` (one in the past is kept, never moved to the last
  *  millisecond minted), the 12 bits after it random. For a record written as of an earlier time (eval-previous.ts seeds
- *  runs that started a day apart), whose id must sort by that time. */
-export function uuidv7(when: number | { at: number } = Date.now()): string {
-  const bytes = Buffer.from(crypto.getRandomValues(new Uint8Array(16)));
+ *  runs that started a day apart), whose id must sort by that time. `{ at, bytes }`: those 16 bytes in place of the random
+ *  ones, so the same instant and bytes give the same id again (idempotency.ts: what a retry makes a second time). */
+export function uuidv7(when: number | { at: number; bytes?: Uint8Array } = Date.now()): string {
+  const bytes = Buffer.from(typeof when === "object" && when.bytes ? when.bytes.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16)));
   if (typeof when === "number") {
     if (when > mintedMs) {
       mintedMs = when;

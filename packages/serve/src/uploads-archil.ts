@@ -58,6 +58,7 @@ import {
   type UploadedFile, type UploadStore, CONTENT_PIECE, piecesOf,
 } from "./uploads.js";
 import { Readable } from "node:stream";
+import type { Making } from "./idempotency.js";
 import { uuidv7 } from "./ids.js";
 import { type StoreTurn, storeTurns } from "./store-turn.js";
 import { workspaceNow } from "./workspace-scope.js";
@@ -318,16 +319,18 @@ export class WorkspaceUploads implements UploadStore {
     if (sha !== null && sha !== sha256) throw invalid([{ field: "sha256", reason: "invalid", message: `The body's SHA-256 is ${sha256}; the query names ${sha}.` }]);
     return {
       fingerprint: { sent_in_one_call: true, path, content_type: contentType, size_bytes: size, sha256 },
-      commit: async () => {
+      commit: async (making) => {
+        const there = making?.again ? await this.get(making.id) : null;
+        if (there) return answerOf(there);
         const now = Date.now();
-        const file: UploadedFile = { file_id: uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
+        const file: UploadedFile = { file_id: making?.id ?? uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
         const workspace = workspaceNow();
         try {
           await this.folderFor(file.file_id, workspace);
           await allSettled([this.write(`${file.file_id}/${BYTES}`, bytes), this.marksFolder(file.file_id)]);
           await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace));
         } catch (error) {
-          await this.drop(file.file_id, workspace);
+          await this.dropUnmade(file.file_id, workspace);
           throw error;
         }
         return answerOf(file);
@@ -337,17 +340,25 @@ export class WorkspaceUploads implements UploadStore {
     };
   }
 
-  async reserve(body: Json): Promise<FileUploadAnswer> {
-    const file = reservation(body, archilPathProblem);
+  async reserve(body: Json, making?: Making): Promise<FileUploadAnswer> {
+    const file = reservation(body, archilPathProblem, making?.id);
+    const there = making?.again ? await this.get(making.id) : null;
+    if (there) return answerOf(there);
     const workspace = workspaceNow();
     try {
       await this.folderFor(file.file_id, workspace);
       await allSettled([this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace)), this.marksFolder(file.file_id)]);
     } catch (error) {
-      await this.drop(file.file_id, workspace);
+      await this.dropUnmade(file.file_id, workspace);
       throw error;
     }
     return answerOf(file);
+  }
+
+  /** What a make that failed wrote of file `id`, removed; not once its record is there: a retry on another server made it
+   *  under the same id meanwhile, and answered it. */
+  private async dropUnmade(id: string, workspace: string | undefined): Promise<void> {
+    if (!(await this.kept(id).catch(() => null))) await this.drop(id, workspace);
   }
 
   async receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile> {

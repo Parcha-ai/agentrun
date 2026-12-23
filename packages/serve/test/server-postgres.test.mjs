@@ -683,7 +683,7 @@ test("the store's replay rows: an import cut short keeps the entries it committe
   assert.equal((await store.replays.take(slot, { path: "/agents", fingerprint: "g" }, window)).taken, false);
   clock += 1;
   const over = await store.replays.take(slot, { path: "/agents", fingerprint: "g" }, window);
-  assert.equal(over.taken, true);
+  assert.deepEqual([over.taken, over.first], [true, next.started], "the same body's first start goes on");
   assert.equal(await store.replays.answer(slot, next.owner, { answer: { status: 201, body: {}, headers: {} }, names: [] }, window), "lost");
   assert.equal(await store.replays.answer(slot, over.owner, { answer: { status: 201, body: { agent_id: "g" }, headers: {} }, names: ["agent:g"] }, window), "kept");
   // A deleted trigger's create answers are masked whole in the store too (idempotency.ts cachedMaskedGone), every server's.
