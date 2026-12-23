@@ -4346,13 +4346,13 @@ its workspace's token instead: `onepassword_token` on `POST /agents/{agent_id}/r
 (`capabilities.features.run_onepassword`). It is a launch secret, as `model_key` is: taken off the body before anything
 reads it, sealed with the run's launch, erased when the run ends, and never in the run's saved body, its timeline, its
 view, a log or an Idempotency-Key's fingerprint. Each claim of the run opens it and carries it into the run's redactor
-before any command runs, so the token, its base64 and its hex are cut from what the run writes. Then every shell
+before any command runs, so the token, its base64 and its hex are cut from what the run writes. By default every shell
 command of the run (bash, a background command, a computer's shell, a pane's commands) gets it as
 `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, and the box image's `op` (the 1Password CLI's shim) signs
 in with it: `op read op://Vault/Item/field` and `op run -- cmd` work as they do on a laptop. Nothing writes it to a file,
-the image or the run's folder. A shell under a bash policy is handed none. The run's 1Password references (an MCP
-header, a pane's grants) are read with the run's token too, never the server's own: a server that sets
-`OP_SERVICE_ACCOUNT_TOKEN` where it starts serves its own runs with it, and a run that brings its own reads with that.
+the image or the run's folder. A bash policy or [strict command grants](#strict-command-grants) withholds the token
+from commands. The runner uses the run's token for 1Password references such as MCP headers and pane grants.
+If a run supplies its own token, it takes precedence over the server's `OP_SERVICE_ACCOUNT_TOKEN`.
 An API-only server (`AGENTRUN_API_ONLY=1`), which hosts many workspaces, never reads with its own token: a run there
 that brings none reads no 1Password, and its commands get no `OP_SERVICE_ACCOUNT_TOKEN`. Its runners learn it from the
 store, where the server holds it at start. A self-hosted server keeps its own token for runs that bring none.
@@ -6594,11 +6594,33 @@ retried. A refused call is never sent and frees its slot under `most`. A call wh
 is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
 
+#### Strict command grants
+
+For a hosted deployment, set `AGENTRUN_COMMAND_GRANTS=strict` on **every runner**, including the server if it runs
+claims itself. Restart the runners and drain earlier claims before relying on this setting. A process already running
+can keep anything it received. A start, message or agent definition cannot override this runner setting.
+
+With strict grants, the runner adds neither the operator's GitHub installation token nor the run's 1Password service
+account token to bash, background processes, computer shell operations or pane commands. Commands alone never trigger
+a GitHub token request. They get no automatic git credential helper or App identity. Shell commands that rely on
+`gh`, authenticated git or `op` need a different source of access.
+
+The runner can still use the operator token for trusted workspace repository operations, including a pane's checkout.
+It still attempts to revoke each token at claim release. It uses the [run's 1Password token](#a-runs-own-token) to
+resolve MCP references and named pane grants. An explicit `agentrun-secret exec` grant discloses the requested
+value to the command, even for a name such as `GH_TOKEN`. Grant only values that the program may read and copy.
+This setting leaves credentials provided by an image or stored in a workspace untouched.
+
+Unset `AGENTRUN_COMMAND_GRANTS` or set it to `legacy` to restore the default command behavior described below.
+Any other value withholds both automatic grants. A bash policy still withholds both in either mode.
+The `github_operator` and `run_onepassword` capabilities describe which launch fields the server accepts.
+The runner that takes the claim determines whether commands receive the tokens.
+
 #### A run's GitHub token from its operator
 
-A hosting operator that holds its users' GitHub App connections can give a run a GitHub installation token for its
-shell, so `git push` and `gh` work in the agent's own commands. The operator mints the token; this server holds no App
-key for it and hands the operator no compute provider key.
+With the default [command grants](#strict-command-grants), a hosting operator that holds its users' GitHub App
+connections can give a run a GitHub installation token for its shell, so `git push` and `gh` work in the agent's own
+commands. The operator mints the token. This server holds no App key for it and hands the operator no compute provider key.
 
 1. **Capability.** `GET /v2/capabilities` answers `features.github_operator: true` on a server with a launch hook
    (`AGENTRUN_LAUNCH_HOOK_URL` and a usable `AGENTRUN_LAUNCH_HOOK_SECRET`), and `false` on one without.
@@ -6658,7 +6680,7 @@ key for it and hands the operator no compute provider key.
    workspace is never given: the App is the server operator's, not a workspace's. A workspace's pane run started with
    `github: "operator"` uses its operator token for them instead, on the server's side alone. The clone's and the push's
    git read it from their stdin, the pull request sends it in its `Authorization` header, and nothing of it goes to the
-   pane's CLI process, argv, a file or the workspace. Any pane whose commands run through the pane's tool bridge (today
+   pane's CLI process, argv, a file or the workspace. With default grants, a pane using the tool bridge (today
    pi, Claude Code and agy) has each command handed the token in its own environment, as a headless run's commands are
    (items 1 to 6). A Codex pane's commands don't run through the bridge: each is handed the token on its way to Codex's
    exec server instead, and Codex's own process holds none. Where the region runs
@@ -6680,8 +6702,8 @@ key for it and hands the operator no compute provider key.
    only in a workspace whose members may read it. A workspace's pane run without `github: "operator"`, or one whose hook
    gives no token, clones only a public repository, and its pushes and pull requests are refused in words that say why.
 
-**Security model.** The agent's own commands can read `$GH_TOKEN`: that is the point of the opt-in, and a command that
-prints it has its output cut of it. On a computer mounted with `hidepid=2`, another user's processes cannot read a
+**Security model.** With default grants the agent's own commands can read `$GH_TOKEN`. The runner cuts it from their
+output. On a computer mounted with `hidepid=2`, another user's processes cannot read a
 command's environment. AgentRun writes the token nowhere, and every token is revoked at the claim's release. A command
 that prints its environment (`env`) puts the token in its output: that output reaches the model, the timeline and the
 journal cut of it, but a copy the output leaves on a disk (Archil's exec spills a command's output to files it deletes
@@ -6699,8 +6721,8 @@ once read; a background process's log) is not cut, and holds a token that stops 
   revoked by AgentRun; it lapses at its expiry.
 - A run under a bash policy (`tool_settings.bash.policy`, today only `read-only`) is handed no token: the read-only
   policy turns git's network transports off, and a policy is never loosened.
-- A Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets the operator's token in that
-  variable instead, as a pi or Claude Code pane's does.
+- With default grants, a Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets
+  the operator's token in that variable instead, as a pi or Claude Code pane's does.
 
 #### A run's model login from its host
 

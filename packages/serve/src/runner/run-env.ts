@@ -65,7 +65,7 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_ATTACH_EGRESS", "AGENTRUN_BAKED_HARNESSES",
   "AGENTRUN_BOXES", "AGENTRUN_BOX_ALLOW", "AGENTRUN_BOX_CPUS", "AGENTRUN_BOX_MAX_TUNNELS", "AGENTRUN_BOX_MEMORY",
   "AGENTRUN_BOX_PIDS", "AGENTRUN_BROWSER_PERSON_WAIT_MIN", "AGENTRUN_CLAUDE_AGENT_EXECUTABLE",
-  "AGENTRUN_CLAUDE_AGENT_STANDIN", "AGENTRUN_CLAUDE_CODE_LOGIN", "AGENTRUN_CODEX_STANDIN",
+  "AGENTRUN_CLAUDE_AGENT_STANDIN", "AGENTRUN_CLAUDE_CODE_LOGIN", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_COMMAND_GRANTS",
   "AGENTRUN_CURSOR_MAX_TOOL_CALLS", "AGENTRUN_CURSOR_MAX_TURNS", "AGENTRUN_CUT_CACHE_MB",
   "AGENTRUN_DOCKER_HOST_ADDRESSES", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_DOCKER_IMAGES", "AGENTRUN_E2B_TEMPLATE", "AGENTRUN_FREE_MODEL_REQUESTS",
   "AGENTRUN_HARNESS_MODULES", "AGENTRUN_HARNESS_RECIPES", "AGENTRUN_HARNESS_TABLE", "AGENTRUN_INSTALLED_COMMAND",
@@ -151,6 +151,13 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
   // Open: points pi at the runner's own agent folder.
   PI_CODING_AGENT_DIR: "@earendil-works/pi-coding-agent",
 };
+
+/** Only the runner can enable automatic GitHub and 1Password command grants. Unset preserves existing deployments.
+ *  Strict and unrecognized settings withhold both, as does any bash policy. Trusted operations use the claim directly. */
+export function commandGrantsAllowed(env: NodeJS.ProcessEnv, bashPolicy: string | undefined): boolean {
+  const policy = env.AGENTRUN_COMMAND_GRANTS;
+  return bashPolicy === undefined && (policy === undefined || policy === "legacy");
+}
 
 /** Every name a run's process is started with, where its runner has it. */
 export const RUN_ENV_NAMES: ReadonlySet<string> = new Set([...PROCESS_ENV, ...LOCALE_ENV, ...AGENTRUN_ENV, ...READ_SETTINGS, ...Object.keys(PACKAGE_SETTINGS)]);
