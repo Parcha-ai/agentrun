@@ -482,8 +482,9 @@ export interface SessionIO {
 /** The record of a call of the harness's own that host tool calls nest in (SessionIO.ownCalls). Each is said from what the
  *  harness's own stream holds (the call's id, its input, its output), never a made-up id. */
 export interface OwnCalls {
-  /** The call started, `input` what it was given (once per call id: a second says nothing). */
-  opened(callId: string, name: string, input: unknown): Promise<void>;
+  /** The call started, `input` what it was given (once per call id: a second says nothing). `conversation`: the sub-agent
+   *  whose call it is, when it is one's. */
+  opened(callId: string, name: string, input: unknown, conversation?: string): Promise<void>;
   /** The host tool call `callId` runs inside the harness's call `parent`: said before the call reaches the gate, so its
    *  row (a refused or parked one's too) names its parent. */
   nestedIn(callId: string, parent: string): void;

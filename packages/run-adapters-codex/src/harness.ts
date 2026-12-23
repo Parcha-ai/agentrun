@@ -41,7 +41,7 @@ import type { AttachLink, AttachPoint } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
-import { Children } from './children.js';
+import { childContext, Children } from './children.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type SubagentsOption, type TomlValue, toToml } from './config.js';
@@ -215,6 +215,8 @@ const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
 
 /** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
 const WEB_SEARCH_STREAM = 'codex.web_search';
+/** One of them; `conversation`: the sub-agent it was made for. */
+type Search = { id: string; input: Record<string, unknown>; conversation?: string };
 
 /** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
 export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
@@ -899,6 +901,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         main: () => synced(),
         broken: (err) => broken(err),
         changed: () => rested(),
+        hostFailed: (text) => hostFailed(text),
+        searched: (item, conversation) => record({ id: String(item.id), input: webSearchInput(item), conversation }),
         log,
       }) : undefined;
       kept = children;
@@ -1057,6 +1061,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       };
       /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
       const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
+      const hostFailed = (text: string): void => {
+        const t = active;
+        log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
+        if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
+        t.hostFailed = text;
+        // The main thread rests while the sub-agent whose script it was works: nothing of its own is left to stop.
+        if (t.resting) return over(t, t.resting);
+        if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+      };
       const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
@@ -1064,13 +1077,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,
         ...(options.clock ? { clock: options.clock } : {}),
-        hostFailed: (text) => {
-          const t = active;
-          log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
-          if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
-          t.hostFailed = text;
-          if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
-        },
+        hostFailed: (text) => hostFailed(text),
       });
       // Codex's own silence in an open turn (CODEX_IDLE_MS): when it last said or asked anything, or wrote a line, and what
       // it has out. Nothing out and nothing heard for the bound: Codex has stopped, and the turn fails naming it.
@@ -1332,23 +1339,24 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        * log's call returns its outcome, the host's record says nothing to a second start or end), so doing it again adds
        * nothing.
        */
-      const searched = async (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+      const searched = async (search: Search, kept = false) => {
         if (!kept) {
           journal.append(WEB_SEARCH_STREAM, search);
           await journal.flush();
         }
-        const start = await calls.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
-        if (start.run) await calls.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+        const by = search.conversation === undefined ? calls : new BuiltinCalls(childContext(ctx, search.conversation), { live: true });
+        const start = await by.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
+        if (start.run) await by.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
         const own = options.ownCalls;
         if (!own) return;
-        await own.opened(search.id, 'web_search', search.input);
+        await own.opened(search.id, 'web_search', search.input, search.conversation);
         await own.ended(search.id, WEB_SEARCH_OUTCOME, false);
       };
 
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
       /** Records a search on its way into the log; a turn ends only once it is in. */
-      const record = (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+      const record = (search: Search, kept = false) => {
         const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
         ending.add(done);
         void done.finally(() => ending.delete(done));
@@ -1374,8 +1382,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         });
       };
       // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
-      for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
-        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown> }, true);
+      for (const { data } of await journal.read<{ id?: unknown; input?: unknown; conversation?: unknown }>(WEB_SEARCH_STREAM)) {
+        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown>, ...(typeof data.conversation === 'string' ? { conversation: data.conversation } : {}) }, true);
       }
       /** Turns Codex started of its own outside any of the session's, interrupted: their ends still to come. */
       const strays = new Set<string>();

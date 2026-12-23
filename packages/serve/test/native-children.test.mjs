@@ -25,8 +25,8 @@ const CHILDREN = ["child-a", "child-b", "child-c"];
 
 /** A harness whose one turn starts three children at once, each making one call, and answers once all are done. Its own
  *  log keeps which calls it was handed a result for; a session opened again issues the others again under their ids.
- *  `late`: the child whose first call comes after the others'. */
-function toolWithChildren(seen, late) {
+ *  `late`: the child whose first call comes after the others'. `searches`: each searches the web itself first. */
+function toolWithChildren(seen, late, searches) {
   return {
     id: "made-up",
     check: () => [],
@@ -43,6 +43,10 @@ function toolWithChildren(seen, late) {
         io.onEvent({ type: "text", delta: `${conversation} looks.`, conversation });
         if (conversation === late && !again) await new Promise((resolve) => setTimeout(resolve, 300));
         if (closing.signal.aborted) return;
+        if (searches) {
+          await io.ownCalls.opened(`search-${conversation}`, "web_search", { query: conversation }, conversation);
+          await io.ownCalls.ended(`search-${conversation}`, "searched", false);
+        }
         const answer = await io.gate({ callId, tool: "lookup", args: { q: conversation }, conversation });
         if (answer !== "allow" && !("deny" in answer)) return new Promise((resolve) => closing.signal.addEventListener("abort", resolve, { once: true }));
         const result = answer === "allow" ? await spec.tools[0].call({ q: conversation }, { callId, signal: io.signal }) : { text: answer.deny };
@@ -80,13 +84,13 @@ function toolWithChildren(seen, late) {
 }
 
 /** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record. */
-async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, options } = {}) {
+async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, options } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const [ran, seen] = [[], []];
   const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }, { signal }) => (ran.push(q), await working?.(opened.server, q, signal), { text: `found ${q}` }) };
   const createLoop = createAdapterLoop(() => ({
-    adapter: toolWithChildren(seen, late),
+    adapter: toolWithChildren(seen, late, searches),
     session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
     input: "Find them.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
@@ -125,6 +129,12 @@ test("each child is kept on its own conversation, with its facts, its words and 
     assert.deepEqual(of(id), [`${id} looks.`, `start call-${id}`, `done call-${id}`, `${id} ends.`]);
   }
   assert.equal(counted.filter((entry) => entry.kind === KINDS.callStart).length, 3, "their calls count among the run's (its tool quotas, its metrics)");
+});
+
+test("a child's own call, one its harness ran itself, is on that child's conversation", async (t) => {
+  const { of } = await runOf(t, { searches: true });
+  assert.deepEqual(of(), ["Find them.", "Main answers."]);
+  for (const id of CHILDREN) assert.deepEqual(of(id), [`${id} looks.`, `start search-${id}`, `done search-${id}`, `start call-${id}`, `done call-${id}`, `${id} ends.`]);
 });
 
 test("the Timeline nests each child's rows under a call of its own, says it as pi's are said, and answers in the run's words alone", async (t) => {

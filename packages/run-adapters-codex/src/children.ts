@@ -69,6 +69,10 @@ export interface ChildrenDeps {
   broken(err: unknown): void;
   /** A sub-agent's turn started or ended. */
   changed(): void;
+  /** The code-mode host did not run a sub-agent's script: the session's turn fails, as for one of the main thread's. */
+  hostFailed(text: string): void;
+  /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item). */
+  searched(item: Record<string, any>, conversation: string): Promise<void>;
   log(message: string, fields?: Record<string, unknown>): void;
 }
 
@@ -94,6 +98,9 @@ function lastTurn(lines: readonly string[]): { id: string; ended?: 'completed' |
   }
   return undefined;
 }
+
+/** `ctx` for the sub-agent `id`: its live events say whose they are. */
+export const childContext = (ctx: DriveContext, id: string): DriveContext => Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
 
 export class Children {
   private readonly all = new Map<string, Promise<Child>>();
@@ -152,7 +159,7 @@ export class Children {
     const { deps } = this;
     const id = record.threadId;
     // Its calls carry whose they are, to the gate and on the live events.
-    const ctx: DriveContext = Object.create(deps.ctx, { live: { value: (event: object) => deps.ctx.live({ ...event, conversation: id }) } });
+    const ctx = childContext(deps.ctx, id);
     // What it reads is its own context's: no part of the main turn's budget.
     const { turn: _turn, ...budget } = deps.budget ?? {};
     const bridge = toolBridges(ctx, deps.tools, {
@@ -186,6 +193,10 @@ export class Children {
         declined: deps.declined,
         ...(deps.budget ? { budget: budget as ResultBudget } : {}),
         deadline: deps.deadline,
+        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's.
+        hostFailed: (text) => void (text.includes(': aborted by user') || deps.hostFailed(text)),
+        // Its rollout may open with a script of its parent's, whose end it never holds: Codex's own bound on a quiet host serves.
+        timed: false,
       }),
     };
     return child;
@@ -282,14 +293,15 @@ export class Children {
     return child;
   }
 
-  /** `event` on the live events, after everything said of the thread before it. */
-  private say(id: string, event: (child: Child) => object): Promise<void> {
-    const next = (this.said.get(id) ?? Promise.resolve()).then(async () => {
-      const child = await this.get(id);
-      this.deps.ctx.live(event(child));
-    }).catch(() => {});
+  /** `work` of a thread, after everything said of it before. */
+  private after(id: string, work: (child: Child) => unknown): Promise<void> {
+    const next = (this.said.get(id) ?? Promise.resolve()).then(async () => void (await work(await this.get(id)))).catch(() => {});
     this.said.set(id, next);
     return next;
+  }
+
+  private say(id: string, event: (child: Child) => object): Promise<void> {
+    return this.after(id, (child) => this.deps.ctx.live(event(child)));
   }
 
   private sayState(id: string, state: 'running' | 'idle' | 'unknown'): void {
@@ -325,6 +337,7 @@ export class Children {
       this.deps.changed();
     } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));
     else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') void this.say(id, () => ({ type: 'text_end', conversation: id }));
+    else if (n.method === 'item/completed' && p.item?.type === 'webSearch' && p.item.id) void this.after(id, () => this.deps.searched(p.item, id));
     this.started(n);
   }
 
