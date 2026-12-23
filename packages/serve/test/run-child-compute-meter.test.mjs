@@ -222,3 +222,15 @@ test("a run's own process that only ends the computer a park kept (turnedOff, no
   await until(async () => (await owed()) === 0, "the claim's real ask books the owed time");
   assert.deepEqual(run.admitted.filter((one) => !one.hold).map((one) => one.tag).sort(), ["memory", "vcpu"], "on the run's own ledger, once for each resource");
 });
+
+test("the child receives a computer policy decision across the held computer channel", async t => {
+  const { denial } = await import("../dist/sandbox-policy.js");
+  const event = denial("network_disabled");
+  const { runProcess } = await pairOn(t, async (_launch, _store, deps) => {
+    await deps.onSandbox(event);
+    return { release: async () => {} };
+  });
+  const reports = [];
+  await runProcess.computerForClaim({}, {}, { hadComputer: async () => false, onSandbox: row => reports.push(row) });
+  assert.deepEqual(reports, [event]);
+});

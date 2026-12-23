@@ -96,6 +96,11 @@ test("a replay-safe call its runner lost mid-call, its tool set to deny on this 
   runners.push(startRunner({ store: two, createLoop: loopOn(two), name: "runner-b", ...TIMING }));
   await settled(server, "ended");
   assert.deepEqual(work, ["started"], "the denied rerun never ran: once, the lost runner's attempt");
+  const [refusal] = (await entriesOf(server)).map(entry => entry.data?.sandbox).filter(event => event?.reason === "gate_denied");
+  assert.equal(refusal?.dispatch, "unknown", "refusing the retry cannot settle the first attempt");
+  assert.equal(refusal.phase, "replay");
+  assert.equal(refusal.next, "reconcile");
+  assert.doesNotMatch(JSON.stringify(refusal), /example|web_fetch/);
   const said = lastResult(requests);
   assert.equal(said, deniedText("web_fetch", "web_fetch", "server", "unknown"), `the deny's words, saying the call may have taken effect: ${said}`);
   assert.ok(said.includes(RAN_UNKNOWN) && !said.includes(NOT_RUN), said);
@@ -131,6 +136,8 @@ test("a replay-safe call its runner lost mid-call, its tool set to ask before th
   await server.command("run-1", { kind: "deny", body: { approval: asks[0].callId } });
   await settled(server, "ended");
   assert.deepEqual(work, ["started"], "the denied rerun never ran");
+  const [denied] = (await entriesOf(server)).map(entry => entry.data?.sandbox).filter(event => event?.reason === "approval_denied");
+  assert.equal(denied?.dispatch, "unknown");
   assert.equal(lastResult(requests), refusedText("web_fetch", undefined, "unknown"), "the owner's deny, saying the earlier attempt may have taken effect");
 });
 

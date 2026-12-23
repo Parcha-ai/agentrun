@@ -96,6 +96,7 @@ export interface HeldComputerAsk {
   readonly onImageWait?: (making: boolean, image: string) => void;
   readonly onStarting?: (said: string) => void;
   readonly onConnected?: (said: string) => void;
+  readonly onSandbox?: import("../sandbox-policy.js").SandboxReport;
   readonly onComputerNote?: (words: string) => void;
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;

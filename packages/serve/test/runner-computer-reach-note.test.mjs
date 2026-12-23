@@ -1,7 +1,7 @@
 // A computer that reaches less than the internet tells the model so once in the run, on its first request, as the
 // server's note, and the person reading the run sees it once on its timeline: one made with network "none" (its
 // provider makes no other, or the run allows none) that nothing on it reaches the internet; one made with an allow list
-// the hosts it reaches, on ports 80 and 443, and that anything else is refused. One made open gets no such note. A
+// the limit on ports, without disclosing names. One made open gets no such note. A
 // resumed claim (a park on a tool's approval, then the approval) never tells it again. Through the runner, the pi spec
 // and the adapter loop as they really run, the claim's computer the runner's own (claimComputer: the run's box_allow
 // read from its launch row) and its spec built by the server's own spec builder (computerSpecOf).
@@ -32,13 +32,12 @@ const SEAL_KEY = Buffer.alloc(32, 7);
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 after(closeOpenSessions);
 
-const TAIL = "Don't retry what fails for that; say in your answer what needed it. Tools of yours that don't run on the sandbox aren't affected.";
-/** The notes the model is told, exactly, labelled as the server's: a sandbox with no network, and one on a list. */
-const NONE = `AgentRun server note: this sandbox has no internet access: nothing on it reaches a website or a server outside it, so a page, a download or a package install from the internet fails there. ${TAIL}`;
-const LISTED = `AgentRun server note: this sandbox reaches only these hosts on the internet, on ports 80 and 443: pypi.org, files.pythonhosted.org. Anything else from it is refused. ${TAIL}`;
+const TAIL = "If blocked, report what access you need instead of retrying. Tools outside the sandbox have their own policies.";
+const NONE = `AgentRun server note: this sandbox is configured for no internet access. ${TAIL}`;
+const LISTED = `AgentRun server note: this sandbox is configured for internet access limited to approved hosts on ports 80 and 443. ${TAIL}`;
 /** Their rows on the run's timeline: the server's, labelled once. */
 const rowOf = (note) => `AgentRun: T${note.slice("AgentRun server note: t".length)}`;
-const NOTES = /AgentRun server note: this sandbox (?:has no internet access|reaches only these hosts)[^<]*/g;
+const NOTES = /AgentRun server note: this sandbox is configured for[^<]*/g;
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -57,7 +56,7 @@ function box() {
   const provider = {
     id: "fake",
     version: "0",
-    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    capabilities: () => ({ network: ["none", "allow", "open"], lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
     check: () => [],
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     list: async () => ({ ok: true, value: [] }),
@@ -119,7 +118,7 @@ const rests = (one, states) => until(async () => {
 }, `the run rests (${states.join(", ")})`);
 
 const count = (requests) => requests.map((body) => (JSON.stringify(body).match(NOTES) ?? []).length);
-const reachRows = async (one) => (await runTimeline(one.server, RUN, ctx)).map((entry) => entry.summary).filter((summary) => /^AgentRun: This \w+ (?:has no internet access|reaches only these hosts)/.test(summary ?? ""));
+const reachRows = async (one) => (await runTimeline(one.server, RUN, ctx)).map((entry) => entry.summary).filter((summary) => /^AgentRun: This \w+ is configured for/.test(summary ?? ""));
 
 const WRITE = { call: "write", args: { path: "notes.txt", content: "looked" } };
 
@@ -146,7 +145,7 @@ test("a sandbox made open: no request carries a reach note and the timeline show
   assert.equal(one.docker.specs[0]?.network, "open", "the sandbox was made open");
   assert.equal(one.requests.length, 2, "a write, then the answer");
   assert.deepEqual(count(one.requests), [0, 0], "no request carries a reach note");
-  assert.doesNotMatch(JSON.stringify(one.requests), /has no internet access|reaches only these hosts/, "nor any words of one");
+  assert.doesNotMatch(JSON.stringify(one.requests), /is configured for (?:no internet|internet)/, "nor any words of one");
   assert.deepEqual(await reachRows(one), [], "no row");
 });
 
@@ -172,4 +171,34 @@ test("the reach note is told once a run: the claim that resumes it after a park 
   assert.ok(one.requests.length > before, "the resume asked the model");
   assert.equal(count(one.requests).reduce((a, b) => a + b, 0), 1, `the reach note once in the whole run: ${JSON.stringify(count(one.requests))}`);
   assert.deepEqual(await reachRows(one), [rowOf(NONE)], "its row once");
+});
+
+test("a computer's selection and the provider read-back are distinct and keep private destinations out of the run", async t => {
+  const one = await sandboxRun(t, { script: [WRITE, { say: "done" }], boxAllow: ["private.example.org"] });
+  assert.equal((await rests(one, ["ended"])).state, "ended");
+  const timeline = await runTimeline(one.server, RUN, ctx);
+  const reports = timeline.flatMap(row => row.sandbox ?? []);
+  const network = reports.filter(event => event.surface === "computer");
+  assert.deepEqual(network.map(({ phase, requested, selected, enforced, managed_by, provider, evidence }) =>
+    [phase, requested, selected, enforced, managed_by, provider, evidence]), [
+    ["claim", "allow", "allow", "unknown", "server", "docker", "spec"],
+    ["attach", "allow", "allow", "none", "server", "docker", "provider_readback"],
+  ]);
+  assert.equal(reports.find(event => event.surface === "runner")?.shell, "computer");
+  assert.doesNotMatch(JSON.stringify([one.requests, timeline]), /private\.example\.org/);
+});
+
+test("the gate refuses a command before dispatch and its timeline report contains no command or destination", async t => {
+  const command = "curl https://private.example.org/?token=private-value";
+  const one = await sandboxRun(t, { script: [{ call: "bash", args: { command } }, { say: "done" }], boxAllow: "none",
+    body: { tools: ["bash"], toolSettings: { bash: { permission: "allow", policy: "read-only" } } } });
+  assert.equal((await rests(one, ["ended"])).state, "ended");
+  assert.equal(one.docker.specs.length, 0, "the lazy computer never started");
+  const rows = (await runTimeline(one.server, RUN, ctx)).filter(row => row.sandbox);
+  const refused = rows.find(row => row.sandbox.reason === "gate_denied")?.sandbox;
+  assert.equal(refused?.dispatch, "not_sent");
+  assert.equal(refused.layer, "tool_gate");
+  assert.equal(refused.next, "request_scoped_access");
+  assert.match(refused.operation_id, /^[0-9a-f-]{36}$/);
+  assert.doesNotMatch(JSON.stringify(rows), /curl|private|token=/);
 });

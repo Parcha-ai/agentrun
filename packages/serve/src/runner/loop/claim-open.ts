@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { type Conversation, type ConversationId, type ConversationRecord, defineDoc, type Harness, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
+import type { SandboxEvent } from "../../sandbox-policy.js";
 import { HOST_PHASE } from "../../timeline/index.js";
 import { KINDS } from "../journal-kinds.js";
 
@@ -98,8 +99,8 @@ export function createClaimOpen(live: {
       // waiting on its image build, inside specOf), it makes the root then, the row in its creating commit (above), so a
       // person sees the row during the wait, and a failed step keeps it (run()'s catch writes the end on that root). The
       // session opens onto that root later and sets its agent there (pi.ts configures it on every open). Else at once.
-      const phase = (summary: string): void => {
-        const data = { summary, at: Date.now() };
+      const phase = (summary: string, sandbox?: SandboxEvent): void => {
+        const data = { summary, at: Date.now(), ...(sandbox ? { sandbox } : {}) };
         const write = (async () => {
           if (!rootMade && queueIfMissing(await phasing.conversation(ROOT_CONVERSATION_ID, live.context), { kind: HOST_PHASE, data })) {
             rootMaking = phasing.root(live.context);

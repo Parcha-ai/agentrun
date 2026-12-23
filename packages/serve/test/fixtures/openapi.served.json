@@ -463,6 +463,7 @@
         "RunResult.artifact",
         "RunError.details",
         "RunError.limit",
+        "TimelineRow.sandbox",
         "TimelineRow.paused",
         "TimelineRow.refused",
         "TimelineRow.origin",
@@ -526,6 +527,7 @@
         "Capabilities.links",
         "Capabilities.home",
         "Capabilities.secrets",
+        "Capabilities.sandbox",
         "Capabilities.run_isolation",
         "Capabilities.runner_refused",
         "Capabilities.switches",
@@ -65217,6 +65219,49 @@
             "description": "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover. On a server that serves others (API-only, or with a public URL), a caller who can't write its secrets reads `handoff` alone: `names`, `condition` and `limit` name its variables and its host's setup, and are left out. Such a caller with no owner session and no bearer the server takes also reads `switches` as an empty object and `features.mcp_client.composio_key_envs` as an empty list; one with a bearer (an API-only server's backend) reads both, which its saves need. Its owner, and anyone on a server that serves no one else, reads them all.",
             "x-agentrun-serve": "serve/1"
           },
+          "sandbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reporting",
+              "evidence"
+            ],
+            "properties": {
+              "reporting": {
+                "type": "boolean"
+              },
+              "policy_version": {
+                "const": "sandbox/1"
+              },
+              "evidence": {
+                "enum": [
+                  "no_claimants",
+                  "runner_presence",
+                  "unknown"
+                ]
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "user": {
+                "enum": [
+                  "separate",
+                  "shared",
+                  "unknown"
+                ]
+              },
+              "script_jail": {
+                "enum": [
+                  "required",
+                  "off",
+                  "unknown"
+                ]
+              }
+            },
+            "description": "Whether all live claimants advertise sandbox reports for adapter runs. Their user separation and script jail setting are declarations. The earliest presence expiry bounds this snapshot. No network or process assurance follows from reporting.",
+            "x-agentrun-serve": "sandbox/1"
+          },
           "run_isolation": {
             "enum": [
               "uid",
@@ -74966,6 +75011,173 @@
           "usage": {
             "$ref": "#/components/schemas/TimelineUsage",
             "x-agentrun-serve-note": "On the `usage` row, the run's cost so far. On a paid tool's charge row (a `phase` row, \"Tool cost: monid charged $0.0260 for monid:apollo/people/match\", `tool_name` the tool, `tool_use_id` the call), that charge alone. On a browser call's `tool_use` row (`tool_name` one of the browser's tools: snapshot, run, browser_read, ...), the browser session time booked under that call: what the session ran since its last charge, and, on the session's last call, its release's charge topped up to the provider's minimum. A browser charge has no row of its own. A charge booked after the row was served (a release after the answer) is served as a change of that row, with the same `id` and its new `usage`. `requests` is 0 on every row but the usage row; `usd` is null once a charge on the row has no price, with `so_far_usd` and `unpriced` saying what is known; on the usage row, `free` says a $0 is because every model request went to a free model (\"Cost: $0 · free model over 3 model requests\"). The run's cost counts each charge once, wherever it shows: summing every row's `usage` but the usage row's gives what its paid tools charged."
+          },
+          "sandbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "policy_version",
+              "surface",
+              "phase",
+              "layer",
+              "managed_by",
+              "evidence"
+            ],
+            "properties": {
+              "policy_version": {
+                "enum": [
+                  "sandbox/1"
+                ]
+              },
+              "surface": {
+                "enum": [
+                  "runner",
+                  "computer",
+                  "tool"
+                ]
+              },
+              "phase": {
+                "enum": [
+                  "claim",
+                  "attach",
+                  "before_dispatch",
+                  "replay",
+                  "response"
+                ]
+              },
+              "layer": {
+                "enum": [
+                  "runner",
+                  "computer",
+                  "tool_gate"
+                ]
+              },
+              "managed_by": {
+                "enum": [
+                  "server",
+                  "vendor",
+                  "unknown"
+                ]
+              },
+              "evidence": {
+                "enum": [
+                  "spec",
+                  "provider_readback",
+                  "launch",
+                  "decision",
+                  "observation"
+                ]
+              },
+              "requested": {
+                "enum": [
+                  "none",
+                  "allow",
+                  "open",
+                  "unknown"
+                ]
+              },
+              "selected": {
+                "enum": [
+                  "none",
+                  "allow",
+                  "open",
+                  "unknown"
+                ]
+              },
+              "enforced": {
+                "enum": [
+                  "none",
+                  "allow",
+                  "open",
+                  "unknown"
+                ]
+              },
+              "process": {
+                "enum": [
+                  "child",
+                  "unknown"
+                ]
+              },
+              "user": {
+                "enum": [
+                  "separate",
+                  "shared",
+                  "unknown"
+                ]
+              },
+              "filesystem": {
+                "enum": [
+                  "run_folder"
+                ]
+              },
+              "shell": {
+                "enum": [
+                  "none",
+                  "computer",
+                  "local"
+                ]
+              },
+              "bash_policy": {
+                "enum": [
+                  "read-only",
+                  "unset",
+                  "unknown"
+                ]
+              },
+              "command_credentials": {
+                "enum": [
+                  "configured",
+                  "withheld",
+                  "unset"
+                ]
+              },
+              "serverless_network": {
+                "enum": [
+                  "deny_requested",
+                  "unknown"
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "gate_denied",
+                  "approval_denied",
+                  "network_required",
+                  "computer_denied",
+                  "network_disabled",
+                  "reported_denial",
+                  "outcome_unknown"
+                ]
+              },
+              "dispatch": {
+                "enum": [
+                  "not_sent",
+                  "unknown"
+                ]
+              },
+              "next": {
+                "enum": [
+                  "request_scoped_access",
+                  "reconcile"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,40}$"
+              },
+              "operation_id": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"
+              },
+              "expires_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            },
+            "description": "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
+            "x-agentrun-serve": "sandbox/1"
           },
           "paused": {
             "const": true,

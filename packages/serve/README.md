@@ -2393,6 +2393,37 @@ refuses private, link-local and metadata addresses. A phone and a hosted browser
 whatever the list says. Under
 `AGENTRUN_BOX_ALLOW=none`, each of these is refused at the run's start, in words that name the setting.
 
+**Reading sandbox reports.** On `GET /v2/capabilities`, `sandbox.reporting` is true while at least one runner can
+claim and every such live runner advertises adapter-run reports. Its `user` is `separate` only if all report separate
+users. One shared user makes it `shared`. Missing evidence otherwise gives `unknown`. The `script_jail` setting is
+`unknown` for a mixed or incomplete answer. A requirement alone proves no jail started. The earliest runner heartbeat
+expiry bounds this snapshot. A new claim can see different runners and policy.
+
+On `GET /v2/runs/{id}/timeline`, look for `phase` rows with `sandbox`. The reporting rules are versioned as
+`policy_version: "sandbox/1"`. This identifies the interpretation of the fields. It does not identify an immutable grant.
+
+- A runner's launch reports the child process and user separation when known. `filesystem: "run_folder"` describes
+  the run's file tools only. The shell runs on a computer, on serverless exec (`local`), or is absent (`none`).
+  `command_credentials` describes the GitHub and 1Password environment grants configured for these commands.
+  A configured grant can go unused. A bash policy withholds these grants. A serverless `deny_requested` records
+  the request alone.
+- For a computer, `requested` is the saved network request, `selected` the provider spec, and `enforced` the mode
+  reported on an existing provider attach read-back, otherwise `unknown`. For example, a list can select
+  `open` with `managed_by: "vendor"`. Only server-managed open uses the public-address rules above. A lazy sandbox
+  can have a selection without ever starting. A read-back describes a point in time. It cannot certify every
+  connection or the contents of a list. `expires_at` is the provider deadline when reported. Host tools and model
+  requests have separate policies. The model's reach note describes the configured limit without naming hosts.
+- A decision includes an opaque operation ID, layer, reason and phase. `dispatch: "not_sent"` means this operation
+  stopped at the runner before dispatch. Request only the access it needs. A denied replay can still have
+  `dispatch: "unknown"` because the first attempt may have run. Check the result before trying again. A recorded
+  computer protocol refusal or lost answer is an `observation` with unknown dispatch, never proof of non-execution.
+
+Reports omit command text, arguments, destinations, provider errors and credentials. Existing tool rows retain their
+own previews. A claim keeps up to eight distinct snapshots, twelve unsent decisions, four uncertain decisions and
+four observations, with at most one report per reason and phase every five seconds. Reports are best effort.
+Missing rows give no assurance. This covers the adapter loop, including CLI adapters. It does not establish
+confinement of a CLI's own descendants, interactive panes, workflow code or external services.
+
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
 its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
 `AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it, and any other

@@ -116,7 +116,7 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, onComputerNote, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onSandbox, onConnected, onStarting, onComputerNote, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
   const root = scratch();
   // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent). `runWorkspace`: the
   // run's own workspace (null: none), and the store has the run's row, its workspace read as Runs.workspace reads it:
@@ -133,7 +133,7 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
   const run = async () => {
-    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(onComputerNote ? { onComputerNote } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onSandbox ? { onSandbox } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(onComputerNote ? { onComputerNote } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
     if (!lazy && answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -767,9 +767,11 @@ test("a computer made with no network opens no port: refused before its provider
   ]) {
     const asked = [];
     const port = async (ref, number) => (asked.push(number), { ok: true, value: { url: "https://8000-box.edge.test", auth: { type: "provider_token", header: "x-fake-token", value: "port-token-not-a-secret" } } });
-    const { run } = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "ek-test" }, groups: DESKTOP_GROUPS, networks, ...(boxAllow ? { boxAllow } : {}), spec: computerSpecOf({}), port });
+    const reports = [];
+    const { run } = await claim({ kind: "desktop", provider: "e2b" }, { onSandbox: event => reports.push(event), keys: { E2B_API_KEY: "ek-test" }, groups: DESKTOP_GROUPS, networks, ...(boxAllow ? { boxAllow } : {}), spec: computerSpecOf({}), port });
     const answer = await run();
     const opened = await answer.port(8000);
+    assert.deepEqual(reports.filter(event => event.reason).map(event => [event.reason, event.dispatch]), opens ? [] : [["network_disabled", "not_sent"]]);
     if (opens) {
       assert.equal(opened.ok, true, `${what}: ${JSON.stringify(opened)}`);
       assert.deepEqual(asked, [8000], `${what}: its provider asked`);
@@ -781,4 +783,29 @@ test("a computer made with no network opens no port: refused before its provider
     }
     await answer.release();
   }
+});
+
+test("a vendor-only open network never implies server enforcement of the requested list", async () => {
+  const PHONE = ["screen", "input.touch", "input.keys", "apps", "ui"];
+  const events = [];
+  const { run } = await claim({ kind: "phone", provider: "phone-harness" }, {
+    keys: { PHONE_HARNESS_API_KEY: "pk-test" }, groups: PHONE, machine: "android", networks: ["open"],
+    boxAllow: ["private.example.org"], spec: computerSpecOf({}), onSandbox: event => events.push(event),
+  });
+  const answer = await run();
+  await answer.release();
+  assert.deepEqual(events.map(event => [event.requested, event.selected, event.managed_by, event.enforced]),
+    [["allow", "open", "vendor", "unknown"]]);
+  assert.doesNotMatch(JSON.stringify(events), /private|pk-test/);
+});
+
+test("a phone under none reports the runner's denial before create", async () => {
+  const reports = [];
+  const { run, record } = await claim({ kind: "phone", provider: "phone-harness" }, {
+    keys: { PHONE_HARNESS_API_KEY: "pk-test" }, groups: ["screen", "input.touch", "input.keys", "apps", "ui"],
+    machine: "android", networks: ["open"], boxAllow: "none", spec: computerSpecOf({}), onSandbox: event => reports.push(event),
+  });
+  await assert.rejects(run(), /network/i);
+  assert.deepEqual(record.created, []);
+  assert.deepEqual(reports.filter(row => row.reason).map(row => [row.reason, row.dispatch]), [["network_required", "not_sent"]]);
 });

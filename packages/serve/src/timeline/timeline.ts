@@ -1,3 +1,4 @@
+import { sandboxEvent, type SandboxEvent } from "../sandbox-policy.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
@@ -32,6 +33,7 @@ export type TimelineEvent = {
   tool_result_preview: string | null;
   tool_result_size_bytes: number | null;
   text: string | null;
+  sandbox?: SandboxEvent;
   /** Log order inside the run; a page sorts by it, never by time. */
   seq?: number;
   conversation_id?: number;
@@ -1394,7 +1396,8 @@ function createProjector(options: TimelineOptions) {
       const at = obj(entry.data)?.at;
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
-      if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+      const sandbox = sandboxEvent(obj(entry.data)?.sandbox);
+      if (summary) add(make("phase", conv, base, { summary: firstLine(summary), ...(sandbox ? { sandbox } : {}) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.
