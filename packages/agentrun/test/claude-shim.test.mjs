@@ -389,7 +389,7 @@ test("a lost connection: the shim dials again and serves only what it had not se
   assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
 });
 
-// A line that dies without a word sends no close for many minutes. The server pings every 20 s; the shim leaves a socket
+// A line that dies without a word sends no close for many minutes. The server pings; the shim leaves a socket
 // that has pinged and then said nothing for `silentMs`, and the stand-in here never closes it.
 const quietly = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const said = async (events) => (await events("sort_order=asc&cursor=6")).data.map((event) => event.payload.content ?? (event.payload.type === "result" ? "result" : event.payload.uuid));

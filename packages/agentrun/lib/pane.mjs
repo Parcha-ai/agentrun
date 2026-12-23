@@ -994,6 +994,7 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
   }
 }
 
-/** How long a run's socket may be silent, once it has pinged, before the CLI takes the line as lost: three of the server's
- *  pings (it pings every 20 s). AGENTRUN_LINE_SILENT_MS sets another bound, in milliseconds, for tests. */
-export const silentMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_LINE_SILENT_MS ?? "") ? Number(env.AGENTRUN_LINE_SILENT_MS) : 60_000);
+/** How long a run's socket may be silent, once it has pinged, before the CLI takes the line as lost: three of the slowest
+ *  server's pings (AgentRun cloud pings every 30 s, `agentrun serve` every 20 s). AGENTRUN_LINE_SILENT_MS sets another bound,
+ *  in milliseconds, for tests. */
+export const silentMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_LINE_SILENT_MS ?? "") ? Number(env.AGENTRUN_LINE_SILENT_MS) : 90_000);
