@@ -4477,7 +4477,7 @@ again or a new run starts. The owner's session binds any user, the owner's own i
 binds a run to the preset's shared default user (`422 not_allowed`), so a run that forgot its own never lands there. On
 an [API-only](#api-only) server every caller is the token: the same users are refused, at the request and at each claim whoever handed the
 binding, and a named account must be one Composio lists under the run's user. A [workspace](#workspaces) run also
-requires a workspace-specific Composio user, even on a shared server.
+uses a workspace-specific Composio user or an exact operator grant, even on a shared server.
 
 What this leaves open: a per-run server lends the install's Composio key to whoever starts a run, and a token can still
 name a user the owner connected directly at Composio (the dashboard, or another client of the same Composio project),
@@ -6046,16 +6046,42 @@ so a credential copied to another workspace's row does not open. A preview is of
 operator's MCP origins (`AGENTRUN_API_ONLY_MCP_ORIGINS`), any other `404` before anything is sent. A sign-in
 (`/oauth/start`) and the Composio triggers' routes stay unscoped.
 
-For per-run Composio, keep sending the person's local `composio_user_id`. For workspace runs the server derives
-the external id from the exact, case-sensitive workspace name and that local id. Connect each account at Composio
-under `agentrun.ws.<digest>`, where `digest` is the lowercase SHA-256 hex of the UTF-8 bytes of
-`JSON.stringify([workspace, composio_user_id])`. The backend still decides which person in the workspace each run
-represents. A run without a workspace keeps its original id. The `agentrun.ws.` prefix is reserved in any letter case.
+#### Per-run Composio accounts
 
-The workspace comes from the run even when an unscoped token starts it or the server is shared. A start or message
-checks any named account under the derived id. Each runner verifies the sealed binding against the run's workspace.
-To upgrade, reconnect existing workspace accounts under the derived ids and send fresh bindings on a message or
-a new run. A workspace binding sealed before this change cannot be used again.
+Keep sending the person's local `composio_user_id`. For new workspace accounts, connect at Composio as
+`agentrun.ws.<digest>`, where `digest` is the lowercase SHA-256 hex of the UTF-8 bytes of
+`JSON.stringify([workspace, composio_user_id])`. Both names are case-sensitive. The workspace comes from the run
+even when an unscoped token starts it or the server is shared. A run without a workspace keeps its original id
+unless it is reserved. The `agentrun.ws.` prefix is reserved in any letter case.
+
+**Keeping existing connections.** The host can authorize an existing personal or team account without another
+OAuth sign-in. Before upgrading, export the host's current connection permissions to an operator-owned JSON array.
+Use the saved server's `composio_server_id` from `GET /settings/mcp-servers/{name}/composio-id` in each workspace.
+For example, a personal account in one workspace and a team account shared by two workspaces could use these rows.
+
+```json
+[
+  {"workspace":"north","server":"mail","composio_server_id":"srv_mail","local_user_id":"reader","user_id":"reader","connected_account_id":"ca_personal","enabled":true},
+  {"workspace":"north","server":"mail","composio_server_id":"srv_mail","local_user_id":"team","user_id":"team","connected_account_id":"ca_shared","enabled":true},
+  {"workspace":"south","server":"mail","composio_server_id":"srv_mail","local_user_id":"team","user_id":"team","connected_account_id":"ca_shared","enabled":true}
+]
+```
+
+- Set `AGENTRUN_COMPOSIO_GRANTS_FILE` to an absolute path on the API server and every runner. Mount the same file
+  read-only, outside run workspaces, with no group or other write permission. Drain old runners before enabling
+  grants. Once enabled on a store, the server requires the file at startup and runners refuse bindings without it.
+- The host still decides which person a run represents. Set `local_user_id` to the id sent as `composio_user_id`
+  and `user_id` to the existing provider owner. Set both to that owner to keep sending the same pair. A grant
+  requires the exact `connected_account_id`. A binding sealed before the upgrade needs a current grant with
+  both user fields equal to its original user and that exact account. Otherwise send a fresh authorized binding.
+- Replace the file atomically when permissions change. Set `enabled` to `false` to revoke a grant and **keep the
+  row** so its provider user and account stay reserved against unscoped runs. Deleting the last row releases that
+  reservation. Include a separate row for each intentional share. Duplicate entries for the same workspace,
+  server, provider server id, local user and account make the file invalid.
+- Starts, messages supplying a binding, runner claims and calls read current grants. For a named workspace
+  account they check that Composio lists it as active for the exact provider user and server toolkit. Owner
+  exclusions still apply. An unreadable grant file or failed account check stops the binding. A cached MCP
+  connection cannot keep using a revoked grant.
 
 A launch disk (`archil_disk` on a run's start) belongs to the first workspace whose run names it: the server keeps that
 binding, once a disk Archil has passes its check and before the run is made, and every other caller that names it, a

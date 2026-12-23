@@ -523,19 +523,29 @@ const USER2 = userOf(W2);
 const ADD_TOOL = { name: "add", title: "Add", description: "Add two numbers.", inputSchema: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } }, required: ["a", "b"] }, annotations: { readOnlyHint: true } };
 const PER_RUN = { api_key_env: KEY_ENV, toolkit: "gmail", tools: ["add"], user_id: "per_run" };
 
+// A separate runner uses the fixed provider origin. Send only that control traffic to this test's fake.
+function fakeControl(t, composio) {
+  const send = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    const at = new URL(url instanceof Request ? url.url : url);
+    return send(at.origin === "https://backend.composio.dev" ? composio.baseUrl + at.pathname + at.search : url, init);
+  });
+}
+
 /** An API-only server beside a fake Composio whose key is the install's (COMPOSIO_API_KEY), the scoped token's
  *  `w1`/`w2` senders, and a Composio user of each with an account (USER1, USER2) and the owner's (OWNER). `configs`: the
  *  toolkit's auth configs Composio has before any save (none: the first save makes the managed one). */
-async function composioSetup(t, { configs = [{ id: MANAGED, is_composio_managed: true, status: "ENABLED" }] } = {}) {
+async function composioSetup(t, { existing = [], fail, configs = [{ id: MANAGED, is_composio_managed: true, status: "ENABLED" }] } = {}) {
   withEnv(t, { [KEY_ENV]: COMPOSIO_KEY });
   const composio = await startFakeComposio({
     apiKey: COMPOSIO_KEY,
     toolkits: { gmail: { no_auth: false, tools: [{ slug: "add", name: "Add", description: "Add two numbers." }] } },
     authConfigs: { gmail: configs },
-    accounts: { gmail: [{ status: "ACTIVE", auth_config: MANAGED, id: "ca_u1_gmail", user: USER1 }, { status: "ACTIVE", auth_config: MANAGED, id: "ca_u2_gmail", user: USER2 }, { status: "ACTIVE", auth_config: MANAGED, id: "ca_owner_gmail", user: OWNER }] },
-    mcpAccounts: { [USER1]: ["ca_u1_gmail"], [USER2]: ["ca_u2_gmail"], [OWNER]: ["ca_owner_gmail"] },
+    fail, accounts: { gmail: [...existing, { status: "ACTIVE", auth_config: MANAGED, id: "ca_u1_gmail", user: USER1 }, { status: "ACTIVE", auth_config: MANAGED, id: "ca_u2_gmail", user: USER2 }, { status: "ACTIVE", auth_config: MANAGED, id: "ca_owner_gmail", user: OWNER }] },
+    mcpAccounts: { ...Object.fromEntries(existing.map((a) => [a.user, [a.id]])), [USER1]: ["ca_u1_gmail"], [USER2]: ["ca_u2_gmail"], [OWNER]: ["ca_owner_gmail"] },
   });
   t.after(() => composio.close());
+  fakeControl(t, composio);
   const server = await serve(t, { faux: FAUX_MCP, apiOnly: true, composioControl: { baseUrl: composio.baseUrl }, composioMcpOrigin: composio.mcpOrigin, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"] });
   const as = (workspace) => (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace });
   return { composio, server, w1: as(W1), w2: as(W2) };
@@ -607,6 +617,143 @@ test("a workspace's Composio save is its own server, its key the install's (api_
     { name: "mail", composio_server_id: composioServerId(own.url) }, "W1's own server takes precedence over the shared one");
   assert.deepEqual((await w2("GET", "/settings/mcp-servers/mail/composio-id")).body,
     { name: "mail", composio_server_id: composioServerId(shared.url) }, "W2 reads the shared server its runs use");
+});
+
+const grantFor = (workspace, serverId, account, local = account.user) => ({
+  workspace, server: "mail", composio_server_id: serverId, local_user_id: local,
+  user_id: account.user, connected_account_id: account.id, enabled: true,
+});
+const accountOf = (user, id) => ({ user, id, status: "ACTIVE", auth_config: MANAGED });
+const wire = (account) => ({ composio_user_id: account.user, connected_account_id: account.id });
+async function policyFile(t) {
+  const file = join(await scratch(t), "grants.json");
+  withEnv(t, { AGENTRUN_COMPOSIO_GRANTS_FILE: file });
+  const write = (rows) => writeFileSync(file, JSON.stringify(rows), { mode: 0o600 });
+  write([]);
+  return write;
+}
+
+test("operator grants keep personal and shared pairs on starts and messages, only for the listed workspaces", async (t) => {
+  const write = await policyFile(t);
+  const personal = accountOf("reader-one", "ca_personal");
+  const shared = accountOf("team-box", "ca_shared");
+  const fail = [];
+  const { server, composio, w1, w2 } = await composioSetup(t, { existing: [personal, shared], fail });
+  const ops = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${OPERATOR}` });
+  assert.equal((await ops("PUT", "/settings/mcp-servers/mail/composio", PER_RUN)).status, 200);
+  const one = (await agentMail(w1, "one")).body.agent_id;
+  const two = (await agentMail(w2, "two")).body.agent_id;
+  const unscoped = (binding) => ops("POST", "/runs", {
+    external: { source: "backend", kind: "expert", id: "reader", version: 1 },
+    definition: { name: "Reader", instructions: "Answer.", skills: [], tools: ["mcp:mail/add"], harness: "pi" },
+    input: { content: "Hello" }, mcp_auth: { mail: binding },
+  });
+  const mine = grantFor(W1, composio.mcpId, personal);
+  const both = [W1, W2].map((workspace) => grantFor(workspace, composio.mcpId, shared));
+  write([mine, ...both]);
+  const start = await startMail(w1, one, wire(personal));
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const id = start.body.run_id;
+  await follow(w1, id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const message = () => w1("POST", `/runs/${id}/messages`, { content: 'Call mcp__mail__add with {"a":1,"b":1}', mcp_auth: { mail: wire(shared) } });
+  assert.equal((await message()).status, 202);
+  await follow(w1, id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const second = await startMail(w2, two, wire(shared));
+  assert.equal(second.status, 202);
+  await follow(w2, second.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const pairs = () => composio.mcpLog.filter((entry) => entry.method === "tools/call").map(({ path }) => {
+    const query = new URL(path, composio.mcpOrigin).searchParams;
+    return [query.get("user_id"), query.get("connected_account_id")];
+  });
+  assert.deepEqual(pairs(), [personal, shared, shared].map(({ user, id }) => [user, id]));
+  assert.equal((await startMail(w2, two, wire(personal))).status, 422);
+  assert.equal((await unscoped(wire(shared))).status, 422);
+  assert.equal((await unscoped({ composio_user_id: shared.user.toUpperCase() })).status, 422);
+  assert.equal((await startMail(w1, one, { composio_user_id: shared.user })).status, 422);
+  write([mine, { ...both[0], enabled: false }, both[1]]);
+  assert.equal((await message()).status, 422);
+  write([{ ...mine, composio_server_id: "different" }]);
+  assert.equal((await startMail(w1, one, wire(personal))).status, 422);
+  write([{ ...mine, enabled: "yes" }]);
+  assert.equal((await startMail(w1, one, wire(personal))).status, 503);
+  write([mine, mine]);
+  assert.equal((await startMail(w1, one, wire(personal))).status, 503);
+  await ownersServer({ server, composio }, "owner", "ac_owners_own");
+  write([grantFor(W1, composio.mcpId, accountOf(OWNER, "ca_owner_gmail"), personal.user)]);
+  const owner = await startMail(w1, one, { composio_user_id: personal.user, connected_account_id: "ca_owner_gmail" });
+  assert.equal(owner.status, 422);
+  assert.match(owner.body.error.fields[0].message, /owner calls as/);
+  write([mine]);
+  fail.push({ path: "/connected_accounts", status: 503 });
+  assert.equal((await startMail(w1, one, wire(personal))).status, 424);
+  assert.equal(pairs().length, 3);
+});
+
+test("a workflow rechecks an earlier sealed pair on a separate runner, after revocation and on a cached client", { timeout: 60_000 }, async (t) => {
+  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { callMcpNode } = await import("../dist/runner/workflow-mcp.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { requireComposioGrants } = await import("../dist/composio-grants.js");
+  const write = await policyFile(t);
+  const account = accountOf("reader-one", "ca_personal");
+  const fail = [];
+  const { w1, composio, server } = await composioSetup(t, { existing: [account], fail });
+  assert.equal((await w1("PUT", "/settings/mcp-servers/mail/composio", PER_RUN)).status, 200);
+  const grant = grantFor(W1, composio.mcpId, account);
+  write([grant]);
+  // A runner store with the same saved preset, outside the server's claim loop.
+  const { store } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  await requireComposioGrants(store.settings);
+  await holdApiOnlyMcpOrigins(store, true, [composio.mcpOrigin]);
+  const name = mcpRowKey("mail", W1);
+  const { url } = await server.store.mcp.server(name);
+  await store.mcp.put({ name, url, auth: "headers", tools: [ADD_TOOL], sealed: null });
+  const row = await store.mcp.server(name);
+  await store.settings.put(mcpSourceKey(name), storedSource({ source: "composio", toolkit: "gmail" }, row, false, true));
+  await store.settings.put(composioMadeKey(name), storedMade({ user: "per_run", auth_config: { id: MANAGED, made: false }, accounts: [], per_run: true, key_env: KEY_ENV }, row));
+  await store.agents.create({ id: "reader", name: "Reader", workspace: W1 }, { id: "rev", kind: "agentic", body: {}, mcpPin: { mail: { url, tools: [ADD_TOOL] } } });
+  const sealed = sealRunMcpAuth(sealKey, "earlier", { mail: { origin: composio.mcpOrigin, composio: { user_id: account.user, connected_account_id: account.id } } });
+  await store.runs.create({ id: "earlier", agentId: "reader", revisionId: "rev" }, { body: { input: { content: "go" }, title: "go", place: { mode: "runner" } }, sealed });
+  const claim = await store.claim("earlier", "runner", { leaseMs: 600_000 });
+  const options = { claim, store, sealKey, loopback: true, composioMcpOrigin: composio.mcpOrigin, grants: ["mcp:mail/add"] };
+  const mcp = await mcpForClaim({ ...options, harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected") });
+  t.after(() => mcp.release());
+  const invoke = (callId) => callMcpNode(mcp, "mcp:mail/add", { a: 2, b: 3 }, { callId, signal: new AbortController().signal });
+  assert.equal(await invoke("first"), 5);
+  const lookup = composio.hold("/connected_accounts", "GET");
+  const pending = invoke("waiting");
+  try {
+    await Promise.race([lookup.reached, pending.then(() => assert.fail("expected an account check"))]);
+    write([{ ...grant, enabled: false }]);
+  } finally {
+    lookup.release();
+  }
+  await assert.rejects(pending, /workspace/);
+  await assert.rejects(invoke("revoked"), /workspace/);
+  const resumed = await mcpClaim({ ...options, signal: new AbortController().signal });
+  t.after(() => resumed.release());
+  assert.match(resumed.credentials.mail.unopened, /workspace/);
+  write([{ ...grant, user_id: "other-reader" }]);
+  await assert.rejects(invoke("changed"), /workspace/);
+  write([grant]);
+  account.status = "EXPIRED";
+  await assert.rejects(invoke("expired"), /verified/);
+  account.status = "ACTIVE";
+  account.shown = { toolkit: { slug: "calendar" } };
+  await assert.rejects(invoke("changed-toolkit"), /verified/);
+  account.shown = { user_id: "different-reader" };
+  await assert.rejects(invoke("changed-owner"), /verified/);
+  delete account.shown;
+  fail.push({ path: "/connected_accounts", status: 503, times: 1 });
+  await assert.rejects(invoke("unavailable"), /verified/);
+  await resumed.fresh();
+  assert.equal(resumed.credentials.mail.query.user_id, account.user);
+  assert.equal(await invoke("restored"), 5);
+  delete process.env.AGENTRUN_COMPOSIO_GRANTS_FILE;
+  await assert.rejects(requireComposioGrants(store.settings), /could not be verified/);
+  await assert.rejects(invoke("missing"), /workspace/);
+  assert.equal(composio.mcpLog.filter((entry) => entry.method === "tools/call").length, 2);
 });
 
 test("a shared Composio server checks the agent's workspace before account lookup, even on an unscoped start", async (t) => {
@@ -702,8 +849,9 @@ test("the owner's shared servers still guard a workspace: its run is refused a b
 
 test("a workspace run's claim reads every server the owner saved for its Composio users: one saved after the run was queued, under the name of the workspace's own server it calls, still refuses the owner's user, and hands on another", async (t) => {
   withEnv(t, { [KEY_ENV]: COMPOSIO_KEY });
-  const composio = await startFakeComposio({ apiKey: COMPOSIO_KEY, toolkits: { gmail: { no_auth: false, tools: [{ slug: "add", name: "Add", description: "Add two numbers." }] } } });
+  const composio = await startFakeComposio({ apiKey: COMPOSIO_KEY, accounts: { gmail: [accountOf(USER1, "ca_u1_gmail")] }, toolkits: { gmail: { no_auth: false, tools: [{ slug: "add", name: "Add", description: "Add two numbers." }] } } });
   t.after(() => composio.close());
+  fakeControl(t, composio);
   const { store } = await storeOn(t);
   const sealKey = randomBytes(32);
   await holdApiOnlyMcpOrigins(store, true, ["http://127.0.0.1:4001"]);

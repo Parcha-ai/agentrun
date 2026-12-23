@@ -399,6 +399,25 @@ test("a server that can't be reached reads so, at its address with a short reaso
   assert.doesNotMatch(textOf(said), /Version negotiation|fetch failed/);
 });
 
+test("a cached client cannot send the previous Composio account after a binding change during dispatch", async (t) => {
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  const credentials = { fake: { url: fake.url, query: { user_id: "reader", connected_account_id: "ca_first" } } };
+  let change = false;
+  const gateway = mcpGateway({ redact: keepText, credentials, pin: { fake: { url: fake.url, tools } }, work: () => tmpdir(),
+    reach: async () => {
+      if (change) credentials.fake.query = { user_id: "reader", connected_account_id: "ca_second" };
+      return {};
+    } });
+  const call = () => gateway.call("fake", "add", { a: 1, b: 2 }, { signal: signal() });
+  assert.equal(textOf(await call()), "3");
+  change = true;
+  assert.match(textOf(await call()), /binding changed.*Nothing was sent/);
+  assert.equal(textOf(await call()), "3");
+  const accounts = fake.log.filter((row) => row.method === "tools/call").map((row) => new URL(row.path, fake.url).searchParams.get("connected_account_id"));
+  assert.deepEqual(accounts, ["ca_first", "ca_second"]);
+});
+
 test("concurrent calls to one server: one whose address is refused is told nothing was sent, and another already sent that later fails is never told so", async (t) => {
   let refuse = false;
   const { fake, gateway } = await setup(t, { bounds: { callMs: 600 }, reach: async () => (refuse ? { refused: "a private address" } : {}) });

@@ -71,10 +71,11 @@ import { mcpRowWorkspace, runMcp } from "../mcp-workspace.js";
 import type { VaultLease } from "../onepassword/lease.js";
 import { holdsRef, refIn, resolveSlots, type SecretAudit } from "../onepassword/resolve.js";
 import { outsideWorkspace } from "../workspace-scope.js";
-import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
+import { COMPOSIO_ORIGIN, composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
 import { sourceOf } from "../mcp-sources.js";
 import { mcpSourceKey } from "../store/mcp-record-keys.js";
-import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery, composioWorkspaceReserved, composioWorkspaceUser } from "../composio-preset.js";
+import { resolveComposioBinding } from "../composio-grants.js";
+import { asking, COMPOSIO_OWNERS_USER_WORDS, composioListsAccount, composioRunQuery } from "../composio-preset.js";
 import { META_REASON, metaToolOf } from "../mcp-meta.js";
 import { resourceToolProblem } from "../mcp-resources.js";
 import { credentialInQuery, credentialInQueryWords, gatewayAddress, isGatewayPath, shownUrl } from "../mcp-probe.js";
@@ -83,7 +84,7 @@ import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "../github.js";
 import { type GithubAppAccess, type GithubTimer, githubTokens } from "./mcp-github.js";
 import { ClaimRefused } from "./loop-contract.js";
 import { absorbedNameTaker, REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
-import { type McpCredential, openRunMcpAuth, type RunMcpAuth, type RunMcpEntry } from "../store/seal.js";
+import { type ComposioBinding, type McpCredential, openRunMcpAuth, type RunMcpAuth, type RunMcpEntry } from "../store/seal.js";
 import { getMcpServer, keepRefreshedCredential, openMcpRow } from "../mcp-store.js";
 import { type Claim, Fenced, MCP_REFRESH_CALL_MS, type McpServerRow, type Store } from "../store/index.js";
 
@@ -220,6 +221,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   const holder = `${claim.runId}@${claim.epoch}:${randomUUID()}`;
   const pin = await pinOf(options);
   const credentials: McpCredentials = Object.create(null);
+  const boundServers = new Set<string>();
   // Refreshes started behind a token still valid: stopped at release.
   const behind = new AbortController();
   let released = false;
@@ -389,20 +391,43 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     const outside = account ? undefined : await composioOutsideNamespace(store, name, row);
     if (outside) return entry({ unopened: outside }), { awaited: false };
     const query = account?.query;
+    // A workspace account must still be active under this exact provider user and toolkit. Use only
+    // the saved project's key, after checking its destination, and never send an unchecked query.
+    const useHeaders = async (headers: Record<string, string>): Promise<{ awaited: boolean }> => {
+      if (account && workspace != null && account.binding.connected_account_id) {
+        const { user_id, connected_account_id } = account.binding;
+        const key = Object.entries(headers).find(([header]) => header.toLowerCase() === "x-api-key")?.[1];
+        const { toolkit } = sourceOf(row, await store.settings.get(mcpSourceKey(name)));
+        const allowed = key && toolkit && row.url === pinnedUrl && new URL(row.url).origin === (options.composioMcpOrigin ?? COMPOSIO_ORIGIN)
+          && await composioListsAccount(asking({}, key, signal, "nothing was sent", [user_id, connected_account_id]), user_id, toolkit, connected_account_id).catch(() => undefined) === "listed";
+        if (!allowed) return entry({ unopened: "the workspace's Composio account could not be verified" }), { awaited: true };
+        // A message, owner change or grant revocation can arrive during the provider lookup.
+        // Only the pair just checked may leave on this call.
+        perRunRead = undefined;
+        const current = await composioAccount(name, row);
+        if (!current || "unopened" in current || current.binding.user_id !== user_id || current.binding.connected_account_id !== connected_account_id) {
+          return entry({ unopened: "the workspace's Composio binding changed during verification" }), { awaited: true };
+        }
+      }
+      entry({ headers, ...(query ? { query } : {}) });
+      return { awaited: workspace != null && !!account?.binding.connected_account_id };
+    };
     // Its key named by api_key_env: the value the runner was handed at its start, for an address on Composio's origin
     // alone; else its calls refused unsent, naming why (composioEnvKey).
     const keyEnv = await keyEnvOf(store, name, row);
     if (keyEnv) {
       const got = composioEnvKey(name, row.url, keyEnv, options.composioMcpOrigin);
-      return entry("key" in got ? { headers: { "x-api-key": got.key }, ...(query ? { query } : {}) } : { unopened: got.refused }), { awaited: false };
+      if ("key" in got) return useHeaders({ "x-api-key": got.key });
+      return entry({ unopened: got.refused }), { awaited: false };
     }
-    if (row.sealed === null) return entry({ ...(query ? { query } : {}) }), { awaited: false };
+    if (row.sealed === null) return entry(account ? { unopened: UNUSABLE.damaged } : {}), { awaited: false };
     // A seal problem first: no refresh is ever sent for a credential this runner cannot open.
     const opened = openMcpRow(sealKey, row);
     if (!("credential" in opened)) return entry(opened.unusable === "none" ? {} : { unopened: UNUSABLE.damaged }), { awaited: false };
     const credential = opened.credential;
     if (credential.type === "headers") {
-      if (!holdsRef(credential.headers)) return entry({ headers: { ...credential.headers }, ...(query ? { query } : {}) }), { awaited: false };
+      if (!holdsRef(credential.headers)) return useHeaders({ ...credential.headers });
+      if (account && workspace != null) return entry({ unopened: UNUSABLE.damaged }), { awaited: false };
       if (later) {
         // A shared row's references only, as vaultHeaders reads them: a workspace's row is refused before the lease.
         const refs = mcpRowWorkspace(row.sealedAs ?? row.name) === undefined ? Object.values(credential.headers).flatMap((text) => refIn(text)?.ref ?? []) : [];
@@ -411,6 +436,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       }
       return entry(await vaultHeaders(name, row, credential.headers, query)), { awaited: false };
     }
+    if (account) return entry({ unopened: UNUSABLE.damaged }), { awaited: false };
     const oauth = credential as OAuthCredential;
     if (oauth.expired) return entry({ unopened: UNUSABLE.signedOut }), { awaited: false };
     const set = oauth.set;
@@ -557,8 +583,9 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
    *  composioPerRun). A binding of a user the owner calls as (composio-owners.ts ownersComposioUsers, the start's own
    *  check, read again: one sealed before the check, or before the owner's server was saved) is refused unsent: on an
    *  API-only store whoever handed it, on a full one unless the owner's session did (bindingRuns). */
-  const composioAccount = async (name: string, row: McpServerRow): Promise<{ query: Record<string, string> } | { unopened: string } | undefined> => {
+  const composioAccount = async (name: string, row: McpServerRow): Promise<{ query: Record<string, string>; binding: ComposioBinding } | { unopened: string } | undefined> => {
     if (!composioPerRun(row, await store.settings.get(composioMadeKey(name)))) return undefined;
+    boundServers.add(name);
     const given = await handed(name, row.url, "composio");
     if ("unopened" in given) return given;
     // Every server the owner saved, read from the registry as the start's check reads it (outside any workspace), never
@@ -567,14 +594,18 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     const owners = await outsideWorkspace(() => ownersComposioUsers(registry));
     const apiOnly = (await heldApiOnlyMcpOrigins(store)) !== undefined;
     if (apiOnly ? ownersUser(owners, given.composio.user_id) : !bindingRuns(given.composio, owners)) return { unopened: apiOnly ? COMPOSIO_OWNERS_USER_WORDS : UNUSABLE.composioOwnersUser };
-    const { user_id: user, local_user_id: local } = given.composio;
-    if (workspace != null) {
-      if (!local || composioWorkspaceUser(workspace, local) !== user) return { unopened: "this binding does not match the run's workspace. Send mcp_auth again" };
-      if (ownersUser(owners, local)) return { unopened: COMPOSIO_OWNERS_USER_WORDS };
-    } else if (local !== undefined || (apiOnly && composioWorkspaceReserved(user))) {
-      return { unopened: "this Composio binding requires a workspace" };
+    const sealed = given.composio;
+    const local = sealed.local_user_id ?? sealed.user_id;
+    if (workspace != null && (ownersUser(owners, local) || ownersUser(owners, sealed.user_id))) return { unopened: COMPOSIO_OWNERS_USER_WORDS };
+    const current = await resolveComposioBinding(registry.settings, workspace, name, row.url, local, sealed.connected_account_id).catch(() => undefined);
+    // An older seal contains only the provider pair. It can stand only on an explicit grant for
+    // that same pair under the same local name. Never reinterpret an existing seal as a different user.
+    const old = workspace != null && sealed.local_user_id === undefined && sealed.composio_server_id === undefined;
+    if (!current || current.user_id !== sealed.user_id || (old ? !current.composio_server_id :
+      current.local_user_id !== sealed.local_user_id || current.composio_server_id !== sealed.composio_server_id)) {
+      return { unopened: "this Composio binding is not authorized for the run's workspace" };
     }
-    return { query: composioRunQuery(given.composio) };
+    return { query: composioRunQuery(current), binding: current };
   };
 
   /** A gateway server's entry: its path on the runner's model gateway (gatewayAddress) with the run's own model key as its
@@ -636,6 +667,13 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     if (stamp.auth === "gateway" && options.modelGateway?.fresh) {
       await options.modelGateway.fresh();
       if (released) return;
+    }
+    // No row stamp changes when a message replaces a binding, an owner connects the user,
+    // or the operator revokes a grant. Refresh even for an already connected MCP client.
+    if (boundServers.has(name)) {
+      perRunRead = undefined;
+      if ((await open(name, pin[name]!.url)).awaited) await confirm(store, claim);
+      return;
     }
     const was = stamps.get(name);
     const changed = !was || gone.has(name) || listMoved || was.url !== stamp.url || was.auth !== stamp.auth || was.changedAt !== stamp.credentialChangedAt

@@ -258,6 +258,7 @@ import { signInsOverStore } from "./sign-ins-store.js";
 import { mcpWriteRoutes } from "./routes/mcp-writes.js";
 import { MCP_AUTH_TYPES } from "./mcp-probe.js";
 import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./composio-made.js";
+import { requireComposioGrants } from "./composio-grants.js";
 import { COMPOSIO_MAX_TOOLS, type ComposioControl } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
 import { loopbackWords, mcpServersOverStore } from "./mcp-servers-store.js";
@@ -1660,6 +1661,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // And whether a workspace saves a per_run server at any public https origin (WORKSPACE_MCP_PUBLIC_HTTPS_ENV), held with
   // the list, so each run's claim and every request to such a server reads it.
   const workspaceMcpPublicHttps = options.apiOnly === true && options.workspaceMcpPublicHttps === true;
+  await requireComposioGrants(store.settings);
   await holdApiOnlyMcpOrigins(store, options.apiOnly === true, apiOnlyMcpOrigins, workspaceMcpPublicHttps);
   // Whether a person can answer the agent's browser hand-over here: never on an API-only server, which serves no hand-back.
   // Held in the store for the run's browser on whatever runner claims it (browser-no-person.ts).

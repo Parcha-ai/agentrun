@@ -2,5 +2,5 @@
 packages: @parcha/agentrun-serve
 kind: breaking
 ---
-Workspace runs now derive their per-run Composio user from the workspace and local user id. Reconnect workspace accounts under `agentrun.ws.<digest>`, where the digest is the lowercase SHA-256 hex of the UTF-8 bytes of `JSON.stringify([workspace, composio_user_id])`. Keep sending the local id and refresh existing bindings. Unscoped runs keep their original ids outside the reserved `agentrun.ws.` namespace.
+New workspace Composio connections use a user id derived from the workspace and local user. To keep existing personal or shared connections without another sign-in, provision `AGENTRUN_COMPOSIO_GRANTS_FILE` on the server and every runner before upgrading. Send the exact connected account with each grant. See the serve README for the file format and revocation steps. Unscoped runs keep their original ids outside the reserved users and accounts.
 A learned workflow approval covers each listed MCP step once for that workflow revision. A root map over the workflow input can list each item separately. Other maps, loops, additional attempts and calls under older cards need individual approval.

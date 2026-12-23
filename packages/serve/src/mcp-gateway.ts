@@ -602,6 +602,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         delete leaving.target;
       }
     }
+    // A client connected before a message or another call refreshed its account must never send
+    // the old query with the current headers.
+    if (Object.keys(query).length && JSON.stringify(query) !== JSON.stringify(queryOf(server))) {
+      throw new AddressRefused("the run's Composio binding changed");
+    }
     if (leaving) leaving.left = true;
     const sent = new Headers(init.headers);
     // Live credentials: the server's headers as they are at this request, held for the scrub before they leave.
