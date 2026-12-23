@@ -208,6 +208,6 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   if (role !== "server") return Object.assign(store, { schemaState });
   // The server's readiness reads (GET /v2/health) on the connection's readiness connection, never behind its pool.
   const ready = storeOver(connection.readiness, now, known);
-  const handoff = { markDraining: () => connection.markDraining(), standbyWaiting: () => connection.standbyWaiting() };
+  const handoff = { markServing: () => connection.markServing(), markDraining: () => connection.markDraining(), standbyWaiting: () => connection.standbyWaiting() };
   return Object.assign(store, { schemaState, rerecordReopened: rerecord!, readiness: { agents: ready.agents, runners: ready.runners }, handoff });
 }

@@ -268,9 +268,10 @@ export type OwnerHandoff = {
  *  owner lets it go, not at the next ask. */
 const STANDBY_SLICE_MS = 1_000;
 /** The second key of each advisory lock a server takes on its schema (the first is hashtext(schema)): the owner lock; the
- *  standby's mark, held while a server waits to take over (PgConnection.standbyWaiting); and the owner's word that it
- *  drains (PgConnection.markDraining), on the owner's session. */
-type LockKey = "owner" | "standby" | "draining";
+ *  standby's mark, held while a server waits to take over (PgConnection.standbyWaiting); and, on the owner's session, its
+ *  word that it drains (PgConnection.markDraining) and, of one that shares the store, that its start is done and it
+ *  answers callers (PgConnection.markServing). */
+type LockKey = "owner" | "standby" | "draining" | "serving";
 /** pg_lock_not_available: a lock not granted within the session's lock_timeout. */
 const LOCK_NOT_AVAILABLE = "55P03";
 
@@ -654,6 +655,8 @@ export class PgConnection implements StoreConnection {
   /** Set while the owner lock is not held (its connection ended or failed, and it is being taken back), and for good once
    *  another server has the schema: every call is refused with it meanwhile. */
   #ownerLost: StoreOwned | undefined;
+  /** Whether markServing was called: said again on the session a lost lock is taken back on. */
+  #serving = false;
   /** Calls in flight: close waits for them. */
   readonly #inFlight = new Set<Promise<unknown>>();
   /** Each unique index's columns, in its order, read from the catalog once (a unique violation names its index). */
@@ -728,6 +731,8 @@ export class PgConnection implements StoreConnection {
         this.#owner = asked.taken;
         this.#watch(asked.taken);
         this.#ownerLost = undefined;
+        // The mark was on the lost session.
+        if (this.#serving) await this.markServing();
         return;
       }
       const holder = asked?.heldBy;
@@ -1357,8 +1362,18 @@ export class PgConnection implements StoreConnection {
     await answered(client.query(`SELECT pg_try_advisory_lock${this.#ownerConfig?.shared ? "_shared" : ""}(hashtext($1), hashtext('draining'))`, [this.schema]), OWNER_ASK_MS, "the draining mark").catch(() => undefined);
   }
 
+  /** Says this server answers callers now, to the others that share its store (standbyWaiting): held shared on the owner
+   *  lock's session. A mark that cannot be made only costs a draining server its full wait for another. */
+  async markServing(): Promise<void> {
+    this.#serving = true;
+    const client = this.#owner?.client;
+    if (!client || !this.#ownerConfig?.shared || this.#closed || this.#ownerLost) return;
+    await answered(client.query("SELECT pg_try_advisory_lock_shared(hashtext($1), hashtext('serving'))", [this.schema]), OWNER_ASK_MS, "the serving mark").catch(() => undefined);
+  }
+
   /** Whether another server is there for this schema's callers once this one stops: a standby waiting to take it over
-   *  (its standby mark held: waitAsStandby), or one that shares the store and does not drain. Read on the owner lock's
+   *  (its standby mark held: waitAsStandby), or one that shares the store, answers callers (its serving mark: one still
+   *  starting holds the owner lock before it can) and does not drain. Read on the owner lock's
    *  session; false when it cannot be read, so a drain that cannot tell waits as one with no standby does. */
   async standbyWaiting(): Promise<boolean> {
     const client = this.#owner?.client;
@@ -1367,7 +1382,7 @@ export class PgConnection implements StoreConnection {
       if ((await holdersOf(client, this.schema, "standby")).length > 0) return true;
       if (!this.#ownerConfig?.shared) return false;
       const draining = new Set((await holdersOf(client, this.schema, "draining")).map((holder) => holder.pid));
-      return (await holdersOf(client, this.schema, "owner")).some((holder) => holder.pid !== this.#owner?.pid && !draining.has(holder.pid));
+      return (await holdersOf(client, this.schema, "serving")).some((holder) => holder.pid !== this.#owner?.pid && !draining.has(holder.pid));
     } catch {
       return false;
     }
