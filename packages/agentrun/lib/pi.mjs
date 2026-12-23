@@ -17,9 +17,9 @@ import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
-/** The model of the agent this command makes on AgentRun cloud when there is none to run. Any other server's own model is
- *  the one its agents are made on: it may reach no other. */
-export const PI_MODEL = "particle-1";
+/** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
+ *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
+export const PI_MODEL = "agent-model/particle-1";
 /** How long the CLI reads a run whose socket closed, for its status's words alone. */
 const END_READ_MS = 2_000;
 /** How long between two dials of a run that has no session now. */

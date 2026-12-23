@@ -134,7 +134,7 @@ test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on 
   assert.equal(await within(run.code), 0, run.err());
   const [made] = seen.made;
   assert.equal(made.harness, "pi");
-  assert.equal(made.model, PI_MODEL);
+  assert.equal(made.model, "agent-model/particle-1", "named by its provider: the cloud refuses a bare id");
   assert.equal(made.computer.kind, "sandbox", "a sandbox named in its definition");
   assert.equal(made.place.mode, "sandbox");
   assert.deepEqual(seen.creates, [{ agent: made.id, body: { input: { content: "" } } }], "a regular run, blank: its first turn the TUI's first message");
