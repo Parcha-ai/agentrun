@@ -686,5 +686,5 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   for (const signal of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.asleep ? { paused: true } : {}), ...(result.left && screen.queued ? { unsent: true } : {}) };
+  return { ...result, ...(result.left && screen.asleep ? { paused: true } : {}), ...(screen.queued ? { unsent: true } : {}) };
 }

@@ -661,6 +661,19 @@ test("a message typed before the first attach is sent once the run's history is 
   await until(async () => (await never.term.screen()).includes("Attaching: your message"), "the message waiting");
   await never.term.type("\x04");
   assert.deepEqual(await never.result, { left: "quit", unsent: true });
+
+  // An attach that fails, or a run that ends, before the message went.
+  for (const how of ["failed", "ended"]) {
+    const failure = new Error("agentrun: the run's attach was refused (403)");
+    let stop;
+    const stopped = new Promise((resolve) => (stop = resolve));
+    const on = await tuiOf(t, hub, how === "failed" ? { attach: async () => { await stopped; throw failure; } } : { attach: () => new Promise(() => {}), ended: stopped });
+    await on.term.type("do this");
+    await on.term.type("\r");
+    await until(async () => (await on.term.screen()).includes("Attaching: your message"), "the message waiting");
+    stop("stopped");
+    assert.deepEqual(await on.result, how === "failed" ? { failed: failure, unsent: true } : { ended: "stopped", unsent: true });
+  }
 });
 
 const tasks = (n) => ({ type: "background", tasks: Array.from({ length: n }, (_, i) => ({ task_id: `${i + 1}`, description: `sleep ${i}` })) });
