@@ -35,6 +35,7 @@ import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNo
 import { openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
+import { claimSubagents, harnessSubagents } from "../subagents-setting.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
@@ -974,7 +975,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
   // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
   // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
-  const built = await entry.adapter(env, { zone, redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
+  // a login its host supplies (model-access.ts).
+  const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
+  const built = await entry.adapter(env, { zone, ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on

@@ -134,7 +134,7 @@ export function withOutputKind<T extends { call_id?: unknown; output?: unknown }
 
 /** Where the turn that ended last began, as `openTurn` gave it while that turn was open: the end before its own (a `turn` entry, or a turn the
  *  harness could not run), or -1. With no open turn, the calls whose script could not be told that ran in it are tied to this. */
-function endedTurnSince(state: SessionState): number {
+export function endedTurnSince(state: SessionState): number {
   const ends = [...transcriptOf(state).filter((r) => r.data?.type === "turn").map((r) => r.at), ...state.effectOrder.flatMap((e, i) => (e.name === "unavailable" ? [i] : []))];
   ends.sort((a, b) => a - b);
   return ends.length >= 2 ? ends[ends.length - 2]! : -1;
@@ -409,6 +409,9 @@ export function codeMode(deps: CodeModeDeps) {
   const declined = { contentItems: [{ type: "inputText", text: deps.declined }], success: false };
 
   return {
+    /** `never` calls the interrupted turn completed answer their re-issue from the log until the turn ends (a sub-agent's
+     *  thread, whose turn no recovery note resumes: children.ts). */
+    arm,
     /** Whether a script is out with the code-mode host now: an `exec` or `wait` waits on it, or a nested call of a script runs.
      *  The host's own silence bound (HOST_SILENCE_MS) times that wait; the harness's bound on Codex's silence does not. */
     withHost(): boolean {

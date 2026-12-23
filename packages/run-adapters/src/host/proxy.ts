@@ -136,10 +136,11 @@ export interface ProviderPolicy {
    *  saw of an answer, the client has not yet acted on: the one thing the proxy can say causally about what a client does
    *  next. `end` is called when the answer is over, however it ended. It only reads; one that throws is reported, `failed` is
    *  called (the answer was not watched to its end) and the answer goes on. A `watch` must not throw after it has told its
-   *  sink the answer started (its sink counts open answers, and only `end` closes one): do that last. */
-  watch?(): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
+   *  sink the answer started (its sink counts open answers, and only `end` closes one): do that last. `conversation`: the
+   *  sub-agent's the answer is given in (`conversationFrom`); absent for the main one's. */
+  watch?(conversation?: string): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
   /** Called when `watch` threw: this answer is not watched, so nothing the policy knew of an earlier one may stand for it. */
-  unwatched?(): void;
+  unwatched?(conversation?: string): void;
   /** The model the body `apply` returned asks for, once `apply` checked it is one this session may use (its own, or a
    *  smaller one for a client's background calls). The runner is asked about, and the price taken for, that model.
    *  Absent, or undefined for a body: the session's model. */
@@ -2956,11 +2957,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
-        watcher = host === undefined ? policy.watch?.() : undefined;
+        watcher = host === undefined ? policy.watch?.(ofChild ? conversation : undefined) : undefined;
         watchEnd = watcher?.end?.bind(watcher);
       } catch (error) {
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-        try { policy.unwatched?.(); } catch {}
+        try { policy.unwatched?.(ofChild ? conversation : undefined); } catch {}
       }
       downstream.startKeepAlive(eventStream);
       if (upstream.body) {

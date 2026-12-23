@@ -6613,7 +6613,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         max_depth: { type: "integer", description: "The one depth a setting takes." },
         max_threads: { type: "integer", description: "The most `max_threads` a setting takes." },
         panes: { type: "array", items: { type: "string" }, description: "The pane CLIs (RunCreate `pane`) whose sub-agents follow the setting." },
-        harnesses: { type: "array", items: { type: "string" }, description: "The headless harnesses whose sub-agents follow it. Any harness or pane not listed starts no sub-agent of its own whatever the setting says (pi's own `subagent` tool is a grant, apart from this)." },
+        harnesses: { type: "array", items: { type: "string" }, description: "The headless harnesses whose sub-agents follow it, each only where the operator lists it in `AGENTRUN_SUBAGENTS_HARNESSES`. They hold `max_threads`; how deep sub-agents nest is the harness's own to say (Codex's current models hold no depth). Any harness or pane not listed starts no sub-agent of its own whatever the setting says (pi's own `subagent` tool is a grant, apart from this)." },
       },
       description: "Whether definitions and run starts take `subagents` (subagents/1), and which harnesses honour it. Absent on an earlier server, which refuses the field (422).",
       "x-agentrun-serve": "subagents/1",
