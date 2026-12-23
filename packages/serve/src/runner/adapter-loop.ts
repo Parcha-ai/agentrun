@@ -1182,12 +1182,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The server's line after a raise that answered the pause `pause`, sent under the id the raise's answer named, and whether
    *  it was sent. Never once the run has ended since that pause (a person stopped it, or it finished): only a message opens
    *  it again, and that message is the only instruction. Read from the journal, so a later claim decides the same. */
-  const sendRaiseLine = async (theHarness: Harness, theRoot: Conversation, capUsd: number, pause: string | undefined): Promise<boolean> => {
+  const sendRaiseLine = async (theHarness: Harness, theRoot: Conversation, capUsd: number, pause: string | undefined, first = false): Promise<boolean> => {
     const followUpOf = specNow?.cap?.followUpOf;
     if (!followUpOf) return false;
     const entries = await entriesOf(gate!.journal, theRoot.id, context);
     const paused = entries.findIndex((entry) => String(entry.id) === pause);
     if (paused >= 0 && entries.slice(paused + 1).some((entry) => entry.kind === KINDS.end)) return false;
+    // At the raise's first send the line was never sent: a turn a CLI's session still reads open is the paused one, its
+    // runner closed before it wrote the turn's end. Left open, the send ends with that turn and the model is never asked.
+    if (first && cliRecord && session!.state === "open_turn") await session!.settleOpenTurn();
     // The server's words, shown as its row ("AgentRun: …"), never as the person's.
     const text = followUpOf(capUsd).text;
     const id = raiseFollowUpId(pause ?? "follow-up");
@@ -3459,7 +3462,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // unanswered, so it parks again on that entry with nothing written, never a second entry at the same cap.
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
-            followedUp = await sendRaiseLine(harness, root, raising.capUsd, raising.state?.lastRaise?.pause);
+            followedUp = await sendRaiseLine(harness, root, raising.capUsd, raising.state?.lastRaise?.pause, true);
           }
         }
         if (!followedUp && spec.cap?.followUpOf) {

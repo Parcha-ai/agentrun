@@ -210,6 +210,14 @@ const rows = {
     assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 1, 1], JSON.stringify(run));
     at.lineFollows("Call it off.");
   },
+  "e2: the same as e, the runner closed at the pause and another taking the raise: the message is still answered": async (at) => {
+    await at.down();
+    assert.equal((await at.raise()).status, 200);
+    await at.up();
+    const run = await at.settle(at.asked + 1);
+    assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 1, 1], JSON.stringify(run));
+    at.lineFollows("Call it off.");
+  },
   "a message's own turn pauses again, then a raise: the line follows it": async (at) => {
     await at.stop();
     await at.send("Call it off.");
@@ -271,6 +279,6 @@ const rows = {
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
   for (const [name, row] of Object.entries(rows)) {
-    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, name.startsWith("e:") ? "Call it off." : undefined)));
+    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^e2?:/.test(name) ? "Call it off." : undefined)));
   }
 }
