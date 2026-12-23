@@ -52,7 +52,7 @@ test("a page stops at the limit with has_more, and the next one from its cursor 
 
 test("a cursor another server handed out resets, though it falls inside this server's own numbers", () => {
   // Two servers on one store, both up, read the same run: each numbers the changes it saw.
-  const [one, two] = [new RowLog(new ChangeClock(1)), new RowLog(new ChangeClock(2))];
+  const [one, two] = [new ChangeClock(1), new ChangeClock(2)].map((clock) => new RowLog(clock));
   one.sync([row("a")]);
   two.sync([row("a"), row("b"), row("c")]);
   one.sync([row("a"), row("b")]);

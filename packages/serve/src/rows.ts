@@ -22,7 +22,7 @@ const MARKS = 4096;
  *  name other changes, is told by its mark (ours) however the two servers' numbers overlap. They stay in microseconds since
  *  1970 because a client may keep its own bits above them: below 2 ** 51 until 2041. */
 export class ChangeClock {
-  private count = Math.max(Math.floor((Date.now() * 1000) / MARKS), latest);
+  private count = Math.max(Math.floor((Date.now() * 1000) / MARKS), latest + 1);
   constructor(private readonly mark = randomInt(MARKS)) {}
   next(): number {
     latest = Math.max(latest, ++this.count);
