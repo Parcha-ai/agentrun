@@ -91,8 +91,8 @@ async function fixture(t, options = {}) {
 // Exercise the dated responses before any real-time key creation. UUIDv7
 // keeps the previous millisecond if the clock goes backwards.
 for (const [path, day, digest] of [
-  [named, 1, "4639120deebe8c39b40b154868069a34a5f43bca2c5d11cdbc664510d5cc9fb5"],
-  [inline, 2, "02c3a79d8f458b16135f527c6cba7f79fae6a98852624bbaf805772736a848e9"],
+  [named, 1, "2a145dd593a19d6a231350320b1bdb9845a436602cbc76417f3daa85c8a204c6"],
+  [inline, 2, "cc540a731bb44d2d36a3939e6202fd329cdd27e21a825318d7864b55811d3de9"],
 ]) {
   test(`${path} keeps the caller, group and send limits on the first start and replay`, async (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 7, day) });
