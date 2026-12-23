@@ -17,6 +17,7 @@
 // its vendor, its own computer, its Archil disk, a run's folder on a disk its launch named) is left with no record here
 // naming it: each record goes only once its thing is deleted there, and until then the DELETE is 503 unavailable, the
 // agent kept and refusing runs. A trigger that reached it anyway keeps its row (store TriggersLeft): the same 503.
+import { agentTurns } from "./agent-turn.js";
 import { agentDeleting, purgedAgent } from "./agents.js";
 import { type AgentEntry, ownedElsewhere } from "./agents-store.js";
 import { unnameRun } from "./agent-run-learning.js";
@@ -434,34 +435,43 @@ function oneAtATime(queued?: (agentId: string, waiting: number) => void): <T>(ag
   };
 }
 
-/** One queue per server, shared by deletes and writes to the same agent and its runs. */
+/** One queue per server, shared by deletes and writes to the same agent and its runs. A delete, and a write to the agent,
+ *  also takes the agent's turn on the store (agent-turn.ts), so those of several servers go one at a time too. */
 export function agentWriteTurns({ store, needAgent, queued }: {
-  store: Pick<Store, "settings" | "runs">;
+  store: Pick<Store, "settings" | "runs" | "sealedKeys">;
   needAgent: (id: string) => Promise<AgentEntry>;
   queued?: (agentId: string, waiting: number) => void;
 }) {
-  const deleteInTurn = oneAtATime(queued);
+  const here = oneAtATime(queued);
+  const onStore = agentTurns(store);
+  const deleteInTurn = <T>(id: string, work: () => Promise<T>): Promise<T> => here(id, () => onStore(id, work));
+  /** Agent `id` read as a write must find it, in its turn. */
+  const writable = async (id: string): Promise<void> => {
+    const entry = await needAgent(id);
+    // A purged agent's row stays as its tombstone: a write that waited on its purge is 410, never a folder made again.
+    if (entry.agent.purgedAt !== null) throw purgedAgent(entry.agent);
+    if (entry.agent.archivedAt && ownedElsewhere(entry.agent)) throw agentDeleting(id);
+    // A purge stopped part way (its mark still there): nothing of the agent is written, nor is it unarchived, until a
+    // DELETE finishes it.
+    if (entry.agent.archivedAt && (await store.settings.get(purgingKey(id))) !== undefined) throw agentDeleting(id);
+  };
   /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
    *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
    *  while a DELETE runs waits for it, then finds the agent gone (404) or still being deleted (409 agent_not_runnable),
    *  so nothing is written after the delete passed over it. The request's body is read before, outside the turn. */
   const agentWrite = <T>(id: string, work: () => Promise<T>): Promise<T> =>
     deleteInTurn(id, async () => {
-      const entry = await needAgent(id);
-      // A purged agent's row stays as its tombstone: a write that waited on its purge is 410, never a folder made again.
-      if (entry.agent.purgedAt !== null) throw purgedAgent(entry.agent);
-      if (entry.agent.archivedAt && ownedElsewhere(entry.agent)) throw agentDeleting(id);
-      // A purge stopped part way (its mark still there): nothing of the agent is written, nor is it unarchived, until a
-      // DELETE finishes it.
-      if (entry.agent.archivedAt && (await store.settings.get(purgingKey(id))) !== undefined) throw agentDeleting(id);
+      await writable(id);
       return work();
     });
   /** `work`, a write that names run `runId` of agent `agentId` (a message, which may open it again; a grade, which keeps its
    *  id and expected answer), done in the agent's delete turn, the agent and the run read there: a purge of the run (or of
    *  its agent) holds that turn from its live check to its tombstone, so such a write waits for it and is then 410, never
-   *  a run opened again under a purge nor a grade saved after one. */
+   *  a run opened again under a purge nor a grade saved after one. In this server's queue alone: a purge on another server
+   *  is not waited on, and the store refuses the write of a purged run in its own transaction. */
   const runWrite = <T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T> =>
-    agentWrite(agentId, async () => {
+    here(agentId, async () => {
+      await writable(agentId);
       const row = await store.runs.get(runId);
       if (!row) throw new ApiError("not_found", `no run ${runId}`);
       if (row.purgedAt !== null) throw purgedRun(row);
