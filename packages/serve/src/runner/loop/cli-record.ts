@@ -19,6 +19,8 @@ export interface CliRecord {
   /** The same, only when there is text to show (a whitespace-only gap between two requests stays with what follows).
    *  `child`: the sub-agent whose request leaves, whose own words are written, never what the main one is saying. */
   flushSaid(child?: string): Promise<void>;
+  /** What each sub-agent said and did, written, with what they add while it is: a park for one keeps the others' words. */
+  flushChildren(): Promise<void>;
   /** The call `callId` is the sub-agent `child`'s (its gate's `conversation`): said before anything of it is written, so
    *  its start, its end and the calls it nests go on that child's conversation. */
   inChild(callId: string, child: string): void;
@@ -330,6 +332,10 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       }
     },
     flushText,
+    async flushChildren() {
+      for (const child of [...childText.keys()]) void flushChild(child).catch(() => undefined);
+      for (let last: typeof chain | undefined; last !== chain; ) await (last = chain).catch(() => undefined);
+    },
     inChild: (callId, child) => void callChild.set(callId, child),
     within: (callId) => {
       const chain: string[] = [];

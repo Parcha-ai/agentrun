@@ -82,7 +82,7 @@ import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { FIRST_READ_CHARS, FirstReadUnserved, inputWholeOffLoop } from "./first-read-pool.js";
 import { ScrubFailed, wholeUnder } from "./first-read.js";
-import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { answerBudget, childRow, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
@@ -808,6 +808,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     submitted,
     updatedAt: iso(updatedAtMs),
     rows,
+    ofChild: childRow(records.entries as never),
     turns,
     ...(approvals.size ? { approvals } : {}),
     // The cap pause's words, so the moment reads paused for a store budget park (the write half's raiseCap/sendMessage read
@@ -1410,7 +1411,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A turn a person stopped reads kind stopped (stoppedTurn, which the run.needs_input webhook reads through this field):
   // it holds none of the run's words, so a withheld run says it too.
   const redactor = redactorOf(values);
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? { kind: "stopped" } : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 

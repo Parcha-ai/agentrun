@@ -2750,8 +2750,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // permission that came after it, and the call is never started.
               if (stopAbort.signal.aborted || toolContext.signal?.aborted) return { text: STOPPED_WHILE_WAITING, isError: true };
             }
-            // Another call after a turn-ending one: the turn goes on (TurnCut).
-            if (record) askCut.disarm();
+            // Another call after a turn-ending one: the turn goes on (TurnCut). A sub-agent's call, or its question, is none
+            // of the main conversation's turn.
+            const ofMain = record !== undefined && record.within(toolContext.callId).length === 0;
+            if (ofMain) askCut.disarm();
             if (record) await record.start(toolContext.callId, tool.name, args ?? {}, tool.replay === "safe", tool.nests);
             try {
               const answer = await sideEffect({
@@ -2790,8 +2792,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (record) await record.end(toolContext.callId, stopAbort.signal.aborted ? "interrupted" : answer.refused && answer.isError ? "refused" : answer.isError ? "failed" : "done", answer.text);
               // A CLI's question to the person (a turn-ending tool's call, answered): its turn is cut at its next request,
               // as pi's ends here (TurnCut). Any other call's end after it lets the turn go on.
-              if (record && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
-              else if (record) askCut.disarm();
+              if (ofMain && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
+              else if (ofMain) askCut.disarm();
               if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
@@ -2868,7 +2870,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             requireAdmission();
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
-            if (askCut.armed && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
+            if (askCut.armed && request.conversation === undefined && !(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) return askCut.hold();
             modelPass.admissionsPending += 1;
             let taken: typeof carried;
             let ticket: Awaited<ReturnType<typeof port.beforeRequest>> = undefined;
@@ -3113,7 +3115,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           : gateOf;
         const bridgeGate: typeof gateOf = record
           ? async (call, hookContext) => {
-              askCut.disarm();
+              if (call.conversation === undefined) askCut.disarm();
               // An MCP call is on the record before its gate answers, its start marked parked (once per call id), so its
               // sent mark is committed before it is sent. A fault before the bridge writes its intent leaves no intent: the
               // CLI's re-issue asks again and sends it once. One after the intent is any bridged host tool's: told interrupted,
@@ -3175,8 +3177,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!record) return;
           // The model took a steer: its record entry, and its row, follow (steerCli).
           if (event.type === "message_taken") return tookNow(event.ids);
-          if (askCut.armed && event.type === "text") return;
-          if (askCut.armed && event.type === "tool_start") askCut.disarm();
+          const ofMain = !("conversation" in event) || event.conversation === undefined;
+          if (askCut.armed && ofMain && event.type === "text") return;
+          if (askCut.armed && ofMain && event.type === "tool_start") askCut.disarm();
           record.onEvent(event);
         };
         const ownCalls: OwnCalls | undefined = ownCallsOf(record, unlessSealed);
@@ -4575,6 +4578,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await releaseHost(on);
     await drainParkAdmissions(modelPass);
     await keepAtPark(on, cause);
+    await cliRecord?.flushChildren();
     theGate.seal(new Parked());
     return { state: "parked" };
   }

@@ -115,7 +115,7 @@ export type MediaJobRow = {
 };
 
 /** A pi conversation entry as stored: `pi.assistant`, `pi.tool-result`, a host's own kind. */
-export type EntryLike = { kind: string; id?: number; conversationId?: number; model?: readonly Obj[]; data?: unknown; /** A call the loop's record kept, shaped as a model's answer (store-reads/journal.ts piShaped): shown as one, never a model request. */ recordedCall?: true; /** The call of the harness's own a recorded call ran inside (CallStartData.parent: Codex's code-mode `exec`). */ parentCall?: string; /** A recorded call that started a sub-agent: its conversation, whose rows are under the call from its start. */ spawns?: number };
+export type EntryLike = { kind: string; id?: number; conversationId?: number; model?: readonly Obj[]; data?: unknown; /** A call the loop's record kept, shaped as a model's answer (store-reads/journal.ts piShaped): shown as one, never a model request. */ recordedCall?: true; /** The call of the harness's own a recorded call ran inside (CallStartData.parent: Codex's code-mode `exec`). */ parentCall?: string; /** A recorded call that started a sub-agent, and its result: its conversation, whose rows are under the call from its start. It is no step of the turn it stands in. */ spawns?: number };
 /** The call a nested call (the kernel's NestedCalls: a script's, tools_call's) was made in, read off its id
  *  (`<callId>/<key>`); undefined for a call the model made itself. */
 export const nestingCallOf = (callId: string): string | undefined => {
@@ -1346,11 +1346,11 @@ function createProjector(options: TimelineOptions) {
       const view = viewOf(message);
       const shown = shownOf(name, view);
       // A call that failed ended nothing: the agent goes on after it, so a message then is still a steer.
-      ended.set(conv, (previous.get(conv) !== "pi.tool-result" || ended.get(conv) === true) && endsTurn(name) && !view.isError);
+      if (entry.spawns === undefined) ended.set(conv, (previous.get(conv) !== "pi.tool-result" || ended.get(conv) === true) && endsTurn(name) && !view.isError);
       // One an abort cut did end the turn. A round's results come in as its calls end, so one that ended before the abort
       // comes first and never clears it.
       if (abortedCall(entry)) cutTurns.add(conv);
-      else cutTurns.delete(conv);
+      else if (entry.spawns === undefined) cutTurns.delete(conv);
       const args = call?.args ?? {};
       const named = nameFor(name, args, view, shown);
       if (call) {
@@ -1488,7 +1488,7 @@ function createProjector(options: TimelineOptions) {
       add(make("user_message", conv, base, { summary: `${author ?? "You"}${steer ? " (steer)" : ""}: ${firstLine(text)}`, text: shownMessage(text, caps.text) }));
       provisional.delete(conv);
     }
-    if (["pi.user", "pi.assistant", "pi.tool-result"].includes(entry.kind)) previous.set(conv, entry.kind);
+    if (entry.spawns === undefined && ["pi.user", "pi.assistant", "pi.tool-result"].includes(entry.kind)) previous.set(conv, entry.kind);
     // A model request an abort cut after the round: its end mark is written only for an aborted request (not a withdrawn
     // one, nor a compaction's). The turn it would have gone on with is over.
     else if (entry.kind === REQUEST_ENDED && !unsent(entry) && !isCompaction(entry)) cutTurns.add(conv);

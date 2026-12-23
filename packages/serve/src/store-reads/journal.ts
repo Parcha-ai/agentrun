@@ -93,6 +93,13 @@ export function childrenOf(entries: readonly EntryLike[]): Map<string, Child> {
   return children;
 }
 
+/** Whether a row is of a sub-agent a CLI harness started itself: its call, its rest, or a row of its own conversation. */
+export function childRow(entries: readonly EntryLike[]): (row: TimelineEvent) => boolean {
+  const children = childrenOf(entries);
+  const conversations = new Set([...children.values()].map((child) => child.facts.conversation));
+  return (row) => children.has(row.tool_use_id ?? "") || conversations.has(row.conversation_id ?? 0);
+}
+
 /** A sub-agent's record as pi's own `subagent` call is kept, on the conversation of the one that started it: a call under
  *  the sub-agent's id, whose result is its last words once it rests (an error when its work failed), or that it was cut off. */
 function childShaped(entry: EntryLike, { first, last, facts, said }: Child, children: ReadonlyMap<string, Child>): EntryLike[] {
@@ -101,7 +108,7 @@ function childShaped(entry: EntryLike, { first, last, facts, said }: Child, chil
   const at = (entry.data as ChildData).at;
   const timestamp = at === undefined ? {} : { timestamp: at };
   const call = { ...on, kind: "pi.assistant", recordedCall: true as const, spawns: conversation, model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id, name: "subagent", arguments: { task: title ?? id, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } }], ...timestamp }] };
-  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : {}), ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
+  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : {}), ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
   return [...(entry === first ? [call] : []), ...(entry === last && state !== "running" ? [result] : [])];
 }
 
@@ -225,8 +232,9 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
 
 /** The call a run's turn ended on waiting for a person (timeline endedOnTurnEndingTool), over its root's entries as the
  *  run keeps them: a CLI harness's record read as pi's (piShaped), as its Timeline and its view read it, so the runner's
- *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run. */
-export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries) : entries);
+ *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
+ *  A sub-agent that starts or rests after the question is no step of that turn's. */
+export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
 
 /** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
  *  other as given. */
