@@ -4237,12 +4237,12 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), every grant is workspace-wide. Each pane
-mounts the whole disk read-only at `/ws` and reads every other agent's workspace, so a value one agent's command saves
-there (a `.env`, a tool's config) is readable by every agent of the workspace, whichever agent the grant names. Grant
-to one agent only what every agent there may hold. The grants list says so when the workspace has a disk, and marks each
-grant to one agent as readable by every agent. Such a pane cuts every granted value, whichever agent's, from what it
-shows; its commands are still given only its own agent's names.
+On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), a pane's computer holds its agent's
+workspace at `/workspace` and reads the disk's `desk/` and `repos/` at `/ws`, read-only, and no other folder: no other
+agent's workspace and no run's files. It writes `desk/` and its agent's own `AGENTS.md` through `desk_write`, nothing
+else. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
+commands are still given only its own agent's names. A computer made before the server was upgraded to this keeps the
+whole disk at `/ws` until it is released.
 
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
@@ -6763,7 +6763,7 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   and a token sent for a person are `403 forbidden` with `details.reason` `model_login_store_server_token`.
 - **Where.** `.model-logins/` at the disk's root. The disk's file routes, its MCP tools and a pane's `desk_write` refuse
   that folder for every verb, and no list names it.
-- **Send ciphertext alone.** A pane mounts the whole disk read-only at `/ws`, so an agent's commands can read an object,
+- **Send ciphertext alone.** A run's mount token reaches the whole disk,
   and a runner holds the disk's account key, so it can overwrite, delete or put back an older one. Seal the login under a
   key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the

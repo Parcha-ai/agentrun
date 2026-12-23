@@ -53,8 +53,8 @@ export type RunWorkspaceOptions = {
   /** Which folder the Workspace is over: the run's own (`run`, the default), or its agent's workspace (`agent`), which
    *  a pane mounts. */
   readonly folder?: "run" | "agent";
-  /** EXPERIMENTAL. The agent's workspace is on its workspace's disk (pane-folder.ts): a computer's mount has the whole
-   *  disk read-only at /ws beside it. Mode 2 and `agent` alone. */
+  /** EXPERIMENTAL. The agent's workspace is on its workspace's disk (pane-folder.ts): a computer's mount has the disk's desk/
+   *  and repos/ read-only at /ws beside it. Mode 2 and `agent` alone. */
   readonly view?: boolean;
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }

@@ -1935,7 +1935,7 @@ const WORKSPACE_DISK_VIEW = closed({
     }, {
       region: { type: "string", minLength: 1, readOnly: true, description: "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions." },
     }), { type: "null" }],
-    description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
+    description: "The workspace's own disk, which every pane of the workspace keeps its agent's workspace on: null until POST /workspace/disk makes it.",
   },
 });
 const ARCHIL_MARK = { "x-agentrun-serve": "archil/1" };
@@ -4042,7 +4042,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workspace/disk": {
     get: {
       operationId: "getWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: the workspace's own Archil disk, once it is made",
-      description: "In Archil mode a workspace may have one disk of its own, which every pane of the workspace mounts whole (each pane writes its own `wt/<pane>` folder alone). The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
+      description: "In Archil mode a workspace may have one disk of its own, where every pane of the workspace keeps its agent's workspace (`agents/<agent>/workspace`); a pane's computer also reads the disk's `desk/` and `repos/` at `/ws`, and no other folder. The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
       responses: { "200": json(WORKSPACE_DISK_VIEW, "The workspace's disk, or none yet."), ...errors(401, 429, 500) },
       ...ARCHIL_MARK,
     },
