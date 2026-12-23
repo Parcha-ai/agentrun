@@ -6,4 +6,4 @@ Several API-only servers can serve one Postgres store at once: set `AGENTRUN_SHA
 - Each needs `AGENTRUN_API_ONLY=1`, `--no-runner`, a token given in its environment and `AGENTRUN_MIGRATE=off`. A start that lacks one is refused, and says which.
 - A server with the switch off, or a build from before it, never serves beside those that share: it waits for them all to stop, and they wait for it. Go down to one server before you turn the switch off or roll back to an earlier build.
 - A server that shares its store refuses `POST /v2/scripts`, and an upload when no Archil disk is connected, with 501 `unsupported_here`.
-- Whether a paired computer is online is still known only to the server it is connected to: the others refuse a run on it.
+- A server that reserves paired computers (`AGENTRUN_EMBEDDED_GRANT`, `AGENTRUN_EMBEDDED_GRANTS`) cannot share its store yet: its start is refused.

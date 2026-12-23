@@ -174,10 +174,11 @@ test("a start that may not share its store is refused in words that say what it 
 });
 
 test("sharedStoreProblem: each thing a server would keep to itself, named", () => {
-  const fit = { postgres: true, migratesItself: false, apiOnly: true, runnerApart: true, tokenGiven: true };
+  const fit = { postgres: true, migratesItself: false, apiOnly: true, runnerApart: true, tokenGiven: true, pairedDevices: false };
   assert.equal(sharedStoreProblem(fit), undefined);
   assert.match(sharedStoreProblem({ ...fit, postgres: false }), /needs a Postgres store/);
   assert.match(sharedStoreProblem({ ...fit, migratesItself: true }), /AGENTRUN_MIGRATE=off/);
   assert.match(sharedStoreProblem({ ...fit, runnerApart: false }), /--no-runner/);
+  assert.match(sharedStoreProblem({ ...fit, pairedDevices: true }), /AGENTRUN_EMBEDDED_GRANTS unset/);
   assert.match(sharedStoreProblem({ ...fit, tokenGiven: false, apiOnly: false }), /AGENTRUN_API_ONLY=1.*; and AGENTRUN_TOKEN/);
 });

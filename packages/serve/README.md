@@ -904,8 +904,8 @@ run. One that stops or dies leaves the others serving.
   before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
 - **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
   answered 409 `idempotency_in_progress`, and after that does the work.
-- **Paired computers.** Whether a paired computer is online is known only to the server it is connected to: the others
-  show it offline and refuse a run on it. Do not turn the switch on where runs use paired computers.
+- **Paired computers.** A server that reserves any (`AGENTRUN_EMBEDDED_GRANT`, `AGENTRUN_EMBEDDED_GRANTS`) cannot share its
+  store yet, and its start is refused: only the server a paired computer is connected to knows that it is.
 - **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
   database's limit.
 
