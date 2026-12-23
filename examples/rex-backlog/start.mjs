@@ -6,7 +6,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { AgentRun, isDead } from "./board/agentrun.mjs";
+import { AgentRun } from "./board/agentrun.mjs";
 import { definitions } from "./board/agents.mjs";
 import { Board } from "./board/board.mjs";
 import { Clone } from "./board/clone.mjs";
@@ -27,7 +27,7 @@ const children = [];
 /** Checks what the demo needs before it starts anything. */
 async function check(repo) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? "")) throw new Error("usage: npm start -- OWNER/REPOSITORY");
-  if (!process.env.OPENROUTER_API_KEY && !process.env.AGENTRUN_BASE_URL) {
+  if (!process.env.OPENROUTER_API_KEY) {
     throw new Error("set OPENROUTER_API_KEY to a key from https://openrouter.ai/keys");
   }
   // A Unix socket's path has room for about 100 characters.
@@ -56,11 +56,8 @@ function start(name, command, args, env) {
   children.push(child);
 }
 
-/** Starts AgentRun, or finds the server AGENTRUN_BASE_URL and AGENTRUN_API_KEY name. */
+/** Starts an AgentRun server of the demo's own. */
 async function openAgentRun() {
-  const { AGENTRUN_BASE_URL: url, AGENTRUN_API_KEY: token } = process.env;
-  if (url) return new AgentRun({ url, token });
-
   const data = join(WORK, "agentrun");
   const ready = join(data, ".server.json");
   rmSync(ready, { force: true });
@@ -133,16 +130,9 @@ async function stop(problem) {
   if (stopping) return;
   stopping = true;
   if (problem) console.error(problem);
-  if (board) {
-    const runs = [board.lead.run, ...board.cards.map((card) => card.run)].filter(Boolean);
-    await Promise.allSettled(runs.map((run) => cancel(board.agentrun, run)));
-  }
+  await board?.end();
   for (const child of children) child.kill();
   process.exit(problem ? 1 : 0);
-}
-
-async function cancel(agentrun, id) {
-  if (!isDead(await agentrun.run(id))) await agentrun.cancel(id);
 }
 
 async function main(repo) {

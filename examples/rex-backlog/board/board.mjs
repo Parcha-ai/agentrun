@@ -289,6 +289,18 @@ export class Board {
     return [names ? `${names} ${words}.` : "Nothing moved.", ...refused].join(" ");
   }
 
+  /** Cancels every run, once the change under way is through: that may be starting one. */
+  end() {
+    return this.inTurn(async () => {
+      const runs = [this.lead.run, ...this.cards.map((card) => card.run)].filter(Boolean);
+      await Promise.allSettled(
+        runs.map(async (id) => {
+          if (!isDead(await this.agentrun.run(id))) await this.agentrun.cancel(id);
+        }),
+      );
+    });
+  }
+
   // ---- what happens by itself
 
   /** Adds tickets to the backlog. Agents and characters take turns. */
@@ -350,7 +362,8 @@ export class Board {
       });
     }
     await this.findIssues();
-    if (this.news.length && (await this.lead.tell(this.news.join("\n\n")))) this.news = [];
+    const told = this.news.length; // more can come in while these are sent
+    if (told && (await this.lead.tell(this.news.join("\n\n")))) this.news.splice(0, told);
   }
 
   async advance(card, run) {

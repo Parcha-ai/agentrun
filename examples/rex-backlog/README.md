@@ -85,9 +85,6 @@ as `openrouter/<vendor>/<model>`.
 branch must be called `main`, and a GitHub Actions workflow must run on its pull requests: without a check that
 passed, nothing is merged. The agents are told to run `npm test`; what they are told is in `agents.mjs` too.
 
-**Your own AgentRun server.** Set `AGENTRUN_BASE_URL` and `AGENTRUN_API_KEY`. It must run on this machine, with
-`AGENTRUN_MCP_ALLOW_LOOPBACK=1`, to reach the board.
-
 ### Make your own view
 
 A view reads the board and sends back what you do. The board is JSON over HTTP on this machine: its address is in

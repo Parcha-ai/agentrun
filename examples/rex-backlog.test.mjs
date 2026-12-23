@@ -105,7 +105,7 @@ class FakeGitHub {
 function world(...titles) {
   const w = { clock: 1_000_000, pushed: [], handed: { sha: "sha-1" } };
   const now = () => w.clock;
-  w.agentrun = new FakeAgentRun({ url: "http://agentrun.test" });
+  w.agentrun = new FakeAgentRun({});
   w.github = new FakeGitHub();
   w.clone = { take: async () => w.handed, catchUp: async () => w.handed.sha, push: async (branch) => w.pushed.push(branch) };
   w.timeline = new Timeline({ now, tell: (id, text) => w.board.mail(id, text) });
@@ -259,6 +259,32 @@ test("an approved fix is not merged while everybody is paused", async () => {
   await w.board.start();
   await w.tick();
   assert.equal(w.github.pulls.get(101).state, "merged");
+});
+
+test("the end cancels every run, also one that is just being started", async () => {
+  const w = world("Cart");
+  const { start } = AgentRun.prototype;
+  w.agentrun.start = async (...run) => {
+    await new Promise(setImmediate);
+    return start.apply(w.agentrun, run);
+  };
+  w.board.inTurn(() => w.board.start());
+  await w.board.end();
+  assert.equal(w.run("1").status, "cancelled");
+});
+
+test("what reaches the main agent while it is told something is told next", async () => {
+  const w = world("Cart");
+  w.timeline.post("you", { text: "@main one" });
+  w.lead.tell = async (text) => {
+    w.told.push(text);
+    if (w.told.length === 1) w.timeline.post("you", { text: "@main two" });
+    return true;
+  };
+  await w.tick();
+  await w.tick();
+  assert.equal(w.told.length, 2);
+  assert.match(w.told[1], /@main two/);
 });
 
 test("two fixes approved together are merged one at a time, the second with the first in it", async () => {
@@ -509,7 +535,7 @@ test("more than a page of runs is read whole", async () => {
 });
 
 test("the main agent is one run, and is woken with its keys when its terminal opens again", async () => {
-  const agentrun = new FakeAgentRun({ url: "http://agentrun.test" });
+  const agentrun = new FakeAgentRun({});
   const mcpAuth = { backlog: { headers: { authorization: "Bearer lead" } } };
   const lead = new Lead({ agentrun, batch: "b1", mcpAuth });
   assert.equal(await lead.tell("Anybody?"), false);
@@ -648,12 +674,6 @@ test("an agent posts as itself, with a picture from its own run", async (t) => {
   assert.match(posts[0].media.files[0], /\.png$/);
 });
 
-test("a server's address is taken with or without its /v2", () => {
-  for (const url of ["http://agentrun.test", "http://agentrun.test/", "http://agentrun.test/v2", "http://agentrun.test/v2/"]) {
-    assert.equal(new AgentRun({ url }).url, "http://agentrun.test/v2");
-  }
-});
-
 test("Pi's pane shows what it does as it goes, and the run that replaces a failed one", POSIX, async (t) => {
   const work = mkdtempSync(join(tmpdir(), "rex-backlog-"));
   const card = { id: "1", title: "Cart", agent: "pi", run: "run-1", who: { name: "Crumb" } };
@@ -671,7 +691,7 @@ test("Pi's pane shows what it does as it goes, and the run that replaces a faile
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${server.address().port}`;
-  writeFileSync(join(work, "board.json"), JSON.stringify({ url, key: "k", agentrun: { url, token: "t" } }));
+  writeFileSync(join(work, "board.json"), JSON.stringify({ url, key: "k", agentrun: { url: `${url}/v2`, token: "t" } }));
   const env = { ...process.env, BACKLOG_WORK: work };
   const pane = spawn(process.execPath, [join(EXAMPLE, "panes/agent.mjs"), "1"], { env });
   t.after(() => {
