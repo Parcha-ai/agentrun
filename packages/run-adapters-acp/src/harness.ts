@@ -302,6 +302,8 @@ interface Runtime {
    *  it named, which the host gate's question about the call says. */
   others: Map<string, string>;
   mirror: StateMirror;
+  /** Its proxy halted the drive: resolves once the session was taken and the drive told. */
+  halting?: Promise<void>;
   /** Its private HOME was removed with its process (recipe.credentials): nothing is mirrored from it any more. */
   wiped: boolean;
   /** The kind each call of the agent's own was announced with (its tool_call), for a later update that names none. A
@@ -1000,7 +1002,19 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
-        proxy = await options.proxy({ halt: (reason) => ctx.halt?.(reason), server: serverName, runId: ctx.runId });
+        // The agent's session is taken before the drive is halted: a halted drive writes nothing more, and a run that goes on
+        // later (one that waits on a refused model key) must load a session with this turn in it.
+        const halt = (reason: unknown) => {
+          rt.halting ??= (async () => {
+            try {
+              if (mirrorInto(rt, journal)) await journal.flush();
+            } catch (error) {
+              log("acp: the halted turn's session was not recorded", { error: said(error) });
+            }
+            ctx.halt?.(reason);
+          })();
+        };
+        proxy = await options.proxy({ halt, server: serverName, runId: ctx.runId });
         // A stop while the proxy started: the drive's end ran before there was a proxy to close. It is closed here, and
         // the agent is never started.
         if (signal.aborted) {
@@ -1427,6 +1441,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (!(await settledWithin(cur.inflight, CALL_STOP_MS))) log("acp: a call of ours did not stop with its turn", { waitedMs: CALL_STOP_MS });
         ended();
       }
+      await agent.halting;
       if (ctx.signal.aborted) throw ctx.signal.reason;
       if (mirrorInto(agent, journal) && telling && answer !== undefined) journal.append(INSTRUCTIONS_STREAM, { sessionId: agent.sessionId, ...telling });
       // Cancelled by the session's interrupt: no end is written, the turn stays open (its host settles it).
