@@ -752,6 +752,18 @@ export interface ProxyRequest {
   signal?: AbortSignal;
 }
 
+/** Whether a gateway's 4xx error body says the key's budget is spent: its error's `type` is `budget_exceeded`, or LiteLLM's
+ *  `litellm_error_type` beside another type says so (a 422 `invalid_request_error`). Read from those fields alone. */
+export function gatewayBudgetSpent(status: number, body: string): boolean {
+  if (status < 400 || status >= 500) return false;
+  try {
+    const error = (JSON.parse(body) as { error?: { type?: unknown; litellm_error_type?: unknown } } | null)?.error;
+    return error?.type === "budget_exceeded" || error?.litellm_error_type === "budget_exceeded";
+  } catch {
+    return false;
+  }
+}
+
 /** The gateway's own words when its error answer refuses the request's key for a spent budget or a block (LiteLLM's shapes),
  *  before any provider was called; undefined for every other answer: an upstream provider's refusal (LiteLLM passes one on
  *  under its own exception's name), a rate limit, a revoked key. */
@@ -760,7 +772,7 @@ export function gatewayKeyRefusalOf(status: number, body: string): string | unde
   const { words, type } = providerErrorOf(body);
   if (words.startsWith("litellm.")) return undefined;
   // Its words are read from their start only: an answer that merely mentions a budget or a block is someone else's.
-  const spent = type === "budget_exceeded" || /^(?:authentication error, )?budget has been exceeded/i.test(words);
+  const spent = type === "budget_exceeded" || gatewayBudgetSpent(status, body) || /^(?:authentication error, )?budget has been exceeded/i.test(words);
   const blocked = status !== 429 && /^(?:authentication error, )?(?:team=\S+|key) is blocked\b/i.test(words);
   return spent || blocked ? words || "Budget has been exceeded" : undefined;
 }
