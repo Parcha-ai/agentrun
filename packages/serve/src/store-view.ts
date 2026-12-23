@@ -1713,7 +1713,7 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   // What is archived of it: its agent (whose archive holds its runs too, so it is said first: unarchiving the run alone would
   // not open it), else the run's own archive time.
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
-  return { ...momentOf(run.view, factsOf(run), run.live), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
+  return { ...momentOf(run.view, factsOf(run), run.live, run.unshown ? undefined : redactorOf(run.values)), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }
 
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries

@@ -223,7 +223,9 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   const holder = `${claim.runId}@${claim.epoch}:${randomUUID()}`;
   const pin = await pinOf(options);
   const credentials: McpCredentials = Object.create(null);
-  const boundServers = new Set<string>();
+  // The generation of the headers actually installed for a bound server. An open in progress
+  // has already read its row stamp, but has not yet verified or replaced those headers.
+  const boundServers = new Map<string, number | null | undefined>();
   // Refreshes started behind a token still valid: stopped at release.
   const behind = new AbortController();
   let released = false;
@@ -355,7 +357,8 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       return { awaited: false };
     }
     gone.delete(name);
-    stamps.set(name, { url: row.url, auth: row.auth, changedAt: row.credentialChangedAt });
+    const opening = { url: row.url, auth: row.auth, changedAt: row.credentialChangedAt };
+    stamps.set(name, opening);
     const entry = (extra: { headers?: Record<string, string>; unopened?: string; query?: Record<string, string>; at?: string; tool_prefix?: string }) => {
       // Held by the run's redactor before anything else: a value opened is a value to cut, sent or not.
       if (extra.headers) options.hold?.(credentialValues(extra.headers));
@@ -364,6 +367,16 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       // Headers and a run's account go only to the URL the run was pinned to: a server moved since is refused per call by
       // the gateway.
       const pinned = row.url === pinnedUrl;
+      if (boundServers.has(name)) {
+        // A later open owns the entry. A delayed lookup cannot restore older headers or
+        // undo a refusal, even when both lookups requested the same account.
+        if (stamps.get(name) !== opening) {
+          if (extra.unopened || !extra.query) throw new Error("Composio verification superseded");
+          return;
+        }
+        if (!extra.query && !extra.unopened) extra = { unopened: "the run's Composio binding changed" };
+        boundServers.set(name, pinned && extra.query && extra.headers ? opening.changedAt : undefined);
+      }
       credentials[name] = { url: row.url, ...(extra.at ? { at: extra.at, gateway: true as const, ...(extra.tool_prefix ? { tool_prefix: extra.tool_prefix } : {}) } : {}), ...(extra.unopened ? { unopened: extra.unopened } : { ...(extra.headers && pinned ? { headers: extra.headers } : {}), ...(extra.query && pinned ? { query: extra.query } : {}) }) };
     };
     // A GitHub App's server keeps no credential: its token is minted for this run (awaited, so the claim is confirmed
@@ -587,7 +600,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
    *  API-only store whoever handed it, on a full one unless the owner's session did (bindingRuns). */
   const composioAccount = async (name: string, row: McpServerRow): Promise<{ query: Record<string, string>; binding: ComposioBinding } | { unopened: string } | undefined> => {
     if (!composioPerRun(row, await store.settings.get(composioMadeKey(name)))) return undefined;
-    boundServers.add(name);
+    if (!boundServers.has(name)) boundServers.set(name, undefined);
     const given = await handed(name, row.url, "composio");
     if ("unopened" in given) return given;
     // Every server the owner saved, read from the registry as the start's check reads it (outside any workspace), never
@@ -719,10 +732,12 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   const currentQuery = async (server: string) => {
     if (released || !boundServers.has(server)) return undefined;
     const row = await getMcpServer(store, server);
-    if (!row || row.auth !== "headers" || row.url !== pin?.[server]?.url || row.credentialChangedAt !== stamps.get(server)?.changedAt) return undefined;
+    if (!row || row.auth !== "headers" || row.url !== pin?.[server]?.url) return undefined;
+    const installed = () => row.credentialChangedAt === boundServers.get(server) && row.credentialChangedAt === stamps.get(server)?.changedAt;
+    if (!installed()) return undefined;
     perRunRead = undefined;
     const account = await composioAccount(server, row);
-    return !released && account && "query" in account ? account.query : undefined;
+    return !released && installed() && account && "query" in account ? account.query : undefined;
   };
   return { pin, credentials, fresh, release, beforeCall, currentQuery, generation: server => released ? undefined : stamps.get(server)?.changedAt };
 }

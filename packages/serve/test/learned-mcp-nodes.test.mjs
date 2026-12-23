@@ -16,6 +16,7 @@ import { NODE_REQUESTS_ENV } from "./fixtures/faux-learned-node.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { learnedAskShown, learnedCardCovers, learnedCardTools, learnedMcpCalls, learnedStepApproved, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
+import { approvalCardDigest } from "../dist/approval-card.js";
 import { workflowDigest } from "../dist/runner/workflow-first.js";
 import { ARGS_PREVIEW_BYTES, previewOf } from "../dist/tool-gate.js";
 import { putLearning } from "./learn-support.mjs";
@@ -418,6 +419,29 @@ const mapSums = (composed) => ({
   },
 });
 
+test("a root map shortened by the displayed preview after redaction asks per item", { timeout: 90_000 }, async (t) => {
+  const server = await serve(t);
+  const { api } = server;
+  const answer = await owner(server);
+  const fake = await addFake(t, api);
+  const flow = mapSums(false);
+  flow.schemas.In.properties.note = { type: "string" };
+  const value = "sample42";
+  const input = { note: (value + " ").repeat(180), items: [2, 3] };
+  const runId = await learnedRun(server, "map-preview", ["mcp:fake/add"], [flow], runOf(flow.name, input));
+  const first = await pendingOf(api, runId, LEARNED_WORKFLOW_TOOL);
+  assert.ok(first.args_preview.includes('"items"'));
+  // The server's held values can change after the runner prepares the card.
+  withEnv(t, { MAP_FIXTURE_SECRET: value });
+  const card = (await api("GET", `/runs/${runId}`)).body.pending;
+  assert.ok(card.args_preview.includes("[redacted]") && card.args_preview.endsWith("…"));
+  assert.ok(!card.args_preview.includes('"items"'));
+  assert.equal(await answer(runId, card.id, { decision: "allow" }), 204);
+  const next = await pendingOf(api, runId, "mcp:fake/add", first);
+  assert.equal(calls(fake).length, 0);
+  assert.deepEqual(JSON.parse(next.args_preview), { a: 2, b: 1 });
+});
+
 test("a recorded root map approval covers indexed calls only while the complete card fits the preview", async () => {
   const flow = mapSums(false);
   flow.schemas.In.properties.note = { type: "string" };
@@ -425,12 +449,14 @@ test("a recorded root map approval covers indexed calls only while the complete 
   const input = { note: "雪".repeat(400), items: [2, 3] };
   const actions = await learnedMcpCalls(record.workflow, input);
   const card = { workflow_digest: workflowDigest(record), ...learnedAskShown(actions.map(({ key, ...action }) => action)), name: flow.name, input };
-  const approved = () => learnedStepApproved([record], card, `call/${actions[0].key}`, "mcp:fake/add", { a: 2, b: 1 });
+  const approved = (visibleCard) => learnedStepApproved([record], card, `call/${actions[0].key}`, "mcp:fake/add", { a: 2, b: 1 }, visibleCard);
   input.note += "a".repeat(ARGS_PREVIEW_BYTES - Buffer.byteLength(JSON.stringify(card)));
   assert.equal(previewOf(JSON.stringify(card)), JSON.stringify(card));
-  assert.equal(await approved(), true);
+  assert.equal(await approved(), false, "an earlier approval has no display confirmation");
+  assert.equal(await approved(approvalCardDigest(LEARNED_WORKFLOW_TOOL, {})), false, "another card");
+  assert.equal(await approved(approvalCardDigest(LEARNED_WORKFLOW_TOOL, card)), true);
   input.note += "a";
-  assert.equal(await approved(), false);
+  assert.equal(await approved(approvalCardDigest(LEARNED_WORKFLOW_TOOL, card)), false);
   input.note += "a".repeat(32);
   assert.ok(!previewOf(JSON.stringify(card)).includes('"items"'));
   assert.equal(await approved(), false);

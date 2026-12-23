@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { ConversationId, Harness } from "@earendil-works/pi-durable";
+import { visibleCardOf } from "../../approval-card.js";
 import type { PreIntentCall } from "../adapters/pi.js";
 import { type AnswerData, type ApprovalPrice, type AskData, KINDS } from "../journal-kinds.js";
 import { entriesOf, findData, type Gate, writesEntry } from "../loop.js";
@@ -61,7 +62,8 @@ export function createApprovalAnswers(live: {
       if (row) {
         inbox.splice(inbox.indexOf(row), 1);
         const approved = row.kind === "approve";
-        const data: AnswerData = { callId: call.callId, approved, decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
+        const visibleCard = approved ? visibleCardOf(row.body) : undefined;
+        const data: AnswerData = { callId: call.callId, approved, ...(visibleCard ? { visibleCard } : {}), decision: approved ? "allow" : "deny", answeredAt: isoNow(), ...noteOf(row), ...((row.body as { by?: unknown } | null)?.by === "message" && !approved ? { by: "message" as const } : {}) };
         if (!(await landEntry(conversation, KINDS.answer, data, { take: [row.id] }, on, theGate))) return "park";
         return data;
       }

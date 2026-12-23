@@ -5,6 +5,12 @@
 // row is the server's, so what the run's process writes in its journal afterwards never changes what was approved.
 import { createHash } from "node:crypto";
 
+/** An approve command proves full visibility only for the card the server checked. */
+export function visibleCardOf(body: unknown): string | undefined {
+  const answer = body as { fullPreview?: unknown; card?: unknown } | null;
+  return answer?.fullPreview === true && typeof answer.card === "string" ? answer.card : undefined;
+}
+
 /** `value` as JSON with each object's keys in order, so two readings of one input compare equal; null or none is {}. */
 export function canonicalArgs(value: unknown): string {
   const sorted = (one: unknown): unknown => {

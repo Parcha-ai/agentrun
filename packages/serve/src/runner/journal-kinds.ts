@@ -407,6 +407,8 @@ export interface AskData {
 export type AnswerDecision = "allow" | "deny" | "withdrawn" | "canceled";
 
 export interface AnswerData {
+  /** The server-checked digest for a workflow card shown in full, absent on earlier approvals. */
+  readonly visibleCard?: string;
   readonly callId: string;
   readonly approved: boolean;
   /** allow, deny, withdrawn or canceled: main's resolved entry. Optional for an answer written before it. */

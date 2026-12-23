@@ -709,6 +709,8 @@ export interface RunMoment {
   readonly destructiveIds?: ReadonlySet<string>;
   /** Each of them by the digest of the card this view shows (approval-card.ts): what an answer records it approved. */
   readonly approvalCards?: ReadonlyMap<string, string>;
+  /** The pending workflow whose entire input the server can display unchanged. */
+  readonly visibleWorkflowId?: string;
   /** What is archived of it, when anything is: its agent, else the run itself. Archiving closes a run: it takes no message
    *  (runs-over-store.ts message). Absent when neither is. */
   readonly archived?: "run" | "agent";
@@ -728,7 +730,7 @@ function cardDigestOf(one: Approval): string {
 }
 
 /** A run's live moment, using the same status as its view and whether a runner holds its claim now. */
-export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMoment {
+export function momentOf(run: RunView, facts: RunFacts, live: boolean, redact?: (text: string) => string): RunMoment {
   const { status, state } = statusOf(run, facts);
   const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
@@ -768,6 +770,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // counted but not shown), or a question its turn ended on.
     waitsOnPerson: run.kind === "agentic" && (waiting !== undefined || pausedAt(run, { inFlight: false }) !== undefined || (status === "input_required" && state === "waiting")),
     ...(waiting ? { waitingApprovalId: waiting.id } : {}),
+    ...(waiting?.tool === "learned_workflow" && redact && shownArgs(waiting, redact) === waiting.args_json ? { visibleWorkflowId: waiting.id } : {}),
     ...(run.approvals ? { approvalIds: new Set(run.approvals.keys()), destructiveIds: new Set([...run.approvals.values()].filter((one) => one.destructive).map((one) => one.id)), approvalCards: new Map([...run.approvals.values()].map((one) => [one.id, cardDigestOf(one)])) } : {}),
     ...(answered ? { answeredApprovals: Object.fromEntries(Object.entries(answered).map(([id, a]) => [id, { decision: a.decision, ...(a.ended ? { ended: true as const } : {}) }])) } : {}),
   };

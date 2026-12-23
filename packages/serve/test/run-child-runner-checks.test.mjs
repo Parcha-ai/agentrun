@@ -285,6 +285,27 @@ test("the runner's check: a call nested in a learned_workflow call passes on tha
   assert.match(await check({ ...call, callId: `w1/${key}-1` }), /needs a person's approval/, "another occurrence needs its own approval");
 });
 
+test("the runner requires server confirmation of the displayed root map before inheriting approval", async () => {
+  const { learnedMcpCalls } = await import("../dist/learned-workflow.js");
+  const { workflowDigest } = await import("../dist/runner/workflow-first.js");
+  const action = { tool: "mcp:acme/send", args: { to: "{item}" } };
+  const workflow = JSON.stringify({
+    v: 2, name: "notify", schemas: { Any: {} }, input: { schemaId: "Any" }, output: { schemaId: "Any", path: "results" },
+    root: { node: "map", label: "each", itemsPath: "items", as: "results", maxConcurrency: 1,
+      body: { node: "call", label: "send", via: "tool", ...action, out: "Any", as: "result", deadline_s: 60 } },
+  });
+  const input = { items: ["reader@example.com"] };
+  const [{ key }] = await learnedMcpCalls(workflow, input);
+  const card = { callId: "map", tool: "learned_workflow", args: { name: "notify", workflow_digest: workflowDigest({ workflow }), mcp_calls: [{ ...action, item_index: 0 }], input } };
+  const command = approve("map", card);
+  const store = storeWith({ commands: [command], asks: [card] });
+  const check = asWords(heldMcpGate({ store, claim: { runId: "run-own", epoch: 1 }, revision: GATE_REVISION({ [action.tool]: { permission: "ask" } }), effectOf: () => "write", argumentsOf: () => undefined, workflows: () => [{ name: "notify", workflow }] }));
+  const call = { catalog: action.tool, args: { to: input.items[0] }, callId: `map/${key}` };
+  assert.match(await check(call), /needs a person's approval/);
+  command.body.fullPreview = true;
+  assert.equal(await check(call), undefined);
+});
+
 const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
 
 const { logRecordOf } = await import("../dist/otel/logs.js");

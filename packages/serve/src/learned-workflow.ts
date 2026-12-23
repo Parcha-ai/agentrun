@@ -25,7 +25,7 @@
 // from its start: each node answers what it answered the first time (NestedCalls.memo), each recorded MCP call from its
 // record, never sent twice.
 import { createHash } from "node:crypto";
-import { canonicalArgs } from "./approval-card.js";
+import { approvalCardDigest, canonicalArgs } from "./approval-card.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { TSchema } from "typebox";
 import { defineTool, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -192,13 +192,15 @@ export async function learnedMcpCalls(workflow: string, input?: unknown): Promis
 
 /** Match the nested id against the workflow selected for this claim. Only the exact template of that step can
  *  authorize its arguments, even when the card lists several actions of the same tool. */
-export async function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unknown, callId: string, tool: string, args: unknown): Promise<boolean> {
+export async function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unknown, callId: string, tool: string, args: unknown, visibleCard?: string): Promise<boolean> {
   const named = card as { name?: unknown; workflow_digest?: unknown; input?: unknown } | undefined;
   const flow = flows.find((one) => one.name === named?.name);
   if (!flow || workflowDigest(flow) !== named?.workflow_digest) return false;
   const key = callId.slice(callId.lastIndexOf("/") + 1);
   const step = (await learnedMcpCalls(flow.workflow, named.input)).find((one) => one.key === key && one.tool === tool);
-  if (step?.item_index !== undefined && !learnedMapCardFits(card)) return false;
+  // The raw size alone cannot prove that redaction left the input visible. Earlier approvals
+  // without the server's confirmation must ask again for each indexed call.
+  if (step?.item_index !== undefined && (!learnedMapCardFits(card) || visibleCard !== approvalCardDigest(LEARNED_WORKFLOW_TOOL, card))) return false;
   return step !== undefined && learnedCardCovers(card, tool, args, step);
 }
 

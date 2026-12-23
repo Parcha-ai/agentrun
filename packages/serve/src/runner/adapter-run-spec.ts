@@ -764,7 +764,7 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   };
   /** The learned workflow of the run's a learned_workflow call's arguments name, if any. */
   const flowOf = (args: unknown) => learned.find((one) => one.name === (args as { name?: unknown } | undefined)?.name);
-  const covers = (card: unknown, callId: string, tool: string, args: unknown) => learnedStepApproved(learned, card, callId, tool, args);
+  const covers = (card: unknown, callId: string, tool: string, args: unknown, visibleCard?: string) => learnedStepApproved(learned, card, callId, tool, args, visibleCard);
   /** That workflow's name and digest (SpecGate.learnedOf): what the record of a call of it the gate refuses names. */
   const learnedOf = (args: unknown) => {
     const flow = flowOf(args);

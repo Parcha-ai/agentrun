@@ -8219,8 +8219,9 @@ agent's newest version, computed again when another write landed first; one that
 An approval for a `learned_workflow` call covers each MCP step listed on its card once, for the workflow revision
 identified by `workflow_digest`. The tool and argument template must match that step, including its place in a
 child workflow. When the root node maps over the workflow input, one approval can cover calls listed by
-`item_index` only if the entire card, including the input, fits the 2,048-byte preview. A truncated card,
-even one approved earlier, leaves those calls to ask individually.
+`item_index` only if the server confirms at approval time that it shows the entire card, including the input,
+unchanged in the 2,048-byte preview. Redacted or truncated cards and earlier approvals without that
+confirmation leave those calls to ask individually.
 Other maps, loop iterations, additional attempts and steps missing from the card or under an older card without
 a digest need their own approval if the tool asks. A workflow served before the agent's first turn cannot pause
 partway and refuses a call that still needs approval.

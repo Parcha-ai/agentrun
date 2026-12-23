@@ -658,7 +658,10 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
   // The card the person answered, as this view shows it (approval-card.ts): a runner lets the call go only with the tool
   // and arguments that card names, whatever the run writes in its journal after.
   const card = moment.approvalCards?.get(id);
-  const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}), ...(card !== undefined ? { card } : {}) };
+  // Only the server knows what its redactor left visible when the person answered.
+  // Bind this evidence to the card without recording the preview or any held values.
+  const visible = decision === "allow" && moment.visibleWorkflowId === id;
+  const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}), ...(card !== undefined ? { card, ...(visible ? { fullPreview: true } : {}) } : {}) };
   let sent: { id: number };
   try {
     sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body });

@@ -793,6 +793,51 @@ async function workflowClient(t, options) {
   return (callId) => callMcpNode(mcp, "mcp:mail/add", { a: 2, b: 3 }, { callId, signal: new AbortController().signal });
 }
 
+for (const state of ["verified", "pending", "refused"]) {
+  test(`overlapping Composio lookups on a cached client with a ${state} replacement key`, { timeout: 60_000 }, async (t) => {
+    const { sealMcpCredential } = await import("../dist/store/index.js");
+    const { options, composio, store, fail } = await earlierClaim(t);
+    const invoke = await workflowClient(t, options);
+    assert.equal(await invoke("warm"), 5);
+    const before = composio.mcpKeys.length;
+    const lookup = composio.hold("/connected_accounts", "GET");
+    const earlier = invoke("earlier");
+    const replacement = state === "pending" ? composio.hold("/connected_accounts", "GET") : undefined;
+    try {
+      await Promise.race([lookup.reached, earlier.then(() => assert.fail("expected an account check"))]);
+      const name = mcpRowKey("mail", W1);
+      const { url, credentialChangedAt } = await store.mcp.server(name);
+      composio.apiKey = "replacement-fixture-key";
+      const sealed = sealMcpCredential(options.sealKey, name, { type: "headers", headers: { "x-api-key": composio.apiKey } }, url);
+      await store.mcp.put({ name, url, auth: "headers", tools: [ADD_TOOL], sealed });
+      assert.notEqual((await store.mcp.server(name)).credentialChangedAt, credentialChangedAt);
+      if (state === "refused") fail.push({ path: "/connected_accounts", status: 401, times: 1 });
+      const later = invoke("later");
+      if (replacement) {
+        await Promise.race([replacement.reached, later.then(() => assert.fail("expected a second account check"))]);
+        lookup.release();
+        await assert.rejects(earlier, /binding changed/);
+        replacement.release();
+        assert.equal(await later, 5);
+      } else if (state === "refused") {
+        await assert.rejects(later, /verified/);
+        lookup.release();
+        await assert.rejects(earlier, /verified/);
+      } else {
+        assert.equal(await later, 5);
+        lookup.release();
+        assert.equal(await earlier, 5);
+      }
+    } finally {
+      lookup.release();
+      replacement?.release();
+    }
+    assert.equal(await invoke("next"), 5);
+    assert.equal(composio.mcpLog.filter((entry) => entry.method === "tools/call").length, { verified: 4, pending: 3, refused: 2 }[state]);
+    assert.ok(composio.mcpKeys.length > before && composio.mcpKeys.slice(before).every((key) => key === composio.apiKey), "only the replacement key reached MCP");
+  });
+}
+
 test("a Composio server replaced during account verification receives no further requests", { timeout: 60_000 }, async (t) => {
   const { options, composio, store } = await earlierClaim(t);
   const invoke = await workflowClient(t, options);

@@ -201,7 +201,7 @@ export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean
    *  None: `permission`. */
   readonly sessionPermission?: (tool: string) => Promise<"allow" | "ask" | "deny">;
   /** Whether the approved card covers this step of a workflow selected for this run. */
-  readonly covers?: (card: unknown, callId: string, tool: string, args: unknown) => Promise<boolean>;
+  readonly covers?: (card: unknown, callId: string, tool: string, args: unknown, visibleCard?: string) => Promise<boolean>;
   /** The run's learned workflow a learned_workflow call's arguments name (its name and its digest, workflow-first.ts
    *  workflowDigest), or undefined for a name the run has none of: what the record of such a call the gate refuses
    *  names (learnedEntry). */
@@ -4331,7 +4331,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  "/") is nested in: the ask journaled under that call's own id, answered with an allow. Keyed to that one call, so a
    *  card approved for any other call (an earlier call of the same workflow among them) never passes it. None when its
    *  outer call was not asked as learned_workflow, or its ask was denied or not answered. */
-  async function approvedCardOver(callId: string, learnedAs: string): Promise<unknown> {
+  async function approvedCardOver(callId: string, learnedAs: string) {
     const at = callId.lastIndexOf("/");
     if (at <= 0) return undefined;
     const outer = callId.slice(0, at);
@@ -4339,12 +4339,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const entries = await entriesOf(gate!.journal, conversation.id, context);
     const ask = findData<AskData>(entries, KINDS.ask, (data) => data.callId === outer);
     const answer = ask && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === outer);
-    return ask?.tool === learnedAs && answer?.approved === true ? ask.args : undefined;
+    return ask?.tool === learnedAs && answer?.approved === true ? { args: ask.args, visibleCard: answer.visibleCard } : undefined;
   }
 
   async function coveredByWorkflow(spec: AdapterRunSpec, callId: string, tool: string, args: unknown): Promise<boolean> {
     const card = await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL);
-    return card !== undefined && spec.gate?.covers !== undefined && spec.gate.covers(card, callId, tool, args);
+    return card !== undefined && spec.gate?.covers !== undefined && spec.gate.covers(card.args, callId, tool, args, card.visibleCard);
   }
 
   /** Whether the call `callId` of `tool` with `args` runs on a person's approval: its own (approvedOf), or that of the

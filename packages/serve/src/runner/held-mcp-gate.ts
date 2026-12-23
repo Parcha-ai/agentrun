@@ -17,7 +17,7 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { approvalCardDigest } from "../approval-card.js";
+import { approvalCardDigest, visibleCardOf } from "../approval-card.js";
 import { LEARNED_WORKFLOW_TOOL, learnedStepApproved } from "../learned-workflow.js";
 import type { LearnedWorkflow } from "../learning.js";
 import { readApprovers } from "../server-approvers.js";
@@ -78,7 +78,7 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
     // A run with no root yet asked nothing.
     const entries = await entriesOf(store.readJournal(claim.runId) as never, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT).catch(() => []);
     const shown = entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => entry.data as unknown as AskData).find((ask) => ask?.callId === outer && ask.tool === learnedAs && approvalCardDigest(ask.tool, ask.args) === card);
-    return shown !== undefined && learnedStepApproved(options.workflows?.() ?? [], shown.args, callId, catalog, args);
+    return shown !== undefined && learnedStepApproved(options.workflows?.() ?? [], shown.args, callId, catalog, args, visibleCardOf(answered.body));
   };
 
   /** The calls in the approvals row as read now, and the row itself (the compare of the next write). */
