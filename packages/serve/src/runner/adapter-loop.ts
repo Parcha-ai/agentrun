@@ -53,10 +53,10 @@ import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, write
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
- *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), and a person's own command's
- *  row (USER_SHELL), which is no turn: read past when a claim asks whether the run's root ends on its end (a fresh
- *  reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN]);
+ *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
+ *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
+ *  run's root ends on its end (a fresh reopen). */
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
  *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
@@ -1577,6 +1577,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
       taken.catch(() => undefined);
       reopen.sent = (async () => {
+        // A CLI is handed the text before its row is taken, so its intent mark is stored and flushed first (as sendAfterTurn
+        // does): a stop in between refuses the row as "may have started", and a runner lost in between sends it again, said.
+        if (theRecord && command.id !== undefined) {
+          await theRecord.sending(command.id);
+          await deps.flush();
+        }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
         // A CLI's record: the original input as its writer's (the launch's origin, else the person's), then the message.
         if (first?.input.trim()) {
