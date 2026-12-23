@@ -1,6 +1,6 @@
 // Grok's saved sessions, given the work folder and agent of the start that loads them (grok-folder.ts), without Grok.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -21,6 +21,17 @@ test('each restored session has a row with this start\'s work folder and our age
   db.close();
   const row = { workspacePaths: ['/now/work'], projectDir: join(hostOf(home), 'projects', 'work'), owningClientInstanceId: 'grok-tui', mainAgent: 'agentrun' };
   assert.deepEqual(rows, [['agentHostDaemon:execConfig:one', row], ['agentHostDaemon:execConfig:two', row]]);
+});
+
+test('a start that ended writes nothing: the store a later start placed in the same HOME stays', async () => {
+  const home = scratch();
+  mkdirSync(join(hostOf(home), 'sessions', 'one'), { recursive: true });
+  const ended = new AbortController();
+  const late = placeGrokSessions(home, '/earlier/work', 'agentrun', ended.signal);
+  ended.abort(new Error('the start ended'));
+  writeFileSync(join(hostOf(home), 'data.sqlite'), "the later start's");
+  await assert.rejects(late, /the start ended/);
+  assert.equal(readFileSync(join(hostOf(home), 'data.sqlite'), 'utf8'), "the later start's");
 });
 
 test('a first start has nothing to place, and makes no store', async () => {

@@ -117,6 +117,22 @@ test('a session goes on at a later start under the name its first gave our serve
   assert.deepEqual(calls, ['hello from the fake model', 'called again']);
 });
 
+test("a step the run's cap refuses ends Muse's turn at once, in the cap's words, asked once: a run paused at its cap goes on as soon as the cap is raised", async (t) => {
+  const origin = await fakeResponses();
+  t.after(() => origin.close());
+  let asked = 0;
+  const models = { beforeRequest: async () => { asked += 1; throw new Error('spend_cap_reached (out of budget): Not sent: raise the cap.'); }, afterRequest: async () => {} };
+  const { session } = await openSession(t, undefined, { adapter: museOn(origin, join(scratch(), 'sessions'), []), models, tools: [ECHO], gate: async () => 'allow' });
+  await session.send('CALL_ECHO now');
+  await until(() => asked > 0, 'the first step asked', 60_000);
+  const at = Date.now();
+  const end = await session.turnEnd();
+  assert.match(end.error, /raise the cap/);
+  assert.equal(asked, 1, 'never asked again');
+  assert.ok(Date.now() - at < 10_000, `the turn ended ${Date.now() - at} ms after the refusal`);
+  assert.equal(origin.requests.length, 0);
+});
+
 test("our write, which Muse names \"edit\" by its name: the tie allows it once (its kind the recipe's for write), the bridge asks the gate, and the file lands; Muse writes nothing in its sealed folder", async (t) => {
   const origin = await fakeResponses({ step: calling('write', { path: 'notes/hello.txt', content: 'written through the bridge' }) });
   t.after(() => origin.close());

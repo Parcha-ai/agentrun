@@ -14,8 +14,12 @@ import { join } from "node:path";
 // Read through a variable: a Bun build bundles node:sqlite as missing.
 const NODE_SQLITE = "node:sqlite";
 
-/** Has each session restored under `home` go on in `work` as Grok's agent `agent`. Nothing to do on a first start. */
-export async function placeGrokSessions(home: string, work: string, agent: string): Promise<void> {
+/** Has each session restored under `home` go on in `work` as Grok's agent `agent`. Nothing to do on a first start. A
+ *  start that ended (`signal`) writes nothing: a later one may have the same HOME, so the look at the signal and every
+ *  write below it are one step, with no wait between. */
+export async function placeGrokSessions(home: string, work: string, agent: string, signal?: AbortSignal): Promise<void> {
+  const { DatabaseSync } = (await import(NODE_SQLITE)) as typeof import("node:sqlite");
+  signal?.throwIfAborted();
   const host = join(home, ".grok", "agent-host");
   const file = join(host, "data.sqlite");
   // One restored from records made when it was kept.
@@ -25,7 +29,6 @@ export async function placeGrokSessions(home: string, work: string, agent: strin
   if (ids.length === 0) return;
   const projectDir = join(host, "projects", "work");
   mkdirSync(projectDir, { recursive: true, mode: 0o700 });
-  const { DatabaseSync } = (await import(NODE_SQLITE)) as typeof import("node:sqlite");
   const db = new DatabaseSync(file);
   try {
     // Grok's own tables, as it makes them.

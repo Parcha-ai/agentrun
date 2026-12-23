@@ -214,7 +214,7 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
       await verifyPinnedBinaryAsync(command, release.sha256);
       await checkGrokRuntime(rt, release);
       await refuseWritable(rt);
-      await placeGrokSessions(start.home, start.work, recipe.env!.GROK_AGENT!);
+      await placeGrokSessions(start.home, start.work, recipe.env!.GROK_AGENT!, start.signal);
     },
     proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
   });

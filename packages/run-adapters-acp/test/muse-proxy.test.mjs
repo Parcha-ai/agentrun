@@ -185,7 +185,7 @@ test('under a cap, a step is sent with its output limited to what is left, and o
   const sent = origin.responses()[0].body;
   assert.ok(sent.max_output_tokens < 128000 && sent.max_output_tokens >= 17408, `the cap limited the output to ${sent.max_output_tokens}`);
   const second = await post(recorded('mainAfterTool'));
-  assert.equal(second.status, 400, 'a status Muse takes as the request refused');
+  assert.equal(second.status, 402, 'the status Muse ends its turn on: it asks again for minutes on a 400');
   assert.match(second.text, /spend_cap_reached/);
   assert.equal(origin.responses().length, 1, 'the refused step never reached the provider');
   assert.equal(ends.length, 1);

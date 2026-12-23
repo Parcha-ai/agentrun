@@ -315,6 +315,9 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     apply: (body, _route, context) => applyMuse(body, options, context),
     usageOf: museUsage,
     usageWindow: MUSE_USAGE_WINDOW,
+    // Muse 1.5.1 asks a main step again for minutes on a 400 (5 times in 24 s, each wait longer), and the turn, so a run
+    // paused at its cap, waits for it. It ends its turn on the first 402, in the refusal's words.
+    refusedStatus: 402,
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,

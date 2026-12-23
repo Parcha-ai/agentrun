@@ -219,8 +219,9 @@ export interface AcpHarnessOptions {
   proxy?: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
-   *  HOME, the session's kept files already back in it, and its work folder. */
-  beforeStart?: (command: string, start: { readonly home: string; readonly work: string }) => Promise<void>;
+   *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
+   *  another start may have the same HOME, so nothing is written there after. */
+  beforeStart?: (command: string, start: { readonly home: string; readonly work: string; readonly signal: AbortSignal }) => Promise<void>;
   callIdWaitMs?: number;
   startMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
@@ -998,7 +999,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       })());
     ctx.signal.addEventListener("abort", () => void rt.dispose(), { once: true });
     try {
-      if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command, { home, work: root }), signal);
+      if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command, { home, work: root, signal }), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
         proxy = await options.proxy({ halt: (reason) => ctx.halt?.(reason), server: serverName, runId: ctx.runId });
