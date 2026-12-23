@@ -460,13 +460,14 @@ test("a transient lock refusal releases the migration lock before retry", pgOnly
 test("a statement cancellation names the env override and does not retry", pgOnly, async (t) => {
   const { schema, conn } = await setup(t);
   await restore(conn, schema);
-  setEnv(t, statementEnv, "90");
+  // Well above what the ledger reads before the check take on a busy machine, so the check is the one canceled.
+  setEnv(t, statementEnv, "2000");
   const before = await snapshot(conn, schema);
   const seen = track(conn);
-  const slow = migration(41, "slow_check", "CREATE TABLE migration_slow (id integer)", "DO $$ BEGIN PERFORM pg_sleep(0.5); END $$");
+  const slow = migration(41, "slow_check", "CREATE TABLE migration_slow (id integer)", "DO $$ BEGIN PERFORM pg_sleep(30); END $$");
   await assert.rejects(migrate(seen, schema, at, [...release, slow]), {
     name: "MigrationLimitError",
-    message: /0041_slow_check\.check\.sql.*statement timeout.*90 ms.*AGENTRUN_STORE_MIGRATION_STATEMENT_MS/,
+    message: /0041_slow_check\.check\.sql.*statement timeout.*2000 ms.*AGENTRUN_STORE_MIGRATION_STATEMENT_MS/,
   });
   assert.equal(seen.queries.filter((sql) => sql === "BEGIN").length, 1);
   assert.deepEqual(await snapshot(conn, schema), before);
