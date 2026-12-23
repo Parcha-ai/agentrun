@@ -84,7 +84,7 @@ import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
-import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, onHostLogin, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
 import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from "./operator-github.js";
@@ -1327,8 +1327,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const modelRefused = launch.hold?.refused !== undefined;
   /** Whether the claim's run sends no model key (claim-secrets.ts sendsNoModelKey: a held run as above, any run on a --faux
    *  runner, a faux-pinned one; `deps.env` is the claim's environment): the runner answers its process no tier's model key.
-   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. */
-  const keyless = sendsNoModelKey(launch, deps.env ?? {});
+   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. A run on a model login its
+   *  host supplies (onHostLogin) is answered none either. */
+  const keyless = sendsNoModelKey(launch, deps.env ?? {}) || onHostLogin(launch);
   const refusedSpend = (): ClaimRefused => new ClaimRefused("a held run its model kept from running asks its runner for no model spend: it routes no model and takes no learning step");
   /** What a learned workflow must never hold, as this runner sees it: every secret it holds (learning-seed.ts). */
   const shown = async () => secretsShown(runnerSecrets(deps.env, await storeSecrets(store, sealKey, deps.data)), { local: true });
@@ -2683,8 +2684,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
         // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
-        // a faux-pinned one).
-        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        // a faux-pinned one) or goes on a login its host supplies (onHostLogin).
+        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) && !onHostLogin(launch) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
         const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const handedKeys = SECRET_NAMES.flatMap((name) => {
           const value = handed(name);

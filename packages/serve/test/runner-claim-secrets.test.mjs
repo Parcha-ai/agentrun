@@ -17,6 +17,7 @@ const ENV_DUMMY = `not-a-secret-${"from-env"}`;
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
+const { heldFor } = await import("../dist/runner/run-child-host.js");
 const { MODEL_KEY_NAMES } = await import("../dist/runner/claim-secrets.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { SECRET_NAMES } = await import("../dist/secrets.js");
@@ -39,6 +40,41 @@ test("a run gets the keys its tools unlock, read from the store", async (t) => {
   const env = await claimSecrets({ store, sealKey: KEY, env: {} }, rev(["monid:faux/person/enrich", "web_search"]), WEB_ON_PARALLEL);
   assert.equal(env.MONID_API_KEY, MONID_DUMMY, "a monid run gets the monid key");
   assert.equal(env.PARALLEL_API_KEY, PARALLEL_DUMMY, "a web run whose plane resolves to Parallel gets the Parallel key");
+});
+
+const CLAUDE = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
+const HOST_LOGIN = { modelAccess: { kind: "host_login", provider: "claude", connectionId: "conn-1", generation: 1 } };
+
+test("a run on a model login its host supplies is laid no model key, the server's environment's or the store's, and its tools' keys all the same", async (t) => {
+  const store = await storeWith(t, { ANTHROPIC_API_KEY: STORE_DUMMY, OPENROUTER_API_KEY: STORE_DUMMY, PARALLEL_API_KEY: PARALLEL_DUMMY });
+  const revision = { kind: "agentic", body: { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: ["web_search"] } };
+  for (const env of [{}, { ANTHROPIC_API_KEY: ENV_DUMMY, OPENROUTER_API_KEY: ENV_DUMMY }]) {
+    const laid = (launch) => claimSecrets({ store, sealKey: KEY, env }, revision, { ...WEB_ON_PARALLEL, model: CLAUDE, ...launch });
+    const onLogin = await laid(HOST_LOGIN);
+    assert.deepEqual(MODEL_KEY_NAMES.filter((one) => onLogin[one] !== undefined), []);
+    assert.equal(onLogin.PARALLEL_API_KEY, PARALLEL_DUMMY);
+    assert.equal((await laid({})).ANTHROPIC_API_KEY, env.ANTHROPIC_API_KEY ?? STORE_DUMMY, "positive control: a run on the server's key is laid it");
+  }
+  // A server that holds OpenRouter's key alone, which a claude-agent run without a login is laid.
+  const router = (launch) => claimSecrets({ store: undefined, sealKey: undefined, env: { OPENROUTER_API_KEY: ENV_DUMMY } }, revision, { model: CLAUDE, ...launch });
+  assert.equal((await router(HOST_LOGIN)).OPENROUTER_API_KEY, undefined);
+  assert.equal((await router({})).OPENROUTER_API_KEY, ENV_DUMMY, "positive control");
+});
+
+test("the runner of a run on its host's model login answers its process no tier's model key, whatever it asks", async (t) => {
+  const store = await storeWith(t, { ANTHROPIC_API_KEY: STORE_DUMMY });
+  const revision = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: ["subagent"], modelTiers: { fast: "anthropic/claude-haiku-5-5" } } };
+  await store.agents.create({ id: "agent-1", name: "Agent" }, revision);
+  const asked = async (id, access) => {
+    const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: CLAUDE, ...access };
+    await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody(launch) });
+    const claim = await store.claim(id, "runner-1", { leaseMs: 300_000 });
+    const { held, release } = heldFor({ store, sealKey: KEY, env: {} }, { claim, run: await store.runs.get(id), launch, revision, claimed: {}, signal: new AbortController().signal }, { carry() {}, cut: (text) => text }, () => {});
+    t.after(() => release().catch(() => {}));
+    return { ...(await held.subagentTierKeys()) };
+  };
+  assert.deepEqual(await asked("run-login", HOST_LOGIN), {});
+  assert.deepEqual(await asked("run-key", {}), { ANTHROPIC_API_KEY: STORE_DUMMY }, "positive control: a run on the server's key is answered it");
 });
 
 test("two runs on one runner get their own keys and never each other's", async (t) => {
@@ -77,6 +113,8 @@ test("a claim gets the server's ChatGPT sign-in only when its run can reach a pl
   assert.equal(planOf(unpinned)?.state, "signed_in", "a run that names no model, where the plan is pi's default, gets it");
   const tierOnPlan = await claim({ model: "openai/gpt-6.1-sol", modelTiers: { fast: "chatgpt/gpt-6.1-sol" } }, { model: { provider: "openai", modelId: "gpt-6.1-sol" } });
   assert.equal(planOf(tierOnPlan)?.state, "signed_in", "a run whose tier names a plan model gets it");
+  const onHostLogin = await claim({ harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", modelTiers: { fast: "chatgpt/gpt-6.1-sol" } }, { model: CLAUDE, ...HOST_LOGIN });
+  assert.equal(planOf(onHostLogin), undefined, "a run on its host's model login never does");
 });
 
 // A workflow of one model node on the default tier, then one call of a monid tool (on monid's key).
