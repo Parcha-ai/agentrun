@@ -450,7 +450,8 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
         let pinged = false;
         remote.on("data", () => (heard = Date.now()));
         remote.on("data", runEndTap(onEnd, onRefused, onHeard, onPaused, () => (pinged = true)));
-        const watch = setInterval(() => pinged && Date.now() - heard >= silentMs && remote.destroy(), Math.max(1, silentMs / 4)).unref();
+        // Not read because the TUI reads slowly (codex-gap.mjs pass pauses `remote` till the TUI drains): the line is not quiet.
+        const watch = setInterval(() => (remote.isPaused() ? (heard = Date.now()) : pinged && Date.now() - heard >= silentMs && remote.destroy()), Math.max(1, silentMs / 4)).unref();
         remote.once("close", () => clearInterval(watch));
         remote.on("data", link.fromServer);
         local.on("data", link.fromClient);

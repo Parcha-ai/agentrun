@@ -59,6 +59,7 @@ function dial() {
       // As the real one does to title a conversation: an ephemeral thread beside the one on screen.
       send({ id: "side", method: "thread/start", params: { ephemeral: true } });
       deadline = undefined;
+      if (resumes === 1 && process.env.SLOW) (c.pause(), setTimeout(() => c.resume(), 1_200));
       if (resumes === 1 && process.env.TYPE) {
         let n = 0;
         const typing = setInterval(() => (c.destroyed ? clearInterval(typing) : send({ id: "typed" + n++, method: "thread/list", params: {} })), 50);
@@ -122,7 +123,7 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `readAway`: the run's read while it is away. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
  *  wake it. */
-async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings } = {}) {
+async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood } = {}) {
   const seen = { upgrades: [], requests: [], answers: [], whilePaused: [] };
   let woken = false;
   const parked = () => paused && droppedAt !== undefined && !woken;
@@ -175,6 +176,8 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
         send({ id: message.id, result: thread ? { thread } : {} });
         if (message.method === "thread/resume" && droppedAt === undefined) {
           if (ask) send({ id: "q1", method: "item/tool/requestUserInput", params: {} });
+          // `flood`: binary frames, after the first pings, that the TUI does not read (it is slow), so the link's own reading is held back.
+          if (flood) setTimeout(() => { for (let n = 0; n < flood; n++) socket.write(serverFrame(2, Buffer.alloc(60_000))); }, 300);
           if (pings && droppedAt === undefined) {
             // `pings.count` pings `pings.everyMs` apart (none: a server that never pings); then `go` runs as `drop` says.
             let sent = 0;
@@ -252,6 +255,13 @@ test("a request the server had when the connection dropped is answered as unconf
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(answer("first")?.error, { code: -32603, message: UNCONFIRMED });
   assert.equal(seen.requests.filter((method) => method === "turn/start").length, 1);
+});
+
+test("a TUI that reads slowly holds the link's reading back: that is not silence, and the link is not cut", { timeout: 60_000 }, async (t) => {
+  const { out, seen, notices, events } = await attach(t, "slow-tui", { drop: ENDED, awayMs: 60_000, dropAfterMs: 2_500, pings: { count: Infinity, everyMs: 100 }, flood: 500 }, { ...SILENT, SLOW: "1" });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.upgrades.length, 2, "the start's probe and the TUI's connection: no more");
+  assert.deepEqual(notices, []);
 });
 
 test("a request out when the line dies silently is answered as unconfirmed, and never sent again", { timeout: 60_000 }, async (t) => {
