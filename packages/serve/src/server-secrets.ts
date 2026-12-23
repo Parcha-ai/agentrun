@@ -15,11 +15,17 @@ export class ServerSecrets {
   private readonly sources = new Map<string, () => readonly string[]>();
   /** Sources whose every value is listed as it is, of any length and whitespace and all: a PEM key's lines and whole. */
   private readonly whole = new Set<string>();
+  /** Sources of values made while the server runs, each listed from before a run could hold it until it no longer works
+   *  (a GitHub token): what was written before one was made cannot hold it. */
+  private readonly passing = new Set<string>();
 
   /** A store's secrets, read at each use; one added again under the same name takes its place. `whole`: each value is
-   *  listed whatever its length or whitespace (a PEM key's short last line, the key with its line breaks). */
-  add(name: string, read: () => readonly string[], { whole = false }: { whole?: boolean } = {}): void {
+   *  listed whatever its length or whitespace (a PEM key's short last line, the key with its line breaks). `passing`: its
+   *  values are short-lived and made here (passingValues). */
+  add(name: string, read: () => readonly string[], { whole = false, passing = false }: { whole?: boolean; passing?: boolean } = {}): void {
     this.sources.set(name, read);
+    if (passing) this.passing.add(name);
+    else this.passing.delete(name);
     if (whole) this.whole.add(name);
     else this.whole.delete(name);
   }
@@ -28,8 +34,18 @@ export class ServerSecrets {
    *  secret's key, after `whsec_`, signs alone and is pasted alone, which its `whsec_` form never matches: each is listed
    *  in every spelling of it (standard-webhooks.ts secretForms). */
   values(): string[] {
-    const all = [...this.sources].filter(([name]) => !this.whole.has(name)).flatMap(([, read]) => read()).flatMap(secretForms);
-    const whole = [...this.sources].filter(([name]) => this.whole.has(name)).flatMap(([, read]) => read()).filter((value) => value.length > 0);
+    return this.listed([...this.sources]);
+  }
+
+  /** Those of values() that come from a `passing` source: each is still cut from everything shown, but one made or gone
+   *  does not make a run's kept listing old (store-view.ts builtOfNow). */
+  passingValues(): string[] {
+    return this.listed([...this.sources].filter(([name]) => this.passing.has(name)));
+  }
+
+  private listed(sources: [string, () => readonly string[]][]): string[] {
+    const all = sources.filter(([name]) => !this.whole.has(name)).flatMap(([, read]) => read()).flatMap(secretForms);
+    const whole = sources.filter(([name]) => this.whole.has(name)).flatMap(([, read]) => read()).filter((value) => value.length > 0);
     return [...new Set([...all.filter((value) => value.length >= 8 && !/\s/.test(value)), ...whole])];
   }
 }

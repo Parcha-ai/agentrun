@@ -7,8 +7,9 @@ import type { RunGraph } from "./lib/runGraph";
  *  workflow ("" for the document itself). */
 export type WorkflowCheck = { ok: boolean; issues: { path: string; code: string; message: string }[]; warnings: (string | { path?: string; message: string })[] };
 
-/** The server's check of a workflow as the editor asks for it as you type (POST /v2/workflows/validate). */
-export type ValidateWorkflow = (body: { workflow: unknown; tools?: string[] }, signal?: AbortSignal) => Promise<WorkflowCheck>;
+/** The server's check of a workflow as the editor asks for it as you type (POST /v2/workflows/validate). A host that knows
+ *  the agent adds its `tool_settings` and `approvals`, so the check warns only of a tool that agent does not allow. */
+export type ValidateWorkflow = (body: { workflow: unknown; tools?: string[]; tool_settings?: Record<string, unknown>; approvals?: string }, signal?: AbortSignal) => Promise<WorkflowCheck>;
 
 /** One read of a run's graph (GET /v2/runs/{id}/graph), which useRunGraph repeats while the run goes. */
 export type LoadRunGraph = (signal: AbortSignal) => Promise<RunGraph>;

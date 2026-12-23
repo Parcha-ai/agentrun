@@ -22,7 +22,8 @@ import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
-import { computerLapsedWords, endKept, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
+import { computerLapsedWords, endKept, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
+import { VERSION } from "../../computer/test/fake-host.mjs";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
 import { ARCHIL_API_KEY_ROW, agentDiskKey, clearArchilSettings, saveArchilSettings } from "../dist/archil-settings.js";
@@ -40,6 +41,8 @@ const STARTED = 1_764_547_200_000;
 const WHOSE = { server: "0123456789ab", startedAt: STARTED };
 const DEFAULT_KEY = "fake-default";
 const EAST_KEY = "fake-east";
+/** What the fake providers' park records of the daemon (Kept.daemon, Kept.methods). */
+const BY_SERVER = { daemon: "0", methods: KEPT_METHODS };
 const WEST_KEY = "fake-west";
 
 /** A log line that is no step mark (step-marks.ts): the claim's computer says its steps on the same log. */
@@ -244,7 +247,7 @@ test("single-account Archil keeps a park and a lost claim without a region", asy
   const first = await one.claim(3, deps);
   assert.equal(await first.park("approval"), true);
   const ref = { ...setting, id: "c1", name: "c1", epoch: 3 };
-  assert.deepEqual(await one.store.settings.get(keptKeyOf("run-1")), { ...ref, until: T0 + KEEP_MS, started: STARTED });
+  assert.deepEqual(await one.store.settings.get(keptKeyOf("run-1")), { ...ref, until: T0 + KEEP_MS, started: STARTED, ...BY_SERVER });
   const resumed = await one.claim(5, deps, { holder: RUNNER_A });
   assert.equal(await resumed.leave(), true);
   const claim = { runId: "run-1", ...one.whose, epoch: 7 };
@@ -252,7 +255,7 @@ test("single-account Archil keeps a park and a lost claim without a region", asy
   assert.ok(left, "the runner can recover the original entry without a region");
   const { drop, ...saved } = left;
   await drop();
-  assert.deepEqual(saved, { ...ref, runId: "run-1", ...one.whose, holder: RUNNER_A });
+  assert.deepEqual(saved, { ...ref, runId: "run-1", ...one.whose, holder: RUNNER_A, daemon: "0" });
 });
 
 test("single-account Archil leaves a second failed revoke under the run and disk pair", async () => {
@@ -666,8 +669,8 @@ async function pausedArchilAccount(t, placed, persisted, timeouts) {
     const provider = new ArchilProvider({ ...options, ledger, Archil: account.Archil, daemonPath, ...(timeouts ? { timeouts } : {}) });
     // The SDK fake's daemon handles the mount, but lacks the files.list used to save its modes on park.
     const connect = provider.connect.bind(provider);
-    provider.connect = async ref => {
-      const result = await connect(ref);
+    provider.connect = async (...given) => {
+      const result = await connect(...given);
       if (result.ok) {
         const { client } = result.value;
         result.value.client = { call: (method, ...args) => (method === "files.list" ? one.account.computer.client : client).call(method, ...args) };
@@ -703,7 +706,7 @@ for (const placed of [false, true]) {
       assert.equal(await box.park("approval"), true);
       const kept = await store.settings.get(keptKeyOf("run-1"));
       assert.deepEqual(kept, { ...setting, id: kept.id, name: kept.name, disk: DISK, folder: "archil",
-        epoch: 3, until: T0 + KEEP_MS, started: STARTED, ...(placed ? { region } : {}) });
+        epoch: 3, until: T0 + KEEP_MS, started: STARTED, daemon: VERSION, methods: KEPT_METHODS, ...(placed ? { region } : {}) });
       assert.equal(account.records.get(kept.id).status, "paused");
       return kept;
     };
@@ -1728,7 +1731,7 @@ test("a sandbox parked and resumed within 10 minutes is the same sandbox: no cre
   assert.equal(await first.park("approval"), true, "kept");
   assert.deepEqual(deletes(one.account), [], "nothing deleted at the park");
   assert.equal(one.mounts.revoked, 0);
-  assert.deepEqual(await readKept(one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", started: STARTED }, "the row says how it holds the run's folder");
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", started: STARTED, ...BY_SERVER }, "the row says how it holds the run's folder");
 
   one.clock.now = T0 + 60_000;
   const resumed = await one.claim(5, { hadComputer: async () => true, onConnected: (words) => void said.push(words) });
@@ -1984,7 +1987,7 @@ test("a kept machine's runner that is still there but refusing claims still hold
 test("a Docker sandbox's park names the runner that claimed it and its incarnation; a resume by another runner that cannot reach it makes a new one, said lost with that runner and naming none", async () => {
   const one = await server(SANDBOX);
   await (await one.claim(3, {}, { holder: RUNNER_A })).park("approval");
-  assert.deepEqual(await readKept(one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", ...RUNNER_A, started: STARTED }, "pinned to runner-a, this process");
+  assert.deepEqual(await readKept(one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c1", name: "c1", epoch: 3, until: T0 + KEEP_MS, folder: "bind", ...RUNNER_A, started: STARTED, ...BY_SERVER }, "pinned to runner-a, this process");
   // runner-a is gone (the claim rule let runner-b have the run), and its engine with the container: runner-b's finds none.
   one.account.computers.delete("c1");
   one.clock.now = T0 + 60_000;
@@ -2064,7 +2067,7 @@ test("a park never writes over a kept row pinned to another runner still there: 
   assert.equal(JSON.stringify(await gone.one.store.settings.get(key)), JSON.stringify({ ...gone.written, ending: true }), "runner-a gone: its row back all the same, marked ending, for any janitor to end");
   await gone.one.store.settings.put(key, gone.written);
   assert.equal(await gone.resumed.park("approval"), true, "runner-b's park keeps its sandbox");
-  assert.deepEqual(await readKept(gone.one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c2", name: "c2", epoch: 5, until: T0 + 60_000 + KEEP_MS, folder: "bind", ...RUNNER_B, started: STARTED }, "runner-b's row replaced runner-a's");
+  assert.deepEqual(await readKept(gone.one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c2", name: "c2", epoch: 5, until: T0 + 60_000 + KEEP_MS, folder: "bind", ...RUNNER_B, started: STARTED, ...BY_SERVER }, "runner-b's row replaced runner-a's");
   assert.deepEqual(deletes(gone.one.account), [], "nothing deleted at the park");
   await gone.resumed.release();
 });
@@ -2518,7 +2521,7 @@ test("a park on a claim that lost the run keeps nothing and marks nothing: runne
   assert.equal(await kept.b.park("approval"), true, "runner-b's park keeps its sandbox");
   kept.one.store.runs.end("run-1");
   const bRow = await kept.one.store.settings.get(key);
-  assert.deepEqual(await readKept(kept.one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c2", name: "c2", epoch: 5, until: T0 + 60_000 + KEEP_MS, folder: "bind", ...RUNNER_B, started: STARTED }, "pinned to runner-b");
+  assert.deepEqual(await readKept(kept.one.store.settings, "run-1"), { provider: "docker", kind: "sandbox", id: "c2", name: "c2", epoch: 5, until: T0 + 60_000 + KEEP_MS, folder: "bind", ...RUNNER_B, started: STARTED, ...BY_SERVER }, "pinned to runner-b");
   kept.held.release();
   assert.equal(await kept.parking, false, "runner-a's park keeps nothing");
   assert.equal(JSON.stringify(await kept.one.store.settings.get(key)), JSON.stringify(bRow), "runner-b's row untouched: pinned to runner-b, not ending");
@@ -3662,5 +3665,194 @@ for (const [name, method, hadOne, options, launch = {}] of [
     assert.deepEqual(await readKept(one.store.settings, "run-1"), row, "its row as the park wrote it");
     assert.ok(logged.some((line) => line.includes("lets no earlier claim's computer go")), logged.join("\n"));
     await resumed.release();
+  });
+}
+
+// A box kept through its run's park holds the daemon the server of that day put in it. A later version's claim takes it
+// back only where it reports the version the kept row records (Kept.daemon), as written by the server that made it.
+const OLDER = "0.0.1-earlier";
+async function keptByEarlier(t, { row = {}, reports = OLDER, protocol, cause = "shutdown" } = {}) {
+  const paused = await pausingBox(t, {}, cause);
+  const { account, deps, kept } = paused;
+  account.endPause(kept.id);
+  const machine = account.fake.machines.get(account.records.get(kept.id).machine);
+  machine.box.hello = { ...machine.box.hello, version: reports, ...(protocol ? { protocol } : {}) };
+  const written = { ...kept, daemon: OLDER, ...row };
+  for (const [field, value] of Object.entries(written)) if (value === undefined) delete written[field];
+  await deps.store.settings.put(keptKeyOf("run-1"), written);
+  return { ...paused, machine };
+}
+
+test("a park's row records the daemon version the server put in the box, and the methods it calls", async t => {
+  const { kept } = await pausingBox(t);
+  assert.deepEqual([kept.daemon, kept.methods], [VERSION, KEPT_METHODS]);
+});
+
+test("a kept box an earlier version made is taken back, the same box with its programs, and its next park records the same version", async t => {
+  const { account, deps, claim, kept, machine } = await keptByEarlier(t);
+  const programs = machine.init;
+  const next = await claim(5);
+  assert.equal(account.records.get(kept.id).status, "running");
+  assert.equal(machine.init, programs, "init, over every program in the box, was never started again");
+  assert.deepEqual([account.named("create").length, account.named("delete"), account.named("stop")], [1, [], []]);
+  // The claim's later attach and connect of it expect the recorded version too.
+  assert.equal((await next.computer.computer.readBack()).ok, true);
+  assert.equal(await next.park("shutdown"), true);
+  assert.equal((await readKept(deps.store.settings, "run-1")).daemon, OLDER);
+  await claim(7);
+  assert.equal(account.named("create").length, 1);
+});
+
+for (const [what, given] of [
+  ["a box reporting another version than the recorded one", { reports: "0.0.2-other" }],
+  ["a box whose row records no version, made by another", { row: { daemon: undefined, methods: undefined } }],
+  ["a box kept by a server that called other methods", { row: { methods: "0000000000000000" } }],
+  ["a box speaking an incompatible protocol", { protocol: "0.1" }],
+]) {
+  test(`${what} is refused and deleted at once, and the claim goes on on a new one`, async t => {
+    const { account, claim, kept } = await keptByEarlier(t, given);
+    const logged = [];
+    const next = await claim(5, { log: (line) => void logged.push(line) });
+    assert.match(logged.join("\n"), /could not be taken back.*does not match this provider/);
+    assert.deepEqual(next.replaced, { kind: "sandbox", folderKept: true, refused: true });
+    assert.equal(account.named("create").length, 2);
+    assert.equal(account.records.get(kept.id).status, "deleted");
+  });
+}
+
+/** A run of the `sandbox` setting parked (`cause`) at claim 3, then ended at claim 5 by a person's stop, as a runner
+ *  writes it: the run stopped, its end's computers asked (run-end-computers.ts). `processes`: what runs on its machine. */
+async function stoppedAtPark(cause, { mode = 1, archil, outcome = "stopped", features } = {}) {
+  const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+  const setting = { kind: "sandbox", provider: mode === 1 ? "docker" : "e2b" };
+  const one = await server({ setting, groups: ["exec", "files", "processes"], mode, ...(archil ? { archil } : {}), parks: "pause" });
+  const first = await one.claim(3);
+  one.account.computers.get("c1").processes = ["a server the agent started"];
+  if (features) one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" }, host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features } });
+  assert.equal(await first.park(cause), true, "kept");
+  await first.release();
+  const stop = async (epoch = 5, restore = true) => {
+    one.store.runs.take("run-1", epoch);
+    one.store.runs.end("run-1");
+    one.store.runs.set("run-1", "stopped");
+    (await one.store.runs.get("run-1")).outcome = outcome;
+    const logged = [];
+    const providers = { [setting.provider]: () => one.account.provider };
+    (await one.store.runs.get("run-1")).revisionId = "rev";
+    one.store.agents.revision = async () => ({ body: { computer: setting } });
+    const { launch } = one.store.runs;
+    one.store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } });
+    await runEndComputers({ store: one.store, computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: (line) => void logged.push(line), watchMs: 5,
+      ...(archil ? { mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch } } : {}) })({ runId: "run-1", epoch, startedAt: STARTED });
+    // Only the run's end reads them here: the claims and sweeps after it read the store as before.
+    if (restore) one.store.runs.launch = launch;
+    return logged;
+  };
+  /** A follow-up queues the run again. */
+  const followUp = async () => {
+    one.store.runs.set("run-1", "queued");
+    delete (await one.store.runs.get("run-1")).outcome;
+  };
+  return { ...one, stop, followUp };
+}
+
+const soonTrue = async (done) => {
+  for (let tries = 0; tries < 400 && !done(); tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(done(), "not in time");
+};
+
+for (const cause of ["cap", "refusal"]) {
+  test(`a stop of a run parked at its cap (${cause}) leaves its sandbox and row, and a follow-up in time takes the same sandbox back, its process alive`, async () => {
+    const one = await stoppedAtPark(cause);
+    const row = await readKept(one.store.settings, "run-1");
+    await one.stop();
+    assert.deepEqual(deletes(one.account), [], "nothing deleted at the stop");
+    assert.deepEqual(await readKept(one.store.settings, "run-1"), row, "its row as the park wrote it, so an older runner reads it");
+    assert.deepEqual((await one.janitor()).ended, []);
+    await one.pass();
+    assert.deepEqual(deletes(one.account), [], "nor by the janitor's sweeps");
+    await one.followUp();
+    one.clock.now = T0 + KEEP_MS - 1;
+    const resumed = await one.claim(7, { hadComputer: async () => true });
+    assert.deepEqual([creates(one.account), deletes(one.account), resumed.replaced], [["c1"], [], undefined], "the same sandbox");
+    assert.deepEqual(one.account.computers.get("c1").processes, ["a server the agent started"]);
+    await resumed.release();
+    assert.deepEqual(deletes(one.account), ["c1"]);
+  });
+}
+
+test("a sandbox left at a stop with no follow-up is deleted at the keep's time, its mount credential removed, and a later follow-up is told the time passed", async () => {
+  const archil = mountUsers();
+  const one = await stoppedAtPark("cap", { mode: 2, archil });
+  await one.stop();
+  one.clock.now = T0 + KEEP_MS - 1;
+  await one.pass();
+  assert.deepEqual(deletes(one.account), []);
+  one.clock.now = T0 + KEEP_MS;
+  assert.deepEqual((await one.janitor()).ended, ["c1"]);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.deepEqual(nicknames(archil), ["agentrun:run-1:6", "agentrun:run-2:3"], "the parking claim's mount credential removed");
+  assert.equal((await readKept(one.store.settings, "run-1")).ended, true, "the row stays to say why, as a lapsed keep's does");
+});
+
+test("the parking runner's own timer deletes a sandbox a stop left, at the keep's time", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const one = await stoppedAtPark("cap");
+  await one.stop();
+  assert.deepEqual(deletes(one.account), []);
+  t.mock.timers.tick(KEEP_MS);
+  for (let turn = 0; turn < 50; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a cancel after a stop at the cap deletes the sandbox and removes its mount credential with no janitor pass; a cancel before the stop ends it at once", async () => {
+  const archil = mountUsers();
+  const one = await stoppedAtPark("cap", { mode: 2, archil });
+  await one.stop(5, false);
+  assert.deepEqual(deletes(one.account), []);
+  (await one.store.runs.get("run-1")).outcome = "cancelled";
+  await soonTrue(() => nicknames(archil).length === 2);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  const cancelled = await stoppedAtPark("cap", { outcome: "cancelled" });
+  await cancelled.stop();
+  assert.deepEqual(deletes(cancelled.account), ["c1"]);
+});
+
+test("a run purged after a stop at the cap has its sandbox deleted and its mount credential removed with no janitor pass", async () => {
+  const archil = mountUsers();
+  const one = await stoppedAtPark("cap", { mode: 2, archil });
+  await one.stop();
+  assert.deepEqual(deletes(one.account), []);
+  (await one.store.runs.get("run-1")).purgedAt = T0;
+  await soonTrue(() => nicknames(archil).length === 2);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a computer end that throws in the watch after a stop is logged, and nothing is thrown", async () => {
+  const one = await stoppedAtPark("cap");
+  const logged = await one.stop();
+  const row = await one.store.runs.get("run-1");
+  one.store.runs.get = async () => ({ ...row, outcome: "cancelled", get epoch() { throw new Error("an unreadable row"); } });
+  await soonTrue(() => logged.some((line) => line.includes("an unreadable row")));
+});
+
+test("a stop of a run parked for anything but its cap ends its sandbox as before", async () => {
+  const one = await stoppedAtPark("approval");
+  await one.stop();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a stop at the cap after the keep's time ends the sandbox at once", async () => {
+  const one = await stoppedAtPark("cap");
+  one.clock.now = T0 + KEEP_MS;
+  await one.stop();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const [name, cause, features] of [["a run with live usage", "cap", { live_usage_v1: true }], ["a park for stale usage", "stale", undefined]]) {
+  test(`a stop of ${name} ends its sandbox at the stop`, async () => {
+    const one = await stoppedAtPark(cause, { features });
+    await one.stop();
+    assert.deepEqual(deletes(one.account), ["c1"]);
   });
 }

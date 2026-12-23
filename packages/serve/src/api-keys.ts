@@ -8,7 +8,8 @@
 // server was started with sets the first password (server.ts ownerRoute).
 //
 // Every presented header is compared with every key, in constant time, on two 32-byte digests, as bearerCheck compares
-// the server's tokens. One server holds a store (its owner lock), so the keys in this process are the store's.
+// the server's tokens. The keys are held in this process and read again once another server on the store makes or revokes
+// one (reload, settings-follow.ts): a key revoked there opens nothing here within about a second.
 //
 // On a server that is one person's, or has no owner, the keys are dormant: read, listed, counted and revocable, and
 // opening nothing. A key never waits unseen for a later start to take it again.
@@ -100,18 +101,41 @@ export class ApiKeys {
   /** Reads the store's keys. A row that is no key's (another version's, or damaged) opens nothing and is said, with
    *  how it is removed. It is no key in the list: the list names it by id in `unreadable`, and it counts toward the
    *  store's limit while it stays. */
-  async load(): Promise<void> {
+  load(): Promise<void> {
+    return this.inTurn(() => this.#read());
+  }
+
+  /** Reads the store's keys again, another server on it having made or revoked one. In a turn, so a read from before a
+   *  change here never lands over it. */
+  reload(): Promise<void> {
+    return this.load();
+  }
+
+  async #read(): Promise<void> {
+    const rows = await this.#settings.all({ prefix: API_KEY_SETTING });
+    // Nothing is awaited from here on: no request finds the keys half read.
+    const known = new Map(this.#keys);
+    const said = new Set(this.#unreadable);
     this.#keys.clear();
     this.#unreadable.clear();
-    for (const row of await this.#settings.all({ prefix: API_KEY_SETTING })) {
+    for (const row of rows) {
       const kept = row.value;
       if (!isKept(kept) || row.key !== API_KEY_SETTING + kept.id) {
         const id = row.key.slice(API_KEY_SETTING.length);
         this.#unreadable.add(id);
-        this.#say({ condition: "api_key_unreadable", key: row.key, effect: `ignored: it opens nothing, and counts toward the limit until DELETE /v2/settings/api-keys/${encodeURIComponent(id)} removes it`, level: "warn" });
+        if (!said.has(id)) this.#say({ condition: "api_key_unreadable", key: row.key, effect: `ignored: it opens nothing, and counts toward the limit until DELETE /v2/settings/api-keys/${encodeURIComponent(id)} removes it`, level: "warn" });
         continue;
       }
       const used = kept.last_used_at === null ? null : Date.parse(kept.last_used_at);
+      const held = known.get(kept.id);
+      if (held && held.row.mac === kept.mac) {
+        // The key this process holds stays, with a use of it not written yet; the row is the store's, so the next write
+        // of its last use compares with what is there. One under way settles the row itself.
+        if (!held.saving) held.row = kept;
+        if (used !== null) held.usedAt = Math.max(held.usedAt ?? 0, used);
+        this.#keys.set(kept.id, held);
+        continue;
+      }
       this.#keys.set(kept.id, { row: kept, mac: Buffer.from(kept.mac, "hex"), usedAt: used, triedAt: used, saving: false });
     }
   }
@@ -182,6 +206,8 @@ export class ApiKeys {
    *  the count in between. */
   async revoke(id: string): Promise<void> {
     return this.inTurn(async () => {
+      // One made on another server on the store may not be read here yet.
+      if (!this.#keys.has(id) && !this.#unreadable.has(id)) await this.#read();
       const held = this.#keys.get(id);
       if (!held && this.#unreadable.has(id)) {
         // A row the start could not read as a key: it opens nothing already, and its removal frees its place.

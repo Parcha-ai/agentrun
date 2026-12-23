@@ -10,6 +10,8 @@ export { GraphUnavailable, isPermanent, RunGraphView, useRunGraph } from "./comp
 export { NodeDrawer } from "./components/NodeDrawer";
 // The editor: the document's text and canvas, and one node's property form.
 export { WorkflowEditor } from "./components/WorkflowEditor";
+// The app tools a workflow's steps use, each allowed to run without asking or not.
+export { AppToolAccess, type AppTool } from "./components/AppToolAccess";
 export { NodeForm, type NodeFormIssue, type NodeFormOptions, type NodeFormProps } from "./components/NodeForm";
 // A run's graph as the server reads it (GET /v2/runs/{id}/graph), and the words and numbers a host shows beside it.
 export { costOf, elapsed, headerStatus, isFinal, metaOf, usd } from "./lib/runGraph";
@@ -17,6 +19,6 @@ export type { Answer, Decision, Effect, NodeRun, NodeRunStatus, Question, RunGra
 export { drawnNodeCount, nodesWord, type GraphMarks } from "./lib/wfGraph";
 export { agentKindWords, isDecisionWorkflow, workflowShape } from "./lib/workflowDoc";
 export { kindWithModel, ranOnWords } from "./lib/nodeModel";
-export { mcpCallTool } from "./lib/mcpTool";
+export { mcpCallTool, workflowMcpTools } from "./lib/mcpTool";
 export { httpHref } from "./lib/safeUrl";
 export { workflowLabels, type WorkflowLabels } from "./labels";

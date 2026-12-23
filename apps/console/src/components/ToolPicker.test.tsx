@@ -98,7 +98,7 @@ describe("the tool picker's cards", () => {
     act(() => root?.unmount()); document.body.innerHTML = "";
     mount({ workflow: true });
     expect(cards()).toContain("run_step");
-    expect(host.querySelector('[aria-label="MCP server fake"]'), "a workflow's nodes bind no MCP tools").toBeNull();
+    expect(host.querySelector('[aria-label="MCP server fake"]'), "a workflow's steps name their own MCP tools").toBeNull();
   });
 
   it("shows no MCP group when MCP is off, and a failed read's retry reads again", async () => {

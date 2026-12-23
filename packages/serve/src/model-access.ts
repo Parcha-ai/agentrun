@@ -169,7 +169,8 @@ export interface ModelAccessRun {
   readonly mode?: string | undefined;
   readonly learns?: boolean;
   readonly tools?: readonly string[];
-  /** Its web tools would spend a model on the server's key (Jev's page checks and ranking on a key the server holds: decisions.ts webModelSpends). */
+  /** Its web tools would spend a model on the server's key (Jev's ranking and picking, with its page checks, on a key the
+   *  server holds: decisions.ts webModelSpends). False with Jev's ranking off, where only the page check spends it. */
   readonly webSpends?: boolean;
 }
 
@@ -211,7 +212,7 @@ export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: strin
   if (run.learns) out.push(issue(MODEL_ACCESS_CODES.learning, "This agent learns, and learning spends model requests on a key, never on its host's login.", "not_allowed", "Turn learning off for the agent, or remove model_access."));
   for (const tool of PAID_TOOLS) if (run.tools?.includes(tool)) out.push(issue(MODEL_ACCESS_CODES.paidTool, `The ${tool} tool spends on a key of the server's, never on its host's login.`, "not_allowed", `Remove ${tool} from the agent's tools, or model_access.`));
   const web = WEB_MODEL_TOOLS.filter((tool) => run.tools?.includes(tool));
-  if (run.webSpends && web.length) out.push(issue(MODEL_ACCESS_CODES.webModel, `This server checks and ranks web pages with a model on its own key, which ${web.join(" and ")} would spend.`, "not_allowed", `Remove ${web.join(" and ")} from the agent's tools, turn Jev off for web tools on this server, or remove model_access.`));
+  if (run.webSpends && web.length) out.push(issue(MODEL_ACCESS_CODES.webModel, `This server checks and ranks web pages with a model on its own key, which ${web.join(" and ")} would spend. With the ranking off the run is admitted, and only the safety check runs on that key.`, "not_allowed", `Turn Jev's ranking off (jev: "off" on the agent's web_search or web_fetch, or AGENTRUN_WEB_JEV_OFF=1 on the server), remove ${web.join(" and ")} from the agent's tools, or remove model_access.`));
   return out;
 }
 

@@ -1,8 +1,8 @@
 // EXPERIMENTAL: a pane on its workspace's disk (workspace-disk.ts). A pane of an agent whose workspace has a disk (made
 // and available: not pending) keeps its work there, not on the agent's own disk: the agent's workspace on that disk,
 // agents/<agent>/workspace (paths.ts agentWorkspaceKey, beside the agent's AGENTS.md), mounted at /workspace, exclusive,
-// by the image's root helper as on the agent's own disk; and the whole disk read-only at /ws beside it (mount-archil.ts
-// VIEW), so each pane reads every other agent's workspace live and writes none of them.
+// by the image's root helper as on the agent's own disk; and the disk's desk/ and repos/ read-only at /ws beside it
+// (mount-archil.ts VIEW). No pane reads or writes another agent's folder, or any run's files (agents/<agent>/runs/).
 //
 // That folder is never forced there. Found held, it is handed over by the server alone (folder-takeover.ts): only when
 // Archil lists every delegation on it as orphaned and the provider lists no other box recording a mount of it. A box the
@@ -38,7 +38,7 @@ export function panePlacementRefusal(disk: WorkspaceDisk | undefined, env: KeyEn
  *  `workspaceDisk`: a pane runs on its workspace's disk, so it is never moved there silently, and never kept off it. Said
  *  at its start (runs-over-store.ts) and again at its claim (runner/pane-loop.ts), for a disk the workspace made between. */
 export function paneDiskRefusal(named: string, workspaceDisk: string): string {
-  return `This pane names Archil disk ${named} (archil_disk), and its workspace keeps every pane on the workspace's disk ${workspaceDisk}, with each agent's workspace there and the whole disk at /ws. Start the pane without archil_disk; a run that is no pane can still name ${named}.`;
+  return `This pane names Archil disk ${named} (archil_disk), and its workspace keeps every pane on the workspace's disk ${workspaceDisk}, with each agent's workspace there and the shared folders at /ws. Start the pane without archil_disk; a run that is no pane can still name ${named}.`;
 }
 
 export interface PaneTakeOverOptions {

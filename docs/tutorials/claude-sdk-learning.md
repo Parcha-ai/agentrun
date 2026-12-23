@@ -2,7 +2,7 @@
 
 Wrap your existing `query` function, keep its options and tools, and give the backend agent a stable AgentRun id. Each fresh session receives the agent's learning (its owner's corrections, and promoted workflows through the bridge) before its first task. The application still starts the work and handles the stream.
 
-This integration requires the client and server from the same reviewed development checkout. Use its built `packages/client` package in your backend; these new exports are not yet a published-release guarantee. The executable example is tested against `@anthropic-ai/claude-agent-sdk` 0.3.286.
+This integration requires the client and server from the same reviewed development checkout. Use its built `packages/client` package in your backend; these new exports are not yet a published-release guarantee. The executable example is tested against `@anthropic-ai/claude-agent-sdk` 0.3.355.
 
 ## Change the call site
 

@@ -14,16 +14,18 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { ToolPicker } from "@/components/ToolPicker";
 import { AgentToolSettings } from "@/components/ToolSettings";
 import { AgentSkillsEditor } from "@/components/AgentSkillsEditor";
+import type { ValidateWorkflow } from "@/workflow-ui/client";
+import { AppToolAccess } from "@/workflow-ui/components/AppToolAccess";
 import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
+import { useWorkflowAppTools } from "@/components/useWorkflowAppTools";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
 import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
 import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, namedTools, offByOwnPick, shownTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
-import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
-import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
+import { type FreeModel, freeRequestsNote, harnessDefault, nativeEffortChoices } from "@/lib/models";
 import { ModelField, useModelField } from "@/components/ModelField";
 import { SettingsSection } from "@/components/Settings";
 import { SpendCapMinimum } from "@/lib/spendCap";
@@ -36,7 +38,7 @@ import type { ComputerKindView } from "@/lib/v2";
 import type { Places } from "@/lib/place";
 import type { FalModelsPage, FalModelsQuery, ToolSettings } from "@/lib/v2";
 import { FalModels } from "@/components/FalModels";
-import { callNodeTools, withPermission, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
+import { stepTools, withPermission, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import { pageToolbarClass } from "@/components/ui/toolbar";
@@ -50,7 +52,7 @@ export type Revision = { revision: string; version: number; current: boolean; no
  *  the server runs for it when a definition names none (null: none). */
 /** `computers`: the server's computers list (capabilities.computers.kinds), the Computer step's kinds; null on a server
  *  that lists none, where the step shows where runs go (places). */
-export type EditorCaps = { computers?: ComputerKindView[] | null; harnesses: { id: string; available: boolean; reason?: string; needs?: string[]; default_model?: string | null; models?: string[]; free_models?: FreeModel[] }[]; tools: ToolOffer[]; thinking: string[]; routePrefix?: string | null; decisionProvider?: string; places?: Places | null; learning?: "on" | "off"; mcp?: boolean; mcpHarnesses?: string[]; freeRequests?: number };
+export type EditorCaps = { computers?: ComputerKindView[] | null; harnesses: { id: string; available: boolean; reason?: string; needs?: string[]; effort_levels?: string[]; model_effort_levels?: Record<string, string[]>; default_model?: string | null; models?: string[]; free_models?: FreeModel[] }[]; tools: ToolOffer[]; thinking: string[]; routePrefix?: string | null; decisionProvider?: string; places?: Places | null; learning?: "on" | "off"; mcp?: boolean; mcpHarnesses?: string[]; freeRequests?: number };
 
 export type EditorProps = {
   /** The agent being edited, or null for a new one. */
@@ -80,7 +82,7 @@ export type EditorProps = {
   /** A workflow agent's JSON to open with instead of the saved one: an unsaved draft. */
   draft?: string;
   /** The server's check of a workflow as it is typed (POST /v2/workflows/validate). */
-  validate?: (body: { workflow: unknown; tools?: string[] }, signal?: AbortSignal) => Promise<WorkflowCheck>;
+  validate?: ValidateWorkflow;
   /** The capabilities with a provider choice (capabilities.tools): the Tools step's tool settings, for those the agent grants. */
   providerChoices?: ToolChoice[];
   /** The saved MCP servers, when `caps.mcp`: null while read, "failed" when they could not be. */
@@ -122,6 +124,8 @@ function stepOfField(field: string): Step | undefined {
   return undefined;
 }
 
+/** No tool settings, one object: a memo over the form's settings holds while there are none. */
+const NO_SETTINGS: ToolSettings = {};
 const STEPS: { id: Step; label: string; note: string; Icon: typeof FileText }[] = [
   { id: "context", label: "General", note: "Name, description and instructions", Icon: FileText },
   { id: "workflow", label: "Workflow", note: "Its steps, as a graph", Icon: Workflow },
@@ -143,7 +147,6 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   const cli = cliLearningOf(d);
   const sourceOwned = !!d?.native || !!sdk || !!cli;
   const [chosen, setStep] = useState<Step>(initialStep ?? (agent?.kind === "workflow" ? "workflow" : "context"));
-  const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (nodeFormCapabilities ? { capabilities: nodeFormCapabilities } : undefined), [nodeFormCapabilities]);
   // Tools are on by default: a new agent starts with every tool its harness runs here; an agent keeps its own. A new
   // agent starts on the place the server gives new agents (a sandbox where it has a box: bash ticked too); else none.
   const startPlace = creating ? newAgentPlace(caps.places) : undefined;
@@ -251,7 +254,12 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // Keep a saved runtime visible even when this server no longer advertises it. Opening Settings never changes it.
   if (f.harness && !choices.some((h) => h.id === f.harness)) choices.push({ id: f.harness, label: f.harness, available: false, reason: "This server does not report this runtime. Your saved choice is kept until you choose another." });
   const unavailable = choices.filter((h) => !h.available);
-  const thinkingChoices = [...new Set([...caps.thinking, ...(f.thinking ? [f.thinking] : [])])];
+  // A saved level on a server without model-specific capabilities survives a runtime change.
+  const legacyThinking = [...new Set([...caps.thinking, ...(f.thinking ? [f.thinking] : [])])];
+  const thinkingChoices = nativeEffortChoices(caps.harnesses, f.harness, f.model, legacyThinking);
+  const unavailableThinking = f.thinking && !thinkingChoices.includes(f.thinking) ? f.thinking : undefined;
+  const thinkingChange = (harness: string | undefined, model: string | undefined) =>
+    f.thinking && !nativeEffortChoices(caps.harnesses, harness, model, legacyThinking).includes(f.thinking) ? { thinking: undefined } : {};
   // Picking a harness: a new agent whose tools are untouched takes that harness's tools. Otherwise the tools it doesn't
   // run here come off at once, before any save, and are held: a switch back ticks them again.
   const toolOpts = { mcpHarnesses: caps.mcpHarnesses, workflow };
@@ -265,14 +273,15 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   };
   const pickHarness = (harness: string) => {
     if (harness === f.harness) return;
-    if (creating && !toolsTouched) { set({ harness, tools: defaultTools(harness, caps.tools, f.place, runnerShellOf(f.computer, caps.computers)) }); setHeld([]); return; }
+    const runtime = { harness, ...thinkingChange(harness, f.model) };
+    if (creating && !toolsTouched) { set({ ...runtime, tools: defaultTools(harness, caps.tools, f.place, runnerShellOf(f.computer, caps.computers)) }); setHeld([]); return; }
     const next = toolsOnSwitch(harness, f.tools ?? [], held, caps.tools, toolOpts);
     if (agent?.source_sync) {
       // Keep required imported tools selected. The normal capability/save checks explain an incompatible harness.
-      set({ harness });
+      set(runtime);
       return;
     }
-    set({ harness, tools: next.tools });
+    set({ ...runtime, tools: next.tools });
     setHeld(next.held);
   };
   // `revisions` counts them; the current one is the agent's `revision`, which can be an earlier one after "Make current".
@@ -331,7 +340,10 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   const webHere = toolsFor(f.harness ?? "pi", caps.tools).filter((t) => reachesWeb([t.name])).map((t) => t.name);
   // The Tools list's ticks: the tools the agent names, and the ones its runs get by default that it doesn't deny (a
   // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
-  const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
+  const toolSettings = f.tool_settings ?? d?.tool_settings ?? NO_SETTINGS;
+  const workflowNow = useMemo(() => parsedWorkflow(f.workflowText) ?? d?.workflow, [f.workflowText, d?.workflow]);
+  const app = useWorkflowAppTools({ workflow: workflowNow, servers: caps.mcp ? mcpServers : undefined, readServers: () => onRetryMcp?.(), revision: agent?.revision, settings: toolSettings, approvals: f.approvals ?? d?.approvals, capabilities: nodeFormCapabilities, validate });
+  const setToolSettings = (next: ToolSettings) => (!saving && same(next, d?.tool_settings ?? {}) ? setF(({ tool_settings: _gone, ...rest }) => rest) : set({ tool_settings: next }));
   const selectedComputer = f.computer ?? (d?.computer as AgentFields["computer"]);
   const allowDevice = toolSettings.embedded?.permission === "allow";
   // An agent moved from a source gets no default (its runs have its source's tools alone): only what it names is ticked.
@@ -476,10 +488,11 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
             </div>
           )}
 
-          {step === "workflow" && (
+          {step === "workflow" && <div className="space-y-4">
+            <AppToolAccess tools={app.appTools} disabled={saving} onAllow={(name, allowed) => setToolSettings(app.allow(name, allowed))} />
             <WorkflowEditor text={f.workflowText ?? ""} onText={(t) => set({ workflowText: t })} base={workflow ? d!.workflow : undefined}
-              baseLabel={current ? `rev ${current.version}` : undefined} validate={validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} nodeFormOptions={nodeFormOptions} />
-          )}
+              baseLabel={current ? `rev ${current.version}` : undefined} validate={app.validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} nodeFormOptions={app.nodeFormOptions} />
+          </div>}
 
           {step === "computer" && !workflow && caps.computers && (
             <div className="space-y-8">
@@ -549,11 +562,11 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
               {/* A workflow agent's tools have no provider here (a call node runs the tool as the server resolves it), but each
                   one's permission is this agent's to set: a call node refused for a tool set to deny or ask is fixed here. */}
               {(
-                <AgentToolSettings agent={agent} unattended={!workflow && approvals === "never"} harness={f.harness ?? "pi"} model={f.model} tools={settingsTools} choices={workflow ? [] : providerChoices} gates={permissionGates} mcpServers={Array.isArray(mcpServers) ? mcpServers : undefined} serverSettings={serverToolSettings} focus={focusTool} callTools={workflow ? callNodeTools(parsedWorkflow(f.workflowText) ?? d?.workflow) : undefined}
-                  value={f.tool_settings ?? d?.tool_settings ?? {}} issues={problem?.kind === "invalid" ? problem.fields : {}}
+                <AgentToolSettings agent={agent} unattended={!workflow && approvals === "never"} harness={f.harness ?? "pi"} model={f.model} tools={settingsTools} choices={workflow ? [] : providerChoices} gates={permissionGates} mcpServers={Array.isArray(mcpServers) ? mcpServers : undefined} serverSettings={serverToolSettings} focus={focusTool} callTools={workflow ? stepTools(workflowNow) : undefined}
+                  value={toolSettings} issues={problem?.kind === "invalid" ? problem.fields : {}}
                   // Settings equal to the definition's are no change of the form's. While a save is under way the definition is
                   // about to be what it sent, so every change is kept: the save's answer drops it only if it equals what was sent.
-                  onChange={(next) => (!saving && same(next, d?.tool_settings ?? {}) ? setF(({ tool_settings: _gone, ...rest }) => rest) : set({ tool_settings: next }))} />
+                  onChange={setToolSettings} />
               )}
               {/* The agent's tool approvals (definition.approvals): whether a tool set to ask waits for your OK. Questions are not
                   this: the agent asks you one only through ask_person, a tool of its own (first in Tools). */}
@@ -607,12 +620,14 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                       </Field>
                     )}
                     <div className="min-w-0 space-y-6">
-                      <ModelField id="agent-model" harness={f.harness ?? "pi"} model={f.model} onModel={(model) => set({ model })} harnesses={caps.harnesses} routePrefix={caps.routePrefix} state={modelField}
+                      <ModelField id="agent-model" harness={f.harness ?? "pi"} model={f.model} onModel={(model) => set({ model, ...thinkingChange(f.harness, model) })} harnesses={caps.harnesses} routePrefix={caps.routePrefix} state={modelField}
                         error={{ ...problemOf, text: fieldError("model") }} warning={{ harness: d?.harness ?? "pi", model: d?.model, text: fieldWarning("model") }} />
                       {!workflow && (
                         <Field label="Thinking" id="agent-thinking" note="How much reasoning the model uses before answering." error={fieldError("thinking")} warning={fieldWarning("thinking")}>
                           <Picker id="agent-thinking" name="thinking" label="Thinking" className="w-full" value={f.thinking ?? ""} onChange={(thinking) => set({ thinking: thinking || undefined })}
-                            options={[{ value: "", label: "Model default" }, ...thinkingChoices.map((t) => ({ value: t, label: t === "xhigh" ? "Extra high" : t.charAt(0).toUpperCase() + t.slice(1) }))]} />
+                            options={[{ value: "", label: "Model default" },
+                              ...thinkingChoices.map((t) => ({ value: t, label: t === "xhigh" ? "Extra high" : t.charAt(0).toUpperCase() + t.slice(1) })),
+                              ...(unavailableThinking ? [{ value: unavailableThinking, label: `${unavailableThinking} · Not available`, disabled: true, description: "This model does not offer the saved level. Select Model default to clear it." }] : [])]} />
                         </Field>
                       )}
                     </div>

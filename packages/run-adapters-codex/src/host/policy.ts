@@ -57,7 +57,7 @@ const INCLUDE = new Set(["reasoning.encrypted_content"]);
 const SIDE_KEYS = new Set(["max_tool_calls"]);
 const SIDE_INCLUDE = new Set(["web_search_call.action.sources"]);
 /** Provider-hosted tools the CLI adds to every request whatever its config says: dropped, never offered. */
-const DROPPED_TOOLS = new Set(["web_search", "web_search_preview"]);
+const DROPPED_TOOLS = new Set(["web_search", "web_search_preview", "tool_search"]);
 /** The web search tools the pinned CLI sends with `web_search = "live"` through the session's provider, recorded: its keys
  *  and their values, and nothing else. On a model its catalog does not list, the first
  *  (test/fixtures/responses-request-web-search-live.json); on a classic model it lists (gpt-5.5), the same with the

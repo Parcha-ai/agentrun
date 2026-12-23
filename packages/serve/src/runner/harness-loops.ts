@@ -248,8 +248,8 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // The run's trace as the adapter loop's: in a run's own process, posted to its runner (deps.tracing). A test's Archil
     // fakes (the disk's file API and the control plane) as an agentic run's spec takes them, so no test's Mode 2 workflow
     // claim reaches Archil.
-    const [{ createWorkflowLoop }, { workflowSpecOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js")]);
-    return createWorkflowLoop(workflowSpecOf({ ...(directTools ? { directTools } : {}), webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
+    const [{ createWorkflowLoop }, { workflowSpecOf }, { workflowMcpDepsOf }] = await Promise.all([import("./workflow-loop.js"), import("./workflow-spec.js"), import("./workflow-mcp.js")]);
+    return createWorkflowLoop(workflowSpecOf({ ...(directTools ? { directTools } : {}), webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), ...(deps.makeArchilDisk ? { makeArchilDisk: deps.makeArchilDisk } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...workflowMcpDepsOf(deps) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.

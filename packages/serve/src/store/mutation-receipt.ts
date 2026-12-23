@@ -24,6 +24,17 @@ export interface CommandReceipt extends MutationKey {
 
 export const turnScope = (runId: string): string => "turn." + runId;
 export const messageScope = (runId: string): string => "messages." + runId;
+/** The scopes of what a keyed create made, one receipt per key, naming its id alone. */
+export const AGENT_CREATES = "agents.create";
+export const TRIGGER_CREATES = "triggers.create";
+
+/** The first write of a create's transaction: refused (AlreadyCommitted) when its key already made one, and written in
+ *  the same commit as what it makes. The key is locked first, so two servers that make under one key at once take turns. */
+export async function claimCreate(tx: Tx, slot: MutationKey, id: string, now: () => number): Promise<void> {
+  await tx.dialect.lockKey(tx, `${slot.scope}|${slot.key}`);
+  await reserveReceipt(tx, slot, now);
+  await commitReceipt(tx, { ...slot, answer: { status: 201, body: { id } } }, null, now);
+}
 
 export async function readReceipt(db: Pick<StoreConnection, "dialect" | "get">, slot: MutationKey, now: () => number): Promise<MutationResult | undefined> {
   const clock = storeNow(db.dialect, now);

@@ -109,3 +109,20 @@ for (const persistent of [false, true]) test(`model admission waits for fresh us
     assert.deepEqual([reads, sent.length], [2, 1]);
   }
 });
+
+test("a park for stale usage asks for no raise, and its computer's release is told so, not that it waits for one", async (t) => {
+  const script = [{ say: "never sent" }];
+  const releases = [];
+  const specOf = (sent) => {
+    const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
+    return async (claim, run) => {
+      const spec = await base(claim, run);
+      return { ...spec, keptWords: () => "The desktop is kept for 10 minutes while you decide.", release: async (how) => { releases.push(how); await spec.release?.(how); } };
+    };
+  };
+  const { row } = await capRun(t, { script, specOf, cap: specCap(100), ms: 30000, runCap: { capUsd: () => 100, modelOf: () => SONNET, async turnBudget() {
+    throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" });
+  } } });
+  assert.equal(row.state, "parked", row.summary);
+  assert.deepEqual(releases, [{ parked: "stale" }]);
+});

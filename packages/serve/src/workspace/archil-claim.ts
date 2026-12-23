@@ -96,7 +96,7 @@ export interface ArchilClaim {
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
   token(): Promise<string>;
-  /** EXPERIMENTAL. The workspace view's credential (a pane's /ws, the whole disk read-only): a read-only token user of
+  /** EXPERIMENTAL. The workspace view's credential (a pane's /ws; its client mounts the disk read-only where root alone reaches): a read-only token user of
    *  its own (agentrun:<run>:<epoch>:view), minted the first time a view asks (once per claim), with the same ttl as the
    *  run's, held in memory only, and removed with the run's at every revoke. Never the run's own token. */
   viewToken(): Promise<string>;

@@ -88,6 +88,8 @@ import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "
 import { type NetworkPolicy, networkPolicy } from "./computer-network.js";
 import { unavailableHere } from "./workspace-held-providers.js";
 import { workspaceNow } from "./workspace-scope.js";
+import { COMPUTER_LABEL, heldKeyUsed, RUN_DELETED } from "./held-key-used.js";
+import { runOriginOf } from "./idempotency.js";
 import { sizeForCreate } from "./workspace/resolve-computer.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
@@ -183,7 +185,7 @@ export function windowsOf(labels: Record<string, unknown> | undefined, timing?: 
 }
 
 /** The label every held computer's run carries, which the list finds them by. */
-export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
+export { COMPUTER_LABEL };
 /** The labels every attempt of a walk carries: the walk's first run, its providers in turn, how they were ranked (fast,
  *  cheap, or named), and the needs a run's own read does not say (the region asked, the least isolation, the image asked,
  *  which an exact type's pinned image takes the place of on its run, and the size asked, as sizeAskOf writes it). Each
@@ -994,13 +996,17 @@ const codeOf = (answer: Answered): string | undefined => (bodyOf(answer).error a
 /** How long a start whose create under its key lost to another start's waits for that create to land. */
 const SETTLE_MS = 10_000;
 
+/** What POST /runs keeps under a start's `key`, read with AgentRun-Replay-Only: it makes nothing. */
+const replayUnder = (call: Dispatch, key: string): Promise<Answered> =>
+  call({ method: "POST", path: "/runs", body: {}, headers: { "idempotency-key": keyOf(key), "agentrun-replay-only": "true" } });
+
 /** The run a start made under `key` (POST /runs with AgentRun-Replay-Only): its id, or none when no run was made under it.
  *  A create still at work under it (409 idempotency_in_progress) is read again every pollMs for settleMs (none unless
  *  given), then passed on. */
 async function madeUnder(call: Dispatch, key: string, pollMs = 0, settleMs = 0): Promise<string | undefined> {
   const deadline = Date.now() + settleMs;
   for (;;) {
-    const answer = await call({ method: "POST", path: "/runs", body: {}, headers: { "idempotency-key": keyOf(key), "agentrun-replay-only": "true" } });
+    const answer = await replayUnder(call, key);
     if (answer.status === 404) return undefined;
     if (answer.status === 409 && codeOf(answer) === "idempotency_in_progress" && Date.now() < deadline) {
       await sleep(pollMs);
@@ -1768,11 +1774,40 @@ async function listedEnd(deps: ComputersDeps, run: RunRead): Promise<string> {
   return run.status === "cancelled" ? "cancel" : "start_failed";
 }
 
+/** GET /computers/held?lookup_only=<key>: the first run a start made under its Idempotency-Key in the caller's workspace,
+ *  as `id`, whether it is up or has ended; releasing it lets the whole walk go (releaseAnswer). It reads and nothing
+ *  else: replayAnswer, sweepWalks and stepOf can each move a walk on to another provider. No run under the key is 404
+ *  with details.reason no_start_under_key, the only answer that says there is none; a first run since deleted is a 404
+ *  with another reason and its id, whatever the key made later; a create at work is 409. */
+async function lookupAnswer(call: Dispatch, deps: ComputersDeps, key: string, alone: boolean): Promise<HeldAnswer> {
+  if (workspaceNow() === undefined || !alone || key.length < 1 || key.length > MAX_KEY || key.trim() !== key || /[\x00-\x1f\x7f]/.test(key)) {
+    throw invalid([issue("lookup_only", "not_allowed", `lookup_only is a workspace's, given as the only parameter: a start's Idempotency-Key, 1 to ${MAX_KEY} characters with no space at either end`)]);
+  }
+  const deleted = (made?: string) => new ApiError("not_found", "the held computer started under this key was deleted", { details: { reason: RUN_DELETED, ...(made === undefined ? {} : { id: made }) } });
+  const replay = await replayUnder(call, key);
+  const made = replay.status < 400 ? String(bodyOf(replay).run_id) : undefined;
+  const read = made === undefined ? undefined : await call({ method: "GET", path: `/runs/${id(made)}` });
+  // Read after the run: a delete writes it in the transaction that takes the run away, so a run read before one stands.
+  const mark = await deps.walks.get(heldKeyUsed(runOriginOf(keyOf(key))));
+  if (mark !== undefined) throw deleted(isObject(mark) && typeof mark.run === "string" ? mark.run : undefined);
+  if (made === undefined || !read) {
+    if (replay.status === 404) throw new ApiError("not_found", "no held computer was started under this key", { details: { reason: "no_start_under_key" } });
+    throw passed(replay);
+  }
+  // Gone with no mark: deleted by a server from before the mark.
+  if (read.status === 404 || read.status === 410) throw deleted(made);
+  if (read.status >= 400) throw passed(read);
+  if (!walkFirst(bodyOf(read) as unknown as RunRead)) throw notHeld(made);
+  return { status: 200, body: { computers: [], id: made } };
+}
+
 /** GET /computers/held: the computers these routes started that are still held, and those let go in the last day (GET
  *  /runs by their label, or by their name's with `name`, then GET /runs/{id} for each): each one's id, provider, kind,
  *  state (waiting while it is up for calls; ended once let go, with ended_by), until, size, name, limits, age_s and
  *  gpu_seconds (jobOf), so a client that lost its ids finds what ran and its GPU-seconds, including attempts that never came up. */
 async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchParams): Promise<HeldAnswer> {
+  const key = query.get("lookup_only");
+  if (key !== null) return lookupAnswer(call, deps, key, query.size === 1);
   const name = query.get("name") ?? undefined;
   const bad = nameIssue("name", name);
   if (bad) throw invalid([bad]);

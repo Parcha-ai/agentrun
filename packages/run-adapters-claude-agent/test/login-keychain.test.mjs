@@ -1,4 +1,4 @@
-// A login on macOS, from sign-in to run, against stand-ins that keep the pinned CLI's rules there (2.1.286, read from its
+// A login on macOS, from sign-in to run, against stand-ins that keep the CLI's rules there (as read in 2.1.286's
 // macOS build; login-places.test.mjs lists them). The CLI keeps its tokens in a Keychain item, read and written through
 // `security`, and macOS keeps the login keychain under the user's home. So a sign-in, the status check and a run agree on
 // a login only when all three run in the person's home and name the same item: a status check in a home of its own read

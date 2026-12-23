@@ -1,5 +1,5 @@
 // The variables each login place gives the pinned CLI (login.ts), for its status check, its sign-in, the line a person
-// runs and a run, and per platform where the CLI's store differs. The CLI's rules (the pinned 2.1.286):
+// runs and a run, and per platform where the CLI's store differs. The CLI's rules (as read in 2.1.286):
 // - credentials dir: `CLAUDE_SECURESTORAGE_CONFIG_DIR` when set (empty: `<home>/.claude`), else the config dir
 //   (`CLAUDE_CONFIG_DIR`, else `<home>/.claude`); Linux keeps `.credentials.json` there.
 // - macOS Keychain item: "Claude Code-credentials", with `-<sha256(dir)[0:8]>` after it unless the secure-storage variable

@@ -580,7 +580,15 @@ export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
 	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
 	onParking?: () => void;
+	/**
+	 * The daemon version the caller itself recorded putting in this computer, when an earlier version of this provider made
+	 * it: hello must report exactly it. Absent: the provider's own version.
+	 */
+	daemonVersion?: string;
 }
+
+/** connect's context: daemonVersion as attach's. */
+export type ConnectContext = Pick<AttachContext, "daemonVersion">;
 
 /**
  * How release ends or lets go of a computer. stop: stopped and kept, until deleted. delete: gone. detach: an agent's
@@ -674,7 +682,7 @@ export interface ComputerProvider {
 	/** Reads the network back; with a policy, sets it, or refuses in words when it cannot. Never wider than asked. */
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
-	connect(ref: ComputerRef): Promise<Result<ComputerConnection>>;
+	connect(ref: ComputerRef, context?: ConnectContext): Promise<Result<ComputerConnection>>;
 	/**
 	 * Idempotent: a computer already gone is ok. A "stop" capabilities().release does not declare is refused in words. A
 	 * "detach" is refused in words, the computer as it was, on a provider with no persistence and on a run's computer.

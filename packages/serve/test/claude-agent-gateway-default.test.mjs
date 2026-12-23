@@ -9,6 +9,7 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
+import { runOffer } from "./harness-offer-support.mjs";
 
 const KEY = (name) => `not-a-secret-${name}`;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -27,7 +28,7 @@ async function gateway(t) {
 
 /** claude-agent's offer in capabilities, without the fields that follow the host (memory, models, words). */
 async function claudeOffer(api) {
-  const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, run_memory_mib: _mib, steer: _steer, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "claude-agent");
+  const { run_memory_mib, steer, ...offer } = runOffer((await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "claude-agent"));
   return offer;
 }
 
@@ -36,6 +37,11 @@ test("behind serve's gateway with no Anthropic or OpenRouter key, claude-agent d
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: CLAUDE }, NAMES);
   const { api } = await serve(t, { faux: undefined });
   assert.deepEqual(await claudeOffer(api), { id: "claude-agent", available: true, default_model: `agent-model/${CLAUDE}` });
+  const pi = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "pi");
+  assert.equal(pi.default_model, `agent-model/${CLAUDE}`);
+  assert.ok(!pi.models.includes(CLAUDE), "a bare gateway id is not a provider/model picker entry");
+  assert.ok(pi.effort_levels.includes("high"), "the resolved default still has a native reasoning level");
+  assert.deepEqual(pi.model_effort_levels[pi.default_model], pi.effort_levels);
   // Capped: a cap is kept only on a priced model, so a run on an unpriced one would be refused before it starts.
   const saved = await api("POST", "/agents", agent("claude-gw", { harness: "claude-agent", max_cost_usd: 1 }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));

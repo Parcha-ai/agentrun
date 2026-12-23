@@ -35,7 +35,7 @@ import { connect } from "node:net";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION || "0.172.0"));
+  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION || "0.179.0"));
   process.exit(0);
 }
 const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
@@ -626,7 +626,7 @@ import { connect } from "node:net";
 import { writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION || "0.172.0"));
+  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION || "0.179.0"));
   process.exit(0);
 }
 const sock = args[args.indexOf("--remote") + 1].slice("unix://".length);
@@ -1783,7 +1783,7 @@ test("a create refused for the computer, not its size, is not sent again with a 
 test("agentrun claude's own agent is made with the background tools too", { timeout: 60_000 }, async (t) => {
   const { seen, base, env, dir } = await cloudWith(t, "claude-tools", {});
   const claude = join(dir, "claude");
-  writeFileSync(claude, '#!/bin/sh\necho "2.1.286 (Claude Code)"\n');
+  writeFileSync(claude, '#!/bin/sh\necho "2.1.355 (Claude Code)"\n');
   chmodSync(claude, 0o755);
   const out = await cli(env, ["claude", "--base-url", base, "--claude", claude], { cwd: join(dir, "plain") });
   assert.deepEqual(seen.agents.map((made) => [made.definition.name, made.definition.harness, made.definition.tools, made.definition.instructions]), [["claude", "claude-agent", OWN_TOOLS, TODAY.replaceAll("Codex", "Claude Code").replace("agentrun codex", "agentrun claude")]], out.err);
@@ -1796,7 +1796,7 @@ test("agentrun claude's own agent is made with the background tools too", { time
 function ownCodex(dir, version) {
   const bin = join(dir, "own-bin");
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, "codex"), FAKE_CODEX.replace('process.env.FAKE_CODEX_VERSION || "0.172.0"', JSON.stringify(version)));
+  writeFileSync(join(bin, "codex"), FAKE_CODEX.replace('process.env.FAKE_CODEX_VERSION || "0.179.0"', JSON.stringify(version)));
   chmodSync(join(bin, "codex"), 0o755);
   return bin;
 }
@@ -1862,7 +1862,7 @@ test("a codex of another version: the pinned one runs from the cache; a package 
 
   const refused = await cli(env, ["codex", "--agent", "coder", "--base-url", base], { cwd: dir });
   assert.equal(refused.code, 1, refused.err);
-  assert.match(refused.err, /your codex is 0\.170\.0 and the session runs 0\.172\.0/);
+  assert.match(refused.err, /your codex is 0\.170\.0 and the session runs 0\.179\.0/);
   assert.match(refused.err, /is not the pinned one/);
   assert.deepEqual(asked, [`/@openai/codex/-/codex-${CODEX_VERSION}-${platform}.tgz`]);
   assert.deepEqual(seen.requests, [], "no run started for a TUI that cannot run");
@@ -2337,7 +2337,7 @@ import { connect } from "node:net";
 import { existsSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli 0.172.0");
+  console.log("codex-cli 0.179.0");
   process.exit(0);
 }
 const launches = process.env.SAW + ".launches";

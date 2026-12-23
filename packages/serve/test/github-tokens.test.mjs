@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { connect, connectable, deliver, firstInput, PUBLIC, storeOf } from "./github-support.mjs";
 import { agent, follow, serve } from "./support.mjs";
-import { firings } from "./trigger-support.mjs";
+import { firings, until } from "./trigger-support.mjs";
 
 const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 
@@ -67,6 +67,31 @@ test("an inline preview of a github_app server lists its tools with a token of t
   assert.equal(preview.status, 200, JSON.stringify(preview.body));
   assert.ok(preview.body.tools.some((tool) => tool.name === "add"));
   assert.deepEqual(listingTokens(server).map((entry) => entry.repositories ?? null), [null, ["widgets"]], "with a token of one repository (the first only found it, and is revoked)");
+});
+
+test("the App's token that lists a server's tools leaves a run's kept listing as it was built, so the next list does not build it again", { timeout: 120_000 }, async (t) => {
+  const { server, fake } = await withGitHubMcp(t);
+  assert.equal((await server.api("POST", "/agents", agent("one"))).status, 201);
+  const started = await server.api("POST", "/agents/one/runs", { input: { content: "What is six times seven?" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await follow(server.api, started.body.run_id, ["completed", "failed"]);
+  const store = await storeOf(t, server);
+  const kept = async () => {
+    assert.deepEqual((await server.api("GET", "/runs")).body.runs.map((item) => item.run_id), [started.body.run_id]);
+    return (await store.runs.listings([started.body.run_id]))[0];
+  };
+  // The run may still write as it is released: listed until a list leaves its listing current.
+  const before = await until(async () => {
+    const read = await kept();
+    return read.listing && !read.behind && read;
+  }, 15_000, "the run's listing never settled");
+  const minted = listingTokens(server).length;
+  const preview = await server.api("POST", "/settings/mcp-servers/preview", { url: fake.url, auth: { type: "github_app", headers: { "X-MCP-Tools": "add" } } });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.ok(listingTokens(server).length > minted, "the preview made a token");
+  const after = await kept();
+  assert.equal(after.listing.cut, before.listing.cut, "the token is no part of what the listing was cut of");
+  assert.deepEqual([after.listMark, after.behind], [before.listMark, false], "and it was not built again");
 });
 
 test("a github_app server moved off GitHub's hosted MCP is refused on url, and nothing reaches the new address: neither its static headers nor a token", { timeout: 60_000 }, async (t) => {

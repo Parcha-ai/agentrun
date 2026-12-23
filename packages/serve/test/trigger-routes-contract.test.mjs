@@ -114,7 +114,8 @@ test("a keyed webhook create shows a minted secret once, with the same replay af
   await restart();
   await request("POST", "", 201, retry, { body, key: "once", replay: true });
   assert.equal(create.mock.callCount(), 1);
-  assert.deepEqual(create.mock.calls[0].arguments, [body]);
+  const [sent, { receipt }] = create.mock.calls[0].arguments;
+  assert.deepEqual([sent, receipt.scope], [body, "triggers.create"]);
   await request("POST", "", 201, {
     ...trigger, secret: signed, secret_set: true,
     note: "Open the console to see this trigger's signing secret once: rotate it there.",

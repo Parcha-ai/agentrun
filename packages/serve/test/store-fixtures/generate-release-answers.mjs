@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
+import { withChanges } from "../fixtures/timeline-changes.mjs";
 import { fixtureTime } from "./seed-release-store.mjs";
 
 const fixtures = dirname(fileURLToPath(import.meta.url));
@@ -33,7 +34,8 @@ async function record(version, data, backup) {
   assert.ok(rows.length > 0, `${version}: seeded runs`);
 
   const { startServe } = await import("../../dist/index.js");
-  // Fix the server clock and its public links at the source. Keep the response text as served.
+  // Fix the server clock and its public links at the source. Keep the response text as served,
+  // but for a timeline's cursor: it carries a mark each server draws, so it is kept as the change it names.
   const server = await startServe({ data, port: 0, host: "127.0.0.1", publicUrl: "https://runs.example.test",
     accounts: false, runnerApart: true, learning: "off", probeContainer: { where: "host" } });
   try {
@@ -51,7 +53,7 @@ async function record(version, data, backup) {
       assert.equal(run.status, purgedAt === null ? 200 : 410, `${path}: ${run.body}`);
       assert.equal(timeline.status, run.status, `${path}/timeline: ${timeline.body}`);
       assert.ok((purgedAt === null ? [200, 404] : [410]).includes(graph.status), `${path}/graph: ${graph.body}`);
-      answers.push({ id, run, listItem: items.get(id) ?? null, graph, timeline });
+      answers.push({ id, run, listItem: items.get(id) ?? null, graph, timeline: { ...timeline, body: withChanges(timeline.body, Number(fixtureTime)) } });
     }
     return `[\n${answers.map((row) => JSON.stringify(row)).join(",\n")}\n]\n`;
   } finally {

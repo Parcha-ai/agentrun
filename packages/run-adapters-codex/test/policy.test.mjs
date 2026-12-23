@@ -597,6 +597,19 @@ test("exec is offered after a script that finished when Codex's header and the p
   assert.deepEqual(offered(forwarded), ['exec', 'wait']);
 });
 
+test("Codex's own tool_search, which it adds for a model it runs without code mode, is dropped and the host's tools go on; asked for by name it is refused", async () => {
+  const { p, forwarded } = await proxy();
+  const lookup = { type: 'function', name: 'lookup', description: 'Looks a word up.', parameters: { type: 'object', properties: {} } };
+  const search = { type: 'tool_search', description: 'Searches the tools.' };
+  const { input: _input, ...rest } = RECORDED_REQUEST;
+  const body = { ...rest, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }], tools: [search, lookup] };
+  const r = await send(p.url, { body });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(forwarded[0].body.tools.map((tool) => tool.name ?? tool.type), ['lookup']);
+  assert.equal((await send(p.url, { body: { ...body, tool_choice: { type: 'tool_search' } } })).status, 400);
+  assert.equal(forwarded.length, 1);
+});
+
 // Codex's own web search, live: the request the pinned CLI sent with `web_search = "live"` on the session's generated
 // config, recorded behind a loopback server with its ids replaced (test/fixtures/responses-request-web-search-live.json).
 const LIVE_REQUEST = JSON.parse(fixture('responses-request-web-search-live.json'));

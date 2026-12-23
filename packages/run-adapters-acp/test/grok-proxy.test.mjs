@@ -14,7 +14,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_BUILTINS, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
@@ -157,14 +157,16 @@ test("a turn's step reaches the provider with its credential and the API's versi
   assert.equal((await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).length, 1);
 });
 
-test("with no agent file Grok offers its 21 tools: the 19 built-ins are taken out, so the model is offered GetMcpTools and CallMcpTool alone", async (t) => {
-  const { origin, post } = await started(t);
+test('a request that offers Grok\'s built-ins, as it does without our agent file, or any one of them, is refused unsent and unbooked', async (t) => {
+  const { origin, post, ends } = await started(t);
   const body = recorded('turnAllTools');
   assert.equal(body.tools.length, 21);
-  assert.equal((await post(body)).status, 200);
-  assert.deepEqual(origin.messages()[0].body.tools.map((tool) => tool.name), GROK_MCP_TOOLS);
-  assert.equal(GROK_BUILTINS.size, 19);
-  assert.deepEqual(body.tools.map((tool) => tool.name).filter((name) => !GROK_BUILTINS.has(name)), GROK_MCP_TOOLS);
+  assert.equal((await post(body)).status, 403);
+  const own = body.tools.filter((tool) => GROK_MCP_TOOLS.includes(tool.name));
+  assert.equal(own.length, 2);
+  for (const tool of body.tools) if (!own.includes(tool)) assert.equal((await post({ ...body, tools: [...own, tool] })).status, 403, tool.name);
+  assert.equal(origin.messages().length, 0);
+  assert.equal(ends.length, 0);
 });
 
 test("Grok's title, summary and later-title side calls are answered here with a 400: never sent, never booked", async (t) => {

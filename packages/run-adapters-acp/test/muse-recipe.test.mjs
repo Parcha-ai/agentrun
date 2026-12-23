@@ -29,6 +29,7 @@ test("the recipe file runs `<binary> acp` with its shell and writes off and its 
   assert.deepEqual(file.quirks, { permissionTie: 'toolCallId', tieKinds: { write: 'edit', edit: 'edit', bash: 'execute', web_fetch: 'fetch' }, workMarker: '.git' });
   assert.deepEqual(file.billing, { kind: 'proxy' });
   assert.deepEqual(file.state, ['.local/share/muse/sessions']);
+  assert.deepEqual(file.mcpConfigs, ['~/.config/muse/settings.json', '.mcp.json'], 'one name for our server across starts, checked against these');
   assert.equal(file.files, undefined, 'its settings are written per start, once the proxy is up');
 });
 

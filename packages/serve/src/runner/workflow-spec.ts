@@ -1,4 +1,5 @@
 import { turnRate } from "../turn-rates.js";
+import { outsideEventNote } from "../run-manifest.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // The claim-time builder for a workflow run on the runner: it turns a claim (plus the run's launch, row and revision) into
 // the WorkflowRunSpec the workflow loop runs (createWorkflowLoop(specOf)). This is where the run's money lives, the same
@@ -33,7 +34,12 @@ import { absorbedProviders } from "../prices.js";
 import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
+import { wireName } from "../catalog.js";
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
+import { builtInEffect } from "../read-tools.js";
+import { isMcpName } from "../tool-names.js";
+import type { ClaimMcp } from "./mcp-run.js";
+import { callMcpNode, mcpEffectClass, mcpNodeTool, toldOfUnknown, type WorkflowMcpDeps, workflowMcpOf } from "./workflow-mcp.js";
 import { hostDecisionCharger } from "../jev-operator.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { loadArchilSettings } from "../archil-settings.js";
@@ -177,7 +183,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 }
 
 /** What the claim-time builder reads and wires. */
-export interface WorkflowSpecDeps extends DirectDeps {
+export interface WorkflowSpecDeps extends DirectDeps, WorkflowMcpDeps {
   readonly webResult?: import("../web-result.js").WebResult;
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
@@ -345,8 +351,10 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const read = await readClaim(deps, claim.runId);
     // Model nodes bind tools from the same NODE_TOOLS set used by workflow saves and capabilities. Each passes through
     // the run's ToolHost and gate. A stored revision that names an unsupported tool is refused before starting.
-    const nodeNames = workflowTools(workflowNodes(read.workflow, inspectWorkflow(read.workflow))).nodes;
-    const unbound = nodeNames.find((name) => !NODE_TOOLS.includes(name));
+    // An MCP tool they name is the claim's MCP's (workflow-mcp.ts), as a call node's is.
+    const named = workflowTools(workflowNodes(read.workflow, inspectWorkflow(read.workflow)));
+    const nodeNames = named.nodes;
+    const unbound = nodeNames.find((name) => !NODE_TOOLS.includes(name) && !isMcpName(name));
     if (unbound !== undefined) throw new Error(nodeToolUnboundText(unbound));
     // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor before the workflow runs.
     if (deps.sealKey) await holdStored(redact, deps.store, deps.sealKey, deps.data);
@@ -493,7 +501,16 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       beforeResume: () => {},
       beforeRelease: () => {},
     };
-    const nodeBindings = await bindNodeTools(nodeNames, nodeHost);
+    // The MCP servers whose tools the workflow's nodes name, on the run's pin: their credentials opened for this claim
+    // alone, dropped at its release. A build that throws lets go of them with the rest (spec-holds.ts `passed`).
+    // The runner's store and claim whole: a test that hands less names no MCP tool.
+    let root: Harness | undefined;
+    const mcp = await workflowMcpOf({
+      deps: { ...deps, store: deps.store as Store }, claim: claim as Claim, grants: [...new Set([...named.nodes, ...named.calls])].filter(isMcpName), launch: read.launch,
+      toolSettings: (claimed.revision.body as WorkflowBody & { toolSettings?: unknown }).toolSettings, redact, work: () => claimed.work, harness: () => root,
+    });
+    holds.hold({ passed: mcp });
+    const nodeBindings = await bindNodeTools(nodeNames, nodeHost, mcp);
     // Each node tool as the node gets it and the registry holds it: booked on the run's one ledger (bookedNodeTools), in an
     // extension of its own; the binding's raw extension (installed through `installed`) is never put in the registry. Its
     // answer, and a throw's words, pass the run's one redactor (tools.ts answersCutInside) before the node's model or the
@@ -505,12 +522,13 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       const tools = (booked.tools as ToolRegistration[]).map((tool) => answersCutInside(tool, redact));
       nodeTools.set(name, { tools, extensions: [defineExtension({ name: `node-tool-${name}`, tools: tools as unknown as ToolRegistration[] })] });
     }
-    const nodePolicy = callPolicyOf(deps.store, claim.runId, claimed);
+    const nodePolicy = callPolicyOf(deps.store, claim.runId, claimed, mcp);
     const tierModel = (tier: string | undefined): CapModel | undefined => (providers.get((tier as Tier | undefined) ?? "default") ?? providers.get("default"))?.capModel;
 
+    // A trigger's event is data in the state, which any step may read: each model step is told where it came from.
+    const operatorSystem = [read.launch?.operatorSystem, outsideEventNote(claimed.input, read.launch?.inputOrigin)].filter(Boolean).join("\n\n") || undefined;
     // The run's completer for a call node's `llm` tool: one completion on the run's models, its tier's model (the proxy
     // books it under the cap like a model node's).
-    const operatorSystem = read.launch?.operatorSystem;
     const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never, operatorSystem);
 
     // In a run's own process only its parent runner can read the trigger.
@@ -550,7 +568,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // would book beside the run's ledger), and the run's gate over them by name (main's registry.install).
           sharedExtensions: [nodeToolGate(nodeNames, nodePolicy, { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }), ...[...nodeTools.values()].flatMap((binding) => binding.extensions)],
           nodeTool: (name) => nodeTools.get(name),
-          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve(), { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }),
+          effectOf: (tool) => (typeof tool === "string" && isMcpName(tool) ? mcpEffectClass(mcp, tool) : builtInEffect(tool)),
+          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed, mcp), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve(), { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }, mcp),
           workRoot: claimed.workRoot,
           // Code nodes run each in an engine of its own (code-wasm.ts), on every server alike: its randomness seeded from the
           // run, its run and what it cost on the node log as a `code` effect, and one that did not run to an outcome ends
@@ -567,7 +586,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // Once the engine has admitted it, each call's most cost is held on the run's one ledger (holdAtEffects): a hold
           // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable; on a
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
-          cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
+          // An MCP write no answer came back for ends the run in words that name it (toldOfUnknown).
+          cap: pauseAtEffects(holdAtEffects(toldOfUnknown(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), loopHooks.outcomeUnknown), {
             paid: () => paidTools,
             holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
             park: parkAt,
@@ -578,6 +598,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         return workflowHost(hostDeps) as { extensions: readonly Extension[]; host: never };
       },
       harnessReady: async (harness, context) => {
+        root = harness;
         // The run marked as working in a folder of its own (workFolderOf), or in its folder on the run's disk (diskFolderOf),
         // committed before its workflow begins, so a run begun on this build is never taken for one begun before.
         if (claimed.markOwnFolder) await writeOwnFolderMark(harness, context, claimed.onDisk === true ? { onDisk: true } : {});
@@ -626,11 +647,17 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         // The run's paid tool calls on the same cap (TOOL_SESSION): a call node's hold before its admission, and the paid
         // request it makes, as an agentic run's tool calls book (paidStep).
         paidTools = await run.tools(await sessions.open(TOOL_SESSION), { flush: () => deps.store.flush() });
-        if (direct !== undefined) await recoverDirectCuts(direct, paidTools, pendingToolSteps(await sessions.read(TOOL_SESSION)));
+        if (mcp?.recoverCuts || direct !== undefined) {
+          const steps = pendingToolSteps(await sessions.read(TOOL_SESSION));
+          if (steps.length) await mcp?.recoverCuts?.(steps);
+          if (direct !== undefined) await recoverDirectCuts(direct, paidTools, steps);
+        }
         nodeLog = await sessions.open(NODE_LOG_SESSION);
         hooks.setPort(booking.models as never);
       },
       settle: async () => {
+        // A paid MCP step a call left open is booked at its hold first, so the end's cost holds it.
+        await mcp?.settleOpen();
         const left = await hooks.bookingsSettled();
         // Past the bound: the end or the pause is written, and each request still unbooked counts at its hold and bound
         // (never less).
@@ -639,6 +666,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       release: async () => {
         await flushDirect(direct);
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
+        mcp?.release();
         await holds.release();
       },
       // The run's folder under the machine's temporary folder goes with its end; a parked or paused run keeps it.
@@ -999,7 +1027,8 @@ function reservedBooking(held: Reservation): PaidBooking {
  *     than its hold (an `llm` answer priced at its usage). On a run its host never raises (`raises` "never",
  *     RunLaunch.raises), a paid tool's call (a Parallel search or extract) refused for room ends as the call's failure
  *     instead, in words that name no raise (paid-calls.ts unraisedOf), and nothing parks; an `llm` call's hold, a model
- *     request's, is held and parks as ever.
+ *     request's, is held and parks as ever. An MCP tool's call is priced as it is sent, so its refusal for room comes from
+ *     the call itself, nothing sent, and ends held the same way.
  *   - `effect`, outside the driver: an effect this process ended held parks the run (`park`, as a model request's refusal
  *     does) once that end is durable (`flush`), and waits on the node's signal. One an earlier claim ended held (its
  *     receipt, replayed) is the park that claim made: the call goes again, a new effect judged at this claim's cap. */
@@ -1049,7 +1078,22 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
         const tool = params.node.tool;
         const paid = deps.paid();
         const hold = tool && paid ? deps.holdOf(tool, params.input ?? {}) : undefined;
-        if (!hold || hold.usd <= 0 || !paid) return inner(params);
+        /** The end of a call refused for room, nothing sent: an outcome a continuation never answers a call from
+         *  (`ok: false`, a returned failure). */
+        const heldFor = (refused: CapRefused) => {
+          const outcome = { ok: false, [CAP_HELD]: refused.message, held_at: Date.now() };
+          heldHere.set(outcome, refused);
+          return outcome;
+        };
+        if (!hold || hold.usd <= 0 || !paid) {
+          try {
+            return await inner(params);
+          } catch (error) {
+            // An MCP call is priced as it is sent (workflow-mcp.ts callMcpNode), so its refusal for room comes from inside.
+            if (error instanceof CapRefused && !error.forGood) return heldFor(error);
+            throw error;
+          }
+        }
         const call = `${params.node.label}@${params.executionPath ?? ""}`;
         // Keyed by the effect the driver admitted, so a later claim never writes a second hold under the same id.
         const id = `${call}#${params.effect?.id ?? `hold${(seq += 1)}`}`;
@@ -1062,10 +1106,7 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
             // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.
             const unraised = deps.raises === "never" && !hold.llm ? unraisedOf(error) : undefined;
             if (unraised !== undefined) return failed(params.node.label, unraised);
-            // Held, nothing sent: an outcome a continuation never answers a call from (`ok: false`, a returned failure).
-            const outcome = { ok: false, [CAP_HELD]: error.message, held_at: Date.now() };
-            heldHere.set(outcome, error);
-            return outcome;
+            return heldFor(error);
           }
           return failed(params.node.label, (error as Error)?.message ?? String(error));
         }
@@ -1105,12 +1146,12 @@ export const releaseCallHold = async (): Promise<void> => {
 
 /** `quota`: a tool quota of the run's covers the tool (tool-quotas.ts), which a workflow's node cannot keep (it counts no
  *  call and waits for no person): the call is refused after a deny, in that quota's words (quotaNodeText). */
-type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2]; quota?: NonNullable<RunLaunch["toolQuotas"]>[number] }>;
+type CallPolicy = (tool: string, args?: unknown) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2]; quota?: NonNullable<RunLaunch["toolQuotas"]>[number]; /** Why the gate refuses this call of an MCP tool its setting allows: an argument its setting pins. */ refused?: string }>;
 
 /** Each call checks the revision's tool settings and approvals over a fresh read of server settings. A deny or ask
  *  set during a run takes effect at its next call. If the first read fails, every tool asks and the call node is refused.
  *  After a successful read, a failed read keeps the last settings marked unread, so their denies still apply. */
-function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Claimed): CallPolicy {
+function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Claimed, mcp?: ClaimMcp): CallPolicy {
   // Nothing read yet: unread, so a policy asked before the first read fails closed too.
   let current: Awaited<ReturnType<typeof loadToolSettings>> = { settings: {}, problems: [], unreadable: true };
   // Only the permission is read here: a workflow never parks, so whether anyone can answer an ask plays no part. A
@@ -1118,13 +1159,15 @@ function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Cl
   // The gate reads nothing in the run's folder; it names it as an agentic run's gate does (adapter-run-spec.ts
   // adapterRunGate): on the run's Archil disk, as a computer names it.
   const folder = claimed.onDisk ? COMPUTER_ROOT : claimed.workRoot;
-  const gate = runGate({ root: folder, work: folder, facts: undefined }, runId, claimed.revision as never, () => current, true);
+  const gate = runGate({ root: folder, work: folder, facts: undefined, ...(mcp ? { effectOf: (name) => mcp.effectOf(name), argumentsOf: (name) => mcp.argumentsOf(name) } : {}) }, runId, claimed.revision as never, () => current, true);
   const quotas = claimed.toolQuotas ?? [];
-  return async (tool) => {
+  return async (tool, args) => {
     current = await storeSettings(store);
     const keys = quotas.length ? quotaKeysOf([tool, gate.askedAs(tool)]) : undefined;
     const quota = keys && quotas.find((one) => quotaCovers(one, keys, undefined));
-    return { permission: gate.policy(tool), denyFrom: gate.denyFrom(tool), ...(quota ? { quota } : {}) };
+    const permission = gate.policy(tool);
+    const verdict = isMcpName(tool) && permission === "allow" ? await gate.decide(tool, args ?? {}) : undefined;
+    return { permission, denyFrom: gate.denyFrom(tool), ...(quota ? { quota } : {}), ...(typeof verdict === "object" ? { refused: verdict.deny } : {}) };
   };
 }
 
@@ -1163,7 +1206,7 @@ const toolFailed = (output: unknown): boolean => output !== null && typeof outpu
 
 /** A call node with `via: "tool"` takes its effect from the node-tool table and uses the run's context. Paid model
  *  requests book under the run's cap. The loop reads the effect's CAP_HELD or TOOL_FAILED outcome. */
-function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
+function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing: CallTracing, mcp?: ClaimMcp): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
     const maxTokens = reservations.getStore()?.hold.llm?.defaultMaxTokens;
@@ -1172,14 +1215,15 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
   };
   // A line the node log could not take (the claim lost meanwhile) costs the graph a line, never the call.
   const logged = (line: NodeLine) => log(line).catch(() => undefined);
-  return (async ({ node, input, signal, deadlineAt, executionPath, item }: { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; deadlineAt?: number; executionPath?: string; item?: { index: number } }) => {
+  return (async ({ node, input, signal, deadlineAt, executionPath, item, effect: effectId }: { effect?: { id: string }; node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; deadlineAt?: number; executionPath?: string; item?: { index: number } }) => {
     // The call's ledger: its paid request books on the run's one ledger, on the hold taken before the call (holdAtEffects)
     // when it has one. No pause: a refusal inside an admitted effect fails the call, never parks the run there.
     const held = heldBooking();
     const paid = paidTools();
-    const ledger = held ? { call: held.call, record: async () => {}, paid: held.paid } : paid ? { call: `${node.label}@${executionPath ?? ""}`, record: async () => {}, paid } : undefined;
+    const ledger = held ? { call: held.call, record: async () => {}, paid: held.paid } : paid ? { call: `${node.label}@${executionPath ?? ""}`, record: async () => {}, paid, ...(claimed.raises ? { raises: claimed.raises } : {}) } : undefined;
     const effect = node.via === "tool" && node.tool ? toolOf(node.tool)?.effect : undefined;
-    if (!effect) throw new Error(`call node "${node.label}": agentrun-serve runs no tool ${node.tool ?? `via ${node.via}`}`);
+    const mcpTool = node.via === "tool" && node.tool !== undefined && isMcpName(node.tool) ? node.tool : undefined;
+    if (!effect && !mcpTool) throw new Error(`call node "${node.label}": agentrun-serve runs no tool ${node.tool ?? `via ${node.via}`}`);
     // The run's graph reads each effect's start and end from the node log.
     const at = { path: executionPath ?? null, item: item?.index ?? null, tool: node.tool!, label: node.label };
     const call = async (): Promise<unknown> => {
@@ -1191,11 +1235,12 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
       // Check permission at the call. A deny uses the gate's refusal message. An ask also refuses immediately because
       // call nodes cannot wait for approval.
       try {
-        const { permission, denyFrom, quota } = await policy(node.tool!);
+        const { permission, denyFrom, quota, refused } = await policy(node.tool!, input);
         if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
+        if (refused !== undefined) throw new Error(refused);
         if (quota) throw new Error(quotaNodeText(node.tool!, quota));
         if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
-        const output = await effect(input, { signal, env, redact: tracing.redact, work: claimed.workRoot, workspace: claimed.work, complete: completeHeld, ...(ledger ? { ledger } : {}) });
+        const output = mcpTool !== undefined ? await callMcpNode(mcp, mcpTool, input, { callId: effectId?.id ?? `${node.label}@${executionPath ?? ""}`, signal, ...(ledger ? { ledger } : {}) }) : await effect!(input, { signal, env, redact: tracing.redact, work: claimed.workRoot, workspace: claimed.work, complete: completeHeld, ...(ledger ? { ledger } : {}) });
         await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
         return output;
       } catch (error) {
@@ -1210,11 +1255,14 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
         // logged failed, the safe side, even for a cut that lands at or past deadlineAt during a hold. Its words are what
         // the cut threw (the sibling's failure, the stop's reason), never read for this.
         const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
-        const cut = abortedAt !== undefined && !timedOut && (deadlineAt === undefined || abortedAt < deadlineAt);
+        // One the cap has no room for is stopped too: nothing was sent, and the call goes again after a raise.
+        const noRoom = error instanceof CapRefused && !error.forGood;
+        const cut = noRoom || (abortedAt !== undefined && !timedOut && (deadlineAt === undefined || abortedAt < deadlineAt));
         // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
         // marked cut.
         await logged({ t: "effect.end", ...at, status: cut ? "stopped" : "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
-        if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
+        // A write no answer came back for is no failure to record: the driver keeps it unknown and never sends it again.
+        if (noRoom || signal.aborted || (error as Error)?.name === "AbortError" || (error as { code?: unknown } | null)?.code === "FROZEN_EFFECT_UNKNOWN") throw error;
         return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
       } finally {
         signal.removeEventListener("abort", onAbort);
@@ -1406,9 +1454,13 @@ function tiersOf(workflow: Workflow): Tier[] {
 export const nodeToolUnboundText = (tool: string): string => `${nodeToolUnbound(tool)}; this run cannot start here.`;
 
 /** Bind the claim's model-node tools through the run's ToolHost, using its keys and tool plane. */
-async function bindNodeTools(names: readonly string[], host: ToolHost): Promise<Map<string, ToolBinding>> {
+async function bindNodeTools(names: readonly string[], host: ToolHost, mcp?: ClaimMcp): Promise<Map<string, ToolBinding>> {
   const bound = new Map<string, ToolBinding>();
   for (const name of names) {
+    if (isMcpName(name)) {
+      bound.set(name, { extensions: [], tools: [mcpNodeTool(mcp, name)] } as unknown as ToolBinding);
+      continue;
+    }
     const entry = toolOf(name);
     if (!entry?.nodes) throw new Error(nodeToolUnboundText(name));
     bound.set(name, await entry.bind(host));
@@ -1421,9 +1473,10 @@ async function bindNodeTools(names: readonly string[], host: ToolHost): Promise<
 function nodeToolGate(names: readonly string[], policy: CallPolicy, tracing?: CallTracing): Extension {
   return defineExtension({
     name: "tool-gate",
-    wraps: [...names].map((name) => wrapTool({ name } as ToolRegistration, (inner: ToolRegistration) => ({
+    // An MCP tool is offered by its wire name and decided by its catalog name, the one its settings are kept under.
+    wraps: [...names].map((name) => wrapTool({ name: offeredAs(name) } as ToolRegistration, (inner: ToolRegistration) => ({
       ...inner,
-      execute: tracedNodeCall(inner.name, tracing, gatedNodeCall(inner.name, policy, inner.execute as GatedExecute)),
+      execute: tracedNodeCall(name, tracing, gatedNodeCall(name, policy, inner.execute as GatedExecute)),
     } as ToolRegistration))),
   });
 }
@@ -1457,12 +1510,12 @@ type MemoApi = { memo(name: string, context: Context): Promise<unknown>; memo(na
 export function gatedNodeCall(name: string, policy: CallPolicy, execute: GatedExecute): GatedExecute {
   return async (args, api, context) => {
     const task = api as unknown as MemoApi;
-    const { permission, denyFrom, quota } = await policy(name);
-    if (permission !== "allow" || quota) {
+    const { permission, denyFrom, quota, refused } = await policy(name, args);
+    if (permission !== "allow" || quota || refused !== undefined) {
       // A call an earlier attempt of which this gate let through may have reached its host: whatever refuses it now, its
       // effect is not known, never "not run".
       const ran = (await task.memo(LET_THROUGH, context as unknown as Context)) === true ? "unknown" : "no";
-      return forModel(permission === "deny" ? deniedText(name, undefined, denyFrom, ran) : quota ? quotaNodeText(name, quota, ran) : modelNodeAskText(name, ran), { isError: true });
+      return forModel(permission === "deny" ? deniedText(name, undefined, denyFrom, ran) : refused !== undefined ? refused : quota ? quotaNodeText(name, quota, ran) : modelNodeAskText(name, ran), { isError: true });
     }
     await task.memo(LET_THROUGH, true, context as unknown as Context);
     return execute(args, api, context);
@@ -1489,12 +1542,14 @@ function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined,
 /** The tool names a workflow's model node offers its model: the node's `submit` (SUBMIT_TOOL) and every tool the
  *  workflow's model nodes name. */
 export function nodeOffer(workflow: Workflow): string[] {
-  return [...new Set([SUBMIT_TOOL, ...workflowTools(workflowNodes(workflow, inspectWorkflow(workflow))).nodes])];
+  return [...new Set([SUBMIT_TOOL, ...workflowTools(workflowNodes(workflow, inspectWorkflow(workflow))).nodes.map(offeredAs)])];
 }
+/** The name a model node's tool is offered to its model by: an MCP tool's wire name, any other's own. */
+const offeredAs = (name: string): string => (isMcpName(name) ? wireName(name) : name);
 
 function toolsOf(workflow: Workflow): string[] {
   // Register the workflow's named call tools from CALL_TOOLS. Startup validation rejects unsupported names.
-  return workflowTools(workflowNodes(workflow, inspectWorkflow(workflow))).calls.filter((name) => CALL_TOOLS.includes(name));
+  return workflowTools(workflowNodes(workflow, inspectWorkflow(workflow))).calls.filter((name) => CALL_TOOLS.includes(name) || isMcpName(name));
 }
 
 const providerId = (tier: Tier): string => `workflow-session-${tier}`;

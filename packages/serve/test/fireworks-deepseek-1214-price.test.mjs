@@ -1,6 +1,7 @@
 // DeepSeek V4.1 Flash 1214 on Fireworks costs $0.15 input, $0.003 cached input and $0.60 output a million tokens
-// (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21), a cache write billed as input. pi-ai 1.8.0 does not list
-// it, so serve adds its own row (local-models.ts ADDED_MODELS, GATEWAY_PRICE_IDS); without it a capped run on a gateway's
+// (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21), a cache write billed as input. pi-ai 1.11.0
+// lists that write at $0 and the model as accounts/fireworks/models/deepseek-v4p1-flash-1214 alone, so serve sets both
+// (local-models.ts PRICE_OVERRIDES, GATEWAY_PRICE_IDS); without them a capped run on a gateway's
 // fireworks/deepseek-v4.1-flash-1214 is refused for having no price. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -30,4 +31,14 @@ test("a request on it is priced as the gateway bills it, its uncached prompt cou
   // 40,000 x $0.15 + 60,000 x $0.003 + 2,000 x $0.60 a million = $0.00738.
   const cost = price(model.modelId, { input: 0, cacheWrite: 40_000, cacheRead: 60_000, output: 2_000 });
   assert.ok(Math.abs(cost - 0.00738) < 1e-9, `${cost}`);
+});
+
+test("the gateway's DeepSeek V4.1 Flash is priced at Fireworks' list, not at the lower price other providers list the same id at", async () => {
+  const catalog = await catalogPrices();
+  // https://docs.fireworks.ai/serverless/pricing, read 2026-12-23.
+  const price = { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0 };
+  for (const id of ["fireworks/deepseek-v4.1-flash", "deepseek-v4.1-flash", "baseten/deepseek-v4.1-flash", "particle/deepseek-v4.1-flash"]) {
+    assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/${id}`, MODEL_PROVIDER), price, id);
+  }
+  assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/fireworks/inkling-2-small`, MODEL_PROVIDER), { input: 0.3, output: 1, cacheRead: 0.03, cacheWrite: 0 });
 });

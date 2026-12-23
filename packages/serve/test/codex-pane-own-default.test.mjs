@@ -94,3 +94,26 @@ test("paneModelRevision moves only a Codex pane's revision that names no model, 
   const flow = { id: "r", agent: "a", parent: null, createdAt: "t", kind: "workflow", body: {} };
   assert.equal(paneModelRevision(flow, "codex"), flow, "a workflow's revision");
 });
+
+test("pane effort follows the selected CLI even when the saved agent uses a different harness", async (t) => {
+  const model = "openai/gpt-6.1-sol";
+  const { server } = await paneServer(t, hosted({ AGENT_MODEL: model, AGENT_MODEL_CODEX: model, AGENT_MODEL_PI: model }));
+  for (const [id, explicit, level, expected] of [
+    ["codex-explicit-max", true, "max", 422],
+    ["codex-saved-max", false, "max", undefined],
+    ["codex-explicit-xhigh", true, "xhigh", "xhigh"],
+    ["codex-saved-xhigh", false, "xhigh", "xhigh"],
+  ]) {
+    const created = await server.api("POST", "/agents", boxed(id, { harness: "pi", model, ...(!explicit ? { thinking: level } : {}) }));
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content: "" }, pane: "codex", ...(explicit ? { effort: level } : {}) });
+    if (expected === 422) {
+      assert.equal(started.status, 422);
+      assert.equal(started.body.error.fields[0].field, "effort");
+    } else {
+      assert.equal(started.status, 202, JSON.stringify(started.body));
+      const launch = readLaunchBody((await server.store.runs.launch(started.body.run_id)).body);
+      assert.equal(launch.effort, expected, id);
+    }
+  }
+});
