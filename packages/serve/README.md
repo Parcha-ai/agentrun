@@ -3243,6 +3243,9 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   and `max_cost_usd` (the run's spending cap).
 - `media_program` with `version: 1`, `language` (`javascript` or `python`) and `code`. The program
   runs in the script jail. It can send selected files to fal.
+  It makes at most 64 media calls: each `media.list`, `search`, `upload`, `run` and `save` counts as one.
+  Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
+  `media_failed`, and files saved and jobs charged before it stay as they are.
 
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as

@@ -4,6 +4,8 @@ import { falModelIdIssue } from "../fal-gateway-models.js";
 // Only host-defined reasons and ledger figures cross the public run boundary. Rebuild
 // the message on read, even if a stored end also carries a summary.
 export const MEDIA_FAILED = "media_failed";
+/** The most media calls one program makes, each list, search, upload, run and save counted as one. */
+export const MEDIA_MAX_CALLS = 64;
 export type MediaFailure =
   | { kind: "jail" | "save_path" | "save_extension" | "save_exists" }
   // The cap's room for a step: the run's own budget spent (`by` absent), or the step's provider allowance and the run's
@@ -12,6 +14,10 @@ export type MediaFailure =
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
   | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "content_policy" | "prompt_empty" }
+  // The program asked for one more media call than a program may make (`limit`), with `finished` calls answered before it.
+  | { kind: "call_limit"; limit: number; finished: number }
+  // The program used its whole script time (`seconds`), waits for a model apart, with `finished` calls answered before it.
+  | { kind: "time_limit"; seconds: number; finished: number }
   | { kind: "submission"; gate?: FalGateRefusal }
   // The caller's own model id, which its sentence names so the caller sees what to change: a model the agent does not list
   // on a server that holds it to its listed models (model_not_listed), and input fields the model's schema does not take,
@@ -45,6 +51,9 @@ export type MediaFailure =
 
 // A refusal of the caller's program or input: running it again as it is fails the same way.
 const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
+// What a program that reached a limit of its own (call_limit, time_limit) keeps, and how to go on from there.
+const KEPT = " Files already saved are kept, and finished calls keep their charges.";
+const REST = " Make the rest in a new program, without repeating the finished calls.";
 // The host refuses a media call before its answer reaches the program, so the refusal ends the run there: a try/catch
 // around the call never sees it. Every call-level sentence says so, as the run declarations do (media-program.ts).
 const ENDS = " The run ended at this call: a try/catch around a media call does not continue past a refused one.";
@@ -58,12 +67,12 @@ const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "U
 export const GATEWAY_REFUSED_WORDS = "Media submission refused. No job was made for that step.";
 
 /** The kinds that are the caller's own program or input, each by name: an error in its own code, a second media call
- *  before the first finished, inline data, invalid arguments, a disk path, a malformed or retired model id or one its
+ *  before the first finished, more media calls or script time than a program may take (call_limit, time_limit), inline data, invalid arguments, a disk path, a malformed or retired model id or one its
  *  catalog row says fal does not have (model_unknown), fal's refusal of its input (model_input), its provider's content
  *  policy's refusal of it (content_policy), an empty prompt, a catalog query it made wrong, a model the agent does not list, input fields its schema does not take, and an output
  *  path or name it gave that is reserved, does not match or is taken. A kind not named here is never the caller's. */
 const CALLER_KINDS: ReadonlySet<MediaFailure["kind"]> = new Set<MediaFailure["kind"]>([
-  "program", "sequential", "inline_data", "arguments", "disk_path", "model_unknown", "model_input", "content_policy", "prompt_empty",
+  "program", "sequential", "call_limit", "time_limit", "inline_data", "arguments", "disk_path", "model_unknown", "model_input", "content_policy", "prompt_empty",
   "catalog_query", "model_not_listed", "input_fields", "save_path", "save_extension", "save_exists",
 ]);
 
@@ -130,6 +139,16 @@ function mediaSentence(reason: MediaFailure): { code: string; retryable: boolean
       return refused("The media program stopped on an error in its own code: a syntax error or an uncaught exception. Fix the script and run it again.");
     case "sequential":
       return refused("The media program made a second media call before the first one finished. Await each media call sequentially, without Promise.all or gather.");
+    case "call_limit": {
+      const { limit, finished } = reason;
+      if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(finished) || finished < 0) return undefined;
+      return refused(`The media program reached its limit of ${limit} media calls: ${finished} finished, and the next one was not made. Each media.list, search, upload, run and save counts as one call.` + KEPT + REST + ENDS);
+    }
+    case "time_limit": {
+      const { seconds, finished } = reason;
+      if (!Number.isSafeInteger(seconds) || seconds < 1 || !Number.isSafeInteger(finished) || finished < 0) return undefined;
+      return refused(`The media program used all of its ${seconds} seconds of script time: ${finished} media calls finished. The script runs again from its start at each call, so its own work counts each time. Waiting for a model does not count.` + KEPT + REST);
+    }
     case "inline_data":
       return refused("Use a media file reference instead of inline data. Stage the file with media.upload and pass the asset it returns. Nothing was sent." + ENDS);
     case "arguments":

@@ -41,7 +41,7 @@ import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
-import { MEDIA_FAILED } from "./runner/media-failure.js";
+import { MEDIA_FAILED, MEDIA_MAX_CALLS } from "./runner/media-failure.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
@@ -5771,7 +5771,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         version: { const: 1 }, language: { enum: ["javascript", "python"] },
         code: { type: "string", minLength: 1, maxLength: 65536 },
       },
-      description: "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+      description: `Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most ${MEDIA_MAX_CALLS} media calls, and each of the five counts as one. Selected files go to fal.`,
       "x-agentrun-serve": "mediaprogram/1",
     },
     revision: { type: "string", description: "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started.", "x-agentrun-serve": "runrevision/1" },
