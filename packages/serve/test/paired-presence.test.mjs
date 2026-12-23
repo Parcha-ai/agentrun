@@ -4,6 +4,7 @@
 // the box for a run is a runner's own relay (dial-relay.ts).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -17,7 +18,7 @@ const { liveReachOf } = await import("../dist/live-reach.js");
 const { keepPresence } = await import("../dist/runner/presence.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { PairedPresence, PRESENCE_MS, PRESENCE_PREFIX } = await import("../dist/workspace/paired-presence.js");
-const { dropRoute, readRoute, takeRoute } = await import("../dist/workspace/paired-route.js");
+const { dropRoute, readRoute, replaceRoute, seeRoute, takeRoute } = await import("../dist/workspace/paired-route.js");
 
 async function until(what, read, ms = 20_000) {
   for (const end = Date.now() + ms; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
@@ -51,7 +52,7 @@ async function pair(t) {
     const ticks = setInterval(() => void (tick = tick.then(() => routes.tick())), 50);
     let closed;
     const close = () => (closed ??= (clearInterval(ticks), tick.then(() => routes.close())));
-    return [name, { hub, routes, dials: 0, close }];
+    return [name, { hub, routes, presence, dials: 0, close }];
   }));
   const next = { to: undefined };
   let turn = 0;
@@ -59,6 +60,7 @@ async function pair(t) {
   http.on("upgrade", (req, socket, head) => {
     const server = servers[next.to ?? names[turn++ % 2]];
     server.dials += 1;
+    server.socket = socket;
     server.routes.upgrade(req, socket, head, (status, words, headers) => denyAttach(socket, status, words, headers));
   });
   await new Promise((resolve) => http.listen(0, "127.0.0.1", resolve));
@@ -162,6 +164,44 @@ test("a server's stop hands its paired computers over: the others count one as o
   await until("b's row", async () => (await rowOf(store, computer))?.server === "b");
 });
 
+test("a server whose word of a computer's move does not land still relays its dial", { timeout: 60_000 }, async (t) => {
+  const all = await pair(t);
+  const { store, a, b, next, computer, driver } = all;
+  const relay = await runnerOf(all, "runner-a");
+  next.to = "b";
+  driver.start();
+  await until("the computer on b", () => b.hub.online(computer));
+  for (const server of [a, b]) server.presence.moving = () => Promise.reject(new Error("the store did not answer"));
+  next.to = "a";
+  assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner: "runner-a", incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
+  await until("b lets it go and a relays it", () => relay.dial.hub.online(computer) && a.routes.relayedTo(computer) === "runner-a");
+});
+
+test("a dial that ends while its server tells the others is no dial: the route is noted as not attached", { timeout: 60_000 }, async (t) => {
+  const all = await pair(t);
+  const { store, a, b, next, computer, driver } = all;
+  const relay = await runnerOf(all, "runner-a");
+  // The one server left judges the route alone.
+  await b.close();
+  next.to = "a";
+  let telling;
+  let tell;
+  a.presence.moving = () => new Promise((resolve) => ((telling = true), (tell = resolve)));
+  assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner: "runner-a", incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
+  driver.start();
+  await until("its dial is being told", () => telling);
+  driver.stop();
+  const ended = once(a.socket, "close");
+  a.socket.destroy();
+  await ended;
+  tell();
+  await until("a note put back to none", async () => {
+    const { seen, route } = await seeRoute(store.settings, computer);
+    return replaceRoute(store.settings, computer, seen, { ...route, refused: null });
+  });
+  await until("the route noted", async () => /not attached/.test((await readRoute(store.settings, computer)).refused ?? ""), 5_000);
+});
+
 test("PairedPresence: a row counts until its end, is renewed by its server alone, and a newer socket elsewhere wins it", async (t) => {
   const store = await openSqliteStore({ file: join(await scratch(t), "store.sqlite") });
   t.after(() => store.close());
@@ -186,6 +226,14 @@ test("PairedPresence: a row counts until its end, is renewed by its server alone
   // A socket that closed before its word was written writes none; a move's row outlives the close it makes.
   await a.attached("cmp-2", false, () => false);
   assert.equal(await rowOf(store, "cmp-2"), undefined);
+  // One whose write failed is written by the next renewal.
+  const put = store.settings.put;
+  store.settings.put = () => Promise.reject(new Error("the store did not answer"));
+  await assert.rejects(a.attached("cmp-4", false, () => true));
+  store.settings.put = put;
+  now += PRESENCE_MS / 2;
+  await a.renew();
+  assert.equal((await b.elsewhere("cmp-4"))?.state, "attached");
   await a.attached("cmp-3", false, () => true);
   await a.moving("cmp-3", 5_000);
   await a.gone("cmp-3");

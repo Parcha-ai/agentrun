@@ -53,8 +53,9 @@ export class PairedPresence {
 
   async #put(id: string, state: Presence["state"], relayed: boolean, ms: number): Promise<void> {
     const row: Presence = { server: this.#server, state, relayed, until: this.#now() + ms };
-    await this.#settings.put(PRESENCE_PREFIX + id, row);
+    // Kept first, so the next renewal writes a row whose write failed.
     this.#mine.set(id, row);
+    await this.#settings.put(PRESENCE_PREFIX + id, row);
   }
 
   /** This server has box `id`'s socket now: the newest socket's server is the box's, whatever the row said. `still`: read

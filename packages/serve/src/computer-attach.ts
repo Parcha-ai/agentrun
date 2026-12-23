@@ -524,7 +524,9 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** The servers' word of who holds each paired computer: kept only where several share the store. A write that fails is
    *  logged, and the next renewal writes it again. */
   const presence = options.presence;
-  const told = (id: string, write: Promise<unknown> | undefined): void => void write?.catch((error: unknown) => log("computer_presence_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" }));
+  const told = async (id: string, write: Promise<unknown> | undefined): Promise<void> => {
+    await write?.catch((error: unknown) => log("computer_presence_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" }));
+  };
   /** Whether a tick is running: the interval does not wait on one, and a tick then does nothing. */
   let ticking = false;
 
@@ -761,7 +763,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           relayedPaired.delete(row.id);
           left(row.id);
         });
-        told(row.id, presence?.attached(row.id, true, () => relayedPaired.get(row.id)?.ws === ws));
+        void told(row.id, presence?.attached(row.id, true, () => relayedPaired.get(row.id)?.ws === ws));
         // A note an earlier dial left on the route (not attached now) goes, now that the box is there.
         if (route.refused !== null) void replaceRoute(settings!, row.id, seen, { ...route, refused: null }).catch(() => undefined);
       },
@@ -831,12 +833,13 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** A paired computer's dial on the server, its route read (`seen`, `route`): relayed to the runner the route names,
    *  marked as dialing (the tick refuses no box mid-dial) until the relay is up or refused. */
   async function relayPaired(row: PairedComputerRow, route: Route, seen: unknown, bearer: string, req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string) => void): Promise<void> {
-    dialing.add(row.id);
-    // Told before the dial: another server's tick calls no box missing while this one relays it.
-    await presence?.moving(row.id, PAIRED_BRING_MS);
     const done = () => void dialing.delete(row.id);
+    dialing.add(row.id);
     socket.once("close", done);
     try {
+      // Told before the dial: another server's tick calls no box missing while this one relays it.
+      await told(row.id, presence?.moving(row.id, PAIRED_BRING_MS));
+      if (socket.destroyed) return done();
       await relayDial(pairedTarget(row, route, seen, bearer), bearer, req, socket, head, (status, words) => (done(), deny(status, words)));
     } catch (error) {
       done();
@@ -927,7 +930,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
             return log(`${event}_refused`, { [field]: computer.id, why: "its route left this runner while it attached" });
           }
           await dialer.seen(said.value);
-          if (routed !== undefined) told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
+          if (routed !== undefined) void told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
           // The note a refused or dropped route left (routed.route.refused) goes, now that the box is here; a route of the
           // runner beside this server stays, its note alone gone.
           if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
@@ -948,7 +951,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** A paired computer's socket here closed: gone, or, closed for a move or by this server's stop, on its way back. */
   function left(id: string): void {
-    told(id, closing ? presence?.moving(id, PAIRED_BRING_MS) : presence?.gone(id));
+    void told(id, closing ? presence?.moving(id, PAIRED_BRING_MS) : presence?.gone(id));
   }
 
   /** Where paired computer `id` is attached on another server of this store: in its hub, relayed by it, or neither. */
@@ -965,7 +968,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
     moving.set(id, now());
     // Before the close, as the redial may reach another server at once.
-    await presence?.moving(id, PAIRED_BRING_MS);
+    await told(id, presence?.moving(id, PAIRED_BRING_MS));
     closeAttach(ws, ATTACH_CLOSE.going, why);
   };
 
