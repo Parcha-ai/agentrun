@@ -807,7 +807,7 @@ for (const state of ["verified", "pending", "refused"]) {
       await Promise.race([lookup.reached, earlier.then(() => assert.fail("expected an account check"))]);
       const name = mcpRowKey("mail", W1);
       const { url, credentialChangedAt } = await store.mcp.server(name);
-      composio.apiKey = "replacement-fixture-key";
+      composio.apiKey = "test-key";
       const sealed = sealMcpCredential(options.sealKey, name, { type: "headers", headers: { "x-api-key": composio.apiKey } }, url);
       await store.mcp.put({ name, url, auth: "headers", tools: [ADD_TOOL], sealed });
       assert.notEqual((await store.mcp.server(name)).credentialChangedAt, credentialChangedAt);
