@@ -59,6 +59,7 @@ import {
 } from "./uploads.js";
 import { Readable } from "node:stream";
 import { uuidv7 } from "./ids.js";
+import { type StoreTurn, storeTurns } from "./store-turn.js";
 import { workspaceNow } from "./workspace-scope.js";
 
 /** The folder of the uploads disk the files are kept under. */
@@ -164,8 +165,9 @@ export class WorkspaceUploads implements UploadStore {
   /** `commits`: each file's commit or delete in progress, one at a time per file as Mode 1's. Shared by every store over
    *  the same uploads disk (archilUploads keeps one per disk), so two requests on one file take turns. */
   /** `again`: a write to the uploads disk that got no answer, or a 429 or 5xx, is made again on its backoff for up to its
-   *  budget from the first try (archil-again.ts writeAgain); without it, once. */
-  constructor(readonly workspace: Workspace, private readonly commits: Map<string, Promise<unknown>> = new Map(), private readonly again?: Backoff & { readonly budgetMs: number }) {}
+   *  budget from the first try (archil-again.ts writeAgain); without it, once.
+   *  `onStore`: a file's turn on the store (store-turn.ts), so another server's commit or delete of it waits too. */
+  constructor(readonly workspace: Workspace, private readonly commits: Map<string, Promise<unknown>> = new Map(), private readonly again?: Backoff & { readonly budgetMs: number }, private readonly onStore?: StoreTurn) {}
 
   /** `data` written at `path` on the uploads disk, again as `again` says. */
   private write(path: string, data: Uint8Array | string): Promise<void> {
@@ -175,7 +177,8 @@ export class WorkspaceUploads implements UploadStore {
   }
 
   private exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
-    return serialBy(this.commits, id, work);
+    const { onStore } = this;
+    return serialBy(this.commits, id, onStore ? () => onStore(id, work) : work);
   }
 
   async get(id: string): Promise<UploadedFile | null> {
@@ -509,6 +512,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
   const disks = new Map<string, string>();
   /** Each uploads disk's per-file turns (WorkspaceUploads commits), by its id: one map for every request on it. */
   const turns = new Map<string, Map<string, Promise<unknown>>>();
+  const onStore = storeTurns(store, { keyOf: (id) => `upload.turn.${id}`, what: "the file" });
   /** The copy slots every start's placing shares (PLACE_CONCURRENCY). */
   const copying = slots(PLACE_CONCURRENCY);
   const turnsOf = (diskId: string): Map<string, Promise<unknown>> => {
@@ -568,7 +572,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
    *  account key redacted; without, under no run. */
   async function uploadsOn(open: ArchilAccount, make: boolean, tell?: ProviderTell): Promise<WorkspaceUploads> {
     const diskId = await uploadsDiskId(open, open.control.key(), open.control, make);
-    return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open, diskId), UPLOADS_KEY, tell ? { tell } : {}), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS });
+    return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open, diskId), UPLOADS_KEY, tell ? { tell } : {}), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS }, onStore);
   }
 
   /** In Mode 2, run `runId`'s files (`launch.files`, checked ready) copied into its folder before its row is written: its

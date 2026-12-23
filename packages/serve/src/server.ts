@@ -243,6 +243,7 @@ import { FAL_QUOTE_MAX_BODY } from "./fal-quote.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
+import { storeTurns } from "./store-turn.js";
 import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { hostModelPrices, priceMapNote } from "./model-prices.js";
@@ -1697,7 +1698,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const row = await getMcpServer(mcpStore, name);
     return row !== undefined && (await offApiOnlyMcpOrigins(mcpStore, name, row)) !== undefined;
   };
-  const mcpServers = mcpServersOverStore(mcpStore, own(withSecrets(base, "own")), VERSION);
+  /** The turns this server's queues take on the store too, so another server's wait (store-turn.ts). */
+  const turnOn = (thing: string, what: string) => storeTurns(store, { keyOf: (name) => `${thing}.turn.${name}`, what });
+  const mcpServers = mcpServersOverStore(mcpStore, own(withSecrets(base, "own")), VERSION, undefined, turnOn("mcp_server", "the MCP server"));
   // A Composio cleanup reads every workspace's records before it removes a thing there (McpServersOverStore.registry).
   mcpServers.registry = store;
   if (options.githubMcpOrigin) mcpServers.appOrigin = options.githubMcpOrigin;
@@ -3041,6 +3044,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   const githubRoutes = githubSuggestionRoutes({
     settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, stopping,
+    onStore: turnOn("github", "the agent"),
     applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
     readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
@@ -3079,6 +3083,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (startServe's `store`).
     store: options.store ?? store,
     clock: options.triggerClock,
+    onStore: turnOn("trigger", "the trigger"),
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     adapters,
     unavailable: triggerUnavailable,
@@ -3105,6 +3110,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.apiOnly === true ? { hostOnly: true, ...(embeddedGrant ? { embeddedGrant } : {}) } : {}),
   });
   const composioTriggers = new ComposioTriggers({
+    onStore: turnOn("composio_project", "the Composio project"),
     control: options.composioControl ?? {},
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     sealed: triggerSettings.get("composio")!,
@@ -3206,6 +3212,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnly: () => options.apiOnly,
     control: () => options.composioControl ?? {},
     scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf,
+    onStore: turnOn("mcp_servers", "the MCP servers on"),
   });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
@@ -4252,7 +4259,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
     jsonBody, bodyOf, bytesOf, byHost,
   });
-  const sealedModelLogins = modelLoginStore({ archil, byHost });
+  const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
     bodyOf, idempotent, applyTemplate, mayHoldSecrets,

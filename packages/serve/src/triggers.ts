@@ -51,6 +51,7 @@ import { currentSubscription, deviceGuidance, devicePermission, subscription, ty
 import { BOARD_CLAP, isClapBoard } from "./trigger-board.js";
 import type { EmbeddedGrants } from "./workspace/embedded-grant.js";
 import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
+import type { StoreTurn } from "./store-turn.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
 export { MAX_EVERY_S, MIN_EVERY_S } from "./trigger-schedule.js";
@@ -230,6 +231,9 @@ export type HandedMessage = { key: string; admittedAt: number; from: MessageOrig
 /** The engine's clock and its one timer: Date.now and setTimeout, or a test's. */
 export type TriggerClock = { now(): number; arm(fire: () => void, ms: number): { clear(): void } };
 export type TriggerDeps = {
+  /** A trigger's turn on the store (store-turn.ts), for its removals and target edits (Triggers.edits). Without it they are
+   *  ordered on this server alone. */
+  onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
   store: Pick<Store, "triggers" | "runs" | "agents"> & Partial<Pick<Store, "pairedComputers">>;
   /** The refusal of a trigger of source `kind` made or turned on here, when it cannot be (the connection it needs is not
@@ -475,8 +479,8 @@ export class Triggers {
   private readonly starting = new Map<string, Promise<{ run_id: string } | undefined>>();
   /** Each trigger's removals and the edits that name a target (the one way it moves to another agent), one after another
    *  on this server: a move never lands between a template update's delete of its Composio instance and its conditional
-   *  delete of the row (remove), so a moved trigger never stands on an instance that delete took. One server holds a
-   *  store (its owner lock), so this queue orders every edit of a trigger. Removed from the map once idle. */
+   *  delete of the row (remove), so a moved trigger never stands on an instance that delete took. Another
+   *  server's wait on the trigger's turn in the store (TriggerDeps.onStore). Removed from the map once idle. */
   private readonly edits = new Map<string, Promise<void>>();
   /** Whether a firing waits for its trigger's room (max_active_runs): the timer then reads the store every WAIT_POLL_MS. */
   private waiting = false;
@@ -1099,7 +1103,8 @@ export class Triggers {
    *  slow: the source edit lands while the target's check waits). One racing a removal writes its row while the row is
    *  there, or finds it gone (not_found): the store's update changes no row a delete took. */
   private one<T>(id: string, work: () => Promise<T>): Promise<T> {
-    return inLine(this.edits, id, work);
+    const { onStore } = this.deps;
+    return inLine(this.edits, id, onStore ? () => onStore(id, work) : work);
   }
 
   /** `check` on trigger `triggerId` once every room check of it asked before has settled (checks). A check reads the store

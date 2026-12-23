@@ -8,6 +8,7 @@ import { logLine } from "../print.js";
 import { SCOUT_TEMPLATE, Suggestions, type SuggestionsDeps } from "../suggestions.js";
 import type { TemplateRegistry, Package } from "../templates.js";
 import { isObject, type Json } from "../validate.js";
+import type { StoreTurn } from "../store-turn.js";
 import { scopedSettings, WORKSPACE_NO_GITHUB, workspaceNow } from "../workspace-scope.js";
 
 interface GitHubRouteDeps extends Pick<SuggestionsDeps, "settings" | "startScan" | "cancelScan" | "makeAgent" | "publicUrl" | "used"> {
@@ -23,14 +24,16 @@ interface GitHubRouteDeps extends Pick<SuggestionsDeps, "settings" | "startScan"
   hostStarts(): boolean;
   turnOff(detail: string): Promise<number>;
   bodyOf(req: IncomingMessage): Promise<Json>;
+  /** A turn on the store (store-turn.ts). */
+  readonly onStore: StoreTurn;
 }
 
 export function githubSuggestionRoutes({
   settings, github, githubConnect, listAgents, registry, log, bodyOf, stopping,
-  applyTemplate, startScan, readView, cancelScan, turnOff, hostStarts, needRun, makeAgent, publicUrl, used,
+  applyTemplate, startScan, readView, cancelScan, turnOff, hostStarts, needRun, makeAgent, publicUrl, used, onStore,
 }: GitHubRouteDeps) {
   // Suggested agents (suggestions.ts): scans run the bundled agent-scout, applied once and reused (one apply at a time
-  // on this server); a create pushes through the App's token for the one repository, then applies the package it pushed
+  // across the servers on the store: each looks for the scout in its turn there, so two never make two); a create pushes through the App's token for the one repository, then applies the package it pushed
   // as an imported template, so the agent here is made from the very files the pull request adds.
   // A scoped request's suggestions are its workspace's (scopedSettings), scanned by its own scout, and it never reaches
   // the server's App, which is the operator's: GitHub reads as not connected to it.
@@ -49,7 +52,7 @@ export function githubSuggestionRoutes({
       const at = workspaceNow() ?? "";
       let going = scouting.get(at);
       if (going) return going;
-      going = (async () => {
+      going = onStore(`scout.${at}`, async () => {
         const mine = (await listAgents()).find((one) => one.template?.id === SCOUT_TEMPLATE && !one.agent.archivedAt);
         const pkg = registry.get(SCOUT_TEMPLATE);
         if (mine && (!pkg || mine.template?.version === pkg.version)) return mine.agent.id;
@@ -64,7 +67,7 @@ export function githubSuggestionRoutes({
         // written onto it, as an apply with agent_id writes it: its id and runs stay, and what the package changed (its
         // budget, its skill) holds from its next scan.
         return (await applyTemplate(pkg, mine ? { parameters: {}, agent_id: mine.agent.id } : { parameters: {} })).applied.agent_id;
-      })().finally(() => { scouting.delete(at); });
+      }).finally(() => { scouting.delete(at); });
       scouting.set(at, going);
       return going;
     },
