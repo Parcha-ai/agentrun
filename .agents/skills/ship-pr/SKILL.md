@@ -40,7 +40,7 @@ for paid runs, a model gateway) live outside the repository: in the file `SHIP_P
 | Fact | Value |
 |---|---|
 | Protection | ruleset `main`: pull request, 1 approval, stale approvals dismissed on push, threads resolved, linear history; merge queue, HEADGREEN, up to 5 entries, squash |
-| Required checks | `verify` and `lean`; `gh api repos/{owner}/{repo}/rulesets` is the authority. Every other job in `ci.yml` is a merge condition by this skill, not by the ruleset: a red one is fixed or named with its cause in the batch line |
+| Required checks | `verify` and `lean`; `gh api repos/{owner}/{repo}/rulesets` is the authority. `verify` needs every other job in `ci.yml` but `lean`: a red one fails it. A job that says skipped on a pull request was left to the merge queue, where it must pass |
 | Toolchain | Node 24.22.3 or later (`.nvmrc`); pnpm 12.22.0 (`packageManager`) installs, npm 11 is the package checks' consumer. Change `pnpm-lock.yaml` only through pnpm, never by hand |
 | Changelog | a fragment in `changes/` per pull request with a user-visible change; no pull request edits an `Unreleased` section (`changes/README.md`) |
 | Identity | the machine identity authors, pushes, replies, resolves and arms auto-merge; only the maintainer approves |
@@ -63,9 +63,10 @@ maintainer. Regenerate generated files with their generators, never by hand. Pus
 
 ## Step 2: local checks
 
-Run what the change reaches. CI runs the rest on the pull request: type checks, generated files,
-`verify:packages`, `verify:source`, the stranger specs, real Chrome and Lean. The merge queue runs
-every suite. Do not run those again locally unless you are debugging a failure in one.
+Run the tests near the change, once. CI runs the same ones on the pull request with the type checks
+and generated files, and the merge queue runs every suite, `verify:packages`, `verify:source`, the
+stranger specs, real Chrome and Lean. Do not run those locally unless you are debugging a failure in
+one or the change is to what one of them checks.
 
 ```bash
 umask 022                       # Docker custody checks reject group-writable fixture directories
@@ -135,8 +136,9 @@ artifact.
 
 ## Step 5: CI and threads
 
-- Every check run on the head is green. A red non-required job is either fixed, or shown to fail the
-  same way on `origin/main` or on an unrelated head, with its run id and cause in the batch line.
+- `verify` and `lean` are green or, for `lean`, skipped. A red job of another workflow is either
+  fixed, or shown to fail the same way on `origin/main` or on an unrelated head, with its run id and
+  cause in the batch line.
   The machine identity cannot re-run a job; push a new head (only before approval) or name it.
   A pending, missing or unreadable required check is not a pass.
 - Zero unresolved review threads, counted by GraphQL over every page (`--paginate` follows `endCursor`):

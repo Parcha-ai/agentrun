@@ -232,7 +232,7 @@ async function consoleAliasImportsOutside(paths) {
   return found;
 }
 
-test("phoned, the daemon and the run helper build in stages of their own, from their own folders and the computer package's version alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
+test("phoned, the daemon and the run helper build in stages of their own, from their own folders and versions alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   const stage = stageOf(dockerfile, "android");
   assert.match(stage, /^COPY --from=eclipse-temurin:17\.\S+@sha256:[0-9a-f]{64} \/opt\/java\/openjdk \/opt\/jdk-17$/m, "Temurin 17, pinned by digest");
@@ -251,15 +251,17 @@ test("phoned, the daemon and the run helper build in stages of their own, from t
   for (const [name, text] of [["phoned", phoned], ["computerd", daemon], ["runas", stageOf(dockerfile, "runas")]]) {
     const copies = contextCopies(text);
     assert.ok(copies.length > 0, `${name} copies its inputs`);
-    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
+    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|src\/daemon-version\.ts|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
   }
   for (const [name, text] of [["phoned", phoned], ["computerd", daemon]]) {
-    // Of the package's manifest each reads the version it stamps: the inputs stage cuts the manifest to it, so no other
-    // edit to package.json rebuilds either.
-    assert.match(text, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, `${name} takes the package's version from the inputs stage`);
     // The runtime copies each one's dist as its stage leaves it: readable by all, writable by root alone.
     assert.match(runs(text).at(-1) ?? "", / && chmod -R a\+rX,go-w dist$/, `${name}'s dist ends a+rX,go-w`);
   }
+  // Of the package's manifest phoned reads the version it stamps: the inputs stage cuts the manifest to it, so no other
+  // edit to package.json rebuilds it. The daemon has a version of its own and reads none of the manifest, so a release
+  // that leaves the daemon alone builds the same bytes.
+  assert.match(phoned, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, "phoned takes the package's version from the inputs stage");
+  assert.doesNotMatch(daemon, /package\.json/, "the daemon's build reads no manifest");
   // Neither stage holds pnpm or the manifest's scripts, so each runs its package script's command itself. The two are held
   // equal here, and each stage copies every script its command imports.
   const { scripts } = JSON.parse(await readFile(join(ROOT, "packages/computer/package.json"), "utf8"));

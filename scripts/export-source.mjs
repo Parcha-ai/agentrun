@@ -173,7 +173,7 @@ if (arguments_.includes('--inventory-only')) {
 const allowedRootFiles = new Set(['README.md', 'AGENTS.md', 'CLAUDE.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'ASSETS.md', 'HARNESS.md', 'LICENSE', 'LICENSE.md', 'LICENSE.txt', 'NOTICE', 'NOTICE.md', 'NOTICE.txt', '.gitignore', '.nvmrc', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.base.json']);
 const allowedDirectories = new Set(['apps', 'changes', 'connector', 'docs', 'examples', 'packages', 'python', 'scripts', 'spec', '.github']);
 const excludedComponents = new Set(['.pi', 'site', 'dist', 'node_modules', '.git', '.release', '.openai', '.sites-runtime', '.cascade', '.desloppify', '.impeccable', '.review', '.reviews', '.codex', '.agents', '.cache', '.venv', '.agentrun', 'coverage', 'candidates', 'scorecard.png', '.lake', '__pycache__', '.parcha']);
-const textExtensions = new Set(['.md', '.json', '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.html', '.jsonl', '.css', '.svg', '.txt', '.yml', '.yaml', '.toml', '.sh', '.lean', '.tla', '.cfg', '.sse', '.go', '.rs', '.c', '.h', '.swift', '.plist', '.entitlements', '.java', '.xml', '.py', '.sql', '.applescript']);
+const textExtensions = new Set(['.md', '.json', '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.html', '.jsonl', '.css', '.svg', '.txt', '.yml', '.yaml', '.toml', '.sh', '.lean', '.tla', '.cfg', '.sse', '.go', '.rs', '.c', '.h', '.swift', '.plist', '.entitlements', '.java', '.xml', '.py', '.sql', '.applescript', '.lua']);
 const binaryExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.woff', '.woff2', '.webm', '.pdf']);
 /** A PDF is exported only when one line of ASSETS.md names it with its SHA-256: each one is a document someone reviewed, not a type. */
 const assetsLines = (await readFile(join(root, 'ASSETS.md'), 'utf8').catch(() => '')).split('\n');
@@ -187,6 +187,8 @@ function excluded(path, file) {
   // The eve cookbook's local session store and compiled deployment may contain customer context or credentials.
   // Its generated mount is runtime configuration; the reviewed source template lives under connection/.
   if (/^examples\/eve-learning\/(?:\.eve|\.output|\.vercel)(?:\/|$)/.test(path) || path === 'examples/eve-learning/agent/extensions/agentrun.ts') return true;
+  // What the backlog example's board leaves when it runs: its keys, AgentRun's data, a clone and the agents' media.
+  if (/^examples\/rex-backlog\/\.work(?:\/|$)/.test(path)) return true;
   return parts.some(part => part === 'pi.config.mjs' || excludedComponents.has(part) || /^\.env(?:\.|$)/.test(part) || /\.local(?:\.|$)/.test(part)) ||
     (file && /^.+\.review\.[^/]+$/.test(parts.at(-1))) ||
     /\.(?:tgz|tar|gz|pem|key|p12|pfx|map|log)$/.test(path);

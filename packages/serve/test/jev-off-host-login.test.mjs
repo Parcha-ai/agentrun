@@ -1,4 +1,5 @@
-// A run on its host's model login, with Jev's ranking off, is admitted and its reads are checked on the server's key.
+// A run on its host's model login never has Jev rank or pick for its web tools, whatever its agent or the server says: it is
+// admitted with them, and its reads are checked on the server's key.
 // That key is never laid where the run's process reads: the runner keeps it and answers the page check, and the check is
 // all there is to ask of it. Jev is a fake; nothing leaves the machine.
 import assert from "node:assert/strict";
@@ -9,10 +10,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev.mjs";
 import { guardParts, guardPolicy, guardWindows } from "@parcha/agentrun-web/server";
-import { webModelSpends } from "../dist/decisions.js";
 import { hostedJev } from "../dist/jev-operator.js";
 import { modelAccessOf, modelAccessRunIssues } from "../dist/model-access.js";
-import { launchBody } from "../dist/run-launch.js";
+import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { childDeps } from "../dist/runner/run-child-deps.js";
 import { webOf } from "../dist/web-run.js";
@@ -20,7 +20,7 @@ import { jevAllowanceKey, operatorDecisions } from "../dist/runner/jev-allowance
 import { heldFor } from "../dist/runner/run-child-host.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
-import { planeFor } from "../dist/tool-plane.js";
+import { planeFor, webRankingOf } from "../dist/tool-plane.js";
 
 const at = (path) => new URL(path, import.meta.url).href;
 const ACCESS = modelAccessOf({ kind: "host_login", provider: "claude", connection_id: "conn-1", generation: 1 });
@@ -57,7 +57,7 @@ export default async function jev(url, init) {
   const body = { instructions: "Answer.", harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: TOOLS, ...(toolSettings ? { toolSettings } : {}) };
   const revision = { id: "rev-1", kind: "agentic", body };
   await store.agents.create({ id: "agent-1", name: "Agent" }, revision);
-  const plane = { ...planeFor(server, { tools: TOOLS, ...(toolSettings ? { overrides: toolSettings } : {}) }, {}), web_search: "parallel", web_fetch: "kernel" };
+  const plane = { ...planeFor(server, { tools: TOOLS, ...(toolSettings ? { overrides: toolSettings } : {}) }, {}, { hostLogin: true }), web_search: "parallel", web_fetch: "kernel" };
   const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: MODEL, modelAccess: ACCESS, plane };
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody(launch) });
   const claim = await store.claim("run-1", "runner-1", { leaseMs: 300_000 });
@@ -71,13 +71,15 @@ export default async function jev(url, init) {
   return { env, held, plane, store, questions };
 }
 
-const admitted = (server, plane) => modelAccessRunIssues({ kind: "agentic", harness: "claude-agent", model: MODEL, tools: TOOLS, webSpends: webModelSpends(server, plane.jev === "off") }, "agent-model");
+const admitted = (tools = TOOLS) => modelAccessRunIssues({ kind: "agentic", harness: "claude-agent", model: MODEL, tools }, "agent-model");
 const text = "Plain notes.";
 const signal = () => new AbortController().signal;
 /** What the run's process is handed: the claim's variables. A binding is no variable. */
 const holdsKey = (env) => Object.getOwnPropertyNames(env).some((name) => String(env[name]).includes(JEV_KEY));
 
 for (const [why, server, toolSettings] of [
+  ["Jev on for the agent and the server, TypeSafe's key", {}, undefined],
+  ["Jev on for the agent and the server, the operator's route", OPERATOR, undefined],
   ["the agent's jev off, TypeSafe's key", {}, AGENT_OFF],
   ["the server's switch and a gate guard, TypeSafe's key", { ...SERVER_OFF, AGENTRUN_PAGE_GUARD: "gate" }, undefined],
   ["the agent's jev off, the operator's route", OPERATOR, AGENT_OFF],
@@ -85,8 +87,8 @@ for (const [why, server, toolSettings] of [
 ]) {
   test(`a run on its host's login, ${why}: admitted and checked, with no key in its hands, nothing to rank or pick with, and nothing booked to it`, async (t) => {
     const operator = "AGENTRUN_JEV_ROUTE" in server;
-    const { env, held, plane, store, questions } = await claimed(t, { ...server }, toolSettings, { own: !operator });
-    assert.deepEqual(admitted(server, plane), []);
+    const { env, held, store, questions } = await claimed(t, { ...server }, toolSettings, { own: !operator });
+    assert.deepEqual(admitted(), []);
     assert.equal(holdsKey(env), false, "the run's process is handed no key");
     const { injection, disclosure } = await held.jev.page(text, signal());
     assert.deepEqual([injection, disclosure], [0.95, 0.01], "the runner answers the check with both scores");
@@ -119,8 +121,8 @@ test("both scores reach the run's process through its runner, and the second lin
 
 test("the server's switch alone, and jev off with the guard off: no key, no check, 0 requests", async (t) => {
   for (const [server, toolSettings] of [[SERVER_OFF, undefined], [{ AGENTRUN_PAGE_GUARD: "off" }, AGENT_OFF], [{ ...SERVER_OFF, AGENTRUN_PAGE_GUARD: "off" }, undefined]]) {
-    const { env, held, plane, questions } = await claimed(t, { ...server }, toolSettings);
-    assert.deepEqual(admitted(server, plane), []);
+    const { env, held, questions } = await claimed(t, { ...server }, toolSettings);
+    assert.deepEqual(admitted(), []);
     assert.equal(holdsKey(env), false);
     assert.equal(hostedJev(env), undefined, "no check kept");
     await assert.rejects(held.jev.page(text, signal()), /operator check/);
@@ -128,8 +130,7 @@ test("the server's switch alone, and jev off with the guard off: no key, no chec
   }
 });
 
-// Admission refuses such a run; its claim must still bind nothing where no page would be checked.
-test("a claim of a run on its host's login with the guard off keeps no check, with Jev on too", async (t) => {
+test("a claim of a run on its host's login with the guard off keeps no check", async (t) => {
   const { env, held, questions } = await claimed(t, { AGENTRUN_PAGE_GUARD: "off" }, undefined);
   assert.equal(holdsKey(env), false);
   assert.equal(hostedJev(env), undefined, "no binding");
@@ -137,11 +138,30 @@ test("a claim of a run on its host's login with the guard off keeps no check, wi
   assert.deepEqual(questions(), []);
 });
 
-test("with Jev on, a run on its host's login is refused as before, and the advice names what admits it", () => {
-  const server = { TYPESAFE_API_KEY: JEV_KEY };
-  const issues = admitted(server, planeFor(server, { tools: TOOLS }, {}));
-  assert.equal(issues.length, 1);
-  assert.match(JSON.stringify(issues), /ranking off \(jev: \\"off\\"[^)]*AGENTRUN_WEB_JEV_OFF=1/);
+test("each web tool alone is admitted, with Jev off in the plane its start records; any other run's plane is as it was", () => {
+  for (const server of [{ TYPESAFE_API_KEY: JEV_KEY }, OPERATOR, { ...OPERATOR, AGENTRUN_JEV_ROUTE: "run_gateway" }, {}]) {
+    for (const tool of ["web_search", "web_fetch", "browser"]) {
+      assert.deepEqual(admitted([tool]), [], tool);
+      const plane = planeFor(server, { tools: [tool] }, {});
+      assert.equal(plane.jev, undefined, "a run on a key has Jev as the server has it");
+      assert.deepEqual(planeFor(server, { tools: [tool] }, {}, { hostLogin: true }), { ...plane, jev: "off" }, tool);
+    }
+    assert.deepEqual(planeFor(server, { tools: ["bash"] }, {}, { hostLogin: true }), {}, "no web tool, nothing to rank");
+    assert.equal(planeFor(server, { tools: [], browserComputer: true }, {}, { hostLogin: true }).jev, "off", "a browser computer reads pages too");
+  }
+});
+
+test("a launch kept with Jev on, from before its start recorded it, is read with Jev off; the run's read says why, and only for such a run", () => {
+  const launch = (modelAccess, plane) => readLaunchBody({ ...launchBody({ input: { content: "hi" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: MODEL, plane }), ...(modelAccess ? { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-1", generation: 1 } } : {}) });
+  const web = { web_search: "parallel" };
+  assert.deepEqual(launch(true, web).plane, { ...web, jev: "off" });
+  assert.deepEqual(launch(false, web).plane, web);
+  const { enabled, reason, message } = webRankingOf(launch(true, web));
+  assert.deepEqual([enabled, reason], [false, "host_login"]);
+  assert.match(message, /model login its host supplies.*safety check still runs/);
+  assert.equal(webRankingOf(launch(false, web)), undefined);
+  assert.equal(webRankingOf(launch(false, { ...web, jev: "off" })), undefined, "off by its agent or the server: said where that is set");
+  assert.equal(webRankingOf(launch(true, {})), undefined, "no web tool");
 });
 
 test("a second look's requests are each counted, and the run's ceiling ends it unjudged", async (t) => {

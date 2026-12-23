@@ -117,7 +117,9 @@ test("a foreign live pane and a missing run give identical 403 bytes without rea
   assert.equal(connected.mock.callCount(), 0, "a refused upgrade must not reach the session");
 
   await probe(dial(team));
-  assert.equal(launches.mock.callCount(), 1, "the authorized probe checks the pane kind");
+  // The server also builds a view of the run in the background, which reads its launch: count the attach route's reads.
+  const byRoute = launches.mock.calls.filter(({ stack }) => /\/routes\/attach\.[jt]s/.test(stack.stack));
+  assert.equal(byRoute.length, 1, "the authorized probe checks the pane kind");
   assert.equal(handovers.mock.callCount(), 1, "the authorized probe reads the live handover");
   assert.equal(connected.mock.callCount(), 1);
 });

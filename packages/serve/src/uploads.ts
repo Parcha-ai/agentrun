@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { copyFile, type FileHandle, link, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { DISK_DIR } from "./server-fs.js";
 import { dirname, join } from "node:path";
+import type { Making } from "./idempotency.js";
 import { uuidv7 } from "./ids.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { typeOf } from "./file-types.js";
@@ -76,7 +77,7 @@ export type FileUploadAnswer = { file: UploadedFile; upload: { method: "PUT"; ur
 
 /** A file sent in one call, its bytes in and checked, before it is made: `fingerprint` is what an Idempotency-Key is
  *  matched on (its path, type, length and hash), `commit` makes it, ready, and `discard` drops the bytes of one not made. */
-export type Received = { fingerprint: Json; commit(): Promise<FileUploadAnswer>; discard(): Promise<void> };
+export type Received = { fingerprint: Json; commit(making?: Making): Promise<FileUploadAnswer>; discard(): Promise<void> };
 
 /** The contract's File: `pending` until its bytes arrive, then `ready`, its `sha256` the bytes' own. */
 export type UploadedFile = {
@@ -272,11 +273,13 @@ export class Uploads {
       let made = false;
       return {
         fingerprint,
-        commit: async () => {
+        commit: async (making) => {
+          const there = making?.again ? await this.get(making.id) : null;
+          if (there) return this.answer(there);
           const now = Date.now();
-          const file: UploadedFile = { file_id: uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
+          const file: UploadedFile = { file_id: making?.id ?? uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
           const dir = join(this.root, file.file_id);
-          await mkdir(dir, { mode: 0o700 });
+          await mkdir(dir, { recursive: true, mode: 0o700 });
           try {
             await rename(temp, join(dir, BYTES));
             made = true;
@@ -301,10 +304,11 @@ export class Uploads {
   }
 
   /** POST /v2/files: the body checked as the contract's FileCreate, then a pending file; with where to send its bytes. */
-  async reserve(body: Json): Promise<FileUploadAnswer> {
-    const file = reservation(body, (path) => this.problemOf(path));
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
-    await mkdir(join(this.root, file.file_id), { mode: 0o700 });
+  async reserve(body: Json, making?: Making): Promise<FileUploadAnswer> {
+    const file = reservation(body, (path) => this.problemOf(path), making?.id);
+    const there = making?.again ? await this.get(making.id) : null;
+    if (there) return this.answer(there);
+    await mkdir(join(this.root, file.file_id), { recursive: true, mode: 0o700 });
     await writeDurable(join(this.root, file.file_id, RECORD), recordText(file, workspaceNow()));
     return this.answer(file);
   }
@@ -463,7 +467,9 @@ export interface UploadStore {
   index?(): Promise<void>;
   remove(id: string): Promise<void>;
   take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received>;
-  reserve(body: Json): Promise<FileUploadAnswer>;
+  /** `making` (Received.commit's too): the id to give the file. One an earlier request already made under it is answered as
+   *  it is, so a retry whose first request's server went down makes no second file. */
+  reserve(body: Json, making?: Making): Promise<FileUploadAnswer>;
   receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile>;
   readyFiles(ids: readonly unknown[]): Promise<UploadedFile[]>;
   /** Ready file `file`'s bytes (file-content.ts): streamed, at most its `size_bytes`; null when they are gone. */
@@ -511,7 +517,7 @@ export function sentInOneCall(query: URLSearchParams, requestType: string | unde
 
 /** POST /v2/files's JSON body checked as the contract's FileCreate (Uploads.reserve): the pending file it makes, not yet
  *  written. */
-export function reservation(body: Json, problemOf: (path: string) => string | undefined): UploadedFile {
+export function reservation(body: Json, problemOf: (path: string) => string | undefined, id?: string): UploadedFile {
   const issues = unknownFields(body, FIELDS);
   if (typeof body.path !== "string") issues.push({ field: "path", reason: body.path === undefined ? "missing" : "wrong_type", message: "path is the file's relative path, a string" });
   if (!(Number.isSafeInteger(body.size_bytes) && (body.size_bytes as number) >= 0)) issues.push({ field: "size_bytes", reason: body.size_bytes === undefined ? "missing" : "wrong_type", message: "size_bytes is the file's length in bytes, an integer 0 or more" });
@@ -523,7 +529,7 @@ export function reservation(body: Json, problemOf: (path: string) => string | un
   if ((body.size_bytes as number) > MAX_UPLOAD_BYTES) throw new ApiError("payload_too_large", `size_bytes is over ${MAX_UPLOAD_BYTES}, this server's largest upload`, { details: { limit: "max_upload_bytes" } });
   const now = Date.now();
   return {
-    file_id: uuidv7(now),
+    file_id: id ?? uuidv7(now),
     path: body.path as string,
     size_bytes: body.size_bytes as number,
     // Named, or by the path's extension as a run's files are served (`plan.md` is text/markdown), else octet-stream.

@@ -15,6 +15,7 @@ import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
+import { DAEMON_VERSION } from "../daemon-version.js";
 import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
@@ -537,7 +538,7 @@ const undialed = ({ problem, lacks }: { problem: string; lacks: "relay" | "publi
 /** The shared adapter's provider: a ComputerProvider whose vendor is host. */
 export class HostedProvider implements ComputerProvider {
 	readonly id: string;
-	readonly version = VERSION;
+	readonly version = DAEMON_VERSION;
 	/** The vendor's machines, for the live sweep (conformance/sweep.ts); nothing else reaches past the provider to them. */
 	readonly host: MachineHost;
 	readonly extend?: Extend;
@@ -2197,7 +2198,8 @@ export class HostedProvider implements ComputerProvider {
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
 		ended("inside.mount");
-		if (!mount.ok) return mount;
+		// What the rest of the check found stands, whether or not the folder's helper answered in time.
+		if (!mount.ok) return mount.error.code === "not_ready" && drift.length > 0 ? this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`) : mount;
 		drift.push(...mountDrift(folder.expected, mount.value));
 		const read = mount.value === undefined ? {} : { mount: mount.value };
 		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
@@ -2243,7 +2245,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** What the daemon must report: the user given (uid:gid), or, with none, any one user that is not root. */
-	#daemonExpected(user?: string, version = VERSION): DaemonExpected {
+	#daemonExpected(user?: string, version: string = DAEMON_VERSION): DaemonExpected {
 		const { kind, groups } = this.capabilities();
 		const [uid, gid] = user === undefined ? [] : user.split(":");
 		return { version, ...(uid === undefined || gid === undefined ? {} : { uid, gid }), arch: this.host.facts.arch, kind, groups };
@@ -2709,7 +2711,7 @@ export class HostedProvider implements ComputerProvider {
 		return daemonWatch(this, ref, handlers, options);
 	}
 
-	async connect(ref: ComputerRef, { daemonVersion = VERSION }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
+	async connect(ref: ComputerRef, { daemonVersion = DAEMON_VERSION }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		// The computer's first connect after its create here takes create's own connection, its daemon checked there (#kept):
@@ -2887,7 +2889,8 @@ export class HostedProvider implements ComputerProvider {
 				const runsAs = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };
 				const want = { ...runsAs, ...(daemonVersion === undefined ? {} : { daemonVersion }) };
 				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
-				if (!inside.ok && inside.error.code !== "refused") return inside;
+				// What was found before stands, whether or not the folder's helper answered in time.
+				if (!inside.ok && inside.error.code !== "refused" && !(inside.error.code === "not_ready" && found.length > 0)) return inside;
 				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
 				else {
 					notes = inside.value;
