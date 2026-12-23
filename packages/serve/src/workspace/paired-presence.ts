@@ -97,8 +97,9 @@ export class PairedPresence {
         const row: Presence = { ...was, until: this.#now() + PRESENCE_MS };
         if (await this.#settings.replaceIf(PRESENCE_PREFIX + id, was, row)) return void this.#mine.set(id, row);
         const at = presenceOf(await this.#settings.get(PRESENCE_PREFIX + id));
-        // No row, or an expired one another server swept: written again, as the socket is still here.
-        if (at === undefined || at.until <= this.#now()) return void (await this.#put(id, "attached", was.relayed, PRESENCE_MS));
+        // No row, an expired one another server swept, or this server's own from before a write that failed: written again,
+        // as the socket is still here.
+        if (at === undefined || at.until <= this.#now() || at.server === this.#server) return void (await this.#put(id, "attached", was.relayed, PRESENCE_MS));
         this.#mine.delete(id);
         lost.push(id);
       });
