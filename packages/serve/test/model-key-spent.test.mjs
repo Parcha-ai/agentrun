@@ -381,6 +381,32 @@ test("a finished step is kept and not run again, on a new computer, and the seco
   assert.ok(Math.abs(done.cost.usd - 3 * waiting.cost.usd) < 1e-9, `two requests' cost more, not the first part again: ${waiting.cost.usd} then ${done.cost.usd}`);
 });
 
+test("a message taken while the refused request is in flight is not lost: the next message's turn carries it", { timeout: 200_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  const at = await behindGateway(t, "pi", { gateway: { wait: () => held } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await until(() => at.posts().length === 1, 60_000, "the request is in flight");
+  const steered = await at.api("POST", `/runs/${runId}/messages`, { content: "Also name the word osprey." });
+  assert.equal(steered.status, 202, JSON.stringify(steered.body));
+  await until(async () => (await at.store.commands(runId, 0)).some((row) => JSON.stringify(row.body).includes("osprey") && row.takenAt !== null), 60_000, "the runner took it");
+  release();
+  const waiting = await at.settle(runId);
+  assert.equal(waiting.pending?.kind, "model_key_spent", JSON.stringify(waiting));
+  assert.equal(at.posts().length, 1, "nothing more is asked on the spent key");
+  at.state.refusal = undefined;
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(runId, () => at.posts().length > 1);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  const later = at.posts().slice(1);
+  assert.ok(later.every((post) => post.headers.authorization === `Bearer ${KEY_TWO}`), "only the new key is used");
+  assert.match(later.at(-1).raw, /osprey/, "the message taken before the refusal is answered");
+  assert.match(later.at(-1).raw, /Go on\./);
+  assert.equal(later.at(-1).raw.split("osprey").length - 1, 1, "and carried once");
+});
+
 test("a second refusal waits again; a blocked team counts; a stop and a cancel still work on a waiting run", { timeout: 200_000 }, async (t) => {
   const hook = await receiver(t);
   const at = await behindGateway(t, "pi", { server: PRIVATE_OK });
