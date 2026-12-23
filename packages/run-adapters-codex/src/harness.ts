@@ -407,6 +407,8 @@ interface ActiveTurn {
    *  that finished may still wake it (then `id` is unset): it is the turn's once nothing of theirs is left. */
   ends: number;
   resting?: { status?: string; error?: { message?: string } | null };
+  /** A client's Esc interrupted the main thread alone (AttachLink.interrupt). */
+  escaped?: true;
   restTimer?: ReturnType<typeof setTimeout>;
   over?: true;
   done: (turn: { status?: string; error?: { message?: string } | null }) => void;
@@ -1471,9 +1473,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         else if (n.method === 'turn/completed' && (!t.id || p.turn?.id === t.id)) {
           t.ends += 1;
           const end = p.turn ?? {};
-          if (!children || end.status !== 'completed' || t.cut || t.hostFailed !== undefined || t.idleFailed !== undefined) return t.done(end);
+          if (!children || (end.status !== 'completed' && !(t.escaped && end.status === 'interrupted' && children.running)) || t.cut || t.hostFailed !== undefined || t.idleFailed !== undefined) return t.done(end);
           t.resting = end;
+          t.escaped = undefined;
           t.id = undefined;
+          // What it said is a message of its own, shown while its sub-agents work.
+          if (children.running) afterSearches(() => ctx.live({ type: 'text_end' }));
           rested();
         }
       };
@@ -1522,6 +1527,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         /** The call is about to go in: the model's words before it are kept with it. */
         before?(callId: string, name: string): void;
       }
+      /** The main thread's own calls of host tools now out. */
+      let mainCalls = 0;
       /** One of Codex's calls of a host tool, through the thread's lane. */
       const hostCall = async (p: Record<string, any>, lane: Lane): Promise<unknown> => {
         const callId = String(p.callId ?? '');
@@ -1580,7 +1587,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const p = req.params ?? {};
         switch (req.method) {
           case 'item/tool/call': {
-            const answered = await hostCall(p, mainLane);
+            mainCalls += 1;
+            const answered = await hostCall(p, mainLane).finally(() => (mainCalls -= 1));
             // A person's steer that came while the call ran: with Codex before the result, so the step after the call has it.
             await steerNow?.();
             return answered;
@@ -1754,7 +1762,21 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
         // item Codex keeps out of the model's input.
         if (!resume && ctx.pending().length === 0) await guard(rpc.request('thread/inject_items', { threadId, items: [{ type: 'other' }] }));
-        linked = { init, threadId, children: () => children?.threads() ?? new Map(), request: (method, params) => guard(rpc.request(method, params)) };
+        linked = {
+          init,
+          threadId,
+          children: () => children?.threads() ?? new Map(),
+          // One of the main thread's own calls out is stopped by the host's stop alone, and that ends everything.
+          interrupt: async () => {
+            const t = active;
+            if (!children?.running || !t || t.over || mainCalls > 0) return false;
+            if (!t.id) return true;
+            t.escaped = true;
+            await guard(rpc.request('turn/interrupt', { threadId, turnId: t.id }));
+            return true;
+          },
+          request: (method, params) => guard(rpc.request(method, params)),
+        };
         options.attach.link(linked);
       }
 
@@ -1884,7 +1906,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         t.resting = undefined;
         clearTimeout(t.restTimer);
         try {
-          await rpc.request('turn/start', turnStart(s.text ?? '', s.id));
+          const started = await rpc.request('turn/start', turnStart(s.text ?? '', s.id));
+          options.attach?.started(s.id, started);
         } catch (err) {
           if (!t.id && !t.over) {
             t.resting = end;

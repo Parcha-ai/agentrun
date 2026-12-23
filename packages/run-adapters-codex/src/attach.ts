@@ -10,7 +10,8 @@
 //   one the console posts to), under the client's message id. The host sends it to the session, the drive places it
 //   (durable) and starts the Codex turn itself, and the client's `turn/start` is answered with that turn. Every turn has
 //   one writer and an intent before it starts, whoever typed it.
-// - `turn/interrupt` is the host's interrupt of the run's turn, when it names the turn running (or none).
+// - `turn/interrupt` is the host's interrupt of the run's turn, when it names the turn running (or none); while sub-agents
+//   work, it is Codex's own, of the main thread alone.
 // - `thread/unsubscribe` is the client's own: answered here, the harness's one connection kept subscribed.
 // - `thread/start` and `thread/fork` are refused: a new conversation is a new run. `thread/resume` and `thread/read` name
 //   the run's thread whatever id was sent, and `thread/list` lists it alone.
@@ -50,6 +51,9 @@ export interface AttachLink {
   readonly threadId: string;
   /** The threads of the run's sub-agents, each with whether its turn runs now. */
   children?(): ReadonlyMap<string, boolean>;
+  /** While sub-agents work, a client's Esc stops the main thread's turn alone, as Codex's own does. False: the host stops
+   *  the run's turn. */
+  interrupt?(): Promise<boolean>;
   request(method: string, params: unknown): Promise<unknown>;
 }
 
@@ -445,7 +449,7 @@ export class CodexAttachHub implements AttachPoint {
         // A stop for a turn that already ended (sent late, or another client's turn runs now) stops nothing.
         const named = params.turnId;
         if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
-        await door.interrupt();
+        if (!(await this.live?.interrupt?.())) await door.interrupt();
         return {};
       }
       case 'hooks/list':

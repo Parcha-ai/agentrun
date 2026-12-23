@@ -295,6 +295,38 @@ test('an attached terminal lists the sub-agents, follows and reads each, and can
   await a.close();
 });
 
+test('Esc in an attached terminal stops the main thread alone, which takes a message while its sub-agent works', { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    if (k === 0) return [spawn('child_a')];
+    const said = JSON.stringify(body.input);
+    return said.includes('child done') ? [words('all in')] : said.includes('typed') ? [words('told it')] : new Promise(() => {});
+  }, { attach: { graceMs: 200 } });
+  const a = await w.open_();
+  const answers = new Map();
+  let n = 0, stops = 0;
+  const tui = a.attach({ send: (m) => answers.get(m.id)?.(m) }, { submit: (text, id) => (text === 'go' ? a.send(text, { id }) : a.steer(text, id)), interrupt: async () => { stops += 1; } });
+  const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
+  const say = (text) => ask('turn/start', { input: [{ type: 'text', text }] });
+  const threadId = (await ask('thread/resume')).result.thread.id;
+  const turnId = (await say('go')).result.turn.id;
+  await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT));
+  assert.deepEqual((await ask('turn/interrupt', { threadId, turnId })).result, {});
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(w.children().get('child_a').state, 'running');
+  assert.ok((await say('typed')).result.turn.id, 'the terminal is told its turn started');
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it'));
+  await until(() => w.events.at(-1).type === 'text_end' && w.events.at(-1).conversation === undefined);
+  finish();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.ok(w.events.some((e) => e.type === 'text' && e.delta === 'all in'));
+  assert.equal(stops, 0);
+  tui.close();
+  await a.close();
+});
+
 test('with sub-agents off, none is offered', { skip, timeout: 60_000 }, async (t) => {
   for (const model of [CODE, CLASSIC]) {
     const w = world(t, model, async () => [words('done')], { subagents: null });
