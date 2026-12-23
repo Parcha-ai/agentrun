@@ -326,11 +326,11 @@ test('a tag POST that GitHub answered 5xx is tried again, and a tag that try mad
 // A cut failed on 2026-12-04 at "GitHub answered 422 for POST repos/…/git/trees" and nothing more: the reason GitHub gave was dropped.
 test('a POST GitHub refuses names what GitHub said: its message and each of its errors', async () => {
   const answers = list => { const calls = []; return { calls, fetchImpl: async (url, options) => { calls.push(url); return list.shift(); } }; };
-  const tree = answers([Response.json({ message: 'Invalid tree info', errors: ['tree.sha ' + 'b'.repeat(40) + ' is not a valid blob', { resource: 'Tree', field: 'path', code: 'invalid' }] }, { status: 422 })]);
+  const tree = answers([Response.json({ message: 'Invalid tree info', errors: ['tree.path contains a malformed path component', { resource: 'Tree', field: 'path', code: 'invalid' }] }, { status: 422 })]);
   const refused = await post('repos/o/r/git/trees', {}, { token: 't', fetchImpl: tree.fetchImpl, wait: async () => {} }).catch(error => error);
-  assert.equal(refused.message, `GitHub answered 422 for POST repos/o/r/git/trees: Invalid tree info (tree.sha ${'b'.repeat(40)} is not a valid blob; Tree path invalid)`);
+  assert.equal(refused.message, `GitHub answered 422 for POST repos/o/r/git/trees: Invalid tree info (tree.path contains a malformed path component; Tree path invalid)`);
   assert.equal(refused.status, 422);
-  assert.equal(tree.calls.length, 1, 'a 422 is still not tried again');
+  assert.equal(tree.calls.length, 1, 'a 422 about the request itself is not tried again');
   // Three 5xx answers with no body, or with a page that is not JSON, read as before.
   const waits = [];
   const down = answers([new Response(null, { status: 502 }), new Response('<html>busy</html>', { status: 503 }), new Response(null, { status: 503 })]);
@@ -340,6 +340,31 @@ test('a POST GitHub refuses names what GitHub said: its message and each of its 
   assert.equal(await githubSaid(Response.json({ errors: [{ message: 'only a message' }] }, { status: 422 })), ': (only a message)');
   assert.equal(await githubSaid({ ok: false, status: 'TimeoutError' }), '', 'no answer at all says nothing more');
   assert.equal((await githubSaid(Response.json({ message: 'x'.repeat(5000) }, { status: 422 }))).length, 1000, 'a long answer is cut at 1000 characters');
+});
+
+// Five cuts in December 2026 failed at the tree or the commit: GitHub could not find the blob or the tree it had just made.
+test('a commit is made though GitHub can\'t find a blob or the tree it just took at first, and not when it never does', async t => {
+  const repo = repository(t);
+  const parent = repo.git('rev-parse', 'HEAD');
+  const tree = repo.git('rev-parse', `${repo.commit('child', { 'new.txt': 'new\n' })}^{tree}`);
+  const blob = repo.git('hash-object', join(repo.dir, 'new.txt'));
+  const noBlob = [422, `tree.sha ${blob} is not a valid blob`];
+  const make = async refusals => {
+    const posted = [], waits = [];
+    const made = { 'git/blobs': { sha: blob }, 'git/trees': { sha: tree }, 'git/commits': { sha: 'c'.repeat(40), tree: { sha: tree }, parents: [{ sha: parent }] } };
+    const fetchImpl = async url => {
+      const path = url.replace('https://api.github.com/repos/o/r/', '');
+      posted.push(path);
+      const [status, message] = refusals[path]?.shift() ?? [];
+      return status ? Response.json({ message }, { status }) : Response.json(made[path], { status: 201 });
+    };
+    const commit = await createCommitOnGitHub({ root: repo.dir, tree, parent, message: 'm', repository: 'o/r', token: 't', fetchImpl, wait: async ms => { waits.push(ms); } }).catch(error => error.message);
+    return { commit, posted, waits };
+  };
+  assert.deepEqual(await make({ 'git/trees': [noBlob, [400, 'We received a malformed request from your client. Sorry about that. Please try resubmitting your request and contact us if the problem persists.']], 'git/commits': [[422, 'Tree SHA does not exist']] }),
+    { commit: 'c'.repeat(40), posted: ['git/blobs', 'git/trees', 'git/trees', 'git/trees', 'git/commits', 'git/commits'], waits: [10_000, 10_000, 10_000] });
+  assert.deepEqual(await make({ 'git/trees': [noBlob, noBlob, noBlob] }),
+    { commit: `GitHub answered 422 for POST repos/o/r/git/trees: ${noBlob[1]}`, posted: ['git/blobs', 'git/trees', 'git/trees', 'git/trees'], waits: [10_000, 10_000] });
 });
 
 test('a tree GitHub refuses stops the commit with GitHub\'s reason, before any commit is made', async t => {
