@@ -1535,7 +1535,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const registry = new TemplateRegistry(templates);
   // The marketplace's list (marketplace.ts), read when the console or a caller asks for it, never at the start.
   const marketplace = new Marketplace(options.marketplace !== undefined ? options.marketplace : marketplaceUrlOf(process.env, Boolean(options.faux)));
-  await loadImported({ registry, store, harnesses }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
+  const reloadImported = await loadImported({ registry, store, harnesses }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
   stopObservationRetention = await maintainObservations(new Observations(store), {
     onError: () => { process.stderr.write("agentrun-serve: observation retention failed; retrying on the next sweep\n"); },
   });
@@ -5499,17 +5499,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   follower = followSettings({
     marks: async () => {
-      const { sealed_keys, trigger_settings, beside, ...rest } = await store.settings.marks({
+      const { sealed_keys, beside, ...rest } = await store.settings.marks({
         tool_settings: { keys: [TOOL_SETTINGS_KEY] },
         api_keys: { prefix: API_KEY_SETTING },
         beside: { keys: [TOOL_KEY_CHECKS_KEY, HARNESS_KEY_BINDS, GATEWAY_SETTING, ARCHIL_SETTINGS_KEY] },
       });
-      return { ...rest, trigger_settings, keys: `${sealed_keys} ${beside}` };
+      return { ...rest, keys: `${sealed_keys} ${beside}` };
     },
     parts: {
       tool_settings: async () => { if (await settings.reload()) recompose(); },
       api_keys: () => apiKeys.reload(),
       trigger_settings: reloadSecrets,
+      imported_templates: reloadImported,
       keys: followedKeys,
     },
     say: (fields) => (log ? log(logLine("settings", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("settings", fields)}\n`)),
