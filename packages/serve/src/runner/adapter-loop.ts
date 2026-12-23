@@ -1179,6 +1179,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await theHarness.commit((tx) => tx.appendEntry(theRoot.id, { kind: MESSAGE_ORIGIN, data: { origin: CAP_RAISED_ORIGIN, text, requestId } as unknown as JsonValue }), context);
   };
 
+  /** The server's line after a raise that answered the pause `pause`, sent under the id the raise's answer named, and whether
+   *  it was sent. Never once the run has ended since that pause (a person stopped it, or it finished): only a message opens
+   *  it again, and that message is the only instruction. Read from the journal, so a later claim decides the same. */
+  const sendRaiseLine = async (theHarness: Harness, theRoot: Conversation, capUsd: number, pause: string | undefined): Promise<boolean> => {
+    const followUpOf = specNow?.cap?.followUpOf;
+    if (!followUpOf) return false;
+    const entries = await entriesOf(gate!.journal, theRoot.id, context);
+    const paused = entries.findIndex((entry) => String(entry.id) === pause);
+    if (paused >= 0 && entries.slice(paused + 1).some((entry) => entry.kind === KINDS.end)) return false;
+    // The server's words, shown as its row ("AgentRun: …"), never as the person's.
+    const text = followUpOf(capUsd).text;
+    const id = raiseFollowUpId(pause ?? "follow-up");
+    await markServerFollowUp(theHarness, theRoot, text, id);
+    await session!.send(text, { id });
+    return true;
+  };
+
   /** The outstanding budget supplies the cap this claim's raise is checked against. */
   async function raiseStateOf(): Promise<RaiseState> {
     const { budget, lastRaise } = foldCapRaiseState(await entriesOf(gate!.journal, root!.id, context));
@@ -3442,12 +3459,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // unanswered, so it parks again on that entry with nothing written, never a second entry at the same cap.
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
-            // The server's words, shown as its row ("AgentRun: …"), never as the person's; under the id a raise's answer named.
-            const followUp = spec.cap.followUpOf(raising.capUsd).text;
-            const followUpId = raiseFollowUpId(raising.state?.lastRaise?.pause ?? "follow-up");
-            await markServerFollowUp(harness, root, followUp, followUpId);
-            await session!.send(followUp, { id: followUpId });
-            followedUp = true;
+            followedUp = await sendRaiseLine(harness, root, raising.capUsd, raising.state?.lastRaise?.pause);
           }
         }
         if (!followedUp && spec.cap?.followUpOf) {
@@ -3456,13 +3468,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // one already placed from its submission and never places it twice; and the turn this claim runs, whose end is
           // the run's, is the follow-up's, never the first input's.
           const state = await raiseStateOf();
-          if (state.pause === undefined && state.lastRaise?.pause !== undefined) {
-            const followUp = spec.cap.followUpOf(state.lastRaise.to).text;
-            const followUpId = raiseFollowUpId(state.lastRaise.pause);
-            await markServerFollowUp(harness, root, followUp, followUpId);
-            await session!.send(followUp, { id: followUpId });
-            followedUp = true;
-          }
+          if (state.pause === undefined && state.lastRaise?.pause !== undefined) followedUp = await sendRaiseLine(harness, root, state.lastRaise.to, state.lastRaise.pause);
         }
         if (reopen) {
           // Every row the runner read for this claim has reached its command() (deps.delivered): the follow-up's steer, sent
