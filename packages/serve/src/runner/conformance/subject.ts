@@ -80,6 +80,7 @@ export type ConformanceCase =
   | "replay-safe-rerun"
   | "steer-mid-turn"
   | "message-mid-turn-kept"
+  | "messages-waiting-together"
   | "message-resent-after-crash"
   | "steer-placed-crash"
   | "cancel-ends-for-good"
