@@ -8,6 +8,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { StoreBusy } from "../dist/store/store.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
@@ -159,4 +160,46 @@ test("on_model_key_spent is \"wait\" or \"fail\", and capabilities say it is ser
   const refused = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "retry" });
   assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "on_model_key_spent"], JSON.stringify(refused.body));
   assert.equal((await at.api("GET", "/capabilities")).body.features.model_key_spent_wait, true);
+});
+
+for (const verb of ["stop", "cancel"]) {
+  test(`a person's ${verb} that lands with the refusal wins`, { timeout: 200_000 }, async (t) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const at = await behindGateway(t, "pi", { gateway: { wait: () => held } });
+    at.state.refusal = SPENT;
+    const runId = await at.start({ on_model_key_spent: "wait" });
+    for (let tries = 0; at.posts().length < 1 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+    const answered = await at.api("POST", `/runs/${runId}/${verb}`, {});
+    assert.ok(answered.status < 300, JSON.stringify(answered.body));
+    release();
+    const run = await at.settle(runId);
+    assert.deepEqual([run.status, run.pending?.kind ?? null], verb === "stop" ? ["input_required", "stopped"] : ["cancelled", null], JSON.stringify(run));
+  });
+}
+
+test("a claim lost after the refusal asks again, and with room on the key the run goes on without running a finished step twice", { timeout: 200_000 }, async (t) => {
+  await fakeDocker(t);
+  const computer = sandboxForClaim();
+  let refused = false;
+  let lost = false;
+  const at = await behindGateway(t, "pi", {
+    definition: { tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } },
+    server: {
+      computerForClaim: (...args) => computer.forClaim(...args),
+      // The first journal commit after the refusal finds the store busy: the claim is handed back with no end written.
+      failJournalCommit: () => (refused && !lost ? ((lost = true), new StoreBusy("a test's fault")) : undefined),
+    },
+    gateway: {
+      call: () => (at.posts().length === 1 ? { name: "bash", input: { command: "echo step-one" } } : undefined),
+      refuse: () => (at.posts().length === 2 ? ((refused = true), SPENT) : undefined),
+    },
+  });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const done = await at.settle(runId);
+  assert.ok(lost, "the fault fired");
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  assert.equal(at.posts().length, 3, "the refused request is the one asked again");
+  const rows = (await at.api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 1, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
 });
