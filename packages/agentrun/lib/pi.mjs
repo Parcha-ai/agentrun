@@ -173,7 +173,7 @@ export const PI = {
       return 0;
     }
     const back = againCommand(say, values, runId, agent);
-    if (how.unsent) io.stderr.write(`${say}: the message typed while the run woke was not sent.\n`);
+    if (how.unsent) io.stderr.write(`${say}: your last message was not sent: the run was not ready.\n`);
     if (how.paused) {
       io.stderr.write(`${say}: run ${runId} stays paused; a message wakes it. To attach again: ${back}\n`);
       return 0;

@@ -270,6 +270,8 @@ export class PiScreen {
     this.link = "attaching";
     /** Whether this connection's history is drawn: until it is, a live message is dropped and nothing typed is sent. */
     this.synced = false;
+    /** Whether a history was ever drawn. */
+    this.attached = false;
     this.working = false;
     this.expanded = false;
     /** The tool calls drawn that have no result yet, by call id. */
@@ -392,6 +394,12 @@ export class PiScreen {
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
+    // Before the first attach nothing can be on the run already: the message goes once the history is drawn, which clears
+    // the chat and any line said here.
+    if (!this.attached && !this.queued) {
+      this.queued = { text, followUp };
+      return this.say("Attaching: your message is sent once the run is there.");
+    }
     if (!this.synced) {
       this.editor.setText(text);
       return this.say("Not attached: the text stays in the editor until the run is back.", "warning");
@@ -423,6 +431,7 @@ export class PiScreen {
     this.pending.clear();
     this.tools.clear();
     this.synced = true;
+    this.attached = true;
     this.working = frame.open === true;
     this.model = typeof frame.model === "string" ? frame.model : undefined;
     // The run says its background commands after a history when it has any; an older server never does.

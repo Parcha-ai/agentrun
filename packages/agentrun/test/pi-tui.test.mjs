@@ -638,6 +638,31 @@ test("leaving while the run wakes says the typed message was not sent", async (t
   assert.deepEqual(await result, { left: "quit", unsent: true });
 });
 
+test("a message typed before the first attach is sent once the run's history is drawn; a second one stays in the editor; leaving before says the first was not sent", async (t) => {
+  const hub = await hubOf(t);
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  const { term } = await tuiOf(t, hub, { attach: async () => (await gate, hub.attach()) });
+  await term.type("start here");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Attaching: your message is sent once the run is there."), "the line that says so");
+  await term.type("and then this");
+  await term.type("\r");
+  await until(async () => (await term.screen()).includes("Not attached: the text stays in the editor"), "the second kept");
+  open();
+  await until(() => hub.got.length === 1, "the message");
+  await settle();
+  assert.deepEqual(hub.got.map((frame) => frame.event), [{ type: "prompt", message: "start here" }], "once");
+  assert.match(await term.screen(), /and then this/);
+
+  const never = await tuiOf(t, hub, { attach: () => new Promise(() => {}) });
+  await never.term.type("do this");
+  await never.term.type("\r");
+  await until(async () => (await never.term.screen()).includes("Attaching: your message"), "the message waiting");
+  await never.term.type("\x04");
+  assert.deepEqual(await never.result, { left: "quit", unsent: true });
+});
+
 const tasks = (n) => ({ type: "background", tasks: Array.from({ length: n }, (_, i) => ({ task_id: `${i + 1}`, description: `sleep ${i}` })) });
 
 test("the footer counts the run's background commands: one, two, none at zero; a pause and a new history clear it, and a server that never says them shows none", async (t) => {
