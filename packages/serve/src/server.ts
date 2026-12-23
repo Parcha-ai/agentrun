@@ -75,6 +75,7 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } 
 import { FAUX_BROWSER_ENV, grantedOf, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
+import { ownAddress, ScriptOwners } from "./script-owner.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
 import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
@@ -5013,7 +5014,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "startScript":
       case "answerScript":
       case "stopScript":
-        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf, shared: options.sharedStore === true });
+        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf, owners: scriptOwners });
       case "listToolKeys":
         return await keyOwner.listToolKeys(res);
       case "saveToolKey":
@@ -5398,6 +5399,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let names: Set<string> | undefined;
   // The listener: the CLI's, bound early and answering warming until the takeover below (listen-first.ts), or a new one.
   const server = options.listener ?? createServer();
+  // A script of this server's says so in its id, for the store's other servers (remote-script.ts).
+  const scriptOwners = options.sharedStore ? new ScriptOwners(sealKey, () => ownAddress(server.address(), reach.blocks)) : undefined;
   // A request's headers come within 10 s, whatever its route: nothing sends more than a few kilobytes of them. Its body
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
