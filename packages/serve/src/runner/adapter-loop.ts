@@ -3274,6 +3274,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // none of them is a turn of the follow-up's.
           const lastInRoot = lastRootStep(foundEntries);
           const inFlight = (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootId && one.type === "input");
+          const [journaled, onRecord] = [harness, spec.record];
+          const firstTurnFailed = async (): Promise<boolean> => {
+            if (onRecord === "loop") return false;
+            const first = await journaled.commit((tx) => tx.submissionByRequest(rootId, INPUT_REQUEST), context);
+            return first?.status === "unanswered" && first.reason !== "aborted";
+          };
           if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
           // Old queued stops wrote their only end on a non-root, ownerless conversation. Remove this lookup when the
           // count of runs with that old stopped layout is zero on every store that can reopen them.
@@ -3311,7 +3317,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // terminal's wake), the claim goes on holding for its clients.
           // A turn still open here is one an Esc stopped before the pause: settled, never recovered.
           // pi's session reads that turn open on every later claim too, one after a woken claim lost (pausedOnce) among them.
-          if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn"))) {
+          // One pi's record says failed on its own (its claim lost before its end was written) is recovered: its end is told.
+          if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn")) && !(await firstTurnFailed())) {
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = {};
           }
