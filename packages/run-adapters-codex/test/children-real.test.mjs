@@ -50,7 +50,7 @@ function world(t, model, script, { gate = async () => 'allow', call = async () =
           ...(item.type === 'message' ? [{ type: 'response.output_item.added', output_index: i, item: { ...item, content: [] } }, { type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text }] : []),
           { type: 'response.output_item.done', output_index: i, item },
         ]),
-        { type: 'response.completed', response: { id, usage } },
+        items.cut ? { type: 'response.incomplete', response: { id, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage } } : { type: 'response.completed', response: { id, usage } },
       ];
       return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
     },
@@ -256,6 +256,37 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);
   assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
   assert.equal(w.events.at(-1).type, 'turn_end');
+  await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent whose answer is cut at the output limit is not paid for again: its turn ends, its parent hears, and it goes on when asked`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => {
+    if (who !== ROOT) return k === 0 ? Object.assign([words('half an ans')], { cut: true }) : [words('whole')];
+    return [[spawn('child_a')], [agent('wait_agent', { timeout_ms: 20_000 })], [agent('followup_task', { target: 'child_a', message: 'go on' })], [agent('wait_agent', { timeout_ms: 20_000 })]][k] ?? [words('done')];
+  });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.equal(w.bodies.filter((one) => one.who !== ROOT).length, 2, 'the cut answer, and the work it was sent after');
+  assert.equal(w.asked.filter((id) => id !== undefined).length, 2, 'no other request is admitted');
+  await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: the turn does not end before the main thread is asked with its sub-agent's answer, however late Codex is heard`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    // The main thread rests by now.
+    await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'main 1'));
+    await new Promise((r) => setTimeout(r, 300));
+    // This process stands still while the sub-agent ends and Codex wakes the main thread: the file is read first.
+    setTimeout(() => { for (const end = Date.now() + 1_500; Date.now() < end;); }, 20);
+    return [words('found by child_a')];
+  });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const last = w.bodies.at(-1);
+  assert.ok(last.who === ROOT && JSON.stringify(last.body.input).includes('found by child_a'), 'the main thread read it in this turn');
   await a.close();
 });
 
