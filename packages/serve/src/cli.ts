@@ -861,7 +861,7 @@ if (process.argv[2] === "eval-template") {
       ...(harnessRecipesOf(values["harness-recipe"], process.env).length ? { harnessRecipes: harnessRecipesOf(values["harness-recipe"], process.env) } : {}),
       // Their runs on the owner's own sign-in, only as the owner says it here (no setting names it) and the start proves.
       ...(values["harness-sign-in"] ? { harnessSignIn: true } : {}),
-      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
+      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine, logFd: 1,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(messageCheck ? { messageCheck } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),

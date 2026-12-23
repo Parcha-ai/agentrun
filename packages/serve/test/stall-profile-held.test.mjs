@@ -51,7 +51,7 @@ test("a hold in one native call is said as unanswered, before the kill", { timeo
   const lines = await killedMidHold("native", (now) => profiled(now).length > 0);
   const said = profiled(lines);
   assert.equal(said.length, 1, JSON.stringify(said));
-  assert.match(said[0], /^at=\S+ event=runner_stall_profile runner=pod-1-r1 started_after_ms=\d+ profile=unanswered still_held=1 held_ms=\d+ before_steps=run_1:workspace\.write:4096 before_open=1 before_rss_mib=\d+ before_heap_mib=\d+ before_external_mib=\d+ level=warn$/);
+  assert.match(said[0], /^at=\S+ event=runner_stall_profile runner=pod-1-r1 started_after_ms=\d+ profile=unanswered (?:thread_state=\w+ thread_wait=\S+ thread_syscall=\w+ )?still_held=1 held_ms=\d+ before_steps=run_1:workspace\.write:4096 before_open=1 before_rss_mib=\d+ before_heap_mib=\d+ before_external_mib=\d+ level=warn$/);
 });
 
 test("the held line's format: its fields as given, each path cut, the whole line capped", () => {

@@ -9,6 +9,8 @@ import { performance } from "node:perf_hooks";
  *  and when it ended (ms, performance.now()). */
 interface Work {
   readonly label: string;
+  /** What underWay names it by, read when asked: a request's route is known only once it is routed. */
+  readonly pattern: () => string;
   readonly from: number;
   to?: number;
 }
@@ -28,9 +30,10 @@ export class LoopDoing {
     this.#now = now;
   }
 
-  /** Begins work `label`; the function returned ends it (once: a second call does nothing). */
-  begin(label: string): () => void {
-    const work: Work = { label, from: this.#now() };
+  /** Begins work `label`; the function returned ends it (once: a second call does nothing). `pattern`: a request's method
+   *  and route template, for underWay. */
+  begin(label: string, pattern: () => string = () => label): () => void {
+    const work: Work = { label, pattern, from: this.#now() };
     this.#open.add(work);
     return () => {
       if (!this.#open.delete(work)) return;
@@ -63,15 +66,22 @@ export class LoopDoing {
     const to = this.#now();
     const from = to - heldMs;
     const overlapped = [...this.#open, ...this.#ended.filter((work) => work.to! >= from)].filter((work) => work.from <= to);
-    return overlapped
-      .sort((a, b) => Number(isRequest(a.label)) - Number(isRequest(b.label)) || b.from - a.from)
-      .slice(0, DOING_NAMED)
+    return named(overlapped)
       .map((work) => ({ label: work.label, ms: Math.round((work.to ?? to) - work.from) }));
+  }
+
+  /** The work under way now, in during's order and bound: a request by its method and route template alone, never its path. */
+  underWay(): { label: string; ms: number }[] {
+    const now = this.#now();
+    return named([...this.#open]).map((work) => ({ label: work.pattern(), ms: Math.round(now - work.from) }));
   }
 }
 
 /** Whether work `label` is a request served (its method and path), not a background build. */
 const isRequest = (label: string): boolean => /^[A-Z]+ \//.test(label);
+
+/** The DOING_NAMED a line names: background builds first, then requests, newest first. */
+const named = (works: Work[]): Work[] => works.sort((a, b) => Number(isRequest(a.label)) - Number(isRequest(b.label)) || b.from - a.from).slice(0, DOING_NAMED);
 
 /** This process's own: its server's requests and its background builds are begun on it. */
 export const loopDoing = new LoopDoing();

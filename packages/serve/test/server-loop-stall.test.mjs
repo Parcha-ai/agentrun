@@ -81,6 +81,19 @@ test("streams held open long before a hold never crowd out the work that held it
   assert.ok(!named.includes("GET /v2/runs/run-0/timeline"), "the oldest stream is the one left out");
 });
 
+test("the work under way now: each by its pattern, read when asked, builds first and then requests, newest first; none that ended", () => {
+  let now = 0;
+  const doing = new LoopDoing(() => now);
+  let route = "GET other";
+  doing.begin("GET /v2/runs/run_1", () => route);
+  now = 10;
+  doing.begin("listing run_2");
+  doing.begin("GET /v2/health")();
+  now = 30;
+  route = "GET /v2/runs/{run_id}";
+  assert.deepEqual(doing.underWay(), [{ label: "listing run_2", ms: 20 }, { label: "GET /v2/runs/{run_id}", ms: 30 }]);
+});
+
 test("the work during a hold names at most DOING_NAMED, and keeps only the last DOING_KEPT that ended", () => {
   // A build ends first, then requests: a build is named ahead of every request, so it is named while it is kept, and is
   // not once DOING_KEPT later ones pushed it out.

@@ -10,10 +10,10 @@
 // is over before it starts, and only a second one within the profile's time is seen. A function whose one call has looped
 // since before the profiler started may read as its caller, since V8 does not name code it compiled mid-loop.
 //
-// A hold that outlasts the profile is said by the worker itself (`heldFd`, a runner's): the held thread can't write
+// A hold that outlasts the profile is said by the worker itself (`heldFd`): the held thread can't write
 // the line, and a supervisor that kills a process whose loop stands still (its heartbeat stale) would kill it before the
 // hold ended and the line was said. The worker writes it to `heldFd` at once, with the hold's length so far and the last
-// snapshot taken before it (the steps the runs had open), and the thread, once its loop comes back, writes it to no
+// snapshot taken before it (the steps a runner's runs had open, a server's work under way), and the thread, once its loop comes back, writes it to no
 // stream again: it only hands that same line to the log exporter (`shipped`), which a held thread can't reach either. A profile the held thread never answers (a long native call, a read of a mount that hangs: V8 starts its
 // profiler only between two steps of JavaScript) is said as `profile=unanswered` once STALL_UNANSWERED_MS has passed.
 //
@@ -153,7 +153,7 @@ const prefixed = (prefix: string, fields: Record<string, string | number>) => Ob
 /** Watches this thread's event loop from a worker, and says a line through `write` for each profile, until stop(). Neither
  *  the worker nor the timer holds the process up. A worker that fails or can't start ends the watch alone, and says so in
  *  one `<event>_off` line. `event` and `fields` name the line (a runner's: `runner_stall_profile`, `runner`). `snapshot`
- *  (a runner's: open-steps.ts heldSnapshot) is taken on this thread at each beat, and a line carries the hold's length
+ *  (a runner's: open-steps.ts heldSnapshot; a server's: the work under way, jobs/diagnostics.ts) is taken on this thread at each beat, and a line carries the hold's length
  *  and two of them: the last one before the hold (`before_`) and the first after it (`after_`), of the latest hold
  *  before the line. A snapshot can't be taken while the loop is held, nor by the worker, which sees none of this
  *  thread's state. `workerUrl` is a test's to set. */

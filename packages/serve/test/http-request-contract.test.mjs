@@ -134,3 +134,11 @@ test("only waiting reads inspect Accept and timeline parameters are checked firs
   await assert.rejects(runTimelineRoute({})(req, response(), url, "run", true),
     { status: 400, code: "bad_request", message: "calls is whole, or absent" });
 });
+
+test("a request is named by its method and its route's template once routed, and by no path before", () => {
+  const { markRoute, routeLabel } = requestReporting({ quiet: true, stopping: new AbortController(), identity: () => ({}) });
+  const req = { method: "GET", url: "/v2/runs/private-word?q=private-word" };
+  assert.equal(routeLabel(req), "GET other");
+  markRoute(req, "getRun", "/v2/runs/{run_id}");
+  assert.equal(routeLabel(req), "GET /v2/runs/{run_id}");
+});
