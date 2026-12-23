@@ -346,6 +346,21 @@ const outputText = (output: unknown): string => {
   return typeof text === "string" ? text : (JSON.stringify(output) ?? String(output));
 };
 
+/** A halt that keeps the agent's session: a halted drive writes nothing more, and a run that goes on later (one that waits
+ *  on a refused model key) must load a session with this turn in it. The session is taken, the agent ended at once (so it
+ *  asks its model nothing while the take is written), and the drive halted once the write is done, or after `ms`. */
+export async function haltAfterTake(steps: { take(): boolean; end(): void; write(): Promise<unknown>; halt(): void; ms: number; log(message: string, fields?: Record<string, unknown>): void }): Promise<void> {
+  const unwritten = (why: unknown) => steps.log("acp: the halted turn's session was not recorded", { error: String((why as Error)?.message ?? why).slice(0, 200) });
+  try {
+    const taken = steps.take();
+    steps.end();
+    if (taken && !(await settledWithin(new Set([steps.write().catch(unwritten)]), steps.ms))) unwritten(`the write did not end within ${steps.ms} ms`);
+  } catch (error) {
+    unwritten(error);
+  }
+  steps.halt();
+}
+
 /** Whether every promise in `running` settled within `ms`. */
 async function settledWithin(running: ReadonlySet<Promise<unknown>>, ms: number): Promise<boolean> {
   if (running.size === 0) return true;
@@ -489,6 +504,13 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
   };
 
+  /** Halt the drive in flight for a reason of the harness's own, after a proxy's halt still being written: the first wins. */
+  const haltInTurn = (rt: Runtime, reason: Error) => {
+    const ctx = rt.current?.ctx;
+    if (rt.halting) void rt.halting.then(() => ctx?.halt?.(reason));
+    else ctx?.halt?.(reason);
+  };
+
   /** Under ownTools "refused", why the agent ran something of its own (ACP_CODES.ownToolRan), once it has: the run ends,
    *  and this harness starts no agent again. */
   let tripped: string | undefined;
@@ -507,7 +529,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     rt.agent?.kill();
     rt.ownEnd?.();
-    rt.current?.ctx.halt?.(new Error(tripped));
+    haltInTurn(rt, new Error(tripped));
   };
 
   /** The sealed work directory (quirks.workMarker) changed since the start laid it, `why`: the run ends as a trip does
@@ -517,7 +539,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       tripped = `${ACP_CODES.workChanged}: ${recipe.label ?? recipe.id}'s work directory changed since its start laid it (${why}); the run ends here and the agent is not started again`;
       log("acp: the agent's sealed work directory changed; its process group is ended", { why });
       rt.agent?.kill();
-      rt.current?.ctx.halt?.(new Error(tripped));
+      haltInTurn(rt, new Error(tripped));
     }
     return tripped;
   };
@@ -1002,17 +1024,15 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
-        // The agent's session is taken before the drive is halted: a halted drive writes nothing more, and a run that goes on
-        // later (one that waits on a refused model key) must load a session with this turn in it.
         const halt = (reason: unknown) => {
-          rt.halting ??= (async () => {
-            try {
-              if (mirrorInto(rt, journal)) await journal.flush();
-            } catch (error) {
-              log("acp: the halted turn's session was not recorded", { error: said(error) });
-            }
-            ctx.halt?.(reason);
-          })();
+          rt.halting ??= haltAfterTake({
+            take: () => mirrorInto(rt, journal),
+            end: () => rt.agent?.kill(),
+            write: () => journal.flush(),
+            halt: () => ctx.halt?.(reason),
+            ms: CALL_STOP_MS,
+            log,
+          });
         };
         proxy = await options.proxy({ halt, server: serverName, runId: ctx.runId });
         // A stop while the proxy started: the drive's end ran before there was a proxy to close. It is closed here, and
