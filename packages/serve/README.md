@@ -3504,6 +3504,11 @@ The check runs on the server's TypeSafe key, or the operator's on a hosted servi
 such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
 `gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
 
+A run on a host's own model login (`model_access`) with Jev off is checked like any other, on the server's key, where a
+guard is on (`shadow` is the default); set the guard to `off` to send nothing. That key is never handed to the run: the
+runner makes its checks, and on TypeSafe's key too holds them to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run. With Jev on,
+such a run with web tools is refused on a server that would rank on its own key, as before.
+
 The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.
 The run redacts the URL and page content before a guard request or its log. In `shadow` and `warn`,

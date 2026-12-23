@@ -7,3 +7,4 @@ Turning Jev off no longer turns the safety check off. An agent's `jev: "off"` an
 - To send TypeSafe nothing of a web read or an MCP result: set `AGENTRUN_WEB_JEV_OFF=1` and set neither `AGENTRUN_PAGE_GUARD` nor `AGENTRUN_RESULT_GUARD`. A workflow's own Jev decision nodes still ask it.
 - Set the switch on every runner host too, or that host's page guard default (`shadow`) sends page text.
 - With no judge (no TypeSafe key for the check), nothing changes: `gate` withholds, `shadow` and `warn` deliver unchecked.
+- A run on a host's own model login (`model_access`) with Jev off now has its reads checked on the server's key where a guard is on (`shadow` is the default). Set the guard to `off` to send nothing. The run is handed no TypeSafe key: the runner makes its checks. With Jev on, such runs are refused as before.

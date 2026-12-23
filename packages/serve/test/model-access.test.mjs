@@ -89,6 +89,8 @@ test("a run on its host's login is pinned to Anthropic's own Claude model, one t
   ];
   for (const [change, code] of cases) assert.deepEqual(codes(modelAccessRunIssues({ ...ok, ...change }, "agent-model")), [code], JSON.stringify(change));
   assert.deepEqual(modelAccessRunIssues({ ...ok, tools: ["bash"], webSpends: true }, "agent-model"), [], "with no web tool, nothing spends on Jev");
+  const [refused] = modelAccessRunIssues({ ...ok, tools: ["web_fetch"], webSpends: true }, "agent-model");
+  assert.match(JSON.stringify(refused), /only the safety check runs on that key.*ranking off/, "the refusal names what admits the run");
 });
 
 test("web tools spend on the server's key only where its web would: on TypeSafe's key, the operator's route, or the operator's page check beside the run's gateway route; never on the gateway route alone, an OpenRouter key, an unavailable route, or with Jev off", () => {

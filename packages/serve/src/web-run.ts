@@ -206,9 +206,16 @@ export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> |
 const jevSend = (env: NodeJS.ProcessEnv) => async (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
   ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
 
+/** Jev on the server's TypeSafe key `key`, its requests sent as `env` says. */
+const directJev = (env: NodeJS.ProcessEnv, key: string) => jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: jevSend(env) });
+
+/** The page and result check alone on TypeSafe's key `key`, for a runner to answer a run's process with while the key
+ *  stays out of that process (claim-secrets.ts). It asks nothing else: no ranking, picking or decision. */
+export const checkOn = (env: NodeJS.ProcessEnv, key: string): WebDecider["guard"] => directJev(env, key).decider.guard;
+
 /** Jev on the server's TypeSafe key `key`, its page check the operator's: booked to no run. */
 function keyedJev(env: NodeJS.ProcessEnv, key: string) {
-  const direct = jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: jevSend(env) });
+  const direct = directJev(env, key);
   return { ...direct, decider: { ...direct.decider, guard: operatorGuard(direct.decider.guard) } };
 }
 

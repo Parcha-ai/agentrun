@@ -104,7 +104,8 @@ export function jevRoute(env: NodeJS.ProcessEnv) {
  *  run's gateway route, spend the operator's key; on TypeSafe's key the server holds, that key. On the gateway route
  *  with no operator key Jev spends only a run's own model key, which such a run holds none of; an OpenRouter key never
  *  runs the web's Jev; an unavailable route sends nothing. None while Jev is off for web tools, on the server or in the
- *  run's plane (`jevOff`). */
+ *  run's plane (`jevOff`): Jev then ranks and picks nothing, and the safety check, which runs for every run on the
+ *  server's key and is billed to none, keeps no run from its host's login (claim-secrets.ts keeps that key from it). */
 export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean {
   if (jevOff || webJevOff(env)) return false;
   const hosted = hostedJev(env);
