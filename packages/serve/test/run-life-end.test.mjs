@@ -97,9 +97,10 @@ async function record(d) {
 
 // Digests of the original calls, including SQL whitespace, ordered binds,
 // both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
+// A message's reopen also reads whether a message lowered the run's cap (one read more, in each of the four that land).
 for (const [dialect, expected] of [
-  [SQLITE, "9108bbfc4df48dd9828e871c7de4d500854591a90768c4bfb3ac2664f4ac54f4"],
-  [postgresDialect("ends"), "e9181198eb61c73c05f431cbdfcd0db2861816de463511daaed422e57291267f"],
+  [SQLITE, "bb3ac9e71138398d19cb7b1762f0d65c947556afed4594ca13979ef1fd7de609"],
+  [postgresDialect("ends"), "7483dfbb8e06b6495b160881909e1ec25cf3fe9783ff5cdcac0dcdd0dc9d19c0"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);
