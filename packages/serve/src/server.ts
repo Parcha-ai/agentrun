@@ -75,6 +75,7 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } 
 import { FAUX_BROWSER_ENV, grantedOf, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
+import { ownAddress, ScriptOwners } from "./script-owner.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
 import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
@@ -1581,6 +1582,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (a person told the token is there, a CLI that reads it) takes a dead token from it. A later start without one makes a
   // new file and token.
   if (given) await rm(join(data, TOKEN_FILE), { force: true });
+  // Before the seal key is recorded: a start refused here leaves the store as it was.
+  if (options.sharedStore && !(await inArchilMode(store, process.env))) throw new TypeError(SHARED_NEEDS_ARCHIL);
   // No start without a seal key (seal-key.ts), checked against the store before anything reads it: the one handed over,
   // else the one in the data directory beside the store, made at the first start with only its path printed. A store whose
   // secrets another key sealed is refused, in words, and no key is made over them. Every secret here is kept under it;
@@ -1590,7 +1593,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // What a runner apart reads to tell its disk from this server's, and its environment's gaps (runner/disk-free.ts,
   // runner/runner-check.ts): this data root's id, and the names (never the values) of the run-facing environment this
   // server holds, each said in the store at every start, replacing the last start's.
-  if (options.sharedStore && !(await inArchilMode(store, process.env))) throw new TypeError(SHARED_NEEDS_ARCHIL);
   await recordDataRoot(store, data);
   // Harness modules and recipes this start was given as options (--harness-module, --harness-recipe) are said under the
   // setting a runner apart reads them from, as an exported setting is: a runner without them would claim their runs and
@@ -5018,7 +5020,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "startScript":
       case "answerScript":
       case "stopScript":
-        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf, shared: options.sharedStore === true });
+        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf, owners: scriptOwners });
       case "listToolKeys":
         return await keyOwner.listToolKeys(res);
       case "saveToolKey":
@@ -5403,6 +5405,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let names: Set<string> | undefined;
   // The listener: the CLI's, bound early and answering warming until the takeover below (listen-first.ts), or a new one.
   const server = options.listener ?? createServer();
+  // A script of this server's says so in its id, for the store's other servers (remote-script.ts).
+  const scriptOwners = options.sharedStore ? new ScriptOwners(sealKey, () => ownAddress(server.address(), reach.blocks)) : undefined;
   // A request's headers come within 10 s, whatever its route: nothing sends more than a few kilobytes of them. Its body
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
@@ -5474,8 +5478,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     server.on("upgrade", handleUpgrade);
     await listenOn(server, host, options.port ?? DEFAULT_PORT, options.nextFreePort === true);
   }
-  // Each server of a shared store tells the others it answers callers, so one that drains may leave them to it.
-  if (options.sharedStore) await store.handoff?.markServing();
   // The address it is bound to now (serves-others.ts): a host its start resolved to loopback that it is not bound to on
   // loopback serves others, and the harnesses it offers are read again.
   const at = server.address();
@@ -5557,7 +5559,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Its own addresses, kept in the store for a runner in its own process whose own opt-in lets it reach loopback: its runs
   // never reach this server's ports there either (mcp-private-hosts.ts saveServerOwn). It listens already: a write that
   // fails stops the start and lets go of the port, as the start's other stops let go of the store and the locks.
-  await saveServerOwn(store, mcpServers.own).catch(async (error: unknown) => {
+  // Then each server of a shared store tells the others it answers callers, so one that drains may leave them to it: as
+  // the last step that can fail the start.
+  const settled = async () => {
+    await saveServerOwn(store, mcpServers.own);
+    if (options.sharedStore) await store.handoff?.markServing();
+  };
+  await settled().catch(async (error: unknown) => {
     server.closeAllConnections();
     await new Promise<void>((done) => server.close(() => done()));
     throw error;

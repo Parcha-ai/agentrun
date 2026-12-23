@@ -4,10 +4,13 @@
 // time, and while one is killed. A server that holds the store alone (the switch off, as a build from before it) never
 // serves beside them, whichever starts first.
 import assert from "node:assert/strict";
+import { chmod, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { client as pgClient, postgresOnly } from "./store-target.mjs";
 import { admin, deployment, health, seedInline, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
 import { front, load, summary } from "./fixtures/handoff-harness.mjs";
+import { scratch } from "./support.mjs";
 
 const { sharedStoreProblem } = await import("../dist/shared-store.js");
 
@@ -177,6 +180,9 @@ test("a start that may not share its store is refused in words that say what it 
   const disk = await d.start("disk", { AGENTRUN_ARCHIL_REGION: "", AGENTRUN_ARCHIL_S3_URL: "", ARCHIL_API_KEY: "" });
   assert.notEqual(await disk.exited, 0);
   assert.ok(disk.said(/AGENTRUN_SHARED_STORE=1 .* needs the runs' folders on Archil/), disk.err.join("\n"));
+  const other = await d.start("other-key", { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 3).toString("base64") });
+  await until("a start with another seal key serving", () => serving(other));
+  assert.equal(other.child.exitCode, null, "the refused start recorded no key of its own");
 });
 
 test("a draining server leaves its callers to no server that is still starting: it serves on until that one answers, or its wait is over", { ...postgresOnly("servers sharing a store"), timeout: 120_000 }, async (t) => {
@@ -202,4 +208,48 @@ test("sharedStoreProblem: each thing a server would keep to itself, named", () =
   assert.match(sharedStoreProblem({ ...fit, runnerApart: false }), /--no-runner/);
   assert.match(sharedStoreProblem({ ...fit, sealKeyGiven: false }), /AGENTRUN_SEAL_KEY, the same on each/);
   assert.match(sharedStoreProblem({ ...fit, tokenGiven: false, apiOnly: false }), /AGENTRUN_API_ONLY=1.*; and AGENTRUN_TOKEN/);
+});
+
+test("a script's calls are answered through either server, and either stops it", { ...postgresOnly("servers sharing a store"), skip: postgresOnly("servers sharing a store").skip || (process.platform !== "linux" && "a jail is Linux's"), timeout: 180_000 }, async (t) => {
+  // A stand-in for the jail: runs what follows its own arguments, unconfined (remote-script.test.mjs has the same).
+  const jail = join(await scratch(t), "jail");
+  await writeFile(jail, '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n');
+  await chmod(jail, 0o755);
+  const { servers: [a, b] } = await sharing(t, ["a", "b"], { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: jail });
+  const open = async (server, code) => {
+    const res = await fetch(`${base(server)}/scripts`, { method: "POST", headers: json, body: JSON.stringify({ code, calls: [{ name: "echo", input_schema: { type: "object" } }] }) });
+    assert.equal(res.status, 200, res.status === 200 ? "" : await res.text());
+    const lines = async function* () {
+      let held = "";
+      for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+        const parts = (held + chunk).split("\n");
+        held = parts.pop();
+        for (const line of parts.map((part) => JSON.parse(part))) if (line.t !== "tick") yield line;
+      }
+    };
+    const read = lines();
+    return { id: (await read.next()).value.id, next: async () => (await read.next()).value };
+  };
+  const script = await open(a, "const one = await tools.echo({ n: 1 }); const two = await tools.echo({ n: 2 }); return [one, two];");
+  assert.equal((await script.next()).n, 1);
+  assert.equal((await call(b, "POST", `/scripts/${script.id}/answers`, { n: 1, ok: true, value: "x".repeat(1_000_000) })).status, 204, "the server that does not hold it passes the answer on");
+  assert.equal((await script.next()).n, 2);
+  const unasked = await call(b, "POST", `/scripts/${script.id}/answers`, { n: 9, ok: true, value: 1 });
+  assert.deepEqual([unasked.status, unasked.body.error.code], [409, "script_call_unasked"], "the owner's refusal comes back as it is");
+  assert.equal((await call(a, "POST", `/scripts/${script.id}/answers`, { n: 2, ok: true, value: "two" })).status, 204);
+  const end = await script.next();
+  assert.deepEqual([end.t, end.is_error, end.structured?.map((one) => one.length)], ["end", undefined, [1_000_000, 3]], JSON.stringify(end).slice(0, 500));
+  assert.equal((await call(b, "POST", `/scripts/${script.id}/answers`, { n: 2, ok: true, value: "late" })).status, 404, "it ended");
+
+  const stopped = await open(b, "await tools.echo({}); return 1;");
+  await stopped.next();
+  assert.equal((await call(a, "DELETE", `/scripts/${stopped.id}`)).status, 204);
+  assert.equal((await stopped.next()).is_error, true);
+
+  const lost = await open(a, "await tools.echo({}); return 1;");
+  await lost.next();
+  a.child.kill("SIGKILL");
+  await a.exited;
+  const gone = await call(b, "POST", `/scripts/${lost.id}/answers`, { n: 1, ok: true, value: 1 });
+  assert.deepEqual([gone.status, gone.body.error.code], [503, "unavailable"], "its server died, and the script with it");
 });
