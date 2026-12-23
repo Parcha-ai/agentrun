@@ -81,6 +81,13 @@ const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, c
 const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE = { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15 };
 const FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 
+/** Fireworks' serverless price of Muse Spark Open, USD per million tokens: $1.25 input, $0.15 cached input, $4.25 output
+ *  (https://docs.fireworks.ai/serverless/pricing, read 2026-12-23). Fireworks charges no cache write, but its Messages
+ *  route reports the uncached prompt as one, so a write is the input price, as for Qwen4 Max (FIREWORKS_QWEN4_MAX_PRICE):
+ *  at pi-ai's $0 a run's uncached prompt would be booked at nothing. */
+const FIREWORKS_MUSE_SPARK_OPEN_PRICE = { input: 1.25, output: 4.25, cacheRead: 0.15, cacheWrite: 1.25 };
+const FIREWORKS_MUSE_SPARK_OPEN = "accounts/fireworks/models/muse-spark-open";
+
 /** How a gateway model takes its tools, by its id on the gateway: particle-1 (any prefix) as text, every other natively.
  *  A native particle-1 call's field whose schema states no shape (an object with no properties, fal's run_model `input`)
  *  arrived empty in most calls; as text the call is the model's own words, which serve's DSML reader
@@ -121,6 +128,8 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE.
   { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE },
+  // Muse Spark Open on Fireworks: see FIREWORKS_MUSE_SPARK_OPEN_PRICE.
+  { provider: "fireworks", id: FIREWORKS_MUSE_SPARK_OPEN, cost: FIREWORKS_MUSE_SPARK_OPEN_PRICE },
 ];
 
 /** Gateway ids priced as a provider's catalog entry that pi-ai lists under another id, by price only (model.ts
@@ -134,6 +143,7 @@ export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly i
   { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
   // DeepSeek V4.1 Flash 1214: serve's own row (ADDED_MODELS), under the id a gateway gives it.
   { provider: "fireworks", id: "deepseek-v4.1-flash-1214", of: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214 },
+  { provider: "fireworks", id: "muse-spark-open", of: FIREWORKS_MUSE_SPARK_OPEN },
 ];
 
 /** The output a gateway model is asked for in place of what the catalog says of its id (model.ts gatewayOutputCeiling),
@@ -232,6 +242,12 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  its own price (FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE), so a capped run on a gateway's
  *  `fireworks/deepseek-v4.1-flash-1214` is not refused for having none. `unreleased`, as every row for a model not offered.
  *
+ *  Muse Glimmer 1.5 on OpenRouter's provider, which pi-ai 1.8.0 does not list: a copy of Muse Glimmer 30B's entry there at
+ *  its own price, $0.30 input, $0.04 cached input, $1.20 output, which every provider serving it bills
+ *  (https://openrouter.ai/api/v1/models/meta/muse-glimmer-1.5/endpoints, read 2026-12-23). A 1M-token context; the output
+ *  ceiling is the least any of those providers serves (65,536). It must reason, as OpenRouter lists it. A gateway's bare
+ *  `muse-glimmer-1.5` is priced at this row, the one entry the catalog lists for it (model.ts vendorPrice).
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
@@ -255,6 +271,7 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "openrouter", id: "anthropic/claude-opus-5.6", like: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_OPUS_5_6_PRICE, mustReason: false },
   { provider: "openrouter", id: "anthropic/claude-sonnet-5.6", like: "anthropic/claude-sonnet-5.5", name: "Anthropic: Claude Sonnet 5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000, cost: CLAUDE_SONNET_5_6_PRICE, mustReason: false },
   { provider: "fireworks", id: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214, like: "accounts/fireworks/models/deepseek-v4p1-flash-1017", name: "DeepSeek V4.1 Flash 1214", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 384_000, cost: FIREWORKS_DEEPSEEK_V4_1_FLASH_1214_PRICE, mustReason: false, unreleased: true },
+  { provider: "openrouter", id: "meta/muse-glimmer-1.5", like: "meta/muse-glimmer-30b", name: "Meta: Muse Glimmer 1.5", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 65_536, cost: { input: 0.3, output: 1.2, cacheRead: 0.04, cacheWrite: 0 }, mustReason: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
