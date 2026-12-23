@@ -397,6 +397,7 @@ The computers held for you now, and those let go in the last day.
 Route: `GET /computers/held`.
 
 - `--name STRING` (string): Only the computers whose start gave this name.
+- `--lookup-only STRING` (string): In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`, and a run deleted since is one with `run_deleted` and its `id`; a start still at work under it is 409 idempotency_in_progress.
 
 ### `agentrun computers port ID`
 

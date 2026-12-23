@@ -2057,6 +2057,21 @@ always comes from the run row. A named volume also has that owner's tag in its p
 The `region` query is a routing preference. Verify placement and usage units with each operator account before
 offering a placement guarantee or enabling paid access.
 
+A workspace backend can look up a held computer by the `Idempotency-Key` its start was sent with:
+`GET /v2/computers/held?lookup_only=<URL-encoded key>`, with that one query parameter. Use an opaque key, because query
+strings can appear in logs. It answers one of four ways.
+
+| Answer | Meaning |
+|---|---|
+| 200 with `id` (and an empty `computers`) | The first run made under the key, running or ended. `DELETE /v2/computers/held/{id}` lets the whole start go. |
+| 404 `not_found` with `details.reason` `no_start_under_key` | No run was made under the key in the caller's workspace. Another workspace's key gets the same answer. |
+| 404 `not_found` with `details.reason` `run_deleted` | The first computer started under the key has had its run deleted since. `details.id` is that run, also when the key was used again later. |
+| 409 `idempotency_in_progress` | A start under the key is at work. Ask again. |
+
+The lookup starts nothing and moves no start on. A start still choosing its provider can also answer 404, so ask again
+once the longest start has passed before reading a 404 as final. A server from before this parameter ignores it and
+answers the list, which has no `id`.
+
 #### A person's own computer
 
 A computer of your own (a laptop, a desktop, a phone) can be an agent's computer. A driver on it dials this server and
