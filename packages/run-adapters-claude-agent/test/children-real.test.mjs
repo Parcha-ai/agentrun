@@ -44,7 +44,7 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
       models: { beforeRequest: async ({ conversation: id }) => { w.asked.push(id); if (id && !JSON.stringify(await w.store.read('s1')).includes(`"id":"${id}","run":`)) w.early = id; return { turn: 0 }; }, afterRequest: async () => {} },
       onEvent: (event) => w.events.push(event),
       ownCalls: { opened: async (id, name, input, conversation) => void w.own.push(['opened', id, name, input.query, conversation]), ended: async (id, _text, failed) => void w.own.push(['ended', id, failed]) },
-      gate: async (one) => { w.gated.push(one); return as(one); },
+      ...(as ? { gate: async (one) => { w.gated.push(one); return as(one); } } : {}),
     });
     t.after(() => session.close());
     return session;
@@ -230,6 +230,27 @@ for (const replay of ['never', 'safe']) {
     await completed(a);
     await a.close();
     assert.deepEqual([w.ran, w.gated.map(({ args }) => args.q)], [['one'], ['one']]);
+  });
+}
+
+for (const search of [true, false]) {
+  test(`a sub-agent's ${search ? 'web search' : 'call, with no gate of the host\'s,'} is not made once it is stopped as it is written down`, { skip, timeout: 60_000 }, async (t) => {
+    const asked = Promise.withResolvers();
+    const slow = () => ((w.slow = 1_500), asked.resolve(), 'allow');
+    let searches = 0;
+    const w = await world(t, async (who, k) => {
+      if (who !== MAIN) return search ? { tool: { name: 'WebSearch', input: { query: 'otters' } } } : (slow(), lookupBy('x'));
+      if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+      if (!w.stopping) return (w.stopping = true), await asked.promise, { tool: { name: 'TaskStop', input: { task_id: w.children().get('a').id } } };
+      return { text: 'main done' };
+    }, { search, gate: search ? async () => slow() : null });
+    w.searching = () => void searches++;
+    const a = await w.open();
+    await a.send('go');
+    await completed(a);
+    await a.close();
+    assert.deepEqual([searches, w.ran], [0, []]);
+    if (search) assert.match(JSON.stringify(await w.store.read('s1')), /was stopped before it could run/);
   });
 }
 

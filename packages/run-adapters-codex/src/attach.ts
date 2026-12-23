@@ -167,7 +167,8 @@ export class CodexAttachHub implements AttachPoint {
   private readonly resuming = new Map<AttachClient, { pending: number; kept: RpcMessage[]; ok: boolean }>();
   /** Each client's unsubscribes so far: a resume answered after one subscribes no one (the client said it was done). */
   private readonly unsubscribes = new Map<AttachClient, number>();
-  /** The sub-agents' threads each client unsubscribed from: it hears nothing of them until it resumes them. */
+  /** The sub-agents' threads each client unsubscribed from: it hears nothing of them until it asks to resume
+   *  them. A resting one's resume is refused (its thread is read instead), and its next work is heard all the same. */
   private readonly left = new Map<AttachClient, Set<string>>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;

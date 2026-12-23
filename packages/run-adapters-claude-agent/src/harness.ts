@@ -329,6 +329,9 @@ export function dateLine(now: Date, zone = 'UTC'): string {
 const dayOf = (now: Date, zone = 'UTC') =>
   `${new Intl.DateTimeFormat('en-GB', { timeZone: zone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(now).replace(',', '')} (${zone})`;
 
+/** What answers a call of a sub-agent that was stopped before the call ran. */
+const STOPPED_FIRST = 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.';
+
 /** The effect a user message that told its model the day is recorded under (`date:<message uuid>`, input `{ day }`). */
 const DATE_EFFECT = 'date';
 
@@ -666,18 +669,19 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
          *  events say it is its, and which waits on no other's call. */
         const talkOf = (id?: string) => {
           const own: DriveContext = id === undefined ? ctx : Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
-          const gated = gate
+          // A sub-agent's are held to its run with no gate of the host's too.
+          const gated = gate || id !== undefined
             ? async (call: GateCall): Promise<GateAnswer> => {
                 await logged(call.callId);
                 // A sub-agent's call can come once the turn was stopped, while the CLI ends: nobody is asked about it.
                 if (id !== undefined) ctx.signal.throwIfAborted();
-                if (id === undefined) return gate(call);
+                if (id === undefined) return gate!(call);
                 // Stopped while the call waited for its turn, or while the gate looked at it.
                 const run: string | undefined = children?.cameIn(id, call.callId);
                 const stopped = () => run !== undefined && run !== children?.running(id);
-                const refused: GateAnswer = { deny: 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.' };
+                const refused: GateAnswer = { deny: STOPPED_FIRST };
                 if (stopped()) return refused;
-                const answer = await gate({ ...call, conversation: id });
+                const answer = gate ? await gate({ ...call, conversation: id }) : 'allow';
                 return answer === 'allow' && stopped() ? refused : answer;
               }
             : undefined;
@@ -830,6 +834,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                     }
                     await who.before(hook.tool_use_id, hook.tool_name);
                     const start = await who.builtins.begin({ callId: hook.tool_use_id, name: hook.tool_name, input: updated ?? hook.tool_input });
+                    if (start.run && children?.stopped(hook.tool_use_id)) {
+                      await who.builtins.end(hook.tool_use_id, { text: STOPPED_FIRST, isError: true });
+                      return deny(STOPPED_FIRST);
+                    }
                     if (start.run) return allow(updated);
                     // The log already has this call's outcome (it ran before a crash): never again.
                     return deny(`Not run again: this call already ran in this session. Its recorded result: ${start.result.text}`);
