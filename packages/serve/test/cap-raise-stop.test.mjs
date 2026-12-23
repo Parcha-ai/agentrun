@@ -3,6 +3,7 @@
 // nothing written. `resumed: true` is answered only for a raise no earlier Stop stands against.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
 
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
@@ -12,6 +13,7 @@ const commandsOf = async (store, runId, kind) => (await store.commands(runId, 0)
 
 /** A run paused at its $0.05 cap (its first request's least is $0.1024) with no runner up, so a command stays untaken. */
 async function paused(t, id, cap = { max_cost_usd: 0.05 }) {
+  await serverStoreOnTarget();
   const server = await serve(t, { faux: OUTPUT_PRICED, runner: false });
   const stopRunner = await startInProcessRunner(server.data, { faux: OUTPUT_PRICED });
   assert.equal((await server.api("POST", "/agents", agent(id))).status, 201);
@@ -86,6 +88,7 @@ test("a raise naming an older message while the Stop is pending is raise_superse
 
 // The server's own runner, the one a message with max_cost_usd does not wait for (the release floor).
 test("a message sets a higher cap on a run stopped while paused at its cap: it goes on under that cap", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
   const { api, store } = await serve(t, { faux: OUTPUT_PRICED });
   assert.equal((await api("POST", "/agents", agent("stopped-then-messaged"))).status, 201);
   const { run_id: runId } = (await api("POST", "/agents/stopped-then-messaged/runs", { input: { content: "Write one.md" }, max_cost_usd: 0.05 })).body;
