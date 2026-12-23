@@ -1670,8 +1670,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
     // room answers the agent, and the run goes on.
     ...(!protectedTurn && body.raises === "never" ? { raises: "never" as const } : {}),
-    // It waits, not ends, when the gateway refuses its own model key (RunCreate `on_model_key_spent`, checked with the fields).
-    ...(!protectedTurn && body.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
+    // It waits, not ends, when the gateway refuses its own model key (RunCreate `on_model_key_spent`, checked with the fields),
+    // kept only where the run will: an agentic run with its own model_key, on a harness whose requests the model proxy
+    // sends. Its read says it (`on_model_key_spent`), so a host that asked knows when it was not taken.
+    ...(!protectedTurn && body.on_model_key_spent === "wait" && ownModelKey === true && revision.kind === "agentic" && !native && !mediaProgram && !pane && !hold && !agentless && harnessOfBody(revision.body) !== "cursor" ? { onModelKeySpent: "wait" as const } : {}),
     // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
     // checked with the body's fields).
     ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),

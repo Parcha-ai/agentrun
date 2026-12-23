@@ -160,6 +160,12 @@ test("on_model_key_spent is \"wait\" or \"fail\", and capabilities say it is ser
   const refused = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "retry" });
   assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "on_model_key_spent"], JSON.stringify(refused.body));
   assert.equal((await at.api("GET", "/capabilities")).body.features.model_key_spent_wait, true);
+  // The start's answer and the run read say whether the run took it.
+  const took = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "wait" });
+  assert.equal(took.body.on_model_key_spent, "wait", JSON.stringify(took.body));
+  assert.equal((await at.api("GET", `/runs/${took.body.run_id}`)).body.on_model_key_spent, "wait");
+  const not = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "fail" });
+  assert.deepEqual([not.status, not.body.on_model_key_spent ?? null], [202, null], JSON.stringify(not.body));
 });
 
 for (const verb of ["stop", "cancel"]) {

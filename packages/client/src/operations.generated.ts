@@ -941,6 +941,7 @@ export type Run = {
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
+  on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
   waiting?: {

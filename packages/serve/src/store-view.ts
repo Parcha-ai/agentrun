@@ -1493,6 +1493,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
     // absent when it did not.
     ...(launch?.raises ? { raises: launch.raises } : {}),
+    // That the run waits when the gateway refuses its own key (RunCreate `on_model_key_spent`); absent when its start did
+    // not ask, or asked of a run that cannot wait.
+    ...(launch?.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
     // Whether its start priced its model requests at what their cache is expected to make them cost (RunCreate
     // `cap_pricing`); absent when it did not.
     ...(launch?.capPricing ? { cap_pricing: launch.capPricing } : {}),

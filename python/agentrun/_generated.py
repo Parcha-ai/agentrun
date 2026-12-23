@@ -7928,6 +7928,7 @@ class Run(_RunRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
+    on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
     waiting: RunWaiting
