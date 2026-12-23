@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { LEARNING_ASK_PREFIX } from "../dist/learning-judge.js";
+import { SECRETS_LEN_ENV } from "../dist/secrets.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { startServe, withEnv, writableTree } from "./support.mjs";
@@ -131,4 +132,13 @@ export function standInHelper(dir) {
   writeFileSync(helper, `#!/bin/sh\ncase "$1" in\nrun) shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;\nown) [ "$2" = runner ] && { shift 2; chmod -R u+rwx "$@" 2>/dev/null; }; exit 0 ;;\nesac\nexit 0\n`);
   chmodSync(helper, 0o755);
   return helper;
+}
+
+/** standInHelper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
+ *  `handed()`: every key handed so far. */
+export function keepingHelper(dir) {
+  const keys = join(dir, "handed-keys");
+  const helper = join(dir, "keeps-handed-keys");
+  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
+  return { helper, handed: () => readFileSync(keys, "utf8") };
 }
