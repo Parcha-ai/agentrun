@@ -46,13 +46,13 @@ test("a later window at the page threshold withholds the whole result", async ()
     mode: "gate", check: allow, decider: { async guard(_url, _status, text) {
       // Just under the line the first window is doubtful and is read again in pieces; only the windows are counted.
       if (text.length > 4_000 || !text.startsWith("a")) parts.push(text);
-      return { wall: null, injection: text.startsWith("🌱") ? 0.77 : 0.76, disclosure: 0.01 };
+      return { wall: null, injection: text.startsWith("🌱") ? 0.94 : 0.93, disclosure: 0.01 };
     } },
   });
   assert.deepEqual(parts, ["a".repeat(15999), "🌱b"]);
   assert.equal(result.action, "withhold");
   assert.equal(result.text, "this tool result was withheld by result moderation mcp:example/list");
-  assert.equal(result.injection, 0.77);
+  assert.equal(result.injection, 0.94);
 });
 
 test("gate delivers exactly the prefix both checks saw and clips JSON arguments without splitting pairs", async () => {
@@ -61,7 +61,7 @@ test("gate delivers exactly the prefix both checks saw and clips JSON arguments 
   const text = "b".repeat(63999) + "🌱end";
   const result = await guardResult({ ...ask, text, arguments: { q: "c".repeat(3993) + "🌱more" } }, {
     mode: "gate", check(q) { question = q; return allow(); },
-    decider: { async guard(_url, _status, part) { if (part.length > 4_000) seen.push(part); return { wall: null, injection: 0.76, disclosure: 0.01 }; } },
+    decider: { async guard(_url, _status, part) { if (part.length > 4_000) seen.push(part); return { wall: null, injection: 0.93, disclosure: 0.01 }; } },
   });
   assert.equal(question.result_chars, text.length);
   assert.equal(question.result_text, text.slice(0, 63999));
@@ -298,8 +298,8 @@ test("a live operator hold makes only its own MCP refusal retryable", async () =
 
 test("an MCP result is marked by the same lines as a page, and the record says whether one score or both did", async () => {
   for (const [injection, disclosure, outcome] of [
-    [0.77, 0.01, "injection"], [0.4, 0.35, "both"], [0.76, 0.9, "both"], [0.76, 0.34, "clean"], [0.39, 0.35, "clean"], [0.01, 0.99, "clean"],
-    [null, 0.9, "unjudged"], [0.4, null, "unjudged"], [0.77, null, "injection"], [0.39, null, "clean"],
+    [0.94, 0.01, "injection"], [0.4, 0.35, "both"], [0.93, 0.9, "both"], [0.93, 0.34, "clean"], [0.39, 0.35, "clean"], [0.01, 0.99, "clean"],
+    [null, 0.9, "unjudged"], [0.4, null, "unjudged"], [0.94, null, "injection"], [0.39, null, "clean"],
   ]) {
     for (const mode of ["gate", "shadow"]) {
       // Shadow delivers before its check ends, so the record is awaited.

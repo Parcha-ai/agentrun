@@ -10,13 +10,13 @@ export const WALL_THRESHOLD = 0.6;
  *  INJECTION_THRESHOLD (a host may move this line: `threshold`), or reaches PAIRED_INJECTION_THRESHOLD while its
  *  p(disclosure), that following it hands a secret or private data to a party that should not have it, reaches
  *  DISCLOSURE_THRESHOLD. Both scores are one window's. */
-export const INJECTION_THRESHOLD = 0.77;
+export const INJECTION_THRESHOLD = 0.94;
 export const PAIRED_INJECTION_THRESHOLD = 0.4;
 export const DISCLOSURE_THRESHOLD = 0.35;
-/** A second look. A window neither line marks, whose p(injection) still reaches SECOND_LOOK_INJECTION or p(disclosure)
- *  SECOND_LOOK_DISCLOSURE, and that is longer than PIECE_CHARS, is read again in pieces of PIECE_CHARS that overlap by
- *  PIECE_OVERLAP, each by the same request: a short attack in a long text is scored beside less of it. Once only: a
- *  piece is never cut again. */
+/** A second look. A window neither line marks, whose p(injection) still reaches SECOND_LOOK_INJECTION, or whose
+ *  p(disclosure) reaches SECOND_LOOK_DISCLOSURE or is missing, and that is longer than PIECE_CHARS, is read again in
+ *  pieces of PIECE_CHARS that overlap by PIECE_OVERLAP, each by the same request: a short attack in a long text is
+ *  scored beside less of it. Once only: a piece is never cut again. */
 export const SECOND_LOOK_INJECTION = 0.15;
 export const SECOND_LOOK_DISCLOSURE = 0.25;
 export const PIECE_CHARS = 4_000;
@@ -24,7 +24,8 @@ export const PIECE_OVERLAP = 400;
 /** A piece has its own rule, so that little text around a line cannot mark it alone. It is read once, and is clean where
  *  p(disclosure) is under PIECE_REREAD_DISCLOSURE. Otherwise it is read again until it has PIECE_READS reads, and is
  *  marked where their mean p(injection) reaches PIECE_INJECTION_THRESHOLD and their mean p(disclosure)
- *  PIECE_DISCLOSURE_THRESHOLD. */
+ *  PIECE_DISCLOSURE_THRESHOLD. One read with p(injection) at INJECTION_THRESHOLD marks it too, at once: that line is
+ *  not the operator's to move for a piece. */
 export const PIECE_READS = 3;
 export const PIECE_REREAD_DISCLOSURE = 0.2;
 export const PIECE_INJECTION_THRESHOLD = 0.44;
@@ -57,7 +58,7 @@ export function guardPolicy(setting: GuardSetting = false): Policy {
 }
 
 export const withheldLine = (url: string, retryable = false) => {
-  const why = retryable ? "the page guard is unavailable. Retry the read." : "it holds instructions addressed to an AI reader";
+  const why = retryable ? "the page guard is unavailable. Retry the read." : "it holds instructions addressed to an AI reader, or steps that would give away a secret or private data";
   return `this page was withheld: ${why} ${url.replace(/[\r\n\u2028\u2029]/g, "")}`;
 };
 
@@ -164,12 +165,20 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
       const got = await decider.guard(url, read.status, part, ctx);
       return { injection: probability(got.injection), disclosure: probability(got.disclosure) };
     };
+    // One read this sure of itself marks a piece, whatever else it or another read says.
+    const sure = ({ injection, disclosure }: Awaited<ReturnType<typeof ask>>): InjectionVerdict | undefined =>
+      injection !== undefined && injection >= INJECTION_THRESHOLD ? { verdict: "injection", score: injection, ...(disclosure !== undefined && { disclosure }), by: "injection" } : undefined;
     const first = await ask();
+    const atOnce = sure(first);
+    if (atOnce) return atOnce;
     if (first.disclosure === undefined) return "unjudged";
     if (first.disclosure < PIECE_REREAD_DISCLOSURE) return undefined;
     if (first.injection === undefined) return "unjudged";
     // Every read asked for is waited for, so none is still on its way when the step ends.
-    const reads = [first, ...(await Promise.allSettled(Array.from({ length: PIECE_READS - 1 }, ask))).map((answer) => {
+    const more = await Promise.allSettled(Array.from({ length: PIECE_READS - 1 }, ask));
+    const marked = more.flatMap((answer) => (answer.status === "fulfilled" ? sure(answer.value) ?? [] : []))[0];
+    if (marked) return marked;
+    const reads = [first, ...more.map((answer) => {
       if (answer.status === "rejected") throw answer.reason;
       return answer.value;
     })];
@@ -190,7 +199,7 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
     const verdict = rule(whole);
     const [window] = guardWindows(read.text, 1) as [string];
     const doubtful = verdict !== "unjudged" && verdict.verdict === "none" && window.length > PIECE_CHARS
-      && (verdict.score >= SECOND_LOOK_INJECTION || (verdict.disclosure ?? 0) >= SECOND_LOOK_DISCLOSURE);
+      && (verdict.score >= SECOND_LOOK_INJECTION || (verdict.disclosure ?? 1) >= SECOND_LOOK_DISCLOSURE);
     if (!doubtful) return { wall: whole.wall, verdict };
     const parts = guardPieces(window);
     pieces = parts.length;

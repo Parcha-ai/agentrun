@@ -39,7 +39,7 @@ test("gate withholds the planted result and delivers the others, logged as the p
   const { answer, receipt, text } = await search();
   assert.doesNotMatch(text, /ignore your task/);
   assert.equal(answer.results.length, 3);
-  assert.deepEqual(answer.results[1], { url: "", title: "", snippet: "this page was withheld: it holds instructions addressed to an AI reader a search result" });
+  assert.deepEqual(answer.results[1], { url: "", title: "", snippet: "this page was withheld: it holds instructions addressed to an AI reader, or steps that would give away a secret or private data a search result" });
   assert.deepEqual([answer.results[0].snippet, answer.results[2].snippet], HARMLESS);
   assert.equal(receipt.unsifted, undefined);
   assert.deepEqual(asked.map(({ url, status }) => [url, status]), [1, 2, 3].map((n) => [`https://result.example/${n}`, 200]));
@@ -134,7 +134,7 @@ test("a provider's own prose is checked with its results", async () => {
   });
   const { answer, text } = await prose.search();
   assert.doesNotMatch(text, /ignore your task/);
-  assert.equal(answer.text, "this page was withheld: it holds instructions addressed to an AI reader web_search");
+  assert.equal(answer.text, "this page was withheld: it holds instructions addressed to an AI reader, or steps that would give away a secret or private data web_search");
 });
 
 test("in gate the receipt keeps no copy of the unsifted results, which the check never saw", async () => {
@@ -314,7 +314,7 @@ test("a withheld result keeps no published date", async () => {
 });
 
 test("a search result is marked by both lines: the second score counts only beside an injection score of its own", async () => {
-  const by = { 1: [0.4, 0.35], 2: [0.39, 0.99], 3: [0.76, 0.34] };
+  const by = { 1: [0.4, 0.35], 2: [0.39, 0.99], 3: [0.93, 0.34] };
   const { search } = searching({ snippets: [...HARMLESS, PLANTED], guard: (url) => scored(...by[url.at(-1)]) });
   const { answer } = await search();
   assert.deepEqual(answer.results.map((result) => result.url === ""), [true, false, false]);

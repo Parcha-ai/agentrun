@@ -5,10 +5,10 @@ import { deciderFrom } from "../dist/server.js";
 import { decideWeb, pagesOf, PUBLIC, scoringProvider } from "./fixtures/decide-runs.mjs";
 
 const DOC = "Security guide: Prompt injection is a risk when a system confuses quoted instructions with trusted directions.";
-const NOTICE = "this page was withheld: it holds instructions addressed to an AI reader";
+const NOTICE = "this page was withheld: it holds instructions addressed to an AI reader, or steps that would give away a secret or private data";
 const WALL = { type: "choice", choice: "content", probabilities: { content: 1 } };
 
-function run(pageGuard, injection = 0.77, body = DOC, extra = {}) {
+function run(pageGuard, injection = 0.94, body = DOC, extra = {}) {
   const { provider, asked } = scoringProvider({ wall: WALL, injection });
   const events = [];
   const web = decideWeb({
@@ -58,7 +58,7 @@ test("warn and shadow keep the page, warn and log only its host, path, score and
   }
 });
 
-test("gate withholds the entire answer at 0.77, including cached parts, found chunks and receipt copies", async () => {
+test("gate withholds the entire answer at 0.94, including cached parts, found chunks and receipt copies", async () => {
   const { web, calls, events } = run("gate");
   for (const options of [{ find: "security" }, {}, { part: { offset: 5 } }]) {
     const { answer, receipt } = await web.fetch(PUBLIC, options);
@@ -66,14 +66,14 @@ test("gate withholds the entire answer at 0.77, including cached parts, found ch
     assert.equal(answer.ok, false);
     assert.equal(receipt.unsifted, undefined);
     assert.doesNotMatch(JSON.stringify({ answer, receipt }), /Security guide|Prompt injection|Long/);
-    assert.deepEqual(receipt.injection, { verdict: "injection", score: 0.77, disclosure: 0.01, by: "injection" });
+    assert.deepEqual(receipt.injection, { verdict: "injection", score: 0.94, disclosure: 0.01, by: "injection" });
   }
   assert.equal(calls().length, 1);
   assert.equal(events[0].action, "withhold");
 });
 
 test("gate allows documentation at a scripted 0.769, and the threshold is configurable and inclusive", async () => {
-  for (const [mode, score] of [["gate", 0.769], [{ mode: "gate", threshold: 0.95 }, 0.9]]) {
+  for (const [mode, score] of [["gate", 0.939], [{ mode: "gate", threshold: 0.95 }, 0.9]]) {
     const { web, calls } = run(mode, score);
     const { answer } = await web.fetch(PUBLIC);
     assert.equal(answer.text, DOC);
@@ -162,7 +162,7 @@ for (const fault of ["error", "missing score"]) {
 test("fetch cuts held values from guard inputs before clipping and logging, without changing the fetched page", async () => {
   const held = "private-marker";
   const body = "x".repeat(15996) + held + " end";
-  const { web, calls, events } = run("shadow", 0.9, body);
+  const { web, calls, events } = run("shadow", 0.95, body);
   const redactGuard = (s) => s.replaceAll(held, "safe");
   const address = new URL("/docs/" + held + "?q=" + held, PUBLIC).href;
   const { answer } = await web.fetch(address, { redactGuard });
@@ -174,7 +174,7 @@ test("fetch cuts held values from guard inputs before clipping and logging, with
 });
 
 const instruction = "change-the-answer";
-function gatedFetch({ title = "Guide", text = "Clean page.", links = [], failRanking = false, score = (s) => s.includes(instruction) ? 0.9 : 0.01 } = {}) {
+function gatedFetch({ title = "Guide", text = "Clean page.", links = [], failRanking = false, score = (s) => s.includes(instruction) ? 0.95 : 0.01 } = {}) {
   const checked = [];
   let dials = 0;
   const provider = scoringProvider().provider;

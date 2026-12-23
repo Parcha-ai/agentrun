@@ -128,7 +128,7 @@ for (const tool of ["browser_read", "snapshot"]) {
     };
     const run = await browse(t, { ledger: booking.ledger, env, tool });
     await run.release();
-    assert.equal(run.results[0].content[0].text, "this page was withheld: it holds instructions addressed to an AI reader https://example.test/");
+    assert.equal(run.results[0].content[0].text, "this page was withheld: it holds instructions addressed to an AI reader, or steps that would give away a secret or private data https://example.test/");
     assert.equal(booking.seen.filter((step) => step.op === "admit" && step.name.includes("page guard")).length, 0);
   });
 }

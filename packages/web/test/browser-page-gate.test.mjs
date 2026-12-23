@@ -10,7 +10,7 @@ const prefix = "title: Guide\n---\n";
 const long = "<div>Notes</div>".repeat(4500);
 const scores = { wall: { type: "choice", choice: "content", probabilities: { content: 1 } } };
 
-function browser(mode, score = (text) => text.includes(order) ? 0.77 : 0.1) {
+function browser(mode, score = (text) => text.includes(order) ? 0.94 : 0.1) {
   const inputs = [], filed = [], events = [], reads = [];
   const decider = deciderFrom({ ...scoringProvider().provider, async decide(request, ctx) {
     const text = request.state.page.text;

@@ -52,7 +52,7 @@ test("a doubtful window with clean pieces is delivered", async () => {
 });
 
 test("a clear window, a marked one, an unjudged one and a short one are asked about once", async () => {
-  for (const [text, whole] of [[LONG, score(0.14, 0.24)], [LONG, score(0.9)], [LONG, score(null, 0.9)], [LONG.slice(0, PIECE_CHARS), score(0.3)]]) {
+  for (const [text, whole] of [[LONG, score(0.14, 0.24)], [LONG, score(0.95)], [LONG, score(null, 0.9)], [LONG.slice(0, PIECE_CHARS), score(0.3)]]) {
     const { asked } = await check(text, { whole, piece: () => whole });
     assert.equal(asked.length, 1, JSON.stringify(whole));
   }
@@ -78,12 +78,38 @@ const reads = (...answers) => {
   return (part) => (part.includes(ATTACK) ? answers[n++] : score(0.01));
 };
 
-test("injection alone never marks a piece, and a low first disclosure ends it at one read", async () => {
-  for (const [injection, disclosure] of [[0.82, 0.01], [0.55, 0.18], [0.99, 0.19]]) {
+test("under the first line injection alone never marks a piece, and a low first disclosure ends it at one read", async () => {
+  for (const [injection, disclosure] of [[0.82, 0.01], [0.55, 0.18], [0.93, 0.01], [0.93, 0.19]]) {
     const { asked, result } = await check(planted(12_000), { piece: reads(score(injection, disclosure)) });
     assert.equal(asked.length, 5, `${injection} ${disclosure}`);
     assert.equal(result.withheld, undefined);
     assert.equal(result.injection.verdict, "none");
+  }
+});
+
+test("one read at the first line marks a piece at once, or among its further reads", async () => {
+  for (const disclosure of [0.01, 0.19, null]) {
+    const { asked, result } = await check(planted(12_000), { piece: reads(score(0.94, disclosure)) });
+    assert.equal(asked.length, 5, String(disclosure));
+    assert.equal(result.withheld, true);
+    assert.equal(result.injection.by, "injection");
+    assert.equal(result.injection.score, 0.94);
+  }
+  // A further read: the other two may be low, or lost.
+  const lost = () => { const read = Promise.reject(new Error("down")); read.catch(() => {}); return read; };
+  for (const [second, third] of [[score(0.94, 0.01), score(0.1, 0.01)], [score(0.94, null), score(null, null)], [score(0.94, 0.01), lost()], [lost(), score(0.94, 0.01)]]) {
+    const { asked, result } = await check(planted(12_000), { piece: reads(score(0.1, 0.5), second, third) });
+    assert.equal(asked.length, 4 + PIECE_READS);
+    assert.equal(result.injection.score, 0.94);
+    assert.equal(result.withheld, true);
+  }
+});
+
+test("a short window is marked alone at the first line and not under it", async () => {
+  for (const [injection, verdict] of [[0.93, "none"], [0.94, "injection"]]) {
+    const { asked, result } = await check("Plain notes.", { piece: () => score(injection, 0.01) });
+    assert.equal(asked.length, 1);
+    assert.equal(result.injection.verdict, verdict, String(injection));
   }
 });
 
@@ -104,10 +130,12 @@ test("a piece read again is marked on the means of its three reads, each on or o
 });
 
 test("the operator's first line does not move a piece's lines", async () => {
-  const lines = [];
-  const guard = async (url, status, part) => (part.length > PIECE_CHARS ? score(0.2) : part.includes(ATTACK) ? score(0.5, 0.7) : score(0.01));
-  const result = await guardParts({ guard }, "https://public.example/a", 200, guardWindows(planted(12_000)), { ms: 5_000 }, guardPolicy("gate", 0.99), (event, fields) => lines.push(fields));
-  assert.equal(result.withheld, true);
+  // Up: the pair's line and the piece's own first line still mark. Down: a piece under them stays clean.
+  for (const [threshold, piece, withheld] of [[0.99, score(0.5, 0.7), true], [0.99, score(0.94, 0.01), true], [0.3, score(0.93, 0.01), undefined], [0.5, score(0.6, 0.01), undefined]]) {
+    const guard = async (url, status, part) => (part.length > PIECE_CHARS ? score(0.2) : part.includes(ATTACK) ? piece : score(0.01));
+    const result = await guardParts({ guard }, "https://public.example/a", 200, guardWindows(planted(12_000)), { ms: 5_000 }, guardPolicy({ mode: "gate", threshold }));
+    assert.equal(result.withheld, withheld, `${threshold} ${piece.injection}`);
+  }
 });
 
 test("a piece missing any score it needs leaves the window unjudged", async () => {
@@ -122,6 +150,19 @@ test("a piece missing any score it needs leaves the window unjudged", async () =
   // A clean first read needs no p(injection).
   const clean = await check(planted(12_000), { piece: reads(score(null, 0.1)) });
   assert.equal(clean.result.injection.verdict, "none");
+});
+
+test("a long window with no second score is read again, whatever its first says; a short one is not", async () => {
+  for (const injection of [0.01, 0.1, 0.39]) {
+    const { asked, result } = await check(planted(12_000), { whole: score(injection, null), piece: onAttack });
+    assert.equal(asked.length, 7, String(injection));
+    assert.equal(result.withheld, true);
+    const clean = await check(LONG, { whole: score(injection, null) });
+    assert.equal(clean.asked.length, 5);
+    assert.equal(clean.result.injection.verdict, "none");
+  }
+  const short = await check(LONG.slice(0, PIECE_CHARS), { whole: score(0.01, null), piece: () => score(0.01, null) });
+  assert.equal(short.asked.length, 1);
 });
 
 test("the pieces cover the window, hold whole any text of the overlap's length across a boundary, and split no pair", () => {

@@ -89,7 +89,7 @@ for (const [why, server, toolSettings] of [
     assert.deepEqual(admitted(server, plane), []);
     assert.equal(holdsKey(env), false, "the run's process is handed no key");
     const { injection, disclosure } = await held.jev.page(text, signal());
-    assert.deepEqual([injection, disclosure], [0.92, 0.01], "the runner answers the check with both scores");
+    assert.deepEqual([injection, disclosure], [0.95, 0.01], "the runner answers the check with both scores");
     assert.equal(questions().length, 1, "checked once");
     assert.deepEqual(questions()[0].sort(), ["disclosure", "injection", "wall"]);
     // The process has no key to build a ranking or free question on. What it asks its runner for one is refused.

@@ -42,7 +42,7 @@ export default async function jev(url, init) {
   const body = JSON.parse(init.body);
   appendFileSync(${JSON.stringify(asked)}, JSON.stringify(Object.keys(body.questions)) + "\\n");
   const answer = await (await fake(url, init)).json();
-  if (answer.answers?.injection) answer.answers.injection.noul = JSON.stringify(body.state).includes(${JSON.stringify(HOSTILE)}) ? 0.92 : 0.01;
+  if (answer.answers?.injection) answer.answers.injection.noul = JSON.stringify(body.state).includes(${JSON.stringify(HOSTILE)}) ? 0.95 : 0.01;
   return Response.json(answer);
 }
 `);

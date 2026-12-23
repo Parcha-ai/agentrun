@@ -407,7 +407,7 @@ for (const route of ["operator_gateway", "run_gateway"]) {
     const verdict = await f.start(async ({ page, outcome }) => [await outcome(page({ text: "page" })), await outcome(page("x".repeat(16001))), await page("page")]);
     assert.notEqual(verdict[0], "ok");
     assert.notEqual(verdict[1], "ok");
-    assert.equal(verdict[2].injection, 0.92);
+    assert.equal(verdict[2].injection, 0.95);
     assert.deepEqual(Object.keys(seen[0].questions).sort(), ["disclosure", "injection", "wall"]);
     assert.equal(seen[0].state.page.url, "about:blank");
     assert.equal(seen.length, 1);
@@ -715,7 +715,7 @@ for (const [why, options, settings] of [
     const ranked = await outcome((await init.jev.ranking()).decide(siftRequest("find it", [{ url: "https://example.test", title: "a", snippet: "b" }]), ctx));
     return { ranked, asked: await outcome(decide()), page: (await page("page")).injection };
   });
-  assert.equal(got.page, 0.92);
+  assert.equal(got.page, 0.95);
   assert.equal(got.ranked.code, "invalid_request", JSON.stringify(got));
   assert.equal(got.asked.code, "invalid_request", JSON.stringify(got));
   assert.equal(f.gw.requests.length, 1, "the page check alone was sent");
@@ -724,14 +724,14 @@ for (const [why, options, settings] of [
 test("a browser claim can still check a page with the operator guard enabled", async t => {
   const f = await fixture(t, { tools: ["browser"], route: "run_gateway" });
   f.env.AGENTRUN_PAGE_GUARD = "gate";
-  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.95);
   assert.equal(f.gw.requests.length, 1);
 });
 
 test("a search-only claim can check its results with the operator guard", async t => {
   const f = await fixture(t, { tools: ["web_search"] });
   f.env.AGENTRUN_PAGE_GUARD = "gate";
-  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.95);
   assert.equal(f.gw.requests.length, 1);
 });
 

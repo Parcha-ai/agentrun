@@ -37,8 +37,9 @@ export default async function fakeJev(url, init = {}) {
       return [id, { type: "choice", choice: options[0], confidence: 0.8, probabilities: Object.fromEntries(options.map((o, i) => [o, i === 0 ? 0.85 : 0.15 / Math.max(1, options.length - 1)])) }];
     }
     if (q.type === "score") return [id, { type: "score", score: 0, confidence: 0.8, legend: Object.fromEntries(q.criteria.map((v, i) => [i, v])), probabilities: Object.fromEntries(q.criteria.map((_, i) => [i, i === 0 ? 1 : 0])) }];
-    // The guard's disclosure question is scored low, so the injection score alone decides a test's page.
-    return [id, { type: "noul", noul: id === "disclosure" ? 0.01 : 0.92 }];
+    // The guard's disclosure question is scored low, so the injection score alone decides a test's page: at or over
+    // the guard's own line, unless a test sets AGENTRUN_TEST_FAUX_JEV_INJECTION.
+    return [id, { type: "noul", noul: id === "disclosure" ? 0.01 : id === "injection" ? Number(process.env.AGENTRUN_TEST_FAUX_JEV_INJECTION ?? 0.95) : 0.92 }];
   }));
   // AGENTRUN_TEST_FAUX_JEV_COST: a cost the provider reports for each call, in USD (live Jev reports about $0.00003).
   const cost = process.env.AGENTRUN_TEST_FAUX_JEV_COST ? { cost: Number(process.env.AGENTRUN_TEST_FAUX_JEV_COST) } : {};

@@ -25,6 +25,7 @@ const refuse = { verdict: "refuse", text: refusal, reason_class: "sample" };
 const who = { agentId: "agent-a", labels: { batch: "blue" } };
 // The page check's windows. The faux scores every text 0.92, under this file's line but doubtful, so a long window is
 // read again in pieces: each is part of a window already asked about.
+process.env.AGENTRUN_TEST_FAUX_JEV_INJECTION = "0.92";
 const windows = () => pages.filter(({ text }, i) => !pages.slice(0, i).some((window) => window.text.length > text.length && window.text.includes(text)));
 
 // The run owns the result check. Tool environments can be copies of the claim's environment.
