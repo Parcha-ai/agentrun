@@ -94,7 +94,7 @@ type UserMessage = import('@anthropic-ai/claude-agent-sdk').SDKUserMessage;
 /**
  * A user message as the harness hands it to the CLI: always `client_composed`, so the CLI delivers its text as written.
  * Without it the CLI reads a message that starts with "/" as one of its own commands (`/heapdump` writes its heap, env
- * and all, into HOME; `/plugin-types` writes into the run folder) and expands an `@path` in it into that file, wherever
+ * and all, into HOME) and expands an `@path` in it into that file, wherever
  * it is: each in the CLI's own process, outside the session's tools. The input takes no other kind of message, so a new
  * way of sending can't leave the flag off.
  */
@@ -413,7 +413,7 @@ export const CLAUDE_SAFE_BUILTINS = ['Read', 'Glob', 'Grep', 'LS', 'NotebookRead
  * deferred (the kernel's defersCatalog: more than DEFER_CATALOG_OVER of them; the host's own tools_search and tools_call
  * are never offered beside it), `true`: the CLI's own tool search is on, its ToolSearch among its tools, and those tools are
  * deferred (served through `hands`, the rest of the session's tools listed to load always: tool-server.ts listedTools),
- * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.286) leaves it off behind a
+ * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.355) leaves it off behind a
  * proxy unless told, and its `auto` defers only past a tenth of the model's context (on a 1M-token model, never in
  * practice); set either way, so a CLI that changes that default changes nothing here. The session's proxy admits what the
  * CLI sends with it on (anthropicPolicy `toolSearch`).
@@ -849,7 +849,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';
         const sdkEnv = { ...vmEnv, CLAUDE_CONFIG_DIR: configDir };
-        const disallowed = [...CLAUDE_BUILTINS_OFF, ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(options.disallowedTools ?? [])].filter((name) => !(skills && name === 'Skill'));
+        const disallowed = [...CLAUDE_BUILTINS_OFF, ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(toolSearch ? [] : [CLAUDE_TOOL_SEARCH]), ...(options.disallowedTools ?? [])].filter((name) => !(skills && name === 'Skill'));
         const sessionId = uuidFrom(ctx.runId);
         // A host-tool call the transcript left dangling that never started (a park held it, or the process died before
         // its intent): it runs now, the host's gate first, and its result is in the transcript before the CLI resumes it.
@@ -922,6 +922,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // the SDK's callbacks, which these settings leave on.
           // includeCoAuthoredBy off: the CLI adds no co-author or generated-with line of its own to a commit or pull request.
           // Under confineReads, the CLI's own reads of its host's files (a skill's `@path`) are denied (CLAUDE_READS_OFF).
+          settingsDelivery: 'argv',
           settings: { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, ...(options.confineReads ? { permissions: { deny: [...CLAUDE_READS_OFF] } } : {}) },
           persistSession: true,
           sessionStore: store,

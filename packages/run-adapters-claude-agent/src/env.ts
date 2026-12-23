@@ -156,18 +156,23 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
     XDG_CACHE_HOME: options.cacheDir,
     XDG_DATA_HOME: `${home}/.local/share`,
     XDG_STATE_HOME: `${home}/.local/state`,
-    ...(byToken ?? (options.login ? loginEnv(options.login, platform) : { ANTHROPIC_BASE_URL: options.baseUrl, ANTHROPIC_AUTH_TOKEN: options.token })),
+    ...(byToken ?? (options.login ? loginEnv(options.login, platform) : { ANTHROPIC_BASE_URL: options.baseUrl, ANTHROPIC_AUTH_TOKEN: options.token, CLAUDE_SECURESTORAGE_CONFIG_DIR: options.configDir })),
     ANTHROPIC_DEFAULT_OPUS_MODEL: model,
     ANTHROPIC_DEFAULT_SONNET_MODEL: model,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: small,
     DISABLE_AUTOUPDATER: '1',
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
+    // The SDK sets this itself when it is missing. Given here, so the spawn check still admits only the harness's values.
+    BUN_ENABLE_CRASH_REPORTING: '0',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
     CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND: '1',
+    CLAUDE_CODE_DISABLE_MCP_TASKS: '1',
     CLAUDE_CODE_DISABLE_CRON: '1',
+    // On by default in the pinned CLI: it asks for progress updates in place of the model's own thinking summary.
+    CLAUDE_CODE_THINKING_DISPLAY_UPDATES: '0',
     CLAUDE_CODE_DISABLE_WORKFLOWS: '1',
     CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: '1',
     CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: '1',
@@ -177,6 +182,9 @@ export function durableEnv(options: DurableEnvOptions): Record<string, string> {
   if (options.streamIdleMs !== undefined) env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(Math.max(1, Math.floor(options.streamIdleMs)));
   if (options.mcpOutputTokens !== undefined) env.MAX_MCP_OUTPUT_TOKENS = String(Math.max(1, Math.floor(options.mcpOutputTokens)));
   if (options.contextWindow !== undefined) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(Math.max(1, Math.floor(options.contextWindow)));
+  // A run's cap may have to hold a request's whole output before it is sent: at the CLI's own 128K for this model, a small
+  // balance could not start a run. Held at 32K, unless the app sets its own.
+  if (/\bclaude-opus-5[.-]6\b/.test(model)) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ??= '32000';
   if (options.bashTimeoutMs !== undefined) {
     const max = Math.max(1_000, Math.floor(options.bashTimeoutMs));
     env.BASH_MAX_TIMEOUT_MS = String(max);

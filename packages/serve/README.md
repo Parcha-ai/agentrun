@@ -2057,6 +2057,21 @@ always comes from the run row. A named volume also has that owner's tag in its p
 The `region` query is a routing preference. Verify placement and usage units with each operator account before
 offering a placement guarantee or enabling paid access.
 
+A workspace backend can look up a held computer by the `Idempotency-Key` its start was sent with:
+`GET /v2/computers/held?lookup_only=<URL-encoded key>`, with that one query parameter. Use an opaque key, because query
+strings can appear in logs. It answers one of four ways.
+
+| Answer | Meaning |
+|---|---|
+| 200 with `id` (and an empty `computers`) | The first run made under the key, running or ended. `DELETE /v2/computers/held/{id}` lets the whole start go. |
+| 404 `not_found` with `details.reason` `no_start_under_key` | No run was made under the key in the caller's workspace. Another workspace's key gets the same answer. |
+| 404 `not_found` with `details.reason` `run_deleted` | The first computer started under the key has had its run deleted since. `details.id` is that run, also when the key was used again later. |
+| 409 `idempotency_in_progress` | A start under the key is at work. Ask again. |
+
+The lookup starts nothing and moves no start on. A start still choosing its provider can also answer 404, so ask again
+once the longest start has passed before reading a 404 as final. A server from before this parameter ignores it and
+answers the list, which has no `id`.
+
 #### A person's own computer
 
 A computer of your own (a laptop, a desktop, a phone) can be an agent's computer. A driver on it dials this server and
@@ -3230,6 +3245,9 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   and `max_cost_usd` (the run's spending cap).
 - `media_program` with `version: 1`, `language` (`javascript` or `python`) and `code`. The program
   runs in the script jail. It can send selected files to fal.
+  It makes at most 64 media calls: each `media.list`, `search`, `upload`, `run` and `save` counts as one.
+  Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
+  `media_failed`, and files saved and jobs charged before it stay as they are.
 
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
@@ -4268,12 +4286,12 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), every grant is workspace-wide. Each pane
-mounts the whole disk read-only at `/ws` and reads every other agent's workspace, so a value one agent's command saves
-there (a `.env`, a tool's config) is readable by every agent of the workspace, whichever agent the grant names. Grant
-to one agent only what every agent there may hold. The grants list says so when the workspace has a disk, and marks each
-grant to one agent as readable by every agent. Such a pane cuts every granted value, whichever agent's, from what it
-shows; its commands are still given only its own agent's names.
+On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), a pane's computer holds its agent's
+workspace at `/workspace` and reads the disk's `desk/` and `repos/` at `/ws`, read-only, and no other folder: no other
+agent's workspace and no run's files. It writes `desk/` and its agent's own `AGENTS.md` through `desk_write`, nothing
+else. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
+commands are still given only its own agent's names. A computer made before the server was upgraded to this keeps the
+whole disk at `/ws` until it is released.
 
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
@@ -6031,7 +6049,9 @@ it. A request with no header has no workspace to bind: it names a disk no worksp
 none. With placement or a regional key configured, a pane started without a header can also name the ready
 workspace disk already selected through its agent. This does not bind a launch disk to a workspace.
 A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
-same words; an agent's own disk binds nothing.
+same words; an agent's own disk binds nothing. A run that names its own workspace's disk
+(`GET /v2/workspace/disk`) names no launch disk: it learns as a run on its agent's disk does, where a run on a launch
+disk learns nothing. A server that does this says so, `features.workspace_disk_learns` in `GET /v2/capabilities` (true on an API-only server, the one that takes the workspace header).
 
 "First" counts the runs that named the disk before the server kept its binding (a store from an earlier version), each
 in its own workspace, else its agent's: a disk only one workspace's runs named is bound to that workspace at the next
@@ -6792,7 +6812,7 @@ curl -sX PUT "$AGENTRUN_BASE_URL/workspace/disk/model-logins/conn-0001" -H "auth
   and a token sent for a person are `403 forbidden` with `details.reason` `model_login_store_server_token`.
 - **Where.** `.model-logins/` at the disk's root. The disk's file routes, its MCP tools and a pane's `desk_write` refuse
   that folder for every verb, and no list names it.
-- **Send ciphertext alone.** A pane mounts the whole disk read-only at `/ws`, so an agent's commands can read an object,
+- **Send ciphertext alone.** A run's mount token reaches the whole disk,
   and a runner holds the disk's account key, so it can overwrite, delete or put back an older one. Seal the login under a
   key this server never holds. Name the workspace, the person, the provider, the connection, its generation and its
   version in the seal's authenticated data, and check them against your own record when you open it. This server keeps the
@@ -7082,7 +7102,7 @@ harness. If a volume mount already changed image permissions, start a fresh cont
 See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
 
 Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
-pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.179.0`) from npm into `<data>/harnesses/claude-agent`
+pins (`@anthropic-ai/claude-agent-sdk@0.3.355`, `@openai/codex@0.179.0`) from npm into `<data>/harnesses/claude-agent`
 or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
 Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'

@@ -772,6 +772,7 @@ export interface components {
       harnesses: string[];
     };
     caller_run_id?: boolean;
+    workspace_disk_learns?: boolean;
     run_learning?: boolean;
     browser_live?: {
       read_only: boolean;
@@ -6604,6 +6605,7 @@ export interface operations {
         age_s: number | null;
         gpu_seconds: number;
       }[];
+      id?: components["Id"];
     };
   };
   listHomeFiles: {

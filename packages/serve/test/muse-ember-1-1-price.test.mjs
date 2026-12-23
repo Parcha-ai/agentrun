@@ -1,6 +1,6 @@
 // Meta's Muse Ember 1.1 costs $0.07 input, $0.002 cached input and $0.35 output a million tokens, over its whole 1M
-// context, with no long-context tier (https://dev.meta.ai/products/meta-model-api/, read 2026-12-08). pi-ai 1.8.0 lists
-// only Muse Ember 1.0 (with a tier above 200K), so serve adds 1.1 itself (local-models.ts ADDED_MODELS), and a capped
+// context, with no long-context tier (https://dev.meta.ai/products/meta-model-api/, read 2026-12-08). pi-ai's
+// catalog lists it beside 1.0 (which has a tier above 200K), so a capped
 // run on it, on Meta's key or bare through the model gateway, has its price. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -28,9 +28,10 @@ test("muse-ember-1.1 on Meta's key is listed at Meta's price, on 1.0's wire, wit
   assert.deepEqual(await unpricedModels(META_KEY, "meta/muse-ember-1.1"), [], "the launch check has its price");
 });
 
-test("the gateway's bare muse-ember-1.1, and under agent-model/, resolves to Meta's row and nothing calls it unpriced", async () => {
+test("the gateway's bare muse-ember-1.1, and under agent-model/, resolves to Meta's price and nothing calls it unpriced", async () => {
   const catalog = await catalogPrices();
-  assert.deepEqual(catalog.get("muse-ember-1.1")?.map((entry) => entry.provider), ["meta"], "one row, Meta's");
+  const rows = catalog.get("muse-ember-1.1") ?? [];
+  assert.ok(rows.some((entry) => entry.provider === "meta"), "Meta's row is listed");
   assert.deepEqual(catalogPrice(catalog, "muse-ember-1.1", undefined), MUSE_EMBER_1_1);
   assert.deepEqual(catalogPrice(catalog, `${MODEL_PROVIDER}/muse-ember-1.1`, undefined), MUSE_EMBER_1_1);
   for (const [env, ref] of [[{ AGENT_MODEL: "muse-ember-1.1" }, undefined], [{}, `${MODEL_PROVIDER}/muse-ember-1.1`]]) {

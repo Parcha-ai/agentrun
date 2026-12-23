@@ -215,3 +215,21 @@ test("a scope another server made is removed by one that never read it", async (
   assert.deepEqual((await store.triggerSettings.get("slackish", "trg_a")), []);
   assert.ok(two.values().includes("a-token-of-server-one"));
 });
+
+test("store conformance: a secret one server rotated and another then replaced or removed is cut after a restart, each in a row of its own", async (t) => {
+  const { store } = await storeOn(t);
+  const minting = { scope: "trigger", fields: { secret: { mint: true, minBytes: MIN_KEY_BYTES } } };
+  const server = async () => {
+    const settings = sealedSettingsOverStore(store, "hookish", minting, KEY, () => {});
+    await settings.load();
+    return settings;
+  };
+  // Both start before the trigger is made on the first.
+  const [one, two] = [await server(), await server()];
+  const held = [await one.mint("trg_one", "secret"), await one.mint("trg_one", "secret"), await two.mint("trg_one", "secret")];
+  await one.remove("trg_one");
+  const rows = await store.triggerSettings.get("hookish");
+  assert.equal(rows.filter((row) => row.scope.startsWith("retired:trg_one:")).length, 3);
+  const values = (await server()).values();
+  for (const [i, value] of held.entries()) assert.ok(values.includes(value), `secret ${i + 1}`);
+});

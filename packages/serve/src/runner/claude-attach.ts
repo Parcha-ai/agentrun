@@ -48,7 +48,7 @@ export function claudePaneBuiltins(subagents?: SubagentPolicy): readonly string[
   return subagents && !subagents.enabled ? CLAUDE_PANE_BUILTINS.filter((tool) => tool !== "Agent") : CLAUDE_PANE_BUILTINS;
 }
 
-/** The pinned CLI's (2.1.286) own bounds on its sub-agents, from the setting: how deep they nest
+/** The pinned CLI's (2.1.355) own bounds on its sub-agents, from the setting: how deep they nest
  *  (CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH, the CLI's default 3; at the bound an Agent call is refused with "Subagent nesting
  *  limit reached") and how many run at once (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, its default 20; past it, "Concurrent
  *  subagent limit reached"). None when they are off (no Agent to call) or there is no setting. */
@@ -58,11 +58,11 @@ export function claudeSubagentEnv(subagents?: SubagentPolicy): Record<string, st
 
 /** The `anthropic-beta` value the pinned CLI's terminal UI sends that its headless sessions never do. */
 export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
-/** The beta the pinned CLI's terminal UI (2.1.286) adds to its side requests that ask a structured answer (its
+/** The beta the pinned CLI's terminal UI (2.1.355) adds to its side requests that ask a structured answer (its
  *  `output_config.format`, which the policy already takes), recorded behind the run's proxy: admitted for this session
  *  alone, beside CLAUDE_PANE_BETA. */
 export const CLAUDE_PANE_STRUCTURED_BETA = "structured-outputs-2025-12-15";
-/** The beta the pinned CLI (2.1.286) adds when it asks again after a model's refusal (`stop_reason: "refusal"`, which it
+/** The beta the pinned CLI (2.1.355) adds when it asks again after a model's refusal (`stop_reason: "refusal"`, which it
  *  shows as "safeguards stopped the response above · continuing once with that noted"), recorded behind the run's proxy:
  *  admitted for this session alone. Refused, the CLI reads its retry's 403 as "Please run /login". Its fallback to
  *  another model (`server-side-fallback-*`) stays refused. */
@@ -88,13 +88,21 @@ export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
  *  spend nearly all a capped run had left. */
 export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
 
+/** Where a pane's Claude Code summarises its conversation (CLAUDE_CODE_AUTO_COMPACT_WINDOW): at the model's own context
+ *  window. Unset, the pinned CLI summarises a 1M model's near 400K tokens. It holds the number to the window it knows a
+ *  Claude model by (200K for Haiku 4.5), so the largest serves every one. The route's window does not: a gateway's catalog
+ *  lists Claude at 128K. For a model it does not know, the pinned CLI assumes 1M: one that is not Claude is held to 200K. */
+export function claudeCompactEnv(model: string): Record<string, string> {
+  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: /^(?:anthropic\/)?claude-/.test(model) ? "1000000" : "200000" };
+}
+
 /** What the cap bounds the input of a pane's first turn request at (its bytes: no count on a route that is not
  *  Anthropic's own), beside the person's words and what the pane appends to Claude Code's system prompt (claudeTold): its
  *  own system prompt, its built-in tools (CLAUDE_PANE_BUILTINS), the tools of the pane's two MCP servers that every pane
  *  has (the session's file server's read, write and edit; the run's web_search and web_fetch), the context it wraps the
- *  words in, and the provider's tool prompt. Measured on the pinned CLI (2.1.286) as 45,340 for a working directory of
- *  50 characters, a pane's being longer, and kept about 1% under that (the date and the system it names differ by
- *  machine): a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
+ *  words in, and the provider's tool prompt. Measured on CLI 2.1.286 as 45,340 for a working directory of 50 characters,
+ *  a pane's being longer, and kept about 1% under that (the date and the system it names differ by machine); the pinned
+ *  2.1.355 sends about 1,800 more: a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
  *  measure). */
 export const CLAUDE_PANE_BASE_INPUT_BYTES = 44_900;
 
@@ -340,6 +348,12 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         CLAUDE_CODE_SUBAGENT_MODEL: opts.route.model,
         ...claudeSubagentEnv(opts.subagents),
         CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.outputTokens ?? CLAUDE_PANE_OUTPUT_TOKENS),
+        ...claudeCompactEnv(opts.route.model),
+        // Each on by default in the pinned CLI: thinking told as progress updates (this pane shows none), an MCP call run as
+        // a task of its own, and the shell's start-up files run before a command is approved.
+        CLAUDE_CODE_THINKING_DISPLAY_UPDATES: "0",
+        CLAUDE_CODE_DISABLE_MCP_TASKS: "1",
+        CLAUDE_CODE_DISABLE_SHELL_HEAD_START: "1",
         CLAUDE_CODE_SHELL_PREFIX: prefix,
         CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",

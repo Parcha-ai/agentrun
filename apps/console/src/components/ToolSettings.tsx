@@ -227,8 +227,8 @@ export function AgentToolSettings({ agent, harness, model, tools, choices, gates
   serverSettings?: ToolSettings;
   /** A tool to focus the permission of as this opens. */
   focus?: string;
-  /** A workflow agent's: the tools its call nodes call (callNodeTools). Its rows are those alone, each with a permission as
-   *  this server lists it; no catalog tool, which no call node runs. */
+  /** A workflow agent's: the tools its steps use (stepTools). Its rows are those alone, each with a permission as this
+   *  server lists it, or as its MCP server's read does; no catalog tool, which no step runs. */
   callTools?: readonly string[];
   /** The settings in the form: the agent's own, or the person's change of them. */
   value: ToolSettings;
@@ -253,7 +253,7 @@ export function AgentToolSettings({ agent, harness, model, tools, choices, gates
     const grant = grantOf(name);
     return grant ? value[`mcp:${grant.server}/*`]?.permission : undefined;
   };
-  const permitted = callTools ? callTools.flatMap((name) => gates.filter((g) => g.name === name)) : [...new Set(tools)].flatMap((name): ToolGate[] => {
+  const permitted = (callTools ?? [...new Set(tools)]).flatMap((name): ToolGate[] => {
     const listed = gates.find((g) => g.name === name);
     if (listed) return [listed];
     const x = read(name) ?? listedTool(name);
@@ -280,7 +280,7 @@ export function AgentToolSettings({ agent, harness, model, tools, choices, gates
       <div className="mb-2"><span className="caps text-small font-semibold">Tool settings</span></div>
       {/* What ask means here: an agentic run waits for the owner's approval at each call; a workflow's call node can't
           wait, so the server refuses the start (its asks blocker, runnable.ts), in the same words. */}
-      <p className="-mt-1 mb-2 text-small text-muted-foreground">Each of these tools takes this server's setting (its default here) unless it is changed here. {callTools ? "A call node can't wait for an approval: a tool set to ask stops the run from starting. Set it to allow." : unattended ? "Never ask is on: a tool on ask runs without waiting for you. A tool set to deny still holds." : "A tool on ask makes the run wait for your approval at each call."}</p>
+      <p className="-mt-1 mb-2 text-small text-muted-foreground">Each of these tools takes this server's setting (its default here) unless it is changed here. {callTools ? "A step can't wait for an approval: a tool set to ask stops the run from starting. Set it to allow." : unattended ? "Never ask is on: a tool on ask runs without waiting for you. A tool set to deny still holds." : "A tool on ask makes the run wait for your approval at each call."}</p>
       <ToolTable label="This agent's tool settings" unattended={unattended} rows={rows} settings={value} fallbackOf={(t) => t.provider} issues={byTool} onEdit={(edit) => onChange(edit(value))}
         // An MCP tool's effect as its server's read marks it; setting a destructive one to allow takes a second click.
         effectOf={(name) => listedTool(name)?.effect} confirmAllowOf={(name) => listedTool(name)?.effect === "destructive"}

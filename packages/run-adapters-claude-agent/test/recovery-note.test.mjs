@@ -1,7 +1,7 @@
 // The recovery note a resumed session gets after a crash: the harness's own account of the cut-off turn rides in the
 // resuming drive's system prompt, never in a user message the model could answer back to the user. A resumed session
 // sends the system prompt recorded at its start unless that launch passes `snapshot: false` (measured on the real CLI,
-// Agent SDK 0.3.286; the fake follows the same rule), so the resuming drive alone passes false.
+// Agent SDK 0.3.355; the fake follows the same rule), so the resuming drive alone passes false.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -156,7 +156,7 @@ test("a result before the last compaction is not in the conversation the CLI res
   assert.deepEqual([...answeredCalls([result('toolu_a'), boundary, summary, result('toolu_b'), boundary, summary])], [], 'only the last boundary counts');
 });
 
-test("the fake's snapshot rule is the real CLI's, case by case, as measured (Agent SDK 0.3.286)", () => {
+test("the fake's snapshot rule is the real CLI's, case by case, as measured (Agent SDK 0.3.355)", () => {
   // Each case: the launches of one session, [append, snapshot], and the append each request carried on the wire.
   const cases = [
     { name: '1: a resume under a record drops its own append', launches: [['A', true], ['B', true]], sent: ['A', 'A'] },

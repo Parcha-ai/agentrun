@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
 import { connect as tcpConnect } from "node:net";
@@ -43,8 +43,10 @@ function standIn(history = { history: fixture("history.jsonl"), open: false }) {
     setImmediate(() => hub.history && hub.send(hub.history));
     return ws;
   };
-  hub.send = (frame) => hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+  hub.bytes = (ws = hub.sockets.at(-1)) => ws.dispatchEvent(new Event("data"));
+  hub.send = (frame) => (hub.bytes(), hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) })));
   hub.drop = (code) => hub.sockets.at(-1).close(code, "");
+  hub.ping = (ws = hub.sockets.at(-1)) => (hub.bytes(ws), ws.dispatchEvent(new Event("ping")));
   return hub;
 }
 
@@ -294,7 +296,7 @@ test("the stream: from_sequence_num or Last-Event-ID, then live messages as they
   back.destroy();
 });
 
-test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, the run's model in a second one once the TUI has had time to take the folder; a run with no reply yet names its model at the first", async (t) => {
+test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
   const inits = (text) => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((payload) => payload?.type === "system" && payload.subtype === "init");
   const streamOf = async (call) => {
     const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
@@ -314,8 +316,12 @@ test("the TUI's header: the box's folder in a system/init of the shim's own on i
   await until(() => text().includes("u-early"));
   const own = (init) => ({ type: "system", subtype: "init", uuid: init.uuid, session_id: SESSION });
   assert.deepEqual(inits(text()), [{ ...own(inits(text())[0]), cwd: "/workspace" }], "the folder first, alone");
+  // A reply between the two names starts no second pair.
   await until(() => inits(text()).length === 2, 10_000);
-  assert.deepEqual(inits(text())[1], { ...own(inits(text())[1]), model: "claude-opus-5-5" }, "then the model, with no folder: the TUI drops a lookup still running when another folder is named");
+  talking.send({ message: { type: "assistant", uuid: "u-between", message: { id: "msg_between", role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "between" }] } } });
+  await until(() => inits(text()).length >= 3 && text().includes("u-between"));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(inits(text()).slice(1), [{ ...own(inits(text())[1]), model: "Claude" }, { ...own(inits(text())[2]), model: "claude-opus-5-5" }], "then a name that differs and the model, with no folder: the TUI drops a lookup still running when another folder is named");
   const hub = standIn({ history: [], open: false });
   const fresh = await shimOf(t, hub, { folderMs: 0 });
   const freshText = await streamOf(fresh.call);
@@ -326,15 +332,15 @@ test("the TUI's header: the box's folder in a system/init of the shim's own on i
   await until(() => freshText().includes("u-odd"));
   assert.equal(inits(freshText()).length, 1, "no header made from it");
   hub.send({ message: { type: "assistant", uuid: "u-first", message: { id: "msg_first", role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "hi" }] } } });
-  await until(() => inits(freshText()).length === 2);
-  assert.equal(inits(freshText())[1].model, "claude-sonnet-5-5");
-  assert.ok(freshText().indexOf('"subtype":"init","model"') < freshText().indexOf("u-first"), "named before the reply is drawn");
+  await until(() => inits(freshText()).length === 3);
+  assert.deepEqual(inits(freshText()).slice(1).map((init) => init.model), ["Claude", "claude-sonnet-5-5"]);
+  assert.ok(freshText().indexOf('"subtype":"init","model"') < freshText().indexOf("u-first"), "the header's turn comes before the reply is drawn");
   // The model the run was started on, known before any reply; what the run's history names goes first.
   const inited = async (hub, started) => {
     const text = await streamOf((await shimOf(t, hub, { started, folderMs: 0 })).call);
     await until(() => inits(text()).length >= 1);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    return inits(text())[1]?.model;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return inits(text())[2]?.model;
   };
   assert.deepEqual([await inited(standIn({ history: [], open: false }), "claude-x-1"), await inited(standIn(), "claude-x-1"), await inited(standIn({ history: [], open: false }), "\u001b]0;title\u0007")], ["claude-x-1", "claude-opus-5-5", undefined]);
 });
@@ -381,6 +387,73 @@ test("a lost connection: the shim dials again and serves only what it had not se
   await until(() => slow.sockets.length === 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await since(said), ["agentrun: the connection to the run was lost: reconnecting", "agentrun: connected to the run again"]);
+});
+
+// A line that dies without a word sends no close for many minutes. The server pings; the shim leaves a socket
+// that has pinged and then said nothing for `silentMs`, and the stand-in here never closes it.
+const quietly = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const said = async (events) => (await events("sort_order=asc&cursor=6")).data.map((event) => event.payload.content ?? (event.payload.type === "result" ? "result" : event.payload.uuid));
+
+test("a line that pings and then goes silent without closing: the shim dials again within the limit, and the run's words after it are shown once", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub, { silentMs: 200 });
+  const extra = { type: "assistant", uuid: "u-silent", message: { id: "msg_silent", role: "assistant", content: [{ type: "text", text: "said after the line died" }] } };
+  hub.history = { history: [...fixture("history.jsonl"), extra], open: false };
+  hub.ping();
+  await until(() => hub.sockets.length === 2, 1_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await said(events), ["u-silent", "result"]);
+});
+
+test("a server that never pings is never cut, however quiet", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 100 });
+  await quietly(600);
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("pings and nothing else keep a line: it is not cut", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 200 });
+  for (let n = 0; n < 12; n++) (hub.ping(), await quietly(50));
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("a long message still coming in is no silence, though no ping gets past it", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  for (let n = 0; n < 12; n++) (hub.bytes(), await quietly(50));
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("a message in flight when the line dies silently is answered with the connection-lost words, not left waiting", async (t) => {
+  const hub = standIn();
+  const { post } = await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  const answered = post({ type: "user", uuid: "u-silent-line", message: { role: "user", content: "in flight" } });
+  await until(() => hub.got.length === 1);
+  const answer = await answered;
+  assert.equal(answer.status, 422);
+  assert.match(answer.json.error.message, /connection to the run was lost/);
+});
+
+test("a frame or a close from the socket that was left does nothing", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  await until(() => hub.sockets.length === 2, 1_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [old, fresh] = hub.sockets;
+  old.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify({ message: { type: "assistant", uuid: "u-late", message: { id: "msg_late", role: "assistant", content: [{ type: "text", text: "late" }] } } }) }));
+  old.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "" }));
+  await quietly(100);
+  assert.equal(hub.sockets.length, 2, "no third dial");
+  assert.equal(fresh.readyState, 1);
+  assert.deepEqual(await said(events), []);
 });
 
 test("a turn whose answer the lost connection took is not called refused: the run may have it", async (t) => {
@@ -604,16 +677,35 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");
   assert.equal(out.caps.woken.match(/❯ hello after the pause/g).length, 1, "typed in the pause: once");
   assert.doesNotMatch(out.caps.woken, /Couldn't send|unresponsive/);
-  assert.match(out.caps.end, /Couldn't send your message . agentrun: the run refused this turn \(stand-in\)/);
+  assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: the run refused this turn \(stand-in\)/);
   // `/clear` refused in words, and the TUI's view kept (answered 200, the TUI would wipe it).
-  assert.match(out.caps.end, /Couldn't send your message . agentrun: a new conversation is a new run/);
+  assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: a new conversation is a new run/);
   assert.match(out.caps.end, /❯ please run the tests/);
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
   assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
-  assert.deepEqual(readdirSync(home, { recursive: true }), [], "the TUI wrote to its HOME");
+  // On a Linux desktop the TUI asks `gsettings` whether the person wants less animation, and that program keeps this cache.
+  const desktop = [".cache", ".cache/dconf", ".cache/dconf/user"];
+  assert.deepEqual(readdirSync(home, { recursive: true }).filter((path) => !desktop.includes(path)), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
+});
+
+const SLOW_SKIP = CONTRACT_SKIP || (has("strace", ["-V"]) ? false : "no strace on this machine");
+
+test("the pinned TUI's header names the run's folder when this machine is slow to look the path up", { skip: SLOW_SKIP, timeout: 60_000 }, () => {
+  const dir = scratch();
+  const slow = join(dir, "claude");
+  const lookups = "statx,newfstatat,stat,lstat";
+  writeFileSync(slow, `#!/bin/sh\nexec strace -f -o /dev/null -P /workspace -e trace=${lookups} -e inject=${lookups}:delay_enter=500000 '${PINNED}' "$@"\n`, { mode: 0o755 });
+  const steps = [["wait", "please run the tests", 30_000], ["sleep", 3000], ["cap", "history"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), slow, scratch(), JSON.stringify(steps)], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.history, /Opus 5\.5 · /);
+  assert.match(out.caps.history, /^[^\n]* \/workspace *$/m);
+  assert.doesNotMatch(out.caps.history, /agentrun-claude-/);
+  assert.equal(out.caps.history.match(/❯ please run the tests/g).length, 1, "the history once");
 });
 
 test("a notice from the run (a system informational message) is drawn as a notice, never as a typed prompt; no other system message is shown", async (t) => {

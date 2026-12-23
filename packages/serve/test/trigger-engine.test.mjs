@@ -1625,6 +1625,7 @@ test("an edit of a polled source that lands while an old poll writes its cursor 
     get: (trigger, field) => kept.get(`${trigger}\n${field}`),
     remove: async (trigger) => [...kept.keys()].filter((key) => key.startsWith(`${trigger}\n`)).forEach((key) => kept.delete(key)),
     refresh: async () => {},
+    unopenedAt: () => false,
     set: async (trigger, field, value) => {
       if (field === "at" && value === "2") {
         gate = held();
@@ -2472,6 +2473,40 @@ test("a poll whose cursor the store does not give is a failed check, and the sou
   assert.equal(polls, 0);
   assert.equal(made.last_check.ok, false);
   assert.doesNotMatch(made.last_check.message, /connection lost/);
+});
+
+test("a poll whose cursor was sealed under another key is a failed check that leaves it, until the trigger is turned off and on", async (t) => {
+  const from = [];
+  const spec = { scope: "trigger", fields: { cursor: { public: true }, last_check: { public: true } } };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [], settings: spec,
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => ({ step: 60_000, latest: (at) => at, next: (at) => at + 60_000 }),
+    poll: async (_source, { setting }) => {
+      from.push(setting("cursor"));
+      return { check: { ok: true, message: "Read." }, cursor: { cursor: "read-to-here" } };
+    },
+  };
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const server = async (byte) => {
+    const settings = sealedSettingsOverStore(on.store, "watch", spec, Buffer.alloc(32, byte), () => {});
+    await settings.load();
+    return engine(t, { adapters: [watch], settings: () => settings }, { on });
+  };
+  const made = await (await server(7)).triggers.create({ ...body({}), source: { kind: "watch" } });
+  assert.deepEqual(from, [undefined]);
+  const cursor = async () => (await on.store.triggerSettings.get("watch", made.id)).find((row) => row.field === "cursor")?.sealed;
+  const sealed = await cursor();
+  const { triggers, clock } = await server(8);
+  await triggers.update(made.id, { name: "renamed" });
+  await armed(clock, "2026-06-01T00:01:00Z");
+  clock.to("2026-06-01T00:01:00Z");
+  await until(async () => (await triggers.get(made.id)).last_check?.ok === false, "a failed check");
+  assert.match((await triggers.get(made.id)).last_check.message, /another seal key/);
+  assert.deepEqual([from.length, await cursor()], [1, sealed], "not polled from the end, and its cursor kept");
+  await triggers.update(made.id, { enabled: false });
+  await triggers.update(made.id, { enabled: true });
+  assert.equal((await triggers.get(made.id)).last_check.ok, true);
+  assert.deepEqual(from, [undefined, undefined]);
 });
 
 test("a time another server took, or an edit moved, is not taken again: nothing is recorded and the later time stands", async (t) => {

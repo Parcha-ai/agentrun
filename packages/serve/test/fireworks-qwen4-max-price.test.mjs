@@ -1,5 +1,5 @@
 // Qwen4 Max on Fireworks costs $1.50 input, $0.075 cached input and $4.50 output a million tokens, with no cache-write
-// premium: a token written to the cache is billed as input. pi-ai 1.8.0 lists Fireworks' entry only as
+// premium: a token written to the cache is billed as input. pi-ai 1.11.0 lists Fireworks' entry only as
 // accounts/fireworks/models/qwen4-max, so the gateway's fireworks/qwen4-max was priced at opencode-go's bare qwen4-max
 // ($1.875 cache write), and a run's figure read over the gateway's own bill. serve prices it at Fireworks' entry
 // (local-models.ts GATEWAY_PRICE_IDS, PRICE_OVERRIDES). No network.

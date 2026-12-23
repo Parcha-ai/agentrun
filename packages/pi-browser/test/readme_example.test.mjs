@@ -61,7 +61,7 @@ test("the README quick start names the container setting, creates its session in
 });
 
 /** The pi peers' exact version: the manifest's peer pin, which the README's install lines name. */
-const PI = "1.8.0";
+const PI = "1.11.0";
 
 test(`the README's install block pins a pi-durable host's peers to the peers' exact version, ${PI}, and every pi install line names it`, () => {
   const readme = fs.readFileSync(path.join(PACKAGE, "README.md"), "utf8");

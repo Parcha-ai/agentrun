@@ -81,7 +81,7 @@ test("paneTakeOver: an orphaned hold whose box is not confirmed gone, or Archil 
   assert.equal(none.ok, false);
 });
 
-test("openRunWorkspace with view: an agent's workspace whose computer mount has the whole disk at /ws too; never a run's folder, never Mode 1", async () => {
+test("openRunWorkspace with view: an agent's workspace whose computer mount has its shared folders at /ws too; never a run's folder, never Mode 1", async () => {
   await assert.rejects(openRunWorkspace({ mode: 1, folder: "agent", view: true, agentId: "a1", runId: "r1", data: "/nonexistent", log: () => {} }), /Mode 2 alone/);
   const { keepText } = await import("../dist/runner/redact.js");
   await assert.rejects(openRunWorkspace({ mode: 2, folder: "run", view: true, agentId: "a1", runId: "r1", archil: { disk: {}, region: "aws-us-east-1" }, redact: keepText, log: () => {} }), /agent's workspace alone/);

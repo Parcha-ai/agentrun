@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { KeptAnswers } from "../dist/kept-answers.js";
+import { change, withChanges } from "./fixtures/timeline-changes.mjs";
 import { timelineFrames } from "./fixtures/timeline-sse.mjs";
 import { serve } from "./support.mjs";
 
@@ -48,12 +49,12 @@ test("Last-Event-ID wins over after and a terminal replay drains every page befo
   assert.equal(caps.body.limits.timeline_page_rows, 500);
   const read = t.mock.method(KeptAnswers.prototype, "read");
   const first = await server.api("GET", "/runs/run/timeline?limit=1");
-  assert.equal(first.body.next_after, 1782864000000002);
+  assert.equal(change(first.body.next_after, now), 1782864000000002);
   const response = await replay(server, String(first.body.next_after));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "text/event-stream");
-  const bytes = Buffer.from(await response.arrayBuffer());
-  const frames = bytes.toString().split("\n\n");
+  const bytes = withChanges(await response.text(), now);
+  const frames = bytes.split("\n\n");
   assert.deepEqual(frames.splice(-2), ['event: end\ndata: {"reason":"terminal"}', ""]);
   assert.equal(frames.length, 4);
   const kinds = ["tool_use", "tool_result", "final_answer", "usage"];

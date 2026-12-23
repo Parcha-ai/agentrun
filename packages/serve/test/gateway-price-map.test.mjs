@@ -194,7 +194,7 @@ test("a map that does not read fails a run's model and its launch check with the
   await assert.rejects(runModels(vars, undefined), /AGENT_MODEL_PRICES model "acme-1": input is a number of USD/);
   await assert.rejects(unpricedModels(vars, undefined), /AGENT_MODEL_PRICES model "acme-1": input/);
   // No gateway, no use of it: the models are pi-ai's, as before.
-  await assert.doesNotReject(runModels({ ...vars, AGENT_MODEL_BASE_URL: undefined, AGENT_MODEL: undefined, OPENAI_API_KEY: "none" }, "openai/gpt-5-mini"));
+  await assert.doesNotReject(runModels({ ...vars, AGENT_MODEL_BASE_URL: undefined, AGENT_MODEL: undefined, OPENAI_API_KEY: "none" }, "openai/gpt-5.4-mini"));
 });
 
 test("the fingerprint is of the prices: spacing and key order do not change it, any price does", () => {

@@ -5124,8 +5124,12 @@ GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout
 GetHeldComputerExecResponseStderr = TypedDict("GetHeldComputerExecResponseStderr", {"size": "int", "from": "int", "data": "str", "encoding": "Literal[\"base64\"]"})
 
 
-class ListHeldComputersResponse(TypedDict):
+class _ListHeldComputersResponseRequired(TypedDict):
     computers: list[ListHeldComputersResponseComputersItem]
+
+
+class ListHeldComputersResponse(_ListHeldComputersResponseRequired, total=False):
+    id: Id
 
 
 class ListHeldComputersResponseComputersItem(TypedDict):
@@ -11693,6 +11697,7 @@ class Features(_FeaturesRequired, total=False):
     inline_media_program: bool
     subagents: FeaturesSubagents
     caller_run_id: bool
+    workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers
@@ -15627,7 +15632,7 @@ OPERATIONS: dict[str, Operation] = {
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name", "lookup_only"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "openHeldComputerPort": Operation(method="POST", path="/computers/held/{id}/ports", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "live", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pushHeldComputer": Operation(method="POST", path="/computers/held/{id}/push", path_params=("id",), multi_segment=(), query=("to", "ignore", "force"), headers=(), body=OperationBody(required=True, types=("application/x-tar", "application/gzip", "application/octet-stream")), answer="json", secret=False, public_fields=(), tagged=False),
@@ -16025,9 +16030,9 @@ class ComputersResource(Group):
         """A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id})."""
         return self._call("getHeldComputerExec", (id, process_id), None, None, timeout=timeout)
 
-    def list(self, *, name: str | None = None, timeout: float | None = None) -> ListHeldComputersResponse:
+    def list(self, *, name: str | None = None, lookup_only: str | None = None, timeout: float | None = None) -> ListHeldComputersResponse:
         """The computers held for you now, and those let go in the last day (GET /computers/held)."""
-        return self._call("listHeldComputers", (), None, {"name": name}, timeout=timeout)
+        return self._call("listHeldComputers", (), None, {"name": name, "lookup_only": lookup_only}, timeout=timeout)
 
     def port(self, id: str, body: OpenHeldComputerPortBody, *, timeout: float | None = None) -> OpenHeldComputerPortResponse:
         """Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports)."""

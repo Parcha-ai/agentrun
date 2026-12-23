@@ -41,7 +41,7 @@ import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
-import { MEDIA_FAILED } from "./runner/media-failure.js";
+import { MEDIA_FAILED, MEDIA_MAX_CALLS } from "./runner/media-failure.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
@@ -1935,7 +1935,7 @@ const WORKSPACE_DISK_VIEW = closed({
     }, {
       region: { type: "string", minLength: 1, readOnly: true, description: "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions." },
     }), { type: "null" }],
-    description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
+    description: "The workspace's own disk, which every pane of the workspace keeps its agent's workspace on: null until POST /workspace/disk makes it.",
   },
 });
 const ARCHIL_MARK = { "x-agentrun-serve": "archil/1" };
@@ -3783,9 +3783,12 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     get: {
       operationId: "listHeldComputers", tags: ["computers"], summary: "The computers held for you now, and those let go in the last day",
-      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start.",
-      parameters: [{ name: "name", in: "query", required: false, description: "Only the computers whose start gave this name.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME } }],
-      responses: { "200": json(closed({ computers: { type: "array", items: HELD_LISTED } }), "The computers held, and those let go in the last day."), ...errors(401, 422, 429, 500) },
+      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start. With `lookup_only`, no list: the one computer started under that key.",
+      parameters: [
+        { name: "name", in: "query", required: false, description: "Only the computers whose start gave this name.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME } },
+        { name: "lookup_only", in: "query", required: false, description: "In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`, and a run deleted since is one with `run_deleted` and its `id`; a start still at work under it is 409 idempotency_in_progress.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_KEY } },
+      ],
+      responses: { "200": json(closedWith({ computers: { type: "array", items: HELD_LISTED } }, { id: { ...ref("schemas/Id"), description: "With `lookup_only` alone: the first run made under that key." } }), "The computers held, and those let go in the last day; with `lookup_only`, the run made under that key."), ...errors(401, 404, 409, 422, 429, 500) },
       ...HELD_MARK,
     },
   },
@@ -4039,7 +4042,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workspace/disk": {
     get: {
       operationId: "getWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: the workspace's own Archil disk, once it is made",
-      description: "In Archil mode a workspace may have one disk of its own, which every pane of the workspace mounts whole (each pane writes its own `wt/<pane>` folder alone). The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
+      description: "In Archil mode a workspace may have one disk of its own, where every pane of the workspace keeps its agent's workspace (`agents/<agent>/workspace`); a pane's computer also reads the disk's `desk/` and `repos/` at `/ws`, and no other folder. The request's workspace is its `AgentRun-Workspace` header; a request with none has the server's own. Null until POST /workspace/disk makes it, and in Mode 1.",
       responses: { "200": json(WORKSPACE_DISK_VIEW, "The workspace's disk, or none yet."), ...errors(401, 429, 500) },
       ...ARCHIL_MARK,
     },
@@ -5768,7 +5771,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         version: { const: 1 }, language: { enum: ["javascript", "python"] },
         code: { type: "string", minLength: 1, maxLength: 65536 },
       },
-      description: "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+      description: `Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most ${MEDIA_MAX_CALLS} media calls, and each of the five counts as one. Selected files go to fal.`,
       "x-agentrun-serve": "mediaprogram/1",
     },
     revision: { type: "string", description: "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started.", "x-agentrun-serve": "runrevision/1" },
@@ -5809,7 +5812,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     archil_disk: {
       type: "object", additionalProperties: false, required: ["disk_id"],
       properties: { disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "The disk id Archil returned when the disk was made (`dsk-` and 16 hex digits): Archil's API addresses disks by id, not by owner/name. In this server's Archil region (the account key's)." } },
-      description: "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim.",
+      description: "Archil mode only: the disk this run keeps its folder on, instead of its agent's own (a disk per customer, say). It is the caller's: agentrun never makes, renames or removes it, and removing the agent's disk never touches it. It is read at Archil before the run is made: none of that id, or one in another region than the account key's, is 422 at `archil_disk.disk_id` in words naming the region, and no run is made (503 when Archil can't be asked). The claim reads it again, so a disk removed in between fails the run in the same words. Its id alone: never a key or a region. The run's mount credential is minted on this disk, so Archil takes it on no other. 422 in Mode 1, or with no account key saved. On an API-only server a disk no agent owns belongs to the first workspace (`AgentRun-Workspace`) whose run names it: every other caller naming it, a run of another workspace or a request with no header, gets 422 at `archil_disk.disk_id`, in the words of a disk Archil does not have, before any run is made. A request with no header names a disk no workspace has bound, and binds none. Runs that named the disk before the server kept its workspace count, each in its own workspace else its agent's: a disk runs of two workspaces (or of a workspace and of none) named is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. Each claim checks the binding again: a run on a disk another workspace holds fails at its claim. A run on a disk named here learns nothing, unless it is the request's own workspace disk (GET /workspace/disk): that run learns as one on its agent's disk does.",
       "x-agentrun-serve": "archil/1",
     },
     hold: { type: "boolean", description: `true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after \`hold_minutes\` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's \`computer.held\` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 \`hold\` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and \`computer.held.why\` is \`lost\`.`, "x-agentrun-serve": "held/1" },
@@ -6615,6 +6618,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "subagents/1",
     },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
+    workspace_disk_learns: { type: "boolean", description: "Whether a run started in a workspace whose `archil_disk` is that workspace's own disk learns as a run on its agent's disk does, where its agent and its start ask for learning and this server's learning is on. A request naming no workspace, or another disk, learns nothing as before. False on a server that takes no workspace header (one not API-only). Absent on an earlier server, where a run that names a disk learns nothing.", "x-agentrun-serve": "workspacedisklearns/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key`, bounded by its own `max_cost_usd` and learning's safety bound past it (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {
       type: "object", additionalProperties: false, required: ["read_only", "take_over", "ask"],

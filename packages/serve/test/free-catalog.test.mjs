@@ -1,5 +1,5 @@
-// OpenRouter's free models that take tools but that pi-ai's catalog does not list (inclusionAI's Ling 3.2 Flash; pi-ai
-// 1.8.0 lists Baidu's ERNIE 5.5 Flash preview itself) are among serve's own entries (local-models.ts ADDED_MODELS): they
+// OpenRouter's free models that take tools but that pi-ai's catalog does not list (inclusionAI's Ling 3.2 Flash)
+// are among serve's own entries (local-models.ts ADDED_MODELS): they
 // resolve, run and are priced at a known $0 wherever serve reads a model. Capabilities say which of the models a person may
 // pick for a harness are free (harnesses[].free_models, with each one's context window): those whose catalog price is all
 // zeros, read from the price and never from the id; OpenRouter's routers, whose catalog zeros are no price, are not.

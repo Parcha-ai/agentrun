@@ -7,9 +7,8 @@
 // that keeps only the MCP tools (the recipe), it sends:
 //  - `GET /v1/models` once a session: answered here with the session's model alone, never forwarded;
 //  - each step of a turn as a streamed `POST /v1/messages` offering GetMcpTools and CallMcpTool, the two tools our MCP
-//    server's tools are reached through. Without the agent file it offers its built-ins too (GROK_BUILTINS): they are
-//    taken out here, so its model never sees them. Any other tool is refused, never trimmed, so a Grok that starts
-//    offering a new one is seen before it is trusted;
+//    server's tools are reached through. One that offers any other tool is refused, never trimmed: Grok's built-ins
+//    mean it runs without our agent file, and a new tool is seen before it is trusted;
 //  - three side calls of its own (GROK_SIDE_CALLS): a session title, a one-line summary of each answer, and a later
 //    title. Each is answered here with a 400, never forwarded or booked: Grok asks none of them again, and goes on;
 //  - its summary of a turn near the model's window (GROK_COMPACTION): one user message, no tools. It goes to the model,
@@ -34,10 +33,6 @@ import { deltaBytesOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider 
 
 /** The two tools Grok reaches MCP servers through, the only ones its model is offered. */
 export const GROK_MCP_TOOLS: readonly string[] = Object.freeze(["GetMcpTools", "CallMcpTool"]);
-
-/** Grok 2.0.25's built-in tools besides those two, as it offers them with no agent file (Execute only with its workflows
- *  on): taken out of every request. */
-export const GROK_BUILTINS: ReadonlySet<string> = new Set(["Shell", "Glob", "CreateGoal", "UpdateGoal", "Grep", "Await", "Read", "Delete", "StrReplace", "Write", "EditNotebook", "TodoWrite", "SendFeedback", "Execute", "AskQuestion", "Task", "ListMcpResources", "FetchMcpResource", "SwitchMode"]);
 
 /** Grok's own side calls, as recorded: the tools each offers and how its system prompt starts. */
 export const GROK_SIDE_CALLS: readonly { readonly name: string; readonly tools: readonly string[]; readonly system: string }[] = Object.freeze([
@@ -137,7 +132,7 @@ export function grokSideCall(body: Record<string, unknown>): string | undefined 
   return GROK_SIDE_CALLS.find((call) => system.startsWith(call.system) && tools.length === call.tools.length && call.tools.every((name, i) => tools[i] === name))?.name;
 }
 
-/** The body the provider gets: a turn's step with Grok's built-ins taken out, or Grok's summary of the conversation, its
+/** The body the provider gets: a turn's step as Grok sent it, or Grok's summary of the conversation, its
  *  model the session's, `max_tokens` clamped. A side call is answered with a 400; anything else Grok does not send is refused. */
 export function applyGrok(sent: unknown, options: GrokPolicyOptions): Record<string, unknown> {
   if (!isPlain(sent)) return refuse(400, "the body is not an object");
@@ -161,17 +156,15 @@ export function applyGrok(sent: unknown, options: GrokPolicyOptions): Record<str
   const max_tokens = Math.min(asked, most);
   if (summing) return { ...body, max_tokens };
   if (!Array.isArray(body.tools)) return refuse(403, "a request with no tools is not one the pinned Grok sends");
-  const kept: Record<string, unknown>[] = [];
   for (const tool of body.tools as unknown[]) {
     if (!isPlain(tool) || typeof tool.name !== "string") return refuse(400, "a tool must be an object with a name");
     if (!only(tool, TOOL_KEYS)) refuse(403, "a tool holds a key Grok does not send (a provider-hosted tool has a type)");
-    if (!GROK_BUILTINS.has(tool.name)) kept.push(tool);
   }
-  const names = kept.map((t) => t.name);
+  const names = (body.tools as { name: string }[]).map((t) => t.name);
   if (names.length !== GROK_MCP_TOOLS.length || !GROK_MCP_TOOLS.every((name) => names.includes(name))) refuse(403, "the tools offered are not Grok's MCP tools alone: a tool this session does not have is offered");
   const choice = body.tool_choice;
   if (choice !== undefined && !(only(choice, CHOICE_KEYS) && choice.type === "auto")) refuse(403, "tool_choice is not the one Grok sends, {\"type\":\"auto\"}");
-  return { ...body, tools: kept, max_tokens };
+  return { ...body, max_tokens };
 }
 
 /** What an answer may ask Grok to run: CallMcpTool on `server`, for one of `tools`. */

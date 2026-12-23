@@ -8,16 +8,19 @@
 //    request it would send through HTTP(S)_PROXY to a dead loopback port, loopback exempt;
 //  - the recipe's agent file (its `files`), chosen by GROK_AGENT, keeps its model's tools to GetMcpTools and
 //    CallMcpTool (Grok's `search_tool` and `use_tool`), and Grok's registry with them: a call of any other tool is "not
-//    found" and nothing runs. The proxy takes its built-ins out of a request besides (grok-proxy.ts), and checks every
-//    call an answer holds. GROK_WORKFLOWS=0 keeps its workflows and their Deno off;
+//    found" and nothing runs. The proxy refuses a request that offers another tool besides (grok-proxy.ts), and checks
+//    every call an answer holds. GROK_WORKFLOWS=0 keeps its workflows and their Deno off;
 //  - its runtime, installed read-only (GROK_AGENT_HOST_RUNTIME_DIR), so no start unpacks one; the pinned binary and the
 //    runtime are checked before each start, and a runtime the start could write is refused;
 //  - the programs it starts itself (grokHelpers): a TLS probe at its start, and its agent host (the process that sends
 //    every model request) under a supervisor shell that calls setsid, with a watchdog beside it; git, to read the work
 //    folder. Anything else below it ends the run (ownTools "refused"). The agent host listens on a socket in a folder of
 //    the start's own (grokProxy), wherever the host would have Grok put it;
-//  - its sessions in `.grok/agent-host`, mirrored so another runner's Grok loads them; MCP over http, its calls tied to
-//    its permission asks by their title.
+//  - its sessions in `.grok/agent-host/sessions`, mirrored so another runner's Grok loads them, each given
+//    first the work folder of the start that does, and our agent (grok-folder.ts): Grok goes by what it saved, whatever
+//    session/load and GROK_AGENT say; MCP over http, its calls tied to its permission asks by their title;
+//  - one name for our MCP server across a run's starts (mcpConfigs, server-name.ts): Grok names the server to its model
+//    once, in the session's first message, and a resumed session's model goes on calling it by that name.
 import { constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -29,6 +32,7 @@ import { checkGrokRuntime } from "./grok-install.js";
 import { recipeFile } from "./goose.js";
 import type { AcpHelper } from "./host/own-helpers.js";
 import { childrenListed, ownProcesses } from "./host/own-processes.js";
+import { placeGrokSessions } from "./host/grok-folder.js";
 import { GROK_PROXY_ENV, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
 import { ACP_CODES } from "./facts.js";
 import { AcpBinaryRefused, acpPlatform, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
@@ -205,11 +209,12 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     resultMaxBytes: RESULT_MAX_BYTES,
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
-    beforeStart: async (command) => {
+    beforeStart: async (command, start) => {
       if (!childrenListed()) throw new Error("acp: this host's /proc does not list a process's children, so Grok Build's agent host cannot be told from another process: Grok is not started");
       await verifyPinnedBinaryAsync(command, release.sha256);
       await checkGrokRuntime(rt, release);
       await refuseWritable(rt);
+      await placeGrokSessions(start.home, start.work, recipe.env!.GROK_AGENT!, start.signal);
     },
     proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
   });
