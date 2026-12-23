@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { modelPortFor } from '@parcha/agentrun-kernel';
@@ -200,4 +200,30 @@ test("a project's .grok/ and AGENTS.md planted in the work folder load nothing a
   }
   assert.ok(plants >= 2, 'planted at each start');
   assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'the second start loaded the session');
+});
+
+test('a session goes on in another start\'s folders once its first are gone, with what was said and what our tool answered', async (t) => {
+  const origin = await fakeAnthropic({ step });
+  t.after(() => origin.close());
+  const logs = [];
+  const store = memorySessionStore();
+  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => ({ text: `ECHO:${args.text}` }) };
+  const says = ['CALL_ECHO please', 'And again.', 'Once more.'];
+  for (const [at, say] of says.entries()) {
+    const sessionsDir = join(scratch(), 'sessions');
+    const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' }, log: (message, fields) => logs.push({ message, ...(fields ?? {}) }) });
+    const writer = await store.open('s3');
+    const booking = await modelPortFor(writer, { key: 's3' });
+    const session = await adapter.open({ key: 's3', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', `start ${at + 1}: ${end.error}`);
+    const sent = JSON.stringify(origin.messages().at(-1).body.messages);
+    for (const word of [...says.slice(0, at + 1), 'ECHO:hello from the fake model']) assert.ok(sent.includes(word), `start ${at + 1}: the model was not sent ${word}`);
+    // The sealed or read-only folders first, then the whole of this start's directory.
+    execFileSync('chmod', ['-R', 'u+w', sessionsDir]);
+    rmSync(sessionsDir, { recursive: true, force: true });
+  }
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'each later start loaded the session');
 });

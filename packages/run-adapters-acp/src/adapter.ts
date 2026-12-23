@@ -39,7 +39,7 @@ export interface AcpAdapterOptions {
   proxy?: AcpProxy;
   /** Run before every start of the agent's process, a restart included (Goose's: its pin, verifyPinnedBinaryAsync). A
    *  throw refuses that start. */
-  beforeStart?: (command: string) => Promise<void>;
+  beforeStart?: (command: string, start: { readonly home: string; readonly work: string }) => Promise<void>;
   /** How long an MCP call waits for the agent's tool_call that announces it. Default 10 s. */
   callIdWaitMs?: number;
   /** How long the agent may take to start and open its session. Default 60 s. */

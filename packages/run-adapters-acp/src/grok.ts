@@ -16,8 +16,9 @@
 //    every model request) under a supervisor shell that calls setsid, with a watchdog beside it; git, to read the work
 //    folder. Anything else below it ends the run (ownTools "refused"). The agent host listens on a socket in a folder of
 //    the start's own (grokProxy), wherever the host would have Grok put it;
-//  - its sessions in `.grok/agent-host`, mirrored so another runner's Grok loads them; MCP over http, its calls tied to
-//    its permission asks by their title.
+//  - its sessions in `.grok/agent-host/sessions`, mirrored so another runner's Grok loads them, each moved first to the
+//    work folder of the start that does (grok-folder.ts): Grok goes on in the folder it saved, whatever session/load
+//    names; MCP over http, its calls tied to its permission asks by their title.
 import { constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -29,6 +30,7 @@ import { checkGrokRuntime } from "./grok-install.js";
 import { recipeFile } from "./goose.js";
 import type { AcpHelper } from "./host/own-helpers.js";
 import { childrenListed, ownProcesses } from "./host/own-processes.js";
+import { moveGrokSessions } from "./host/grok-folder.js";
 import { GROK_PROXY_ENV, grokProxy, type GrokProxyOptions } from "./host/grok-proxy.js";
 import { ACP_CODES } from "./facts.js";
 import { AcpBinaryRefused, acpPlatform, unpinned, verifyPinnedBinary, verifyPinnedBinaryAsync } from "./pinned-binary.js";
@@ -205,11 +207,12 @@ export function grokAdapter(options: GrokAdapterOptions): AgentAdapter {
     resultMaxBytes: RESULT_MAX_BYTES,
     recipe,
     // Checked again before each process starts: a binary or a runtime file replaced since never runs unchecked.
-    beforeStart: async (command) => {
+    beforeStart: async (command, start) => {
       if (!childrenListed()) throw new Error("acp: this host's /proc does not list a process's children, so Grok Build's agent host cannot be told from another process: Grok is not started");
       await verifyPinnedBinaryAsync(command, release.sha256);
       await checkGrokRuntime(rt, release);
       await refuseWritable(rt);
+      moveGrokSessions(start.home, start.work);
     },
     proxy: grokProxy({ model, provider, ...(price ? { price } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(fetch ? { fetch } : {}), ...(rest.log ? { log: rest.log } : {}), caller: (pid) => grokAgentHost(pid, rt, GROK_PIN.scripts.supervisor) }),
   });

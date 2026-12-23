@@ -18,7 +18,7 @@
     ".grok/agents/agentrun.md": "---\nname: agentrun\ndescription: Works only through the tools of the session's MCP server.\ntools: use_tool, search_tool\n---\nYou work only through the tools of the session's MCP server.\n"
   },
   "announces": { "tool": "rawInput.tool_name", "args": "rawInput.tool_input" },
-  "state": [".grok/agent-host/sessions", ".grok/agent-host/data.sqlite"],
+  "state": [".grok/agent-host/sessions"],
   "declares": { "load": true, "mcp": "http" },
   "quirks": { "permissionTie": "title" },
   "ownTools": "refused",
