@@ -10,16 +10,21 @@
 // console's, `agentrun runs message`) continues one that ended. The agent is chosen as `agentrun claude` chooses its own
 // (pane.mjs startPaneRun), on the pi harness. The server attaches a terminal to a pi run only on a sandbox, so every
 // agent this runs is checked for one, and the one made for the person names one (on AgentRun cloud, on PI_MODEL).
+import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run. Any other server's own model is
  *  the one its agents are made on: it may reach no other. */
 export const PI_MODEL = "particle-1";
 /** How long the CLI reads a run whose socket closed, for its status's words alone. */
 const END_READ_MS = 2_000;
+/** How long between two dials of a run that has no session now. */
+const AWAY_MS = 2_000;
+/** What the TUI's footer says while the run has no session: what it waits for (its read's `pending`), else reconnecting. */
+const waitingOn = (pending, shown) => (pending?.kind === "approval" ? `waits for your approval of ${shown(pending.tool) || "a tool call"} in the console` : pending?.kind ? "waits for you in the console" : undefined);
 
 export const PI = {
   command: ["pi"],
@@ -109,10 +114,29 @@ export const PI = {
     // words, which ends the TUI. Node's WebSocket would close a refused handshake as 1006, which the TUI dials again at.
     // One for the whole TUI: it knows the run was attached, so a server gone for a while is dialed until it is back.
     let dial;
-    const attach = async ({ signal }) => {
-      const ws = await (dial ??= attachOf(target, path, { signal }))();
-      ws.addEventListener("message", () => void (heard = true), { once: true });
-      return ws;
+    // What the run waits for while it has no session (waitingOn), said on a leave meanwhile.
+    let waiting;
+    const attach = async ({ signal, say: link }) => {
+      for (;;) {
+        try {
+          const ws = await (dial ??= attachOf(target, path, { signal }))();
+          ws.addEventListener("message", () => void (heard = true), { once: true });
+          waiting = undefined;
+          return ws;
+        } catch (error) {
+          if (error?.status !== 404) throw error;
+        }
+        // A 404: the run has no session now, and its read says why. An end closes the TUI as the watch's does, and a cap
+        // is said with its raise. A run that waits on a person, or whose session is not up yet, is dialed again.
+        const read = await readRun(AbortSignal.any([signal, AbortSignal.timeout(WATCH_MS)]));
+        if (read?.refused?.status === 404) throw new Error(`Run ${runId} was not found.`);
+        const waits = atCap(read?.answer, runId, targetFlags(values));
+        if (waits) throw new Error(`run ${runId} ${waits}.`);
+        const status = endOf(read?.answer);
+        if (status) end(status);
+        else link((waiting = waitingOn(read?.answer?.pending, shown)) ?? "reconnecting");
+        await sleep(AWAY_MS, undefined, { signal }).catch(() => {});
+      }
     };
     const running = runPiTui({ runId, attach, ended });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
@@ -144,6 +168,10 @@ export const PI = {
         io.stderr.write(`${say}: ${words}\n`);
       } else io.stderr.write(`${say}: ${words}\n  To attach again: ${back}\n`);
       return 1;
+    }
+    if (waiting) {
+      io.stderr.write(`${say}: run ${runId} ${waiting}, and goes on once it has your answer. To attach again then: ${back}\n`);
+      return 0;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT${targetFlags(values)}, or the console\n`);
     return 0;

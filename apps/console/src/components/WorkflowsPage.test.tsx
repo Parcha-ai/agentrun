@@ -617,3 +617,148 @@ describe("Workflows, in demo mode", () => {
     expect(real.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method && (init as RequestInit).method !== "GET")).toEqual([]);
   });
 });
+
+describe("Workflows, a step's app tools", () => {
+  const SEND = "mcp:mail/SEND_EMAIL";
+  const FIND = "mcp:mail/FIND_EMAIL";
+  const ASKS = { permission: "ask", default_permission: "ask", permissions: ["ask", "allow", "deny"] };
+  const MAIL = { name: "mail", url: "https://mail.test/mcp", auth: { type: "none" }, source: "composio", toolkit: "gmail", credential: null, tools: [
+    { name: "SEND_EMAIL", title: "Send email", description: "Sends an email.", effect: "write", ...ASKS, input_schema: { type: "object", required: ["to"], properties: { to: { type: "string" } } } },
+    { name: "FIND_EMAIL", title: "Find email", description: "Finds an email.", effect: "read", ...ASKS },
+    { name: "WIPE", title: "Empty the mailbox", effect: "destructive", permission: "deny", default_permission: "ask", permissions: ["ask", "allow", "deny"] },
+  ] };
+  const sends = { ...WF, root: { ...WF.root, steps: [...WF.root.steps, { node: "call", label: "send", via: "tool", tool: SEND, args: { to: "{company}" }, out: "Out", as: "sent" }] } };
+  const appServer = (definition: Record<string, unknown> = {}) => server((c) => {
+    const agent = agentOf("mailer", "Mailer", "workflow", { workflow: sends, ...definition });
+    if (c.method === "GET" && c.path === "/v2/agents/mailer") return json(agent, 200, { etag: "\"m-r1\"" });
+    if (c.method === "GET" && c.path === "/v2/settings/mcp-servers") return json({ servers: [MAIL] });
+    if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+    if (c.method === "PUT") return json({ ...agent, revision: "mailer-r2", revisions: 2, definition: (c.body as { definition: Record<string, unknown> }).definition }, 200, { etag: "\"m-r2\"" });
+    return undefined;
+  });
+  const row = (page: { host: Element }, name: string) => page.host.querySelector(`[data-app-tool="${name}"]`);
+  const lastCheck = (calls: Call[]) => calls.filter((c) => c.path === "/v2/workflows/validate").at(-1)?.body as { tool_settings?: unknown; approvals?: unknown } | undefined;
+
+  it("lists each tool a step uses by its name, allows it here, checks with that and saves it with the workflow", async () => {
+    const { v2, calls, writes } = appServer();
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    expect(row(page, SEND)!.textContent).toContain("Send email");
+    expect(row(page, SEND)!.textContent).toContain("Not allowed yet");
+    expect(row(page, SEND)!.textContent, "no address where a name belongs").not.toContain("SEND_EMAIL");
+    expect(row(page, FIND), "only the tools the steps use").toBeNull();
+    expect(page.button(/^Save revision$/)!.disabled).toBe(true);
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(row(page, SEND)!.textContent).not.toContain("Not allowed yet");
+    await until(() => !!lastCheck(calls)?.tool_settings);
+    expect(lastCheck(calls)!.tool_settings).toEqual({ [SEND]: { permission: "allow" } });
+    await page.click(/^Save revision$/);
+    const put = writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> };
+    expect(put.definition.tool_settings).toEqual({ [SEND]: { permission: "allow" } });
+    expect(put.definition.workflow).toEqual(sends);
+    expect(page.button(/^Save revision$/)!.disabled, "saved: nothing left to save").toBe(true);
+  });
+
+  it("takes an allowed tool back to asking, and keeps the agent's other settings", async () => {
+    const { v2, writes } = appServer({ tool_settings: { web_search: { permission: "deny" }, [SEND]: { permission: "allow" } } });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    expect(page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked")).toBe("true");
+    await page.click(/^Allow Send email to run without asking$/);
+    await page.click(/^Save revision$/);
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ web_search: { permission: "deny" } });
+  });
+
+  it("turns a tool off for an agent that never asks: a call of it is refused, not run", async () => {
+    const { v2, writes } = appServer({ approvals: "never" });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    const allow = () => page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked");
+    expect(allow()).toBe("true");
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(allow()).toBe("false");
+    await page.click(/^Save revision$/);
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "deny" } });
+  });
+
+  it("turns a tool back on for an agent that never asks as its own allow, not an ask left to run", async () => {
+    const { v2, writes } = appServer({ approvals: "never", tool_settings: { [SEND]: { permission: "deny" } } });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked")).toBe("true");
+    await page.click(/^Save revision$/);
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { permission: "allow" } });
+  });
+
+  it.each([
+    ["never asks, with no setting", { approvals: "never" }],
+    ["never asks, with the tool allowed", { approvals: "never", tool_settings: { [SEND]: { permission: "allow" } } }],
+    ["asks, with the tool set to ask", { tool_settings: { [SEND]: { permission: "ask" } } }],
+  ])("changes nothing when a tool is switched away from what is saved and back: an agent that %s", async (_, definition) => {
+    const page = await mount({ v2: appServer(definition).v2, go: vi.fn(), workflow: "mailer" });
+    const now = () => [page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked"), page.button(/^Save revision$/)!.disabled];
+    const [was] = now();
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(now()).toEqual([was === "true" ? "false" : "true", false]);
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(now()).toEqual([was, true]);
+  });
+
+  it("shows a tool as not allowed where the agent refuses its whole server behind an ask, and allows it by its own name", async () => {
+    const held = { [SEND]: { permission: "ask" }, "mcp:mail/*": { permission: "deny" } };
+    const { v2, writes } = appServer({ approvals: "never", tool_settings: held });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    const allow = () => page.button(/^Allow Send email to run without asking$/)!.getAttribute("aria-checked");
+    expect(allow()).toBe("false");
+    await page.click(/^Allow Send email to run without asking$/);
+    expect(allow()).toBe("true");
+    await page.click(/^Save revision$/);
+    expect((writes().find((c) => c.method === "PUT")!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ ...held, [SEND]: { permission: "allow" } });
+  });
+
+  it("switches off a tool another save allowed with a pin, once reloaded after a conflict, and keeps the pin", async () => {
+    const pin = { to: "team@ours.example" };
+    let theirs = false;
+    const { v2, writes } = server((c) => {
+      const agent = { ...agentOf("mailer", "Mailer", "workflow", { workflow: sends, ...(theirs ? { tool_settings: { [SEND]: { permission: "allow", pin } } } : { tool_settings: { [SEND]: { permission: "deny" } } }) }), revision: theirs ? "mailer-r2" : "mailer-r1" };
+      if (c.method === "GET" && c.path === "/v2/agents/mailer") return json(agent, 200, { etag: theirs ? "\"m-r2\"" : "\"m-r1\"" });
+      if (c.method === "GET" && c.path === "/v2/settings/mcp-servers") return json({ servers: [MAIL] });
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "PUT" && !theirs) { theirs = true; return refusal(412, "precondition_failed", "The agent changed since it was read."); }
+      if (c.method === "PUT") return json({ ...agent, revision: "mailer-r3", revisions: 3, definition: (c.body as { definition: Record<string, unknown> }).definition }, 200, { etag: "\"m-r3\"" });
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer" });
+    await page.click(/^Allow Send email to run without asking$/);
+    await page.click(/^Save revision$/);
+    await page.click(/^Reload$/);
+    await until(() => page.button(/^Save revision$/)?.disabled === true);
+    await page.click(/^Allow Send email to run without asking$/);
+    await page.click(/^Save revision$/);
+    expect((writes().filter((c) => c.method === "PUT").at(-1)!.body as { definition: Record<string, unknown> }).definition.tool_settings).toEqual({ [SEND]: { pin } });
+  });
+
+  it("can't allow a tool the server refuses to every agent, and says so", async () => {
+    const wipes = { ...sends, root: { ...sends.root, steps: [WF.root.steps[0], { ...sends.root.steps[1], tool: "mcp:mail/WIPE" }] } };
+    const page = await mount({ v2: appServer({ workflow: wipes, tool_settings: { "mcp:mail/WIPE": { permission: "allow" } } }).v2, go: vi.fn(), workflow: "mailer" });
+    expect(row(page, "mcp:mail/WIPE")!.textContent).toContain("Refused on this server for every agent");
+    const allow = page.button(/^Allow Empty the mailbox to run without asking$/)!;
+    expect([allow.getAttribute("aria-checked"), allow.disabled]).toEqual(["false", true]);
+  });
+
+  it("finds a tool of a saved server for the selected step: searched by its words, picked, and listed for allowing", async () => {
+    const { v2, writes } = appServer();
+    const page = await mount({ v2, go: vi.fn(), workflow: "mailer", capabilities: { tools: [], workflows: { node_tools: [] } } });
+    await act(async () => { page.host.querySelector('[data-node-path="/root/steps/0"]')!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    await settle();
+    await page.click(/^Find an app's tool$/);
+    const dialog = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find((d) => d.querySelector('input[type="search"]'));
+    await page.type(dialog()!.querySelector<HTMLInputElement>('input[type="search"]')!, "finds an");
+    const offered = [...dialog()!.querySelectorAll("[data-tool]")].map((b) => b.getAttribute("data-tool"));
+    expect(offered).toEqual([FIND]);
+    await act(async () => { dialog()!.querySelector<HTMLButtonElement>(`[data-tool="${FIND}"]`)!.click(); });
+    await settle();
+    expect(dialog(), "picked: the list closes").toBeUndefined();
+    expect(row(page, FIND)!.textContent).toContain("Find email");
+    await page.click(/^Save revision$/);
+    const saved = (writes().find((c) => c.method === "PUT")!.body as { definition: { workflow: typeof WF } }).definition.workflow;
+    expect((saved.root.steps[0] as { tools?: string[] }).tools).toEqual([FIND]);
+  });
+});

@@ -266,8 +266,9 @@ export function templatePreparation({
     const chosenApprovals = approvals ?? pkg.approvals;
     // Where no one can answer an ask (accounts off: the store's approvers row), an ask is refused at once, so under approvals
     // ask a ticked tool would never run: the tick is the owner's one answer, written as the agent's allow. Not one this server
-    // denies (a later lift of that deny is the owner's own call), and not under never, which already runs a tick unasked.
-    const allowTicks = chosenApprovals !== "never" && !(await hasApprovers()) ? grants.filter((tool) => !denied.includes(tool)) : [];
+    // denies (a later lift of that deny is the owner's own call), and not under never, which already runs a tick unasked. No
+    // step of a workflow waits for a person either (runnable.ts), so a workflow package's ticks are allowed the same way.
+    const allowTicks = chosenApprovals !== "never" && (pkg.workflow || !(await hasApprovers())) ? grants.filter((tool) => !denied.includes(tool)) : [];
     const made = compiled(pkg, parameters, { ...(harness ? { harness } : {}), ...(model ? { model } : {}), ...(tiers.modelTiers ? { modelTiers: tiers.modelTiers } : {}), mcp: saved, defaultTools, grants, allowTicks, ...(chosenApprovals ? { approvals: chosenApprovals } : {}), ...(pick ? { computer: pick } : {}) }, templateDeps);
     // Every trigger is checked as POST /triggers checks it, its parameters filled, before anything is made: a schedule
     // from a parameter that does not read, or a date that has passed, refuses the apply (422 under triggers.<i>). "Passed"

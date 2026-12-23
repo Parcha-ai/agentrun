@@ -2,6 +2,7 @@ import { ArrowLeft, Play, Save, Settings, Workflow } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { agentHash } from "@/components/AgentPage";
 import type { UploadLimits } from "@/components/FilePicker";
+import { useWorkflowAppTools } from "@/components/useWorkflowAppTools";
 import { WorkflowRunDialog } from "@/components/WorkflowRunDialog";
 import { Banner, Button, buttonVariants, ConfirmDialog, Input } from "@/components/ui";
 import { pageBodyClass, pageClass, pageToolbarClass } from "@/components/ui/toolbar";
@@ -9,9 +10,12 @@ import { type Agent, editBody, same, type SaveProblem, saveError, workflowIssues
 import { type Client, ClientError } from "@/lib/client";
 import { samplesOf, type TemplateSamples } from "@/lib/templateSamples";
 import type { Upload } from "@/lib/uploads";
+import { useMcpServers } from "@/lib/useMcpServers";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
+import type { ToolSettings } from "@/lib/v2";
 import { isWorkflow, workflowsHash } from "@/lib/workflowSection";
+import { AppToolAccess } from "@/workflow-ui/components/AppToolAccess";
 import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 
@@ -22,13 +26,15 @@ const problemOf = (e: unknown): SaveProblem => (e instanceof ClientError ? saveE
 /** One workflow agent's editor: its workflow's JSON, graph and the selected node's form (WorkflowEditor), checked by the
  *  server as it is typed, saved as the agent's next revision with a note, on the revision the page loaded (its ETag, so a
  *  save another tab made first is refused, not overwritten). Run starts the saved revision; with unsaved edits it waits
- *  for Save. What this page does not edit (name, description, tools) is the agent's own settings, linked.
+ *  for Save. The app tools its steps use are allowed here too, saved in the same revision. What this page does not edit
+ *  (name, description) is the agent's own settings, linked.
  *  `capabilities`: the server's GET /v2/capabilities answer, which the node form offers its choices from. */
 export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities }: { v2: Client; agentId: string; go: (hash: string) => void; upload?: Upload; limits?: UploadLimits; capabilities?: NodeFormOptions["capabilities"] }) {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [etag, setEtag] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [text, setText] = useState("");
+  const [toolSettings, setToolSettings] = useState<ToolSettings>({});
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<SaveProblem | null>(null);
@@ -37,7 +43,6 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
   // The samples of the template the agent was applied from, as served now: the Run dialog offers them.
   const [samples, setSamples] = useState<TemplateSamples | undefined>(undefined);
   const [tries, setTries] = useState(0);
-  const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (capabilities ? { capabilities } : undefined), [capabilities]);
   const shown = useRef(true);
   useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
   useEffect(() => {
@@ -46,15 +51,18 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
     v2.getAgent(agentId).then(({ agent: a, etag: t }) => {
       if (!live) return;
       setAgent(a); setEtag(t); setProblem(null); setSaved(null);
-      setText(pretty(a.definition.workflow));
+      setText(pretty(a.definition.workflow)); setToolSettings(a.definition.tool_settings ?? {});
       void samplesOf(v2, a.template?.id).then((found) => { if (live) setSamples(found); });
     }, (e) => { if (live) setLoadError(problemOf(e).message); });
     return () => { live = false; };
   }, [v2, agentId, tries]);
   const workflow = useMemo(() => parsed(text), [text]);
+  const [servers, readServers] = useMcpServers(v2, true);
+  const { appTools, allow, validate, nodeFormOptions } = useWorkflowAppTools({ workflow, servers, readServers, revision: agent?.revision, settings: toolSettings, approvals: agent?.definition.approvals, capabilities, validate: v2.validateWorkflow });
+  const settingsChanged = !!agent && !same(toolSettings, agent.definition.tool_settings ?? {});
   // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
   // its keys in another order it is the same workflow; text that does not parse is an edit in progress.
-  const dirty = !!agent && !(workflow !== undefined && same(workflow, agent.definition.workflow));
+  const dirty = !!agent && (settingsChanged || !(workflow !== undefined && same(workflow, agent.definition.workflow)));
   // A save on its way holds as unsaved edits do, until it lands: one that fails (another tab saved first, the network) has
   // only this page to say so. It holds even when the text reads as the saved workflow again (an edit undone after Save):
   // the save still carries the edit, so what is on screen is what it would drop.
@@ -66,7 +74,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
     // Text that is not JSON is not sent: the editor lists where it breaks, and Save waits.
     const next = parsed(text);
     if (next === undefined) return;
-    const body = editBody(agent, { workflow: next }, note);
+    const body = editBody(agent, { workflow: next, ...(settingsChanged ? { tool_settings: toolSettings } : {}) }, note);
     if (body.unchanged) { setProblem({ kind: "other", message: "Nothing to save: this is the saved workflow, and a note alone makes no new revision." }); return; }
     const { unchanged: _unchanged, ...send } = body;
     // A read that failed before (a Reload) is not this save's: its answer takes the banner.
@@ -118,9 +126,10 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities
           : problem && !issues && (problem.kind === "conflict"
           ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Reload</Button>}>Not saved: {problem.message} Another save landed first. Reload to edit the current revision; your edits here are dropped.</Banner>
           : <Banner tone="error" role="alert">Not saved: {problem.message}</Banner>)}
+        <AppToolAccess tools={appTools} disabled={saving} onAllow={(name, allowed) => { setToolSettings(allow(name, allowed)); setSaved(null); }} />
         <div className="min-w-0">
           <WorkflowEditor text={text} onText={onText} base={agent.definition.workflow} baseLabel={`revision ${agent.revisions}, the saved one`}
-            serverIssues={issues} validate={v2.validateWorkflow} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />
+            serverIssues={issues} validate={validate} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />
         </div>
       </div>
       {running && <WorkflowRunDialog agent={agent} v2={v2} go={go} onClose={() => setRunning(false)} upload={upload} limits={limits} samples={samples} />}
