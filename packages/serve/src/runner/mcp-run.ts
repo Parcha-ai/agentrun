@@ -418,6 +418,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         return "refused" in at ? { refused: at.refused } : { send: dialAt(network, at.address, options.fetch ?? fetch) as typeof fetch };
       },
       beforeCall: step.beforeCall,
+      currentQuery: step.currentQuery,
       // Each call counted, as it leaves, on the per-host budget the run's web_fetch reads count on in this process
       // (fetch-budget.ts): the claim's run, and its workspace's or fetch group's runs together, read from the store once.
       admit: runnerWait(options.claim.runId, () => options.store.runs.fetchScope(options.claim.runId)),

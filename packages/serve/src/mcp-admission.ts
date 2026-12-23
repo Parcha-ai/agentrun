@@ -56,7 +56,7 @@ function bindingsOf(tools: McpTools, server: string, name: string, tool: string,
 }
 
 export async function dispatchMcp(tools: McpTools, server: string, name: string, tool: string, args: Row, call: string,
-  signal: AbortSignal, approve: ((quote: McpApproval) => Promise<string | undefined>) | undefined, invoke: (meta: Row) => Promise<Row>) {
+  signal: AbortSignal, approve: ((quote: McpApproval) => Promise<string | undefined>) | undefined, invoke: (meta: Row) => Promise<Row>, refusedBeforeSend: (error: unknown) => boolean) {
   const { journal, key, host } = tools;
   const group = bindingsOf(tools, server, name, tool, args, call);
   const { bindings, batch_id } = group;
@@ -113,7 +113,18 @@ export async function dispatchMcp(tools: McpTools, server: string, name: string,
       sent = true;
       const reply = received = await invoke({ "agentrun.dev/admission": {
         decision_id: c.decision_id, ...(batch_id ? { batch_id } : {}), items: terms, valid_until: d.valid_until,
-      } });
+      } }).catch(async (error: unknown) => {
+        // A local refusal after the journal claim but before the first request left. Close each
+        // admitted item at zero. A lost reply still follows the uncertain-outcome path.
+        if (!refusedBeforeSend(error)) throw error;
+        sent = false;
+        for (const { call_id, input_digest, quote_id } of terms) {
+          await journal.record({ ...key, decision_id: c.decision_id, call_id, input_digest, quote_id,
+            ...(batch_id ? { batch_id } : {}), outcome: "not_charged", actual_provider_micros: 0, record_id: randomUUID() });
+        }
+        await booking.release();
+        throw error;
+      });
       const results = await tools.observe(structuredClone(c), reply, signal);
       const seen = new Map(results.map(r => [r.call_id, r]));
       if (seen.size !== results.length || results.some(r => !terms.some(t => t.call_id === r.call_id)

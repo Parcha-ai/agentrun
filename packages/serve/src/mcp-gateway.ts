@@ -416,6 +416,8 @@ export interface McpGatewayOptions {
    *  throws (a store read failed, the call was stopped) refuses the call unsent too, in words, and the run goes on. Only
    *  the runner's MCP claim step passes it: a github_app token whose App was disconnected or replaced. */
   beforeCall?: (server: string, signal: AbortSignal) => Promise<void>;
+  /** Re-read a per-run Composio binding after connect, approval and address checks. */
+  currentQuery?: (server: string) => Promise<Record<string, string> | undefined>;
   /** Each call's admission to its server's host (its pinned URL's, fetch-budget.ts budgetHost), right before it leaves
    *  (in `sending`, before the person's approval is spent): the runner's MCP claim passes the per-host budget web_fetch
    *  counts on (fetch-budget.ts runnerWait). It may wait for room, up to `mostMs` (ADMIT_WAIT_MS, inside the call's bound),
@@ -602,10 +604,14 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         delete leaving.target;
       }
     }
-    // A client connected before a message or another call refreshed its account must never send
-    // the old query with the current headers.
-    if (Object.keys(query).length && JSON.stringify(query) !== JSON.stringify(queryOf(server))) {
-      throw new AddressRefused("the run's Composio binding changed");
+    // A grant can change without touching a cached client's query. Check the live binding last,
+    // then compare the in-memory query too in case another call refreshed it while we waited.
+    if (Object.keys(query).length) {
+      const current = await options.currentQuery?.(server).catch(() => undefined);
+      const expected = JSON.stringify(query);
+      if (!current || expected !== JSON.stringify(current) || expected !== JSON.stringify(queryOf(server))) {
+        throw new AddressRefused("the run's Composio binding changed");
+      }
     }
     if (leaving) leaving.left = true;
     const sent = new Headers(init.headers);
@@ -838,7 +844,12 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         : (await upstream.callTool({ name: sentName, arguments: args, ...(meta ? { _meta: meta } : {}) }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: sentName, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
       const received = admission
         ? await dispatchMcp(admission.bridge, server, tool.name, sentName, args, admission.call, signal, admission.approve,
-          meta => { admission.left(); return invoke(meta); })
+          meta => { admission.left(); return invoke(meta); },
+          error => {
+            if (!entry?.query || answered.left || addressRefusal(error) === undefined) return false;
+            outcome.unsent = true;
+            return true;
+          })
         : await invoke();
       if (answered.target) {
         try {
@@ -1165,8 +1176,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
       // given back.
       if (outcome.unsent || (protectedCall && !went)) {
+        const giveBack = went && sending && releaseApproval;
         went = false;
         release?.();
+        if (giveBack) await giveBack();
       }
       raw = outcome.raw;
       confirmed = outcome.jobs;

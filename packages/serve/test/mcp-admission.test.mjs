@@ -968,6 +968,24 @@ test("the adapter spec forwards the protected claim and active turn to the MCP f
   assert.deepEqual([assessed.length, receipts.length, fake.log.filter(e => e.method === "tools/call").length], [1, 1, 1]);
 });
 
+test("a protected request refused at the final Composio check returns its holds and approval", async t => {
+  const { bridge, open, fake, sent, receipts } = await setup(t);
+  const query = { user_id: "reader", connected_account_id: "ca_first" };
+  let allowed = true, spent = 0, slots = 0;
+  const invoke = open(bridge, 0.04, {
+    credentials: { fake: { url: fake.url, headers: { authorization: "Bearer fixture" }, query } },
+    currentQuery: async () => allowed ? query : undefined,
+    admit: async () => { slots++; return { waitedMs: 0, release: () => slots-- }; },
+  });
+  const answer = await invoke(batch, {
+    sending: async () => { spent++; allowed = false; },
+    releaseApproval: async () => { spent--; },
+  });
+  assert.match(answer.content[0].text, /Nothing was sent/);
+  assert.deepEqual([sent.length, spent, slots, bridge.paid.spentUsd(), await bridge.runner.spentUsd()], [0, 0, 0, 0, 0]);
+  assert.deepEqual(receipts.map(e => e.outcome), ["not_charged", "not_charged"]);
+});
+
 for (const when of ["assessment", "approval"]) test("custody lost during " + when + " prevents the protected send", async t => {
   const { bridge, open, fake, sent, receipts } = await setup(t);
   const credentials = { fake: { url: fake.url, headers: { authorization: "Bearer fixture" } } };

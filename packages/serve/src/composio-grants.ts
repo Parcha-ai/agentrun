@@ -77,15 +77,18 @@ export async function requireComposioGrants(settings: Reader & { put(key: string
 export async function resolveComposioBinding(settings: Reader, workspace: string | null | undefined, server: string, url: string, local: string, account?: string): Promise<ComposioBinding | undefined> {
   const rows = await grants(settings);
   if (composioWorkspaceReserved(local)) return undefined;
-  const mappedUser = rows.some((row) => row.user_id.toLowerCase() === local.toLowerCase());
   const mappedAccount = rows.some((row) => row.connected_account_id === account);
   const fields = account === undefined ? {} : { connected_account_id: account };
-  if (workspace == null) return mappedUser || mappedAccount ? undefined : { user_id: local, ...fields };
+  if (workspace == null) {
+    const mappedUser = rows.some((row) => row.user_id.toLowerCase() === local.toLowerCase());
+    return mappedUser || mappedAccount ? undefined : { user_id: local, ...fields };
+  }
   const id = composioServerId(url);
-  const grant = rows.find((row) => row.workspace === workspace && row.server === server && row.composio_server_id === id
-    && row.local_user_id === local && row.connected_account_id === account);
+  const applies = (row: Grant) => row.workspace === workspace && row.server === server
+    && row.composio_server_id === id && row.local_user_id === local;
+  const grant = rows.find((row) => applies(row) && row.connected_account_id === account);
   if (grant?.enabled) return { local_user_id: local, user_id: grant.user_id, connected_account_id: grant.connected_account_id, composio_server_id: grant.composio_server_id };
-  // The same local name can still connect a new account under its workspace's derived identity.
-  if (mappedAccount || (!account && (mappedUser || rows.some((row) => row.workspace === workspace && row.server === server && row.local_user_id === local)))) return undefined;
+  // Only a grant here requires an explicit account. Other workspaces keep their derived users.
+  if (mappedAccount || (!account && rows.some(applies))) return undefined;
   return { local_user_id: local, user_id: composioWorkspaceUser(workspace, local), ...fields };
 }

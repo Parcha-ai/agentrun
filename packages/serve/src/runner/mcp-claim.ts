@@ -189,6 +189,8 @@ export interface McpClaimStep {
    *  access token near its end refreshed behind the call while still valid, waited on once run out; its entry dropped when it is no longer saved), then a github_app token
    *  whose App was disconnected or replaced since it was minted is dropped, revoked, and the call refused in words. */
   beforeCall(server: string, signal: AbortSignal): Promise<void>;
+  /** The Composio query still authorized after the request's asynchronous checks. */
+  currentQuery(server: string): Promise<Record<string, string> | undefined>;
 }
 
 type OAuthCredential = McpCredential & { type: "oauth"; set: TokenSet; expired?: true };
@@ -712,7 +714,17 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     await check(server);
     if (!released) await github.check(server);
   };
-  return { pin, credentials, fresh, release, beforeCall, generation: server => released ? undefined : stamps.get(server)?.changedAt };
+  // The provider checked the pair in beforeCall. Immediately before each HTTP request, read the
+  // local authorities again without repeating that network lookup or refreshing shared credentials.
+  const currentQuery = async (server: string) => {
+    if (released || !boundServers.has(server)) return undefined;
+    const row = await getMcpServer(store, server);
+    if (!row || row.auth !== "headers" || row.url !== pin?.[server]?.url || row.credentialChangedAt !== stamps.get(server)?.changedAt) return undefined;
+    perRunRead = undefined;
+    const account = await composioAccount(server, row);
+    return !released && account && "query" in account ? account.query : undefined;
+  };
+  return { pin, credentials, fresh, release, beforeCall, currentQuery, generation: server => released ? undefined : stamps.get(server)?.changedAt };
 }
 
 /** The run's pin combines its revision's saved tools and a pane's additions, held to the run's grants and checked

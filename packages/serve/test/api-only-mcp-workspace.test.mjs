@@ -689,10 +689,28 @@ test("operator grants keep personal and shared pairs on starts and messages, onl
   assert.equal(pairs().length, 3);
 });
 
-test("a workflow rechecks an earlier sealed pair on a separate runner, after revocation and on a cached client", { timeout: 60_000 }, async (t) => {
-  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
-  const { callMcpNode } = await import("../dist/runner/workflow-mcp.js");
-  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+test("a grant reserves implicit selection only for its workspace and saved server", async (t) => {
+  const { resolveComposioBinding } = await import("../dist/composio-grants.js");
+  const write = await policyFile(t);
+  const { store } = await storeOn(t);
+  const personal = accountOf(localUser, "ca_personal");
+  const grant = grantFor(W1, "srv_mail", personal);
+  const binding = (workspace, server = "mail", id = "srv_mail", account) =>
+    resolveComposioBinding(store.settings, workspace, server, `https://example.com/v3/mcp/${id}/mcp`, localUser, account);
+  const earlier = await binding(W2);
+  assert.equal(earlier.user_id, USER2);
+  for (const enabled of [true, false]) {
+    write([{ ...grant, enabled }]);
+    assert.deepEqual(await binding(W2), earlier);
+    assert.equal((await binding(W1, "other")).user_id, USER1);
+    assert.equal((await binding(W1, "mail", "srv_other")).user_id, USER1);
+    assert.equal(await binding(W1), undefined);
+    assert.equal(await binding(undefined), undefined);
+    assert.equal(await binding(W2, "mail", "srv_mail", personal.id), undefined);
+  }
+});
+
+async function earlierClaim(t) {
   const { requireComposioGrants } = await import("../dist/composio-grants.js");
   const write = await policyFile(t);
   const account = accountOf("reader-one", "ca_personal");
@@ -717,6 +735,61 @@ test("a workflow rechecks an earlier sealed pair on a separate runner, after rev
   await store.runs.create({ id: "earlier", agentId: "reader", revisionId: "rev" }, { body: { input: { content: "go" }, title: "go", place: { mode: "runner" } }, sealed });
   const claim = await store.claim("earlier", "runner", { leaseMs: 600_000 });
   const options = { claim, store, sealKey, loopback: true, composioMcpOrigin: composio.mcpOrigin, grants: ["mcp:mail/add"] };
+  return { options, write, grant, account, fail, composio, store };
+}
+
+test("a cached Composio call rechecks its grant after reach and returns the unused approval and budget", { timeout: 60_000 }, async (t) => {
+  const { mcpGateway } = await import("../dist/mcp-gateway.js");
+  const { bookedIn } = await import("../dist/paid-calls.js");
+  const { keepText } = await import("../dist/runner/redact.js");
+  const { options, write, grant, composio } = await earlierClaim(t);
+  const signal = new AbortController().signal;
+  const step = await mcpClaim({ ...options, signal });
+  t.after(() => step.release());
+  const reached = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const settled = [];
+  let wait = false, slots = 0, spent = 0;
+  const gateway = mcpGateway({
+    pin: { mail: { ...step.pin.mail, prices: { add: 0.05 } } },
+    credentials: step.credentials, beforeCall: step.beforeCall, currentQuery: step.currentQuery,
+    redact: keepText, work: () => assert.fail("no file expected"),
+    admit: async () => { slots++; return { waitedMs: 0, release: () => slots-- }; },
+    reach: async () => {
+      if (wait) { reached.resolve(); await resume.promise; }
+      return {};
+    },
+  });
+  const paid = { admit: async () => ({}), settle: async (_id, usd) => { settled.push(usd); } };
+  const invoke = (callId) => bookedIn({ call: callId, record: async () => {}, paid }, () =>
+    gateway.call("mail", "add", { a: 2, b: 3 }, { signal, callId,
+      sending: async () => { spent++; }, releaseApproval: async () => { spent--; } }));
+  const calls = () => composio.mcpLog.filter((entry) => entry.method === "tools/call").length;
+  assert.equal((await invoke("first")).content[0].text, "5");
+  const before = composio.to("/api/v3/connected_accounts").length;
+  wait = true;
+  const pending = invoke("next");
+  try {
+    await Promise.race([reached.promise, pending.then(() => assert.fail("expected a request"))]);
+    write([{ ...grant, enabled: false }]);
+  } finally {
+    resume.resolve();
+  }
+  const refused = await pending;
+  assert.match(refused.content[0].text, /Nothing was sent/);
+  assert.deepEqual([calls(), slots, spent, settled], [1, 1, 1, [0.05, 0]]);
+  assert.equal(composio.to("/api/v3/connected_accounts").length - before, 1);
+  write([grant]);
+  assert.equal((await invoke("next")).content[0].text, "5");
+  assert.deepEqual([calls(), slots, spent, settled], [2, 2, 2, [0.05, 0, 0.05]]);
+});
+
+test("a workflow rechecks an earlier sealed pair on a separate runner, after revocation and on a cached client", { timeout: 60_000 }, async (t) => {
+  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { callMcpNode } = await import("../dist/runner/workflow-mcp.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { requireComposioGrants } = await import("../dist/composio-grants.js");
+  const { options, write, grant, account, fail, composio, store } = await earlierClaim(t);
   const mcp = await mcpForClaim({ ...options, harness: { commit: async () => {} }, redact: heldRedactor(keepText), work: () => assert.fail("no file expected") });
   t.after(() => mcp.release());
   const invoke = (callId) => callMcpNode(mcp, "mcp:mail/add", { a: 2, b: 3 }, { callId, signal: new AbortController().signal });

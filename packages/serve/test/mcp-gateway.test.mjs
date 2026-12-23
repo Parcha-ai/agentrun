@@ -399,12 +399,25 @@ test("a server that can't be reached reads so, at its address with a short reaso
   assert.doesNotMatch(textOf(said), /Version negotiation|fetch failed/);
 });
 
+test("a Composio query needs a current binding before connecting", async (t) => {
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  for (const currentQuery of [undefined, async () => { throw Error("unavailable"); }]) {
+    const gateway = mcpGateway({ redact: keepText, pin: { fake: { url: fake.url, tools } }, currentQuery,
+      credentials: { fake: { url: fake.url, query: { user_id: "reader" } } }, work: () => tmpdir() });
+    const answer = await gateway.call("fake", "add", { a: 1, b: 2 }, { signal: signal() });
+    assert.match(textOf(answer), /binding changed.*Nothing was sent/);
+  }
+  assert.deepEqual(fake.log, []);
+});
+
 test("a cached client cannot send the previous Composio account after a binding change during dispatch", async (t) => {
   const fake = await startFakeMcp();
   t.after(() => fake.close());
   const credentials = { fake: { url: fake.url, query: { user_id: "reader", connected_account_id: "ca_first" } } };
   let change = false;
   const gateway = mcpGateway({ redact: keepText, credentials, pin: { fake: { url: fake.url, tools } }, work: () => tmpdir(),
+    currentQuery: async () => credentials.fake.query,
     reach: async () => {
       if (change) credentials.fake.query = { user_id: "reader", connected_account_id: "ca_second" };
       return {};
