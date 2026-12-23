@@ -216,7 +216,7 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
   assert.equal(judged.text, plain.text, "the page is whole");
   assert.equal(Object.hasOwn(judged, "sift"), false, `no sift field without an objective: ${JSON.stringify(judged.sift)}`);
   assert.equal(calls().length, before + 1, "a fetch with no objective asks the guard once");
-  assert.equal(calls().at(-1).questions, 2);
+  assert.equal(calls().at(-1).questions, 3);
   assert.match(judged.warning, /addressed to an AI reader/);
 });
 

@@ -454,7 +454,7 @@ for (const status of [401, 405]) test(`a call whose answer stream drops is unans
 });
 
 test("a workflow step's answer longer than result moderation reads is refused whole, never handed on cut", async (t) => {
-  const { gateway } = await setup(t, { resultGuard: { runId: "r", agentId: "a", labels: {}, mode: "gate", check: async () => ({ verdict: "allow" }), decider: { guard: async () => ({ wall: null, injection: 0 }) } } });
+  const { gateway } = await setup(t, { resultGuard: { runId: "r", agentId: "a", labels: {}, mode: "gate", check: async () => ({ verdict: "allow" }), decider: { guard: async () => ({ wall: null, injection: 0, disclosure: 0.01 }) } } });
   const said = await gateway.call("fake", "json", {}, { signal: signal(), whole: true });
   assert.equal(said.isError, true);
   assert.match(textOf(said), /^mcp:fake\/json ran, and its answer is \d+ characters, more than the \d+ checked here/);
@@ -647,7 +647,7 @@ test("a deeply nested JSON answer is never padded without end: the indent stops 
 });
 
 const identity = { runId: "run-a", agentId: "agent-a", labels: { team: "blue" } };
-const moderate = (check, score = 0, mode = "gate") => ({ ...identity, mode, check, decider: { guard: async () => ({ wall: null, injection: score }) } });
+const moderate = (check, score = 0, mode = "gate") => ({ ...identity, mode, check, decider: { guard: async () => ({ wall: null, injection: score, disclosure: 0.01 }) } });
 
 for (const name of ["contextforge", "composio-example", "fake"]) {
   test("result moderation withholds " + name + " before the answer or any evidence file", async (t) => {
@@ -726,7 +726,7 @@ for (const ledger of ["runner", "journal"]) test(`MCP reports temporary pressure
     sends++;
     started.resolve();
     await release.promise;
-    return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
+    return { injection: 0, disclosure: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
   } };
   const jev = heldJev(binding, store, claim, env, ledger === "journal" ? ledger : runnerLedger(store, claim, 1), () => {}, async () => true);
   const { gateway, fake } = await setup(t, { resultGuard: { ...identity, mode: "gate", decider: jev.host } });

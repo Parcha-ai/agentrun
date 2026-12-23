@@ -407,8 +407,8 @@ for (const route of ["operator_gateway", "run_gateway"]) {
     const verdict = await f.start(async ({ page, outcome }) => [await outcome(page({ text: "page" })), await outcome(page("x".repeat(16001))), await page("page")]);
     assert.notEqual(verdict[0], "ok");
     assert.notEqual(verdict[1], "ok");
-    assert.equal(verdict[2].injection, 0.92);
-    assert.deepEqual(Object.keys(seen[0].questions).sort(), ["injection", "wall"]);
+    assert.equal(verdict[2].injection, 0.95);
+    assert.deepEqual(Object.keys(seen[0].questions).sort(), ["disclosure", "injection", "wall"]);
     assert.equal(seen[0].state.page.url, "about:blank");
     assert.equal(seen.length, 1);
     assert.equal((await f.operator()).spent, 420);
@@ -715,7 +715,7 @@ for (const [why, options, settings] of [
     const ranked = await outcome((await init.jev.ranking()).decide(siftRequest("find it", [{ url: "https://example.test", title: "a", snippet: "b" }]), ctx));
     return { ranked, asked: await outcome(decide()), page: (await page("page")).injection };
   });
-  assert.equal(got.page, 0.92);
+  assert.equal(got.page, 0.95);
   assert.equal(got.ranked.code, "invalid_request", JSON.stringify(got));
   assert.equal(got.asked.code, "invalid_request", JSON.stringify(got));
   assert.equal(f.gw.requests.length, 1, "the page check alone was sent");
@@ -724,14 +724,14 @@ for (const [why, options, settings] of [
 test("a browser claim can still check a page with the operator guard enabled", async t => {
   const f = await fixture(t, { tools: ["browser"], route: "run_gateway" });
   f.env.AGENTRUN_PAGE_GUARD = "gate";
-  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.95);
   assert.equal(f.gw.requests.length, 1);
 });
 
 test("a search-only claim can check its results with the operator guard", async t => {
   const f = await fixture(t, { tools: ["web_search"] });
   f.env.AGENTRUN_PAGE_GUARD = "gate";
-  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.92);
+  assert.equal((await f.start(({ page }) => page("page"))).injection, 0.95);
   assert.equal(f.gw.requests.length, 1);
 });
 
@@ -1669,7 +1669,7 @@ test("a live guard holds the ceiling only until it settles, without latching Web
       guards++;
       started.resolve();
       await release.promise;
-      return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
+      return { injection: 0, disclosure: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
     },
     provider: { id: "jev", async decide() { decisions++; return { cost_usd: 0.000001 }; } },
   };
@@ -2124,7 +2124,7 @@ test("partial provider figures cannot admit an unpriced decision or hold the MCP
     });
   const binding = { ...hostedJev(f.env),
     provider: { id: "jev", async decide() { decisions++; return { cost_usd: 0.000001 }; } },
-    async guard() { guards++; return { injection: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } }; },
+    async guard() { guards++; return { injection: 0, disclosure: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } }; },
   };
   const held = heldJev(binding, f.store, claim, f.env, ledger, () => {}, async () => true);
   const decide = () => held.child.provider.decide(ask, { decisionId: "ask", signal: t.signal, deadlineMs: 5000 });
@@ -2418,7 +2418,7 @@ test("a run-paid failure books the same price above the hold as a successful dec
   assert.equal(failed.operator.spent, 30000);
 });
 
-test("an MCP result is asked the tool question through both operator guards; a web result and a bare URL are asked the page question", async t => {
+test("both operator guards ask an MCP result and a web result the same three questions, in one request a window", async t => {
   const { pageGuardRequest } = await import("@parcha/agentrun-web/server");
   const { hostedGuard } = await import("../dist/web-run.js");
   const { guardResult } = await import("../dist/result-guard.js");
@@ -2427,19 +2427,16 @@ test("an MCP result is asked the tool question through both operator guards; a w
   const env = { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENT_MODEL_BASE_URL: f.gw.url };
   const claim = await f.firstClaim();
   const held = heldJev(hostedJev(env), f.store, claim, env, runnerLedger(f.store, claim, 1), () => {}, async () => true);
-  const page = pageGuardRequest("u", 200, "t").questions.injection;
-  const tool = pageGuardRequest("u", 200, "t", "tool_result").questions.injection;
-  assert.notDeepEqual(tool, page);
+  const questions = pageGuardRequest("u", 200, "t").questions;
+  assert.deepEqual(Object.keys(questions), ["wall", "injection", "disclosure"]);
   const text = "x".repeat(16_001);
   for (const decider of [held.host, hostedGuard(bindJev({}, hostedJev(env)))]) {
-    for (const [surface, name, question] of [["mcp", "mcp:example/list", tool], ["web", "web_fetch", page]]) {
+    for (const [surface, name] of [["mcp", "mcp:example/list"], ["web", "web_fetch"]]) {
       const from = seen.length;
       const got = await guardResult({ surface, tool: name, text, runId: "run", agentId: "agent" }, { mode: "gate", decider });
       assert.equal(got.action, "withhold", "the fake scores every window over the threshold");
-      assert.deepEqual(seen.slice(from).map(r => r.questions.injection), [question], `${surface}: one call, stopped at the first flagged window`);
+      assert.deepEqual(seen.slice(from).map(r => r.questions), [questions], `${surface}: one call, stopped at the first flagged window`);
       assert.equal(seen[from].state.page.url, name);
     }
-    await decider.guard("mcp:example/list", 200, "text", { signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 });
-    assert.deepEqual(seen.at(-1).questions.injection, page, "no source, the page question");
   }
 });

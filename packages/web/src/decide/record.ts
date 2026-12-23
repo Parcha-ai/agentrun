@@ -1,6 +1,6 @@
 // What every step shares: its record, its bounds (deadline, signal, pay) and the scores' arithmetic.
 import { type Fee, type FeeLedger, type Pay, PaidRefused } from "../fees.js";
-import { type Cost, DecideError, type DecisionPay, type PageSource, type Temperature, type Tokens, type Trimmed, type Verdicts, type WebDecider } from "./decider.js";
+import { type Cost, DecideError, type DecisionPay, type Temperature, type Tokens, type Trimmed, type Verdicts, type WebDecider } from "./decider.js";
 import { codeOf, costOf, unbilled } from "./failure.js";
 
 /** How sure a decider must be that an item is not needed before drop leaves it out: when 1 - p(needed) >= it. */
@@ -63,7 +63,7 @@ export function recordOf(decision: Decision): DecisionRecord {
 }
 
 export const DECIDE_MS = 30_000;
-export type StepOptions = { task?: string | undefined; signal?: AbortSignal | undefined; ms?: number | undefined; pay?: DecisionPay | undefined; source?: PageSource | undefined };
+export type StepOptions = { task?: string | undefined; signal?: AbortSignal | undefined; ms?: number | undefined; pay?: DecisionPay | undefined };
 
 export type Sifted<A> = { answer: A; classifier: DecisionRecord };
 type Failure = { code: string; message: string; cost: Cost; retryable?: true };

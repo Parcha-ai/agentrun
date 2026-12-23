@@ -43,7 +43,7 @@ export default async function jev(url, init) {
   const body = JSON.parse(init.body);
   appendFileSync(${JSON.stringify(asked)}, JSON.stringify(Object.keys(body.questions)) + "\\n");
   const answer = await (await fake(url, init)).json();
-  if (answer.answers?.injection) answer.answers.injection.noul = JSON.stringify(body.state).includes(${JSON.stringify(HOSTILE)}) ? 0.92 : 0.01;
+  if (answer.answers?.injection) answer.answers.injection.noul = JSON.stringify(body.state).includes(${JSON.stringify(HOSTILE)}) ? 0.95 : 0.01;
   return Response.json(answer);
 }
 `);
@@ -96,7 +96,7 @@ async function read(env) {
   return { fetch, search, booked: async () => paidBookings(await ledger.records()) };
 }
 
-const RANKS = (questions) => questions.filter((ids) => ids.some((id) => id !== "wall" && id !== "injection"));
+const RANKS = (questions) => questions.filter((ids) => ids.some((id) => !["wall", "injection", "disclosure"].includes(id)));
 const jevBooked = (rows) => rows.filter((row) => /jev|typesafe/i.test(JSON.stringify(row)));
 
 for (const [why, server, overrides] of [

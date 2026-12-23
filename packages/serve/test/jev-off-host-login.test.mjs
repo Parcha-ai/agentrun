@@ -8,12 +8,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev.mjs";
+import { guardParts, guardPolicy, guardWindows } from "@parcha/agentrun-web/server";
 import { webModelSpends } from "../dist/decisions.js";
 import { hostedJev } from "../dist/jev-operator.js";
 import { modelAccessOf, modelAccessRunIssues } from "../dist/model-access.js";
 import { launchBody } from "../dist/run-launch.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
-import { operatorDecisions } from "../dist/runner/jev-allowance.js";
+import { childDeps } from "../dist/runner/run-child-deps.js";
+import { webOf } from "../dist/web-run.js";
+import { jevAllowanceKey, operatorDecisions } from "../dist/runner/jev-allowance.js";
 import { heldFor } from "../dist/runner/run-child-host.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
@@ -29,7 +32,7 @@ const OPERATOR = { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL:
 
 /** A claim of a run on its host's login, on a server of `server` settings, as the runner makes it: the environment it
  *  reads for the run, what it holds for the run's process, and the questions each Jev request asked. */
-async function claimed(t, server, toolSettings, { own = true } = {}) {
+async function claimed(t, server, toolSettings, { own = true, scores } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "jev-off-host-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const asked = join(dir, "asked.ndjson");
@@ -38,7 +41,12 @@ async function claimed(t, server, toolSettings, { own = true } = {}) {
 import fake from ${JSON.stringify(at("./fixtures/faux-jev.mjs"))};
 export default async function jev(url, init) {
   appendFileSync(${JSON.stringify(asked)}, JSON.stringify(Object.keys(JSON.parse(init.body).questions)) + "\\n");
-  return fake(url, init);
+  const scores = ${JSON.stringify(scores ?? null)};
+  const answer = await fake(url, init);
+  if (!scores) return answer;
+  const body = await answer.json();
+  for (const [id, noul] of Object.entries(scores)) body.answers[id].noul = noul;
+  return new Response(JSON.stringify(body), { status: 200, headers: answer.headers });
 }
 `);
   const faux = { AGENTRUN_SERVE_FAUX: "1", AGENTRUN_SERVE_FAUX_JEV: join(dir, "jev.mjs") };
@@ -80,9 +88,10 @@ for (const [why, server, toolSettings] of [
     const { env, held, plane, store, questions } = await claimed(t, { ...server }, toolSettings, { own: !operator });
     assert.deepEqual(admitted(server, plane), []);
     assert.equal(holdsKey(env), false, "the run's process is handed no key");
-    assert.equal((await held.jev.page(text, signal())).injection, 0.92, "the runner answers the check");
+    const { injection, disclosure } = await held.jev.page(text, signal());
+    assert.deepEqual([injection, disclosure], [0.95, 0.01], "the runner answers the check with both scores");
     assert.equal(questions().length, 1, "checked once");
-    assert.deepEqual(questions()[0].sort(), ["injection", "wall"]);
+    assert.deepEqual(questions()[0].sort(), ["disclosure", "injection", "wall"]);
     // The process has no key to build a ranking or free question on. What it asks its runner for one is refused.
     const provider = held.jev.child?.provider;
     if (!operator) assert.equal(provider, undefined, "no provider at all on TypeSafe's key");
@@ -98,6 +107,16 @@ for (const [why, server, toolSettings] of [
   });
 }
 
+test("both scores reach the run's process through its runner, and the second line marks the text there", async (t) => {
+  const server = { AGENTRUN_PAGE_GUARD: "warn", ...SERVER_OFF };
+  const { held } = await claimed(t, { ...server }, undefined, { scores: { injection: 0.7, disclosure: 0.9 } });
+  // The run's process as it is built: its page check asks over the channel, which the runner answers.
+  const channel = { post() {}, tryPost: () => true, call: async (_to, method, args) => (assert.equal(method, "jevPage"), held.jev.page(...args)) };
+  const env = { ...childDeps({ jev: held.jev.child }, {}, {}, {}, channel).env, ...server };
+  const read = await webOf(env).guardRead({ url: "https://public.example/a", form: "text", text }, signal());
+  assert.match(read.show(text), /may give a secret or private data to someone who should not have it \(0\.9\)/);
+});
+
 test("the server's switch alone, and jev off with the guard off: no key, no check, 0 requests", async (t) => {
   for (const [server, toolSettings] of [[SERVER_OFF, undefined], [{ AGENTRUN_PAGE_GUARD: "off" }, AGENT_OFF], [{ ...SERVER_OFF, AGENTRUN_PAGE_GUARD: "off" }, undefined]]) {
     const { env, held, plane, questions } = await claimed(t, { ...server }, toolSettings);
@@ -109,9 +128,39 @@ test("the server's switch alone, and jev off with the guard off: no key, no chec
   }
 });
 
+// Admission refuses such a run; its claim must still bind nothing where no page would be checked.
+test("a claim of a run on its host's login with the guard off keeps no check, with Jev on too", async (t) => {
+  const { env, held, questions } = await claimed(t, { AGENTRUN_PAGE_GUARD: "off" }, undefined);
+  assert.equal(holdsKey(env), false);
+  assert.equal(hostedJev(env), undefined, "no binding");
+  await assert.rejects(held.jev.page(text, signal()), /operator check/);
+  assert.deepEqual(questions(), []);
+});
+
 test("with Jev on, a run on its host's login is refused as before, and the advice names what admits it", () => {
   const server = { TYPESAFE_API_KEY: JEV_KEY };
   const issues = admitted(server, planeFor(server, { tools: TOOLS }, {}));
   assert.equal(issues.length, 1);
   assert.match(JSON.stringify(issues), /ranking off \(jev: \\"off\\"[^)]*AGENTRUN_WEB_JEV_OFF=1/);
+});
+
+test("a second look's requests are each counted, and the run's ceiling ends it unjudged", async (t) => {
+  const long = "Plain sentence about widgets. ".repeat(420);
+  // A piece read three times counts three times: four pieces are 5 requests clean, and 13 where each is read again.
+  for (const [ceiling, disclosure, sent, outcome] of [[undefined, 0.01, 5, "none"], [undefined, 0.5, 13, "none"], ["0.0009", 0.5, 1, "unjudged"]]) {
+    const server = { AGENTRUN_PAGE_GUARD: "gate", ...SERVER_OFF, ...(ceiling ? { AGENTRUN_JEV_OPERATOR_RUN_USD: ceiling } : {}) };
+    const { held, store, questions } = await claimed(t, server, undefined);
+    // The run's check as its process makes it: every window and piece asks its runner.
+    const guard = async (url, status, text, { signal }) => {
+      const answer = await held.jev.page(text, signal);
+      return { ...answer, injection: 0.2, disclosure };
+    };
+    const result = await guardParts({ guard }, "https://public.example/a", 200, guardWindows(long), { ms: 5_000 }, guardPolicy("gate"));
+    assert.equal(result.injection === "unjudged" ? "unjudged" : result.injection.verdict, outcome, ceiling);
+    if (ceiling) assert.equal(result.wall.error.code, "operator_jev_ceiling");
+    assert.equal(questions().length >= sent, true, `${questions().length} requests`);
+    if (!ceiling) assert.equal(questions().length, sent, "the window, its pieces and their further reads");
+    const spent = (await store.settings.get(jevAllowanceKey("run-1"))).spent;
+    assert.ok(spent > 0 && spent <= (ceiling ? 900 : 500_000), `${spent}`);
+  }
 });
