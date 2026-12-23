@@ -1322,6 +1322,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       log("acp: the agent's session is open", { sessionId: rt.sessionId, loaded: !rt.fresh, pid: live.pid });
       return rt;
     } catch (error) {
+      // A proxy's halt that ended the agent here is the start's reason: given before the start is said to have failed.
+      await rt.halting;
       await rt.dispose();
       throw error;
     }
@@ -1530,6 +1532,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     async drive(ctx: DriveContext): Promise<void> {
       if (!recoveryNote(ctx.state()) && ctx.pending().length === 0) return;
       await driveOnce(ctx);
+      // A halt still being given as the drive's last turn ended (its agent already ended for it) halts this drive yet.
+      if (runtime?.halting) {
+        await runtime.halting;
+        if (ctx.signal.aborted) throw ctx.signal.reason;
+      }
     },
     /** End the agent's process and its MCP server. */
     async close(): Promise<void> {
