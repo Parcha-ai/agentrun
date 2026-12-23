@@ -19,8 +19,8 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const jsonl = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.286.jsonl');
-const SDK = jsonl('attach-sdk-cli-2.1.286.jsonl');
+const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.355.jsonl');
+const SDK = jsonl('attach-sdk-cli-2.1.355.jsonl');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A client that keeps what it is sent, and a door that keeps what it is handed. */
@@ -79,6 +79,8 @@ test('each message the CLI emits goes to every client; no stream event, no syste
     const result = live.at(-1);
     assert.equal(result.total_cost_usd, 0);
     assert.equal(result.modelUsage, undefined);
+    // The CLI's estimate under any other name (2.1.355 repeats it by model in model_usage_since_last_result).
+    assert.doesNotMatch(JSON.stringify({ ...result, total_cost_usd: undefined }), /"[^"]*cost[^"]*":/i);
     assert.equal(result.subtype, 'success');
   }
   assert.ok(SDK.some((m) => m.type === 'stream_event') && SDK.some((m) => m.type === 'system'), 'the fixture has both');

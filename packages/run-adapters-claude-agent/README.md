@@ -3,8 +3,8 @@
 The Claude Agent SDK as an AgentRun harness (adapter id `claude-agent`): a DSL `agent` node runs on the Claude Agent CLI
 through `@parcha/agentrun-kernel`, durable in AgentRun's own store, with the host's tools as its only tools.
 
-The host brings the SDK: `@anthropic-ai/claude-agent-sdk` is an exact optional peer dependency (0.3.286, whose CLI is
-2.1.286), used under Anthropic's terms, and this package never ships it. Install it with its optional dependencies (they
+The host brings the SDK: `@anthropic-ai/claude-agent-sdk` is an exact optional peer dependency (0.3.355, whose CLI is
+2.1.355), used under Anthropic's terms, and this package never ships it. Install it with its optional dependencies (they
 carry the CLI for your platform), or load it where your runtime installed it and pass it in.
 
 ```ts

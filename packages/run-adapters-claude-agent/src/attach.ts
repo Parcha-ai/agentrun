@@ -156,7 +156,7 @@ export function liveMessage(message: Frame, submission?: string): Frame | undefi
   if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null) return undefined;
   if (message.type === 'user') return fromRunner(submission) ? notice(message.uuid, (message.message as { content?: unknown } | undefined)?.content, message.session_id) : { ...message, uuid: wireId(message.uuid, submission) };
   if (message.type === 'result') {
-    const { total_cost_usd: _cost, modelUsage: _models, ...rest } = message;
+    const { total_cost_usd: _cost, modelUsage: _models, model_usage_since_last_result: _since, ...rest } = message;
     return { ...rest, total_cost_usd: 0 };
   }
   return message;
