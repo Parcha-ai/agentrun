@@ -74,7 +74,6 @@ const bare = new Map([
   ['scripts/check-node.mjs', 'names it in a comment, on why it refuses Node 23 and 24.0-24.1'],
   ['examples/board/virtual.mjs', copiedOut],
   ['examples/research-eval.mjs', copiedOut],
-  ['examples/rex-backlog/board.mjs', copiedOut],
   ['examples/research-live.mjs', copiedOut],
   ['examples/run-rank-candidates.mjs', copiedOut],
   ['examples/run-support-answer.mjs', copiedOut],

@@ -187,7 +187,7 @@ function excluded(path, file) {
   // The eve cookbook's local session store and compiled deployment may contain customer context or credentials.
   // Its generated mount is runtime configuration; the reviewed source template lives under connection/.
   if (/^examples\/eve-learning\/(?:\.eve|\.output|\.vercel)(?:\/|$)/.test(path) || path === 'examples/eve-learning/agent/extensions/agentrun.ts') return true;
-  // What the backlog example's board leaves when it runs: its token, the shop's clone and the agents' media.
+  // What the backlog example's board leaves when it runs: its keys, AgentRun's data, a clone and the agents' media.
   if (/^examples\/rex-backlog\/\.work(?:\/|$)/.test(path)) return true;
   return parts.some(part => part === 'pi.config.mjs' || excludedComponents.has(part) || /^\.env(?:\.|$)/.test(part) || /\.local(?:\.|$)/.test(part)) ||
     (file && /^.+\.review\.[^/]+$/.test(parts.at(-1))) ||
