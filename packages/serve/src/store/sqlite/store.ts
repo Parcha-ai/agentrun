@@ -4299,9 +4299,10 @@ class SqliteStore implements Store, LeaseStore {
         if (Number(newest?.id ?? 0) !== read.id) throw new CommandRaced(runId, read.kind);
       }
       if (kind === "raise") {
+        // The run row first: a turn's end holds it, not the commands lock, and may move the fence as it opens the run again.
+        await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
         const fence = turnRaise ? undefined : await fenceOf(tx, runId);
         if (fence !== undefined && (body as { after_message_id?: unknown } | null)?.after_message_id !== fence) throw new CapFenced();
-        await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
         const head = await readUsageHead(tx, runId);
         if (head?.turnBudgetV1 || turnRaise) {
           if (!head?.turnBudgetV1 || head.turnId !== turnRaise?.expectedTurnId ||

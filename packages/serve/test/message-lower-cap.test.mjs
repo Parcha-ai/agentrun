@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { client, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -296,4 +296,38 @@ test("a message that lands while the run is ending takes over the fence with the
   const late = await at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
   assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
   assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: third.body.message_id })).status, 200);
+});
+
+test("a raise sent while the end that opens the run again is uncommitted is superseded", { timeout: 200_000, ...postgresOnly("row locks") }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  await at.closeRunner();
+  const second = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(second.status, 202, JSON.stringify(second.body));
+  const claim = await at.store.claim(runId, "a-runner", { leaseMs: 60_000 });
+  for (const row of (await at.store.commands(runId, 0)).filter((each) => each.takenAt === null)) await at.store.take(claim, row.id);
+  const third = await at.send(runId, {});
+  assert.equal(third.status, 202, JSON.stringify(third.body));
+  const opening = (await at.store.commands(runId, 0)).find((each) => each.takenAt === null && each.kind === "steer");
+  // The third message's row held by another session: the end takes the run row, then waits to move the fence onto it.
+  const holder = await client(process.env.AGENTRUN_STORE_SCHEMA);
+  t.after(() => holder.end());
+  await holder.query("BEGIN");
+  await holder.query("SELECT 1 FROM commands WHERE id = $1 FOR UPDATE", [opening.id]);
+  const blocked = async (count) => {
+    for (const until = Date.now() + 20_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+      const { rows } = await holder.query("SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND split_part(application_name, ':', 2) = $1", [process.env.AGENTRUN_STORE_SCHEMA]);
+      if (rows[0].n >= count) return;
+      assert.ok(Date.now() < until, `${rows[0].n} sessions wait on a lock, not ${count}`);
+    }
+  };
+  const ending = at.store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done" });
+  await blocked(1);
+  const raising = at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
+  await blocked(2);
+  await holder.query("COMMIT");
+  await ending;
+  const late = await raising;
+  assert.deepEqual([late.status, late.body.error?.code], [409, "raise_superseded"], JSON.stringify(late.body));
+  assert.equal((await at.store.commands(runId, 0)).filter((each) => each.kind === "raise").length, 0);
 });
