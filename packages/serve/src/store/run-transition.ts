@@ -4,6 +4,7 @@ import { HAND_BACKS_KEPT_MS } from "./schema.js";
 import { writeUnclaimedEnd } from "./journal/storage.js";
 import type { EndData } from "../runner/journal-kinds.js";
 import type { SqliteValue, Statement, Tx } from "./sqlite/connection.js";
+import { followableTurn } from "./run-life-sql.js";
 import { recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, type RunRecord } from "./sqlite/run-patch.js";
 import type { Claim, ReleasedState, RunState } from "./store.js";
 
@@ -60,9 +61,9 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
   if (change.kind === "reopen") {
     const { runId, endedAt, epoch } = change;
     // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
-    // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
+    // spent); the end's own fields go. Only a run reopenableWhere takes; named by its turn, only at a followableTurn.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
-    const turn = epoch === undefined ? "" : " AND epoch = ? AND state = 'ended'";
+    const turn = epoch === undefined ? "" : ` AND epoch = ? AND ${followableTurn}`;
     return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
   }
   if (change.kind === "failUnclaimed") {

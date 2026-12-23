@@ -1103,6 +1103,7 @@ __all__ = [
     "McpServersResource",
     "MessageCreate",
     "MessageCreateMcpAuthValue",
+    "MessageCreateModelAccess",
     "MessageCreateTriggerFiring",
     "MessageResult",
     "Meter",
@@ -1349,6 +1350,8 @@ __all__ = [
     "RunListWorkingItemSpendTimeLinesItem",
     "RunListWorkingItemSpendTools",
     "RunListWorkingItemSpendToolsLinesItem",
+    "RunModelPayer",
+    "RunModelPayerMoved",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -1362,8 +1365,10 @@ __all__ = [
     "RunPending4",
     "RunPending5",
     "RunPending6",
+    "RunPending6PlanLimit",
     "RunPlace1",
     "RunPlace2",
+    "RunPlanLimit",
     "RunRecordingsItem",
     "RunRefusedMessagesItem",
     "RunResult",
@@ -1405,6 +1410,7 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending6PlanLimit",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -4390,8 +4396,24 @@ class RunSummaryPending5(TypedDict):
     expires_at: str
 
 
-class RunSummaryPending6(TypedDict):
+class _RunSummaryPending6Required(TypedDict):
     kind: Literal["stopped"]
+
+
+class RunSummaryPending6(_RunSummaryPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: RunSummaryPending6PlanLimit
+
+
+class _RunSummaryPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunSummaryPending6PlanLimit(_RunSummaryPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
 
 
 class RunSummaryImportedFrom(TypedDict):
@@ -7924,6 +7946,8 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
+    model_payer: RunModelPayer
+    plan_limit: RunPlanLimit
     github: Literal["operator"]
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
@@ -8154,6 +8178,30 @@ class RunWebRanking(TypedDict):
     message: str
 
 
+class _RunModelPayerRequired(TypedDict):
+    now: Literal["host_login", "model_key"]
+
+
+class RunModelPayer(_RunModelPayerRequired, total=False):
+    moved: RunModelPayerMoved
+
+
+class RunModelPayerMoved(TypedDict):
+    after_turn: str
+    message_id: str
+    at: str
+
+
+class _RunPlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunPlanLimit(_RunPlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
+
+
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
@@ -8332,8 +8380,24 @@ class RunPending5(TypedDict):
     expires_at: str
 
 
-class RunPending6(TypedDict):
+class _RunPending6Required(TypedDict):
     kind: Literal["stopped"]
+
+
+class RunPending6(_RunPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: RunPending6PlanLimit
+
+
+class _RunPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunPending6PlanLimit(_RunPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
 
 
 class RunImportedFrom(TypedDict):
@@ -10835,10 +10899,15 @@ class MessageCreate(_MessageCreateRequired, total=False):
     said: str
     learn: bool
     model_key: str
+    model_access: MessageCreateModelAccess
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
+
+
+class MessageCreateModelAccess(TypedDict):
+    kind: Literal["model_key"]
 
 
 class MessageCreateMcpAuthValue(TypedDict):
@@ -11705,6 +11774,7 @@ class Features(_FeaturesRequired, total=False):
     run_onepassword: bool
     github_operator: bool
     model_login: bool
+    model_login_move: bool
     model_login_store: bool
     operator_system: bool
     egress_open: bool

@@ -47,6 +47,7 @@ import { type MintedTokenRow, type MintedTokens, type PairedComputerRow, type Pa
 import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
 import { allRoutes, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
+import type { PairedPresence } from "./workspace/paired-presence.js";
 
 // Where they were first defined, for the readers that import them from here.
 export { liveRelays, type RelayRow } from "./runner/presence.js";
@@ -379,6 +380,8 @@ export interface AttachRoutesOptions {
    *  paired box in this hub. A route that names it and its incarnation is this hub's: the upgrade takes the box here,
    *  and the tick moves it here (from a runner apart that still has it) and never away. */
   readonly beside?: { readonly runner: string; readonly incarnation: string };
+  /** On a server that serves its store beside others (shared-store.ts): which of them holds each paired computer. */
+  readonly presence?: PairedPresence;
 }
 
 /** A request's Bearer token, or undefined. */
@@ -518,6 +521,18 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  `known`. A read that starts after an answer's commit sees it, so an answer given while no read is pending needs no
    *  keeping, and a read that fails leaves the answers to the next one. */
   let early: Map<string, string | null> | undefined;
+  /** The servers' word of who holds each paired computer: kept only where several share the store. A write that fails is
+   *  logged, and the next renewal writes it again. Resolves to whether the others are told (or there are none). */
+  const presence = options.presence;
+  const told = async (id: string, write: Promise<unknown> | undefined): Promise<boolean> => {
+    try {
+      await write;
+      return true;
+    } catch (error) {
+      log("computer_presence_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" });
+      return false;
+    }
+  };
   /** Whether a tick is running: the interval does not wait on one, and a tick then does nothing. */
   let ticking = false;
 
@@ -530,6 +545,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** The paired computers by id: `known`, or the first read, with the answers given meanwhile over its snapshot. */
   async function knownNow(): Promise<Map<string, string>> {
+    // Another server of the store pairs and removes too: read each time.
+    if (presence !== undefined) return new Map((await paired.list()).map((row) => [row.id, row.name]));
     if (known !== undefined) return known;
     early = new Map();
     try {
@@ -748,8 +765,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
         dialing.delete(row.id);
         relayedPaired.set(row.id, { ws, runner, incarnation: route.incarnation! });
         ws.once("close", () => {
-          if (relayedPaired.get(row.id)?.ws === ws) relayedPaired.delete(row.id);
+          if (relayedPaired.get(row.id)?.ws !== ws) return;
+          relayedPaired.delete(row.id);
+          left(row.id);
         });
+        void told(row.id, presence?.attached(row.id, true, () => relayedPaired.get(row.id)?.ws === ws));
         // A note an earlier dial left on the route (not attached now) goes, now that the box is there.
         if (route.refused !== null) void replaceRoute(settings!, row.id, seen, { ...route, refused: null }).catch(() => undefined);
       },
@@ -819,10 +839,13 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** A paired computer's dial on the server, its route read (`seen`, `route`): relayed to the runner the route names,
    *  marked as dialing (the tick refuses no box mid-dial) until the relay is up or refused. */
   async function relayPaired(row: PairedComputerRow, route: Route, seen: unknown, bearer: string, req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string) => void): Promise<void> {
-    dialing.add(row.id);
     const done = () => void dialing.delete(row.id);
+    dialing.add(row.id);
     socket.once("close", done);
     try {
+      // Told before the dial: another server's tick calls no box missing while this one relays it.
+      await told(row.id, presence?.moving(row.id, PAIRED_BRING_MS));
+      if (socket.destroyed) return done();
       await relayDial(pairedTarget(row, route, seen, bearer), bearer, req, socket, head, (status, words) => (done(), deny(status, words)));
     } catch (error) {
       done();
@@ -891,7 +914,9 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
         if (routed !== undefined) {
           home.set(computer.id, ws);
           ws.once("close", () => {
-            if (home.get(computer.id) === ws) home.delete(computer.id);
+            if (home.get(computer.id) !== ws) return;
+            home.delete(computer.id);
+            left(computer.id);
           });
         }
         void hub.accept(computer, attach, boardOnly ? (hello) => matchesProfile(hello, grant?.profile) : undefined).then(async (said) => {
@@ -911,6 +936,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
             return log(`${event}_refused`, { [field]: computer.id, why: "its route left this runner while it attached" });
           }
           await dialer.seen(said.value);
+          if (routed !== undefined) void told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
           // The note a refused or dropped route left (routed.route.refused) goes, now that the box is here; a route of the
           // runner beside this server stays, its note alone gone.
           if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
@@ -929,12 +955,25 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     })().catch(() => deny("500 Internal Server Error"));
   }
 
+  /** A paired computer's socket here closed: gone, or, closed for a move or by this server's stop, on its way back. */
+  function left(id: string): void {
+    void told(id, closing ? presence?.moving(id, PAIRED_BRING_MS) : presence?.gone(id));
+  }
+
+  /** Where paired computer `id` is attached on another server of this store: in its hub, relayed by it, or neither. */
+  const elsewhere = async (id: string): Promise<"hub" | "relayed" | undefined> => {
+    const at = await presence?.elsewhere(id);
+    return at?.state === "attached" ? (at.relayed ? "relayed" : "hub") : undefined;
+  };
+
   /** The runner paired computer `id`'s socket is relayed to now, or undefined (in this hub, or attached nowhere). */
   const relayedTo = (id: string): string | undefined => relayedPaired.get(id)?.runner;
 
   /** Closes a paired computer's socket with 1001 for a move, saying why, and notes it as moving: its driver redials, and
-   *  the upgrade sends it where its route says. */
-  const move = (id: string, ws: WebSocket, why: string): void => {
+   *  the upgrade sends it where its route says. The other servers are told first, as they would call it missing: while
+   *  they can't be, the socket stays, and the next tick moves it. */
+  const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
+    if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
     closeAttach(ws, ATTACH_CLOSE.going, why);
   };
@@ -963,22 +1002,26 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   async function judgeRoutes(): Promise<void> {
     if (options.owner !== undefined || settings === undefined || closing) return;
     const known = await knownNow();
+    if (presence !== undefined) await judgePresence(known);
     if (known.size === 0 && relayedPaired.size === 0) return;
     const rows = await allRoutes(settings);
     // With its runner beside it, only a runner apart on another host takes a route: the read says whether one did. A
     // box still relayed counts too, since the drop that ended its route (with no note) removed the row.
     if (options.runnerApart !== true && rows.length === 0 && relayedPaired.size === 0) return;
+    // Read after the routes: a server that takes a routed box's dial says so before it relays it.
+    const others = await presence?.allElsewhere();
     const at = now();
     for (const [id, since] of moving) if (at - since > PAIRED_BRING_MS) moving.delete(id);
     const routes = new Map(rows.map((row) => [row.id, row.route]));
     for (const [id, relayed] of relayedPaired) {
       const route = routes.get(id);
-      if (route === undefined || route.runner === null) move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: no run holds it now`);
-      else if (besideRoute(route)) move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: run ${route.run} holds it here`);
-      else if (route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) move(id, relayed.ws, `${known.get(id) ?? id} moved to the runner that holds run ${route.run}`);
+      if (route === undefined || route.runner === null) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: no run holds it now`);
+      else if (besideRoute(route)) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: run ${route.run} holds it here`);
+      else if (route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) await move(id, relayed.ws, `${known.get(id) ?? id} moved to the runner that holds run ${route.run}`);
     }
     for (const { id, seen, route } of rows) {
-      const name = known.get(id);
+      // A box paired on another server since `known` was read is no stranger.
+      const name = known.get(id) ?? (presence === undefined ? undefined : await stillPaired(id));
       if (name === undefined || (route.runner === null && route.refused === null)) {
         await replaceRoute(settings, id, seen, EMPTY_ROUTE).catch(() => undefined);
         continue;
@@ -987,10 +1030,32 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const here = home.get(id);
       // A box in this hub under a run of the runner beside this server is where its route says: it stays.
       if (here !== undefined && besideRoute(route)) continue;
-      if (here !== undefined) move(id, here, `${name} moved to the runner that holds run ${route.run}`);
-      else if (!relayedPaired.has(id) && !moving.has(id) && !dialing.has(id) && route.refused === null) {
+      if (here !== undefined) await move(id, here, `${name} moved to the runner that holds run ${route.run}`);
+      else if (!relayedPaired.has(id) && !moving.has(id) && !dialing.has(id) && !others?.has(id) && route.refused === null) {
         await replaceRoute(settings, id, seen, { ...route, refused: notAttachedWords(name) }).catch(() => undefined);
       }
+    }
+  }
+
+  /** Paired computer `id`'s name as the store has it now, or undefined once it is removed. */
+  async function stillPaired(id: string): Promise<string | undefined> {
+    const row = await paired.get(id);
+    return row === undefined || row.revokedAt !== null ? undefined : row.name;
+  }
+
+  /** The sockets here checked against the other servers' doings: a computer removed through another is closed with 4401,
+   *  as remove closes one here, and one whose newer socket another server holds is closed with 1001. */
+  async function judgePresence(known: Map<string, string>): Promise<void> {
+    for (const id of [...home.keys(), ...relayedPaired.keys()]) {
+      if (known.has(id) || (await stillPaired(id)) !== undefined) continue;
+      const gone = "this computer was removed from the server's console: pair it again to use it";
+      const relayed = relayedPaired.get(id);
+      hub.revoke(id, gone);
+      if (relayed !== undefined) closeAttach(relayed.ws, ATTACH_CLOSE.unauthorized, gone);
+    }
+    for (const id of await presence!.renew()) {
+      const ws = home.get(id) ?? relayedPaired.get(id)?.ws;
+      if (ws !== undefined) closeAttach(ws, ATTACH_CLOSE.going, `${known.get(id) ?? id} is attached to another server by a newer connection`);
     }
   }
 
@@ -1003,9 +1068,10 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     const cut = setTimeout(() => { for (const ws of sockets) ws.terminate(); }, 1000);
     await Promise.all(ended);
     clearTimeout(cut);
+    await presence?.settled();
   }
 
-  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, runsRefused };
+  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, elsewhere, runsRefused };
 }
 
 export type AttachRoutes = ReturnType<typeof createAttachRoutes>;

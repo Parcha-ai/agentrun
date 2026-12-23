@@ -73,9 +73,9 @@ import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteVa
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
-import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
-import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
+import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
@@ -2614,7 +2614,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing, feedbackEpoch, turn } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, endedAt, epoch, receipt, firing, feedbackEpoch, turn } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2647,7 +2647,7 @@ class SqliteStore implements Store, LeaseStore {
           }
           let acknowledgement;
           if (turn && epoch !== undefined && endedAt !== undefined) {
-            if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended' AND epoch = ? AND ended_at = ? AND purged_at IS NULL", runId, epoch, endedAt)) {
+            if (!await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${followableTurn} AND epoch = ? AND ended_at = ? AND purged_at IS NULL`, runId, epoch, endedAt)) {
               throw new TurnConflict();
             }
             const advanced = await consumeUsageEndCut(tx, {
@@ -2656,8 +2656,10 @@ class SqliteStore implements Store, LeaseStore {
             const cut = await readUsageCut(tx, runId, advanced.sequence);
             acknowledgement = turn.acknowledge(cut);
           }
+          const end = relaunch && await tx.get<{ epoch: number; ended_at: number | null }>("SELECT epoch, ended_at FROM runs WHERE id = ?", runId);
           const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
+          if (relaunch && end) await rewriteLaunch(tx, runId, (launch) => relaunch(launch, { epoch: Number(end.epoch), endedAt: Number(end.ended_at), now: now() }));
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           const written = now();

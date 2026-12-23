@@ -70,9 +70,9 @@ export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | 
  *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
  *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; words?: unknown; at?: unknown } | null | undefined;
+  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | null | undefined;
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
 }
 
 /** The run's newest usage row, which carries its cost. */
@@ -570,7 +570,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped" } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | null;
 export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
   const last = meaningful(rows);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
@@ -677,6 +677,8 @@ export interface RunMoment {
   readonly terminal: boolean;
   /** Which last state, for the refusal's words (completed, failed or cancelled). */
   readonly terminalKind?: TerminalStatus;
+  /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
+  readonly loginStopped?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;

@@ -638,6 +638,14 @@ export type RunSummary = {
     expires_at: string;
   } | {
     kind: "stopped";
+    reason?: string;
+    message?: string;
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -939,6 +947,20 @@ export type Run = {
     reason: "host_login";
     message: string;
   };
+  model_payer?: {
+    now: "host_login" | "model_key";
+    moved?: {
+      after_turn: string;
+      message_id: string;
+      at: string;
+    };
+  };
+  plan_limit?: {
+    limit?: string;
+    status: "allowed" | "allowed_warning" | "rejected";
+    used_percent?: number;
+    resets_at?: string;
+  };
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
@@ -1077,6 +1099,14 @@ export type Run = {
     expires_at: string;
   } | {
     kind: "stopped";
+    reason?: string;
+    message?: string;
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -1360,6 +1390,9 @@ export type MessageCreate = {
   said?: string;
   learn?: boolean;
   model_key?: string;
+  model_access?: {
+    kind: "model_key";
+  };
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1899,6 +1932,7 @@ export type Features = {
   run_onepassword?: boolean;
   github_operator?: boolean;
   model_login?: boolean;
+  model_login_move?: boolean;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;

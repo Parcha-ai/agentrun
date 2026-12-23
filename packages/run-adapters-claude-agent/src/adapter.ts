@@ -12,7 +12,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
@@ -591,8 +591,11 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
 
       /** The calls of the CLI's own (its WebSearch, ToolSearch) opened on the host's record, by call id. */
       const own = new Set<string>();
+      /** What the provider last said of the person's plan in the turn in flight. */
+      let planLimit: PlanLimit | undefined;
       const live = (event: unknown) => {
-        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown };
+        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown; limit?: unknown };
+        if (e?.type === "plan_limit") planLimit = e.limit as PlanLimit;
         if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta });
         // A call of the CLI's own (BuiltinCalls says so), its intent in the session's records: on the host's record at its
         // start, under the host's name for it, after what the model said before it, and ended with its end and what it
@@ -662,6 +665,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           // cap limited that answer's output.
           let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
           capCuts.reset();
+          planLimit = undefined;
           for (let attempt = 0; !outcome; ) {
             const current = drive;
             try {
@@ -695,7 +699,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           hub?.turnEnded();
           // A steer from turn_end must see the inbox free and start a turn.
           finish(next);
-          io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
+          io.onEvent({ type: "turn_end", status: outcome.status, ...stop, ...(planLimit ? { planLimit } : {}) });
           return outcome;
         })().catch((error: unknown) => {
           hub?.turnEnded();

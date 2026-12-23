@@ -17,7 +17,7 @@ import { accessSync, closeSync, constants, mkdtempSync, openSync, readSync, rmSy
 import { type FileHandle, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { ModelPort, ModelUsage } from "@parcha/agentrun-kernel";
+import type { ModelPort, ModelUsage, PlanLimit } from "@parcha/agentrun-kernel";
 import type { TurnBudget, TurnSpan } from "@parcha/agentrun-kernel/process";
 import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { loginUser } from "./login-user.js";
@@ -66,6 +66,56 @@ export interface ClaudeLoginToken {
   /** The error a turn ends in when Anthropic refused the token that replaced a refused one, too (LOGIN_TOKEN_REFUSED
    *  without it). */
   refusedAgain?(): Error;
+  /** The error a turn ends in when Anthropic refused its request for the plan or the model (ClaudePlanRefusal), not for
+   *  the token. Without it such a turn ends in the CLI's words. With it, each turn's end also says where the plan stands
+   *  (the kernel's PlanLimit). */
+  planRefused?(refusal: ClaudePlanRefusal): Error;
+}
+
+/** Why Anthropic refused a login's request, where its token was not the reason:
+ *  - `plan_limit`: a limit of the plan is reached (a 429 with the plan's own headers, never an ordinary one);
+ *  - `forbidden`: HTTP 403. The answer does not say whether the login may not make the request or the plan does not
+ *    include the model, and the CLI calls both a failed sign-in, so neither is guessed;
+ *  - `model_unavailable`: HTTP 404 for the model: no such model, or none this login has. */
+export type ClaudePlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimit } | { readonly why: "forbidden" } | { readonly why: "model_unavailable" };
+
+const PLAN_STATUSES: ReadonlySet<unknown> = new Set<PlanLimit["status"]>(["allowed", "allowed_warning", "rejected"]);
+/** A limit's name: a short word, so nothing else of the provider's answer can come through as one. */
+const PLAN_LIMIT_NAME = /^[a-z0-9_]{1,64}$/;
+
+function planLimit(status: PlanLimit["status"], name: unknown, resetsAt: unknown, utilization?: unknown): PlanLimit {
+  return {
+    ...(typeof name === "string" && PLAN_LIMIT_NAME.test(name) ? { limit: name } : {}),
+    status,
+    // The CLI gives the share used as a fraction (0.92), which passes 1 where use ran past the limit.
+    ...(typeof utilization === "number" && utilization >= 0 ? { usedPercent: Math.min(100, Math.round(utilization * 1_000) / 10) } : {}),
+    // Unix seconds, as the provider's header has them.
+    ...(typeof resetsAt === "number" && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e11 ? { resetsAt: resetsAt * 1_000 } : {}),
+  };
+}
+
+/** What one message of the pinned CLI's stream says of the plan, or undefined: its `rate_limit_event`, which it makes from
+ *  the provider's plan headers; one that names nothing but `allowed` is what it says with no such headers, and is none.
+ *  `waits`: the CLI refused the request on a reached limit and
+ *  holds it until the limit resets, hours at most (its `api_retry` with a `usage_limit`). */
+export function planLimitSaid(message: unknown): { limit: PlanLimit; waits: boolean } | undefined {
+  const m = message as { type?: unknown; subtype?: unknown; rate_limit_info?: { status?: unknown; rateLimitType?: unknown; resetsAt?: unknown; utilization?: unknown } | null; usage_limit?: { rate_limit_type?: unknown; resets_at?: unknown } | null };
+  if (m.type === "rate_limit_event" && PLAN_STATUSES.has(m.rate_limit_info?.status)) {
+    const info = m.rate_limit_info!;
+    const limit = planLimit(info.status as PlanLimit["status"], info.rateLimitType, info.resetsAt, info.utilization);
+    return limit.status === "allowed" && Object.keys(limit).length === 1 ? undefined : { limit, waits: false };
+  }
+  if (m.type === "system" && m.subtype === "api_retry" && m.usage_limit) return { limit: planLimit("rejected", m.usage_limit.rate_limit_type, m.usage_limit.resets_at), waits: true };
+  return undefined;
+}
+
+/** Why a turn's failed result (`status`, its `api_error_status`) was refused, or undefined for any other failure. `limit`:
+ *  the plan's limit as last said in the turn. `error`: the CLI's class of the refusal, on its own answer before the result. */
+export function planRefusalOf(status: unknown, limit: PlanLimit | undefined, error: unknown): ClaudePlanRefusal | undefined {
+  if (status === 429 && limit?.status === "rejected") return { why: "plan_limit", limit };
+  if (status === 403) return { why: "forbidden" };
+  if (status === 404 && error === "model_not_found") return { why: "model_unavailable" };
+  return undefined;
 }
 
 /** Whether `login` is handed as a token (ClaudeLoginToken), not as its directories. */

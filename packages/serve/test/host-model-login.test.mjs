@@ -23,6 +23,7 @@ import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
+import { raw } from "./store-target.mjs";
 import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
@@ -371,12 +372,12 @@ function standInHelper(dir) {
   return helper;
 }
 
-async function loginRun(t, connection) {
+async function loginRun(t, connection, tools = [], start = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
   const api = client(server.baseUrl, server.token);
-  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" })))).status, 201);
-  const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." } }));
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5", tools })))).status, 201);
+  const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, ...start }));
   assert.equal(made.status, 202, JSON.stringify(made.body));
   const runId = made.body.run_id;
   // The launch as a server that takes model_access writes it (this test's server runs every run as one user, so its
@@ -478,11 +479,11 @@ test("a runner that runs its runs as one user, there only after the start was ta
   assert.deepEqual(host.asks, [], "the host was asked for nothing");
 });
 
-/** A run on `connection` through the pinned CLI, its model behind a gate that answers 401 to the tokens `refuses` names
- *  ("a", "b"). `reached`: the tokens the model requests came with, in order. */
-async function refusedRun(t, connection, refuses) {
-  const run = await loginRun(t, connection);
-  const fake = await fakeAnthropic({ reply: () => ({ text: "done" }) });
+/** A run on `connection` through the pinned CLI, its model behind a gate that answers `status` (401) to the tokens `refuses` names
+ *  ("a", "b"), as it stands when a request comes. `reached`: the tokens the model requests came with, in order. */
+async function refusedRun(t, connection, refuses, { status = 401, type = "authentication_error", headers = {}, tools, start, reply = () => ({ text: "done" }) } = {}) {
+  const run = await loginRun(t, connection, tools, start);
+  const fake = await fakeAnthropic({ reply });
   t.after(() => fake.close());
   const reached = [];
   const gate = createServer((req, res) => {
@@ -491,7 +492,7 @@ async function refusedRun(t, connection, refuses) {
       if (reached.at(-1) !== token) reached.push(token);
       if (refuses.includes(token)) {
         req.resume();
-        return void res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "made up" } }));
+        return void res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify({ type: "error", error: { type, message: "made up" } }));
       }
     }
     req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
@@ -499,13 +500,42 @@ async function refusedRun(t, connection, refuses) {
   await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
   t.after(() => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
-  const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
-    isolation: { kind: "uid", helper: standInHelper(run.dir), first: 0, slots: 1 },
-    testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
-  } });
-  t.after(() => close());
-  await follow(run.api, run.runId, ["completed", "failed"], { deadlineMs: 100_000 });
-  return { ...run, reached, view: (await run.api("GET", `/runs/${run.runId}`)).body };
+  const startRunner = async () => {
+    const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
+      isolation: { kind: "uid", helper: standInHelper(run.dir), first: 0, slots: 1 },
+      testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
+    } });
+    t.after(() => close());
+    return close;
+  };
+  const stopRunner = await startRunner();
+  const settled = async () => {
+    await follow(run.api, run.runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
+    return (await run.api("GET", `/runs/${run.runId}`)).body;
+  };
+  /** The run as its next turn ends, once `content` was sent it. */
+  const send = async (content) => {
+    const sent = await whenFree(() => run.api("POST", `/runs/${run.runId}/messages`, { content }));
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    return settled();
+  };
+  return { ...run, fake, reached, send, settled, startRunner, stopRunner, view: await settled() };
+}
+/** A turn its login stopped under `code`: the run waits for a message, no failure on it, its runner let go and its usage final. */
+async function stoppedByLogin({ api, runId, data }, view, code) {
+  assert.deepEqual([view.status, view.state, view.error], ["input_required", "idle", null], JSON.stringify(view));
+  assert.deepEqual([view.pending.kind, view.pending.reason], ["stopped", code]);
+  assert.match(view.pending.message, new RegExp(`^${code}: `));
+  assert.match(view.completed_turn, /^\d+\.\d+$/);
+  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000, readOnly: true });
+  try {
+    assert.deepEqual({ ...db.prepare("SELECT state, runner FROM runs WHERE id = ?").get(runId) }, { state: "stopped", runner: null });
+  } finally {
+    db.close();
+  }
+  const usage = (await api("GET", `/runs/${runId}/usage`)).body;
+  assert.ok(usage.ended_at, JSON.stringify(usage));
+  for (const line of usage.lines.filter((one) => one.meter === "tokens")) assert.deepEqual([line.billing, line.usd], ["plan", 0]);
 }
 const noPinnedCli = !claudeAgentExecutable() && "no pinned Claude CLI here";
 
@@ -523,15 +553,201 @@ for (const [connection, refuses, code, answered] of [
   ["conn-same", ["a"], "model_login_token_refused", ["sealed A", "sealed A"]],
   ["conn-cut", ["a"], "model_login_unanswered", ["sealed A", "cut"]],
 ]) {
-  test(`a refused token with no good one after it (${answered.at(-1)}) fails the run typed, after one new ask`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
-    const { view, host, reached } = await refusedRun(t, connection, refuses);
-    assert.equal(view.status, "failed");
-    assert.match(view.error.message, new RegExp(`^${code}: `));
-    assert.equal(view.error.details.reason, "harness_signin");
+  const stops = code !== "model_login_unanswered";
+  test(`a refused token with no good one after it (${answered.at(-1)}) ${stops ? "stops the turn" : "fails the run"} typed, after one new ask`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const run = await refusedRun(t, connection, refuses);
+    const { view, host, reached } = run;
+    if (stops) await stoppedByLogin(run, view, code);
+    else {
+      assert.equal(view.status, "failed");
+      assert.match(view.error.message, new RegExp(`^${code}: `));
+      assert.equal(view.error.details.reason, "harness_signin");
+    }
     assert.deepEqual(host.asks.map((one) => one.answered), answered);
     assert.deepEqual(reached, refuses);
   });
 }
+
+for (const [what, status, type, code] of [
+  ["a 403", 403, "permission_error", "model_login_forbidden"],
+  ["a model the login has none of", 404, "not_found_error", "model_login_model_unavailable"],
+]) {
+  test(`${what} fails the run under its own code and asks its host for no new token`, { timeout: 120_000, skip: noPinnedCli }, async (t) => {
+    const { api, runId, view, host, markers, data } = await refusedRun(t, "conn-ok", ["a"], { status, type });
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, new RegExp(`^${code}: `));
+    assert.equal(view.error.retryable, false);
+    assert.deepEqual(view.error.details, { reason: "harness_signin" });
+    assert.equal(view.plan_limit, undefined);
+    assert.deepEqual(host.asks.map((one) => one.answered), ["sealed A"]);
+    absent(storeText(data), "the store", [markers.a]);
+    const sent = await api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+    assert.deepEqual([sent.status, sent.body.error?.code], [409, "not_continuable"], JSON.stringify(sent.body));
+  });
+}
+
+const LIMITED = { status: 429, type: "rate_limit_error", headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": "4102444800", "anthropic-ratelimit-unified-representative-claim": "five_hour", "retry-after": "7200" } };
+const LIMIT = { limit: "five_hour", status: "rejected", resets_at: "2100-01-01T00:00:00.000Z" };
+const limitedBy = async (run, view) => {
+  await stoppedByLogin(run, view, "model_login_plan_limit");
+  assert.deepEqual(view.pending.plan_limit, LIMIT);
+  assert.deepEqual(view.plan_limit, LIMIT);
+  assert.match(view.pending.message, /five_hour.*2100-01-01T00:00:00\.000Z/);
+};
+
+test("a plan limit on a run's first request stops its turn: a follow-up while it holds stops the same way, and one after the reset goes on on the same login", { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+  const refuses = ["a"];
+  const run = await refusedRun(t, "conn-ok", refuses, LIMITED);
+  await limitedBy(run, run.view);
+  assert.equal(run.fake.messages().length, 0, "the model answered nothing");
+  const again = await run.send("Go on.");
+  await limitedBy(run, again);
+  assert.notEqual(again.completed_turn, run.view.completed_turn, "each stopped turn is one of its own");
+  refuses.length = 0;
+  const after = await run.send("The limit has reset.");
+  assert.equal(after.status, "completed", JSON.stringify(after));
+  assert.deepEqual(run.reached, ["a"], "every turn on the same login");
+  const said = JSON.stringify(run.fake.messages().at(-1).messages);
+  for (const words of ["Do the task.", "The limit has reset."]) assert.ok(said.includes(words), words);
+  absent(storeText(run.data), "the store", [run.markers.a]);
+});
+
+test("a plan limit after a finished tool call: the follow-up after the reset has the call's result and does not make the call again", { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+  const refuses = [];
+  let calls = 0;
+  const run = await refusedRun(t, "conn-ok", refuses, { ...LIMITED, tools: ["write"], reply: () => {
+    if (calls++) return { text: "done" };
+    refuses.push("a"); // The limit is reached while the call runs.
+    return { tool: { name: "mcp__hands__write", input: { path: "once.md", content: "written once" } } };
+  } });
+  const writes = async () => (await run.api("GET", `/runs/${run.runId}/timeline`)).body.rows.filter((row) => row.kind === "tool_result" && row.tool_name === "write").map((row) => row.tool_status);
+  await limitedBy(run, run.view);
+  assert.deepEqual(await writes(), ["success"], "positive control: the call ran before the limit");
+  refuses.length = 0;
+  const after = await run.send("Go on.");
+  assert.equal(after.status, "completed", JSON.stringify(after));
+  assert.deepEqual(await writes(), ["success"]);
+  const blocks = run.fake.messages().at(-1).messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
+});
+
+/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with. */
+async function keyGateway(t, reply = () => ({ text: "done on the key" })) {
+  const fake = await fakeAnthropic({ reply });
+  t.after(() => fake.close());
+  const keys = [];
+  const server = createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v1/models") {
+      req.resume();
+      return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-haiku-5-5" }] }));
+    }
+    keys.push(String(req.headers["x-api-key"] ?? req.headers.authorization ?? "none").replace("Bearer ", ""));
+    req.pipe(forward(new URL(req.url, fake.url), { method: req.method, headers: req.headers }, (answer) => answer.pipe(res.writeHead(answer.statusCode, answer.headers))));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  withEnv(t, { AGENT_MODEL_BASE_URL: url, ANTHROPIC_BASE_URL: url }, ["AGENT_MODEL_API_KEY"]);
+  return { keys, fake };
+}
+
+/** Every runner there says a build that knows a host's login: this checkout's version is the last release's, one before it. */
+async function asReleased(run) {
+  const db = await raw(join(run.data, "store.sqlite"));
+  await db.run("UPDATE runners SET version = ?", MODEL_LOGIN_FLOOR);
+  await db.close();
+}
+
+test("a run its plan's limit stopped goes on on a model key when its host asks: the same run and conversation, no login asked again, and only the key's turn is paid", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const refuses = [];
+  let calls = 0;
+  const run = await refusedRun(t, "conn-ok", refuses, { ...LIMITED, tools: ["write"], reply: () => {
+    if (calls++) return { text: "done" };
+    refuses.push("a"); // The limit is reached while the call runs.
+    return { tool: { name: "mcp__hands__write", input: { path: "once.md", content: "written once" } } };
+  } });
+  await limitedBy(run, run.view);
+  assert.deepEqual(run.view.model_payer, { now: "host_login" });
+  await asReleased(run);
+  const path = `/runs/${run.runId}/messages`;
+  const first = `not-a-secret-key-one-${randomBytes(4).toString("hex")}`;
+  const body = { content: "Go on, on credits.", model_access: { kind: "model_key" }, model_key: first };
+  const sent = await run.api("POST", path, body, { "idempotency-key": "move-1" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.deepEqual([sent.body.run_id, sent.body.mode], [run.runId, "follow_up"]);
+  const moved = await run.settled();
+  assert.equal(moved.status, "completed", JSON.stringify(moved.error));
+  assert.equal(moved.model_payer.now, "model_key");
+  assert.deepEqual([moved.model_payer.moved.after_turn, moved.model_payer.moved.message_id], [run.view.completed_turn, sent.body.message_id]);
+  assert.equal(moved.plan_limit, undefined);
+  const asked = run.host.asks.length;
+  assert.deepEqual([...new Set(gateway.keys)], [first], "every request of the turn on the run's own key");
+  assert.deepEqual(run.reached, ["a"], "nothing more on the login");
+  // The conversation went on: its first message, the finished call once, and the new message.
+  const last = gateway.fake.messages().at(-1);
+  for (const words of ["Do the task.", "Go on, on credits."]) assert.ok(JSON.stringify(last.messages).includes(words), words);
+  const blocks = last.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1]);
+  assert.equal(last.model, "claude-haiku-5-5");
+  // The same request again is the same answer; another ask to move is refused, and writes nothing.
+  const again = await run.api("POST", path, body, { "idempotency-key": "move-1" });
+  assert.deepEqual([again.status, again.body.message_id], [202, sent.body.message_id]);
+  const twice = await run.api("POST", path, { ...body, content: "Again." });
+  assert.deepEqual([twice.status, twice.body.error.details.reason], [409, "model_access_moved"], JSON.stringify(twice.body));
+  // What the login's turn used stays at zero; the key's is priced and is the whole of the run's cost.
+  const usage = (await run.api("GET", `/runs/${run.runId}/usage`)).body;
+  const tokens = usage.lines.filter((line) => line.meter === "tokens");
+  const plan = tokens.filter((line) => line.billing === "plan");
+  const paid = tokens.filter((line) => line.billing !== "plan");
+  assert.ok(plan.length && paid.length, JSON.stringify(tokens));
+  for (const line of plan) assert.deepEqual([line.billable, line.usd], [false, 0]);
+  const spent = paid.reduce((sum, line) => sum + line.usd, 0);
+  assert.ok(spent > 0, JSON.stringify(paid));
+  assert.ok(Math.abs(moved.cost.usd - spent) < 1e-9, JSON.stringify([moved.cost, spent]));
+  // A later message is any run's on a key: its own key, and never the login.
+  const second = `not-a-secret-key-two-${randomBytes(4).toString("hex")}`;
+  const later = await run.api("POST", path, { content: "One more.", model_key: second });
+  assert.equal(later.status, 202, JSON.stringify(later.body));
+  const after = await run.settled();
+  assert.equal(after.status, "completed", JSON.stringify(after.error));
+  assert.equal(gateway.keys.at(-1), second);
+  assert.deepEqual(after.model_payer, moved.model_payer);
+  assert.equal(run.host.asks.length, asked, "the host was asked for no login since");
+  absent(storeText(run.data), "the store", [run.markers.a, first, second]);
+});
+
+test("a move to a model key sent while no runner is there: the runner that starts next runs the turn on the key and asks for no login", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const run = await refusedRun(t, "conn-ok", ["a"], LIMITED);
+  await limitedBy(run, run.view);
+  const asked = run.host.asks.length;
+  await run.stopRunner();
+  const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: key });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const view = await run.settled();
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual([...new Set(gateway.keys)], [key]);
+  assert.equal(run.host.asks.length, asked);
+  assert.ok(view.cost.usd > 0, JSON.stringify(view.cost));
+});
+
+test("a run's cap holds the key it moved to: the turn its login ran took none of it, and one the key can't pay for waits for a raise", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const cap = 0.0001; // Less than any request on a key.
+  const refuses = [];
+  const run = await refusedRun(t, "conn-ok", refuses, { start: { max_cost_usd: cap } });
+  assert.deepEqual([run.view.status, run.view.cost.cap_usd], ["completed", cap], JSON.stringify(run.view.error));
+  assert.ok(run.fake.messages().length > 0, "positive control: the login's turn ran under the same cap");
+  await asReleased(run);
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: `not-a-secret-key-${randomBytes(4).toString("hex")}` });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const view = await run.settled();
+  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, JSON.stringify(view));
+  assert.deepEqual(gateway.keys, [], "nothing was spent past the cap");
+});
 
 for (const connection of ["conn-ok", "conn-revoked"]) {
   test(`end to end, ${connection === "conn-ok" ? "a token" : "a refusal"}: a claude-agent run on its host's login, claimed by a runner apart whose runs are users of their own, asks from its own process through the relay; ${connection === "conn-ok" ? "the process opens the token before its CLI would start, and no store row, journal, timeline, relay row, log, run folder or the server's and runner's process holds it" : "the run fails typed (harness_signin), never on a key"}`, { timeout: 240_000 }, async (t) => {

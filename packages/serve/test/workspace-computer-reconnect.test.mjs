@@ -15,6 +15,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
+import { finalSyncRelease } from "../dist/runner/final-sync.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -524,6 +525,55 @@ test("a desktop that is gone at the run's end: its last copy fails, so the run s
   assert.equal((await answer.finalSync.sync()).ok, false);
   await answer.release();
   assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+});
+
+/** The run's end making its last copy of `files` slow files (runner/final-sync.ts: `stillMs` without a movement, and at
+ *  most `spareMs` more while it moves), the connection cut once the copy is well under way. `back`: ms until the machine
+ *  takes a new one. How long the copy was waited for, and what was said of it. */
+async function cutWhileCopying(one, { files, stillMs, spareMs, back }) {
+  const { answer, machine, disk } = one;
+  for (let n = 0; n < files; n++) writeFileSync(join(machine.root, `f${n}.txt`), `${n}`);
+  machine.hold = () => pause(20);
+  const [lines, spare] = [[], { ms: spareMs }];
+  let extended = 0;
+  const from = performance.now();
+  const hook = finalSyncRelease(answer.finalSync, { runId: "run-1", log: (line) => void lines.push(line), deadlineMs: stillMs }, spare)({ commit: async () => {} }, { extend: (ms) => void (extended += ms) });
+  const moves = answer.finalSync.moves();
+  await until(() => answer.finalSync.moves() > moves + 4);
+  machine.cut();
+  const atCut = performance.now() - from;
+  if (back !== undefined) setTimeout(() => (machine.up = true), back);
+  await hook;
+  return { took: performance.now() - from, atCut, extended, lines, landed: [...disk.files.keys()].filter((key) => /\/f\d+\.txt$/.test(key)).length };
+}
+
+test("a last copy cut while it moves, the connection back: the same copy goes on over the new one, every file lands, and nothing is said", async (t) => {
+  const one = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 60_000 } });
+  const { took, lines, landed } = await cutWhileCopying(one, { files: 30, stillMs: 2_000, spareMs: 4_000, back: 60 });
+  assert.deepEqual([landed, lines, one.seen.created, one.seen.released], [30, [], ["c1"], []]);
+  assert.ok(took < 6_000, `${took}`);
+  await one.answer.release();
+  assert.deepEqual(one.seen.released, ["c1"]);
+});
+
+test("a last copy cut while it moves, the connection never back: given up once it stood still for the copy's own time, never held for a call's longer wait, said once, and the computer goes", async (t) => {
+  const one = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 600_000 } });
+  const { took, atCut, lines } = await cutWhileCopying(one, { files: 30, stillMs: 500, spareMs: 60_000 });
+  assert.ok(took >= 500 && took < atCut + 500 + 2_500, `cut at ${atCut}, given up at ${took}`);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /event=final_sync_failed .*code=timeout/);
+  await one.answer.release();
+  assert.deepEqual([one.seen.created, [...new Set(one.seen.released)]], [["c1"], ["c1"]]);
+});
+
+test("a last copy cut while it moves, the connection back, and still moving at the most it may take: given up there, the wait for the connection inside that time and not on top of it", async (t) => {
+  const one = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 600_000 } });
+  const { took, extended, lines } = await cutWhileCopying(one, { files: 2_000, stillMs: 1_000, spareMs: 1_500, back: 600 });
+  assert.ok(took >= 2_400 && took < 2_500 + 900, `${took}`);
+  assert.ok(extended <= 1_500, `the release's bound moved by ${extended}`);
+  assert.equal(lines.filter((line) => /event=final_sync_failed .*code=timeout/.test(line)).length, 1);
+  await one.answer.release();
+  assert.deepEqual([one.seen.created, [...new Set(one.seen.released)]], [["c1"], ["c1"]]);
 });
 
 test("a release that makes the last copy itself, the connection dead: held for that copy's bound, not for a call's whole wait", async (t) => {

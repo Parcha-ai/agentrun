@@ -119,7 +119,7 @@ function waitOf(run: Json, client: Json): { requests: Json; said: string } {
     const requests = can.url ? { [`${pending.kind}:${String(pending.asked_at)}`]: { method: "elicitation/create", params: { mode: "url", message, url: page } } } : {};
     return { requests, said: `${message} A program answers it with ${route}, outcome done or cancelled. ${page}` };
   }
-  if (pending?.kind === "stopped") return { requests: {}, said: `The run's turn was stopped: it goes on with a message (runs_respond), or cancel it. ${page}` };
+  if (pending?.kind === "stopped") return { requests: {}, said: `The run's turn was stopped${typeof pending.message === "string" ? ` (${pending.message})` : ""}: it goes on with a message (runs_respond), or cancel it. ${page}` };
   return { requests: {}, said: `The run waits on a person: see its page. ${page}` };
 }
 

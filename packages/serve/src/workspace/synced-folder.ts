@@ -226,7 +226,11 @@ async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, 
 /** The claim's synced folder: the FolderSync of the computer that holds it now, which the claim's sync (syncOf) runs.
  *  Set at the claim's start (holdSynced, or pullFolder for a kept one), and again by each new sandbox the claim starts
  *  in place of a lost one (holdSynced). */
-export type HeldFolder = { folder?: FolderSync };
+export type HeldFolder = {
+  folder?: FolderSync;
+  /** How often its syncs got further (FolderSync.sync's `moved`), counted up: two reads that differ, and one moved. */
+  moves?: number;
+};
 
 /**
  * The stored folder pushed into the computer's empty /workspace through `client` (the computer's own, under no sync),
@@ -415,7 +419,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
         let listed = 0;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}) });
+          const once = () => held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
           // One whose connection died under it is made again, once: its calls wait for the connection first
           // (computer-for-claim.ts lostAware's ownOf), and fail at once where the computer was lost.
           const folder = held.folder;
@@ -442,14 +446,14 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
  *  there, and would wait as long as it does (a park's keep, a moved project's capture at the run's end: its settle's
  *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
  *  run. `copy`: one made before the run's look-back, the computer still in use: a sync asked while it runs waits for it,
- *  as for any sync, and fails once the copy is past its hook's deadline (FINAL_SYNC_MS), at once from then until it
- *  answers; the final one still waits behind it, to its own deadline. `made`: whether the final one was made, so the
- *  release after it makes none. */
-export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
+ *  as for any sync, and fails once its hook gave it up (`left`, told by the hook; past FINAL_SYNC_MAX_MS whatever it
+ *  says), at once from then until it answers; the final one still waits behind it, to its own deadline. `made`: whether
+ *  the final one was made, so the release after it makes none. */
+export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; left: () => void; final: () => Promise<Result<void>>; made: () => boolean } {
   let made: Promise<Result<void>> | undefined;
   let answered = false;
-  /** The last copy made: whether it answered, and, once it did or its deadline passed, whether it was late. */
-  let copied: { answered: boolean; readonly late: Promise<boolean> } | undefined;
+  /** The last copy made: whether it answered, and, once it did or its hook gave it up, whether it was given up. */
+  let copied: { answered: boolean; readonly late: Promise<boolean>; readonly leave: () => void } | undefined;
   return {
     sync: async (asked) => {
       const copy = copied;
@@ -458,32 +462,44 @@ export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>)
     },
     copy: () => {
       const run = sync();
-      const asked: { answered: boolean; readonly late: Promise<boolean> } = { answered: false, late: lostWithin(() => run, FINAL_SYNC_MS).then((lost) => lost?.code === LATE && !asked.answered) };
+      let leave = (): void => {};
+      const gone = new Promise<LostCopy>((resolve) => void (leave = () => resolve(LATE)));
+      const late = Promise.race([gone, lostWithin(() => run, FINAL_SYNC_MAX_MS)]).then((lost) => lost?.late === true && !asked.answered);
+      const asked: NonNullable<typeof copied> = { answered: false, late, leave: () => leave() };
       const over = () => void (asked.answered = true);
       run.then(over, over);
       copied = asked;
       return run;
     },
+    left: () => copied?.leave(),
     final: () => (made ??= sync().finally(() => void (answered = true))),
     made: () => made !== undefined,
   };
 }
 
-/** How long the final sync has before the run's end or park goes on without it (runner/final-sync.ts): well inside the
+/** How long the final sync may stand still before the run's end or park goes on without it (runner/final-sync.ts), and
+ *  how long it has whether it moves or not; one still moving then has longer (FINAL_SYNC_MAX_MS). Well inside the
  *  release's bound (loop-contract.ts releaseBoundMs, 35 s by default), so the hooks after it (the computer's time booked,
  *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
+/** The most a last copy waits while it keeps moving, so an end is never held without a limit. What it takes past FINAL_SYNC_MS
+ *  comes from one allowance a claim, which its copy before a look-back and its final one share. It is more than a folder
+ *  of 1,500 small files took, and a stopped run still ends within a minute of its agent's last work. The release's bound,
+ *  and a stop's grace, grow by what is used past FINAL_SYNC_MS and by no more; a runner's close cuts it at its own window
+ *  as before. */
+export const FINAL_SYNC_MAX_MS = 45_000;
 
 /** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words. */
 export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
   logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
 
-/** The code of a copy that had not answered in time. */
-const LATE = "timeout";
+/** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
+ *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. */
+export type LostCopy = { readonly code: string; readonly late?: true };
 
-/** A copy of the run's folder that did not land: the code of why, `timeout` for one that had not answered in time. */
-export type LostCopy = { readonly code: string };
+/** A copy that had not answered in time. */
+export const LATE: LostCopy = { code: "timeout", late: true };
 
 /** `sync`, waited for `ms` at most: undefined when it landed, else why not (one that throws answers `failed`). A sync
  *  still running then is left; its caller goes on without it (a park's keep keeps nothing, and the release lets the
@@ -491,7 +507,7 @@ export type LostCopy = { readonly code: string };
 export async function lostWithin(sync: () => Promise<Result<void>>, ms: number): Promise<LostCopy | undefined> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<LostCopy>((resolve) => {
-    timer = setTimeout(() => resolve({ code: LATE }), ms);
+    timer = setTimeout(() => resolve(LATE), ms);
     timer.unref?.();
   });
   try {

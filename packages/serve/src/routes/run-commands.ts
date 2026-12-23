@@ -9,6 +9,9 @@ import { DEFAULT_HARNESS } from "../harness.js";
 import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
 import type { MessageGuards } from "../message-guards.js";
+import { MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD } from "../model-access.js";
+import { type KeyMove, moveBodyIssues } from "../model-access-move.js";
+import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import type { BesideRunner } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
@@ -38,7 +41,11 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   byHost(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
-  messageSeal(run: RunMoment, handed: Handed): Promise<LaunchSealed | undefined>;
+  messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined>;
+  byServerToken(req: IncomingMessage): boolean;
+  /** The run's move from its host's model login to the model key and tool keys (by name) a message hands
+   *  (model-access-move.ts keyMoveOf); throws its refusal, nothing written. */
+  keyMove(run: RunMoment, key: string, keys: readonly string[]): Promise<KeyMove>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
   /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
    *  is asked for a server token's message, or on a server that checks none. `text`: the message as it would be written,
@@ -58,7 +65,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove,
   triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
@@ -138,7 +145,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
     // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
     await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    const sent = await bodyOf(req);
+    const { body, handed } = handedLaunchSecrets(sent, handedBy(req));
     // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
     // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
     const hostFiring = body.trigger_firing !== undefined;
@@ -150,6 +158,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
     const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
+    // `model_access`: the run leaves its host's model login for the key this message hands, the host's decision alone, as
+    // the login was at its start (routes/run-create.ts).
+    const moves = body[MODEL_ACCESS_FIELD] !== undefined;
+    if (moves && !byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set model_access: the run's host decides who pays for its model.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: MODEL_ACCESS_FIELD } });
+    const moveIssues = moveBodyIssues(body, sent.model_key !== undefined || body.resolve_only === true);
+    if (moveIssues.length) throw invalid(moveIssues);
     const given = body.content;
     if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
     if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
@@ -194,7 +208,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
-      const seal = await messageSeal(run, secrets);
+      const move = moves ? await keyMove(run, secrets.model!, Object.keys(secrets.keys ?? {})) : undefined;
+      const seal = await messageSeal(run, secrets, move?.target);
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -227,7 +242,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // The store checks the version of the view that identified the question before writing the command.
       // A keyed steer never opens another turn. Record its acknowledgement with the
       // command, before the runner can move on or the connection can lose the reply.
-      const snapshot = target ? { status: "queued", state: "working" } as const
+      const snapshot = target || move ? { status: "queued", state: "working" } as const
         : key && asked !== undefined && (expected === undefined || expected === "answer") ? { status: "working", state: "working" } as const
         : key && expected === "steer" ? await runStatusState(run.id) : undefined;
       // A keyed message that names no mode keeps its acknowledgement with the command too. Its mode is known only at the
@@ -243,7 +258,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
         const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
-        if (target && (!now.terminal || now.terminalKind !== "completed")) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
+        if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
           const why = now.ambiguousQuestion ? "the question timestamp is ambiguous" : now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
@@ -255,6 +270,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         return message(store, now, content, {
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
+          ...(move ? { relaunch: move.relaunch } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });

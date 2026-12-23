@@ -20,6 +20,35 @@ export const monotonicAt = (by: number, monotonic: () => number = () => performa
   return () => Date.now() + (at - monotonic());
 };
 
+/** A stop's grace, over (`over`) at `endsAt` (ms since the epoch): `cut`, ended by `by` when that is sooner, and never held
+ *  past it from then (the runner's close); `hold`, `ms` more, for a release that still gets further, never past the
+ *  close's window (`closeEnds`). */
+export function stopGrace(endsAt: number, closeEnds: number): { over: Promise<void>; cut(by: number): void; hold(ms: number): void; clear(): void } {
+  let timer: NodeJS.Timeout | undefined;
+  let arm = (): void => {};
+  const over = new Promise<void>((resolve) => {
+    arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(resolve, Math.max(0, endsAt - Date.now()));
+    };
+  });
+  arm();
+  return {
+    over,
+    cut(by) {
+      closeEnds = by;
+      if (by >= endsAt) return;
+      endsAt = by;
+      arm();
+    },
+    hold(ms) {
+      endsAt = Math.max(endsAt, Math.min(endsAt + ms, closeEnds));
+      arm();
+    },
+    clear: () => clearTimeout(timer),
+  };
+}
+
 /** One runner's shutdown. Claims stop at the start of close. Commands can still reach
  *  held runs during the drain. A kill stops both, even if close is already in progress.
  *  The runner owns the clock, timers, promises, loop signals and store writes. */

@@ -90,14 +90,14 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason, RELEASE_MARGIN_MS } from "./loop-contract.js";
 import { withModelError } from "./loop-trace.js";
-import { createReleaseWindow, type SettleHook } from "./loop/release.js";
+import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
-import { endedOnModelLogin } from "../model-access.js";
+import { endedOnModelLogin, modelLoginStop } from "../model-access.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
@@ -425,11 +425,11 @@ export interface AdapterRunSpec {
 export interface HostLifecycle {
   readonly onConversation: readonly ((tx: Tx, conversationId: number) => void | Promise<void>)[];
   readonly beforeResume: readonly ((harness: Harness) => void | Promise<void>)[];
-  readonly beforeRelease: readonly ((harness: Harness) => void | Promise<void>)[];
+  readonly beforeRelease: readonly ((harness: Harness, room?: ReleaseRoom) => void | Promise<void>)[];
   /** Run before a job's end is kept for the run's look-back (keepJobEnd), after which every reader serves the run as
    *  ended while the look-back still runs: a computer's folder copied (runner/final-sync.ts registerComputerRelease).
    *  Never run for a run with no look-back, whose beforeRelease comes before its end is written. */
-  readonly beforeJobEnd?: readonly ((harness: Harness) => void | Promise<void>)[];
+  readonly beforeJobEnd?: readonly ((harness: Harness, room?: ReleaseRoom) => void | Promise<void>)[];
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
@@ -3942,6 +3942,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // with no answer (the status reader's contract: an interrupted newest turn is input_required, turns.ts). So
             // does an attached pi run's turn its session's stop cut with no client left to hold for, as a Codex run's does.
             data = { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" };
+          } else if (outcome.status !== "completed" && spec.record === "loop" && modelLoginStop(outcome.error?.trim())) {
+            // Its host's model login reached a limit of its plan, or needs its person to sign in again: the turn is over, the
+            // run is not. It stands as at a person's stop, its summary the code that says why, and a message goes on with it.
+            // The error row says the same in the timeline.
+            const said = outcome.error!.trim();
+            turnFailedLine(spec.adapter.id, said, "the run waits for a message");
+            data = { state: "stopped", outcome: "stopped", summary: cutWhole(said, TURN_ERROR_MAX) };
+            failedWith = deps.redact(said);
           } else if (outcome.status !== "completed") {
             // A turn that ended on its harness's own error (a CLI's: a codex run whose MCP door could not be reached) fails
             // the run in those words, bounded; serve redacts a run's summary as it serves it, as every summary. With none,
@@ -4191,8 +4199,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The folder is copied before that, so a reader told the run ended is told too of a copy that failed. A stop taken
         // during the copy ends the run stopped, as during the waits above.
         if (!lookingBack && !feedbackNow && spec.endOfRun) {
+          // A stop, a shutdown or a lost claim taken meanwhile leaves a copy still moving to the release's own, behind it.
+          const room: ReleaseRoom = { extend: () => undefined, leaving: () => loopStop.snapshot.reason !== undefined || deps.signal.aborted };
           for (const copy of spec.lifecycle?.beforeJobEnd ?? [])
-            await Promise.resolve(copy(harness)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
+            await Promise.resolve(copy(harness, room)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");

@@ -414,6 +414,9 @@ export interface LoopDeps {
   /** How long a cut's booking (each host's releaseCut) may take before the cut is written, the margin releaseBoundMs
    *  adds to the cleanup bound. Absent: RELEASE_MARGIN_MS. */
   releaseMarginMs?: number;
+  /** Told `ms` more each time a tool host's release that still works took them past its share of the bound (loop/release.ts
+   *  ReleaseRoom.extend): the release's bound has moved by them, and what ends a stopped run's process waits as much longer. */
+  releaseHeld?: (ms: number) => void;
   /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;

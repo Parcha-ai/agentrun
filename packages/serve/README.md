@@ -908,8 +908,8 @@ run. One that stops or dies leaves the others serving.
   before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
 - **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
   answered 409 `idempotency_in_progress`, and after that does the work.
-- **Paired computers.** A server that reserves any (`AGENTRUN_EMBEDDED_GRANT`, `AGENTRUN_EMBEDDED_GRANTS`) cannot share its
-  store yet, and its start is refused: only the server a paired computer is connected to knows that it is.
+- **Paired computers.** Each is connected to one server, and the store says which, so the others show it online and start
+  runs on it. When that server dies, the others show it offline within 15 s, unless it has connected to one of them.
 - **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
   database's limit.
 
@@ -4513,6 +4513,12 @@ account. A malformed user or account is `422 input_invalid` at
 other server, are `422` at `mcp_auth.<server>`, and no run starts. A per-run server makes no Composio trigger: a trigger
 runs as one account. A server saved for one user before this mode keeps calling as that user.
 
+The server seals the run's workspace (including no workspace) and the saved Composio server ID with the binding.
+The runner refuses reuse outside that context, even on a shared server or a copied launch. This check cannot establish
+workspace membership. The authenticated backend must authorize each user and account for the workspace before
+supplying them. Upgrade both the server and runners for these checks. Older bindings keep their previous checks
+until replaced. Existing accounts keep their IDs and require no reconnection.
+
 With `user_id: "per_run"`, whoever can start a run chooses its Composio user, so the host owns which user each run
 binds: it binds each run to its own person and never takes the ids from that person. The API token never binds a run to
 a Composio user the owner calls as here, in any letter case: the user any preset server the owner saved calls as or
@@ -4915,9 +4921,10 @@ message is built (a rename after it is not sent again), or its id when it has no
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:
 pull_request opened"), never from its input; a workflow run's from its agent's name and its input; any other run's
 from its input. `pending.kind` is `question` (an `ask_person`),
-`approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn), `budget` (a run paused at its
-cap) or `browser` (the agent asked for the owner in its browser). An agent's ask for the owner on its desktop or phone
-(the run's `pending.kind` `computer`) is told as `question`.
+`approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn; `pending.reason` says why when
+the run's model login stopped it and no person did), `budget` (a run paused at its cap) or `browser` (the agent asked
+for the owner in its browser). An agent's ask for the owner on its desktop or phone (the run's `pending.kind`
+`computer`) is told as `question`.
 
 Messages are signed by the [Standard Webhooks](https://www.standardwebhooks.com) spec, so a receiver verifies them
 with any of its libraries: `webhook-id` (the same on every try of a message, so it is the receiver's idempotency key),
@@ -6824,15 +6831,39 @@ The server, the store's relay and the runner carry ciphertext alone.
    `packages/serve/test/fixtures/model-login-envelope.json` holds a vector to check an implementation with: fixed keys and
    nonce, the binding's text, the shared secret, the derived key, the envelope they make, and bindings and a key it must
    not open under.
-5. **Fail closed.** The turn fails, before its CLI starts or mid-turn, with cause `harness_signin` and a typed code as
-   the first words of the run's error, when: the server has no launch hook (`model_login_no_host`); the host does not
-   know the kind (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in
-   10 s, another status, an answer not in its shape, or one the server did not seal for this ask on its way through the
-   store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
+5. **Fail closed.** The turn ends, before its CLI starts or mid-turn, on a typed code. The code is the first words of
+   the run's error, with cause `harness_signin`, or `pending.reason` where it stops the turn alone (below). It ends
+   when: the server has no launch hook (`model_login_no_host`); the host does not know the kind
+   (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in 10 s,
+   another status, an answer not in its shape, or one the server did not seal for this ask on its way through the store
+   (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
    minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
    answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
-   A run never falls back to a key or this machine's own Claude Code login, and never runs on none.
+   Three more say that Anthropic refused the request and not the token. The host is asked for no new token:
+   - `model_login_plan_limit`: a limit of the plan is reached. `pending.plan_limit` says which (`limit`) and when it
+     resets (`resets_at`), each when Anthropic said it. The turn ends at the first refusal: nothing is tried again and
+     nothing waits for the reset. An ordinary 429, which names no plan limit, is tried again as before.
+   - `model_login_forbidden`: HTTP 403. The login may not make the request, or its plan does not include the model. The
+     answer does not say which, so the code does not guess.
+   - `model_login_model_unavailable`: HTTP 404 for the model. There is no such model, or this login has no access to it.
+
+   **Two of these stop the turn and not the run**: `model_login_plan_limit` and `model_login_token_refused`. Waiting, or
+   signing in again on the same connection at the same `generation` (the run keeps asking for the one it started with),
+   mends them. The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
+   go. It has no `error`: `pending` is `{"kind": "stopped", "reason": "<the code>", "message": "..."}`, with
+   `plan_limit` for a reached limit. A person's stop has no `reason`. The `run.needs_input` webhook carries
+   `pending.kind` and `pending.reason`. A message starts the next turn on the kept conversation, and a tool call that
+   ended is not run again. A message sent while the limit still holds stops the same way. The stopped turn's usage is
+   final while the run waits, and `completed_turn` names the turn for `follow_up_after`. Every other code fails the run,
+   and a failed run takes no message.
+
+   `GET /runs/{id}` says where the plan stands under `plan_limit`, whether or not the run failed: `limit`, `status`
+   (`allowed`, `allowed_warning` or `rejected`), `used_percent` (0 to 100) and `resets_at`. Only `status` is always
+   there. Anthropic mostly sends the percent only near a limit, so no `used_percent` means unknown, not zero. It is
+   written as a turn ends, so it is as old as the run's last turn, and it names no account.
+   A run never falls back to a key or this machine's own Claude Code login, and never runs on none. Only its host can
+   move it to a key, by asking for it (item 8).
 6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
    is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
@@ -6843,10 +6874,34 @@ The server, the store's relay and the runner carry ciphertext alone.
      the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
      hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
      A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
-     or 529 ends the turn or is tried again on the same token, as before.
+     or 529 ends the turn (item 5 has the codes) or is tried again on the same token.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.
+8. **Moving to a model key.** A host can continue a run on a key of its own, for example when the plan's limit is reached
+   and the person would rather pay than wait (`features.model_login_move`):
+
+   ```sh
+   curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+     -H "content-type: application/json" -H "idempotency-key: $KEY" \
+     -d '{"content": "Go on.", "model_access": {"kind": "model_key"}, "model_key": "<a model key>"}'
+   ```
+
+   It is the same run: its conversation, files and Claude model stay. From this message's turn on it is a run on a key
+   like any other. The host is asked for no login again, a runner that restarts included; the web tools rank as the
+   agent and the server say; and the cap and the cost count what the key spends. The login's turns stay at zero. Later
+   messages take a `model_key` as on any run, with no `model_access`.
+   - **Who and when.** A server token alone (403 `model_access_server_token`), once and in this direction only, between
+     turns: a run that waits for a message or is done. One whose turn has not ended answers 412, a failed or cancelled
+     one 409. `follow_up_after` and `expected_turn_id` work with it.
+   - **The key is checked first.** The run's model must go through the model gateway at `AGENT_MODEL_BASE_URL`, and the
+     gateway must list the model to this key (`GET /v1/models`). A key it refuses, or lists other models to, is 422
+     `model_access_key_model` at `model_key`, and nothing is written. A list that can't be read refuses nothing.
+   - **A retry.** Under the same `Idempotency-Key` it answers as the first did. A second move is 409 with
+     `details.reason` `model_access_moved`.
+   - **Who paid.** `GET /runs/{id}` has `model_payer`: `{"now": "host_login"}`, or once moved `{"now": "model_key",
+     "moved": {"after_turn", "message_id", "at"}}`. Every turn up to and with `after_turn` (its `completed_turn`) ran on
+     the login. The usage lines of those turns have `billing` `plan` and `usd` 0.
 
 #### A sealed model login kept on the workspace's disk
 

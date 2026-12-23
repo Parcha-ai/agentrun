@@ -2,7 +2,7 @@ import type { Revision } from "../agent-rows.js";
 import { HANDED_SECRET_FIELDS } from "../body-fields.js";
 import { composioMadeKey, composioPerRun } from "../composio-made.js";
 import { ownersComposioUsers, ownersUser } from "../composio-owners.js";
-import { COMPOSIO_PER_RUN, type ComposioControl } from "../composio-preset.js";
+import { COMPOSIO_PER_RUN, type ComposioControl, composioServerId } from "../composio-preset.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { RETIRED_MAX, retiredValues } from "../handed-values.js";
 import { RUN_LEARNING_FOLLOW_UP_NEEDS_KEY } from "../learning-setting.js";
@@ -11,7 +11,7 @@ import type { McpServersOverStore } from "../mcp-servers-store.js";
 import { getMcpServer } from "../mcp-store.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, undeclaredKeys } from "../run-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { HOST_LOGIN_KEY, modelKeyMisfit, modelKeyOf, modelKeyRequired, runModelOrigin, serverKeyMissing } from "../run-model-key.js";
+import { HOST_LOGIN_KEY, type ModelKeyTarget, modelKeyMisfit, modelKeyOf, modelKeyRequired, runModelOrigin, serverKeyMissing } from "../run-model-key.js";
 import { MODEL_ACCESS_CODES } from "../model-access.js";
 import { runTokenOf } from "../onepassword/run-token.js";
 import type { StartOptions } from "../runs-over-store.js";
@@ -90,7 +90,11 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
           if (!perRunComposio) issues.push({ field, reason: "not_an_option", message: `The MCP server ${server} is not a per-run Composio server: only one saved through the Composio preset with user_id "${COMPOSIO_PER_RUN}" takes a Composio account from a run.` });
           else if (refused) issues.push(refused);
           else if (!options.apiOnly && by === "token" && ownersUser((owners ??= await ownersComposioUsers(store)), entry.composio.user_id)) issues.push({ field: `${field}.composio_user_id`, reason: "not_allowed", message: "That composio_user_id is a Composio user the owner connects on this install: a run the API token starts or messages binds its own person's Composio user, never the owner's." });
-          else auth[server] = { composio: { ...entry.composio, by }, origin: new URL(row.url).origin };
+          else {
+            const serverId = composioServerId(row.url);
+            if (!serverId) issues.push({ field, reason: "not_an_option", message: `The saved address of ${server} has no Composio server ID.` });
+            else auth[server] = { composio: { ...entry.composio, by, scope: { workspace: target ?? null, serverId } }, origin: new URL(row.url).origin };
+          }
         } else if (row.auth === "per_run") auth[server] = { headers: entry.headers, origin: new URL(row.url).origin };
         else issues.push({ field, reason: "not_an_option", message: perRunComposio ? `The MCP server ${server} takes a Composio account from each run, not headers: send {"composio_user_id": "<user>", "connected_account_id": "ca_..."} (the account optional).` : `The MCP server ${server} keeps its own credential (auth ${row.auth}): only a per_run server takes one from a run.` });
       }
@@ -138,13 +142,14 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  key its template declared and this host does not hold (its last turn's end erased them) is refused, 409, nothing
    *  written. A value the run held that the message replaces is kept sealed as `retired`, only to be cut, until the turn's
    *  end erases the seal; where what the run holds does not open here, or past RETIRED_MAX values replaced, the seal says
-   *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). */
-  async function messageSeal(run: { id: string; kind: string }, handed: Handed): Promise<LaunchSealed | undefined> {
+   *  so (`lost`), and the run is withheld until its end, which counts nothing (handed-values.ts launchValuesOf). `moved`:
+   *  where its model requests go once this message moved the run to a model key (model-access-move.ts), over its launch's. */
+  async function messageSeal(run: { id: string; kind: string }, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined> {
     const launch = readLaunchBody((await store.runs.launch(run.id)).body);
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
     // words): nothing to seal, and no key check answers before that refusal (its launch pins no model to check).
     if (launch?.hold?.refused) return undefined;
-    const target = { kind: run.kind, model: launch?.model, native: Boolean(launch?.native), ...(launch?.modelAccess ? { hostLogin: true as const } : {}) };
+    const target: ModelKeyTarget = moved ?? { kind: run.kind, model: launch?.model, native: Boolean(launch?.native), ...(launch?.modelAccess ? { hostLogin: true as const } : {}) };
     if (handed.model !== undefined) {
       const why = modelKeyMisfit(getEnv(), target);
       if (why) throw misfit(why);

@@ -3038,7 +3038,7 @@ test("a synced folder is copied while its computer stays in use, before the fina
   assert.equal(await a.finalSync.copy(), undefined);
 });
 
-test("a call that changes the folder while the copy before the look-back runs waits for it and answers its own result; once the copy is past its deadline, it fails at once", async (t) => {
+test("a call that changes the folder while the copy before the look-back runs waits for it and answers its own result; once the copy was given up, it fails at once", async (t) => {
   const { FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
   const one = await syncedServer();
   const a = await one.claim(4);
@@ -3063,8 +3063,13 @@ test("a call that changes the folder while the copy before the look-back runs wa
     void a.finalSync.copy();
     for (let turn = 0; turn < 200 && !asked; turn++) await new Promise((resolve) => setImmediate(resolve));
     assert.equal(asked, true, "the copy waits on the disk");
+    let late;
+    const after = client.call("files.mkdir", { path: "/workspace/after" }).then((answer) => (late = answer));
     t.mock.timers.tick(FINAL_SYNC_MS);
-    const late = await client.call("files.mkdir", { path: "/workspace/after" });
+    for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(late, undefined, "a copy not given up yet is still waited for");
+    a.finalSync.copyLeft();
+    await after;
     assert.equal(late.ok, false);
     assert.match(late.error.message, /ran, but the run's folder could not be made durable/);
   } finally {
@@ -3100,7 +3105,7 @@ test("a park after a final sync that landed, whose keep's own sync never answers
     t.mock.timers.reset();
   }
   assert.deepEqual(parked, { kept: false }, "the park answered at the bound, keeping nothing");
-  assert.deepEqual(await a.finalSync.lostAtKeep(), { code: "timeout" }, "why, for the loop's park to say on the run");
+  assert.deepEqual(await a.finalSync.lostAtKeep(), { code: "timeout", late: true }, "why, for the loop's park to say on the run");
   assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no row");
   assert.deepEqual(deletes(one.account), ["c1"], "the computer went");
 });
