@@ -741,7 +741,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // region with no serverless exec, in the run's computer once it mounts the folder (below, checkoutWhereNoExec).
   // Advertise a push only when the shell can receive the operator token.
   const bashPolicy = bashPolicyOf(body.toolSettings);
-  const commandGrants = commandGrantsAllowed(deps.env, bashPolicy);
+  const commandGrants = deps.commandGrants ?? commandGrantsAllowed(deps.env, bashPolicy);
   const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && commandGrants };
   let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });

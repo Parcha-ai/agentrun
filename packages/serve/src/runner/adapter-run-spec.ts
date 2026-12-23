@@ -237,6 +237,8 @@ export interface AdapterSpecDeps extends DirectDeps {
    *  the run's own process (run-child.ts): taken as it is there, never capped again on settings read later, so the run's
    *  tools and the keys it was handed are of one reading. Absent: the claim caps its launch itself. */
   readonly claimedPlane?: RunLaunch["plane"];
+  /** The runner's decision for a child process. In-process claims read the runner's environment directly. */
+  readonly commandGrants?: boolean;
   /** The claim's run row and revision as its runner read them at the claim (run-child-host.ts), handed to the run's own
    *  process with its start (run-child.ts): its loop's choice and its spec take them from here (runAndRevision), never
    *  over the channel again. Absent: each reads them from the store. */
@@ -933,7 +935,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // no command: the checkout waits for the run's computer (below, checkoutWhereNoExec).
   // Advertise a push only when the shell can receive the operator token.
   const bashPolicy = bashPolicyOf(body.toolSettings);
-  const commandGrants = commandGrantsAllowed(deps.env, bashPolicy);
+  const commandGrants = deps.commandGrants ?? commandGrantsAllowed(deps.env, bashPolicy);
   const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && commandGrants };
   let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
