@@ -447,6 +447,35 @@ test("a sub-agent's script is a row of its own on the host's record, and one in 
   await a.close();
 });
 
+for (const deep of ['/root/child_a', '/root/child_a/child_b']) {
+  test(`a script of ${deep} a crash cut ends failed on the host's record after the restart`, { skip, timeout: 60_000 }, async (t) => {
+    const [opened, ended] = [[], []];
+    const ownCalls = { opened: async (exec) => void opened.push(exec), nestedIn: () => {}, ended: async (exec, _output, failed) => void ended.push([exec, failed]) };
+    let running;
+    const reached = new Promise((resolve) => (running = resolve));
+    const w = world(t, CODE, async (who, k) => {
+      if (w.crashed) return [words('done')];
+      if (who === deep) return [lookupBy(CODE, 'x')];
+      return k === 0 ? [spawn(who === ROOT ? 'child_a' : 'child_b', 'all')] : [agent('wait_agent', { timeout_ms: 60_000 })];
+    }, { ownCalls, call: (_args, { signal }) => (running(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true }))) });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await reached;
+    w.crashed = true;
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    assert.deepEqual([opened.length, ended], [1, []]);
+    const b = await w.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await until(() => ended.length > 0, 5_000);
+    assert.deepEqual(ended, [[opened[0], true]]);
+    await b.close();
+  });
+}
+
 test("a sub-agent started with a history that holds a script a restart answered fails nothing", { skip, timeout: 60_000 }, async (t) => {
   let running;
   const reached = new Promise((resolve) => (running = resolve));

@@ -885,6 +885,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // A call's images and value are taken from either (code-mode.ts `take`).
       let rpc!: AppServer;
       const { serial: bridge, fan: fanBridge } = toolBridges(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
+      /** The calls whose `function_call` (or `custom_tool_call`) line is in the log: what the barrier looks for. */
+      const logged = new Set<string>();
+      for (const line of lines) {
+        const id = callIdOf(line);
+        if (id) logged.add(id);
+      }
       const children = options.subagents ? new Children({
         ctx,
         machine,
@@ -967,12 +973,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       let turnEnds = 0;
       let stream = '';
       let threadId = '';
-      /** The calls whose `function_call` (or `custom_tool_call`) line is in the log: what the barrier looks for. */
-      const logged = new Set<string>();
-      for (const line of lines) {
-        const id = callIdOf(line);
-        if (id) logged.add(id);
-      }
 
       /**
        * The tail failed: the file was replaced or shrank (tampered with), or
