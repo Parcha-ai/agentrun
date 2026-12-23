@@ -5,6 +5,9 @@
 // mark moved is read again. So a key revoked, a tool denied or a secret replaced on one server holds on the others within
 // about that time.
 //
+// One server serves a store at a time today (its owner lock), so nothing else writes these yet: this is one of the things
+// that must hold before that lock can go.
+//
 // A part's mark is read before the part is, so a write that lands between the two moves the mark again and the next look
 // reads it. A part that could not be read keeps its old mark, and the next look tries it again. Two writes of one row in
 // one millisecond leave one mark, so every FOLLOW_ALL_MS each part is read whatever its mark says.
