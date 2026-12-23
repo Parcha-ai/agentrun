@@ -73,12 +73,10 @@ export interface ChildrenDeps<T> {
 export class Children<T> {
   private readonly known = new Map<string, Child<T>>();
   private readonly waiting = new Map<string, Set<() => void>>();
-  /** Whose each call is, as the CLI's hook said: a sub-agent's id, or undefined for the main conversation. */
-  private readonly callers = new Map<string, string | undefined>();
+  /** Whose each call is, as the CLI's hook said: a sub-agent's id and the run it came in, or undefined for the main conversation. */
+  private readonly callers = new Map<string, { id: string; run?: string } | undefined>();
   /** What each `Agent` call asked for beside its work. */
   private readonly asked = new Map<string, { name?: string; effort?: string }>();
-  /** The names a sub-agent may be sent a message by, beside its id. */
-  private readonly names = new Set(['main']);
   /** The sub-agents the last process was lost under, and those whose answer it never handed on. */
   readonly cut: string[] = [];
   private readonly unheard: string[] = [];
@@ -87,7 +85,6 @@ export class Children<T> {
     const records = new Map(deps.journal.records<ChildRecord>(CHILD_STREAM).map((r) => [r.data.id, r.data] as const));
     for (const record of records.values()) {
       this.known.set(record.id, { record, talk: deps.open(record.id), state: record.working ? 'unknown' : 'idle', background: false });
-      if (record.name) this.names.add(record.name);
       if (record.working) this.say(record.id);
       if (record.told) continue;
       if (record.working) this.cut.push(record.id);
@@ -106,15 +103,24 @@ export class Children<T> {
 
   /** The hook of a call: whose it is. */
   async join(callId: string, agentId: string | undefined): Promise<T | undefined> {
-    this.callers.set(callId, agentId);
-    return agentId === undefined ? undefined : this.talk(agentId);
+    if (agentId === undefined) return void this.callers.set(callId, undefined);
+    const talk = await this.talk(agentId, true);
+    // One that does not work now was stopped already.
+    this.callers.set(callId, { id: agentId, run: this.running(agentId) ?? 'stopped' });
+    return talk;
   }
 
   /** What the call `callId` runs through: undefined for the main conversation's. Rejects for one no hook named. */
   async caller(callId: string): Promise<T | undefined> {
     if (!this.callers.has(callId)) throw new Error('The harness did not say which conversation the call is from');
-    const id = this.callers.get(callId);
+    const id = this.callers.get(callId)?.id;
     return id === undefined ? undefined : this.talk(id);
+  }
+
+  /** The run the call `callId` of the sub-agent `id` came in: a call a tool makes inside its own came with that one, and
+   *  one a restart asks about again, which no hook names, comes in the run there is now, if any. */
+  cameIn(id: string, callId: string): string | undefined {
+    return this.callers.get(callId.split('/')[0]!)?.run ?? this.running(id);
   }
 
   /** Before a request of the sub-agent `id` goes to the model: its start is in the log, so a stop or a restart from here
@@ -144,13 +150,12 @@ export class Children<T> {
     if (tool === 'Agent') {
       if (input.isolation !== undefined) return 'Not run: a sub-agent works in this session\'s own workspace. Start it without `isolation`.';
       const name = str(input.name);
-      if (name) this.names.add(name);
       this.asked.set(callId, { ...(name ? { name } : {}), ...(str(input.effort) ? { effort: str(input.effort)! } : {}) });
       return undefined;
     }
     if (tool !== 'SendMessage') return undefined;
     const to = str(input.to);
-    return to !== undefined && (this.known.has(to) || this.names.has(to)) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
+    return to !== undefined && (to === 'main' || this.known.has(to) || [...this.known.values()].some(({ record }) => record.name === to)) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
   }
 
   private say(id: string, failed?: boolean): void {

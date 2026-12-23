@@ -670,10 +670,13 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                 // A sub-agent's call can come once the turn was stopped, while the CLI ends: nobody is asked about it.
                 if (id !== undefined) ctx.signal.throwIfAborted();
                 if (id === undefined) return gate(call);
-                const run: string | undefined = children?.running(id);
+                // Stopped while the call waited for its turn, or while the gate looked at it.
+                const run: string | undefined = children?.cameIn(id, call.callId);
+                const stopped = () => run !== undefined && run !== children?.running(id);
+                const refused: GateAnswer = { deny: 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.' };
+                if (stopped()) return refused;
                 const answer = await gate({ ...call, conversation: id });
-                // Stopped while the gate looked at it, whatever it was sent since.
-                return answer === 'allow' && run !== undefined && run !== children?.running(id) ? { deny: 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.' } : answer;
+                return answer === 'allow' && stopped() ? refused : answer;
               }
             : undefined;
           // What a sub-agent reads is its own context's: no part of the main turn's budget.

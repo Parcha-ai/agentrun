@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { findClaudeExecutable } from '../dist/binary.js';
+import { Children } from '../dist/children.js';
 import { fakeAnthropic } from '../dist/testing/index.js';
 
 const skip = findClaudeExecutable() ? false : 'Claude Code is not installed';
@@ -210,6 +211,46 @@ for (const more of [false, true]) {
   });
 }
 
+for (const replay of ['never', 'safe']) {
+  test(`a sub-agent's ${replay} call that waits for its other one is not run once it is stopped`, { skip, timeout: 60_000 }, async (t) => {
+    let running;
+    const runs = new Promise((resolve) => (running = resolve));
+    const idle = () => w.events.some((e) => e.type === 'child' && e.state === 'idle');
+    const w = await world(t, async (who, k) => {
+      if (who !== MAIN) return { tools: ['one', 'two'].map((q) => lookupBy(q).tool) };
+      if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+      if (!w.stopping) return (w.stopping = true), await runs, { tool: { name: 'TaskStop', input: { task_id: w.children().get('a').id } } };
+      return { text: 'main done' };
+    }, { replay, call: async () => (running(), await until(idle), 'found') });
+    const a = await w.open();
+    await a.send('go');
+    await completed(a);
+    await a.close();
+    assert.deepEqual([w.ran, w.gated.map(({ args }) => args.q)], [['one'], ['one']]);
+  });
+}
+
+test('a call is held to the run it came in: a stop since, new work since, and a call that comes after the stop', async () => {
+  const journal = { records: () => [], append: () => {}, flush: async () => {} };
+  const children = new Children({ ctx: { live: () => {} }, journal, store: { notified: () => false }, open: () => 'talk', waitMs: 50 });
+  const task = (subtype, run_id, more) => children.observe({ type: 'system', subtype, task_id: 'a', run_id, ...more });
+  const start = (run) => task('task_started', run, { task_type: 'local_agent' });
+  const stop = (run) => task('task_notification', run, { status: 'stopped' });
+  const stopped = (callId) => children.cameIn('a', callId) !== children.running('a');
+  start('r1');
+  await children.join('c1', 'a');
+  assert.deepEqual(['c1', 'c1/nested'].map(stopped), [false, false]);
+  stop('r1');
+  assert.deepEqual(['c1', 'c1/nested'].map(stopped), [true, true]);
+  await Promise.all([children.join('c2', 'a'), new Promise((r) => setTimeout(r, 80))]);
+  assert.ok(stopped('c2'), 'it came once the sub-agent was stopped');
+  // Its start is still on the way when its first call's hook comes.
+  const joined = children.join('c3', 'a');
+  start('r2');
+  await joined;
+  assert.deepEqual(['c1', 'c2', 'c3', 'asked-again'].map(stopped), [true, true, false, false]);
+});
+
 test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (who, k) => {
     if (who === MAIN && k === 0) return { tools: [spawn('a'), spawn('b')] };
@@ -307,7 +348,9 @@ test('a sub-agent is sent a message by its name after a restart', { skip, timeou
 test('a message goes to this session\'s own sub-agents alone, and none works outside its workspace', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (_who, k) => [
     send('someone-else'),
-    { tools: [spawn('a', { isolation: 'worktree' })] },
+    { tools: [spawn('a', { isolation: 'worktree', name: 'never-started' })] },
+    { tools: [spawn('b', { subagent_type: 'no-such-type', name: 'also-not' })] },
+    send('also-not'),
     { tool: { name: 'TaskStop', input: { task_id: 'other' } } },
   ][k] ?? { text: 'done' });
   const a = await w.open();
@@ -316,6 +359,7 @@ test('a message goes to this session\'s own sub-agents alone, and none works out
   const { text } = w.bodies.at(-1);
   assert.match(text, /someone-else.{0,8} is not a sub-agent of this session/);
   assert.match(text, /own workspace/);
+  assert.match(text, /also-not.{0,8} is not a sub-agent of this session/);
   assert.match(text, /No task found/);
   assert.equal(w.children().size, 0);
   await a.close();
