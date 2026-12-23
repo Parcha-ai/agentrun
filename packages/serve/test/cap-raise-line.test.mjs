@@ -155,7 +155,9 @@ const rows = {
     await held.arrived;
     await at.stop();
     held.release();
+    // A raise the runner has taken holds: the Stop after it leaves the raised cap, and nothing more is asked.
     const before = { requests: at.posts().length, spent: (await at.read()).cost.usd };
+    assert.deepEqual([(await at.read()).cost.cap_usd, before.requests], [5, at.asked + 1]);
     await at.send("Call it off.");
     await onlyTheMessage(at, { ...before, lines: 1, words: /Call it off\./ });
     const third = { requests: at.posts().length, spent: (await at.read()).cost.usd };
