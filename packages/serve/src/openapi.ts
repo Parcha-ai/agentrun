@@ -5935,6 +5935,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       ...closed({
         reason: { enum: ["timeout", "computer_gone", "failed"], description: "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason." },
         message: { type: "string", description: "The same in words, to print." },
+        at: { type: ["string", "null"], format: "date-time", description: "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it." },
       }),
       description: "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed.",
       "x-agentrun-serve": "foldersync/1",

@@ -73,7 +73,8 @@ test("the run's view names the newest final sync that did not land by its reason
   await release(() => ({ ok: false, error: { code: "gone", message: PROVIDER_WORDS } }));
   assert.equal((await viewed()).reason, "computer_gone");
   await release(() => ({ ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } }));
-  assert.deepEqual(await viewed(), { reason: "failed", message: (await root.said()).at(-1).data.words });
+  assert.deepEqual(await viewed(), { reason: "failed", message: (await root.said()).at(-1).data.words, at: new Date((await root.said()).at(-1).data.at).toISOString() });
+  assert.ok(Math.abs(Date.parse((await viewed()).at) - Date.now()) < 60_000, "the time it failed");
   await release(() => ({ ok: true, value: undefined }));
   assert.equal((await viewed()).reason, "failed", "a later one that lands takes none back");
 });

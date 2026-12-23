@@ -1218,6 +1218,7 @@ export interface components {
     folder_sync_failed?: {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
+      at: string | null;
     };
     refused_messages?: {
       message_id: string;

@@ -952,6 +952,7 @@ export type Run = {
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message: string;
+    at: string | null;
   };
   refused_messages?: Array<{
     message_id: string;

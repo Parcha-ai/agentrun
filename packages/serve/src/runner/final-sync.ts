@@ -50,7 +50,7 @@ export function finalSyncRelease(final: FinalSync, told: Told): ReleaseHook {
     const timedOut = answered === "late";
     const code = answered === "late" ? "timeout" : answered.code!;
     told.log(logLine("final_sync_failed", { run: told.runId, provider: final.provider, level: "error", code, deadline_ms: deadlineMs }));
-    const data = { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code, timed_out: timedOut, deadline_ms: deadlineMs, provider: final.provider };
+    const data = { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code, timed_out: timedOut, deadline_ms: deadlineMs, provider: final.provider, at: Date.now() };
     await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
   };
 }

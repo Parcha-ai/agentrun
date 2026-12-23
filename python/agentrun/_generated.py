@@ -8158,6 +8158,7 @@ class RunPaidCallsRefusedItem(TypedDict):
 class RunFolderSyncFailed(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
+    at: str | None
 
 
 class RunRefusedMessagesItem(TypedDict):

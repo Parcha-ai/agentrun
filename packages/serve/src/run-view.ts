@@ -60,17 +60,18 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
 }
 
 /** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
-export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string };
+export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null };
 
 /** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
  *  its root says; undefined when every one landed. A later copy that lands takes none back: a park whose copy failed
  *  keeps no computer, so what only that computer held is gone. An entry in the end-of-run turn's range counts too: that
- *  range runs to the run's end, where the last copy is made, and the folder is the run's. The view's
- *  `folder_sync_failed`; the run's own outcome is unchanged by it. */
+ *  range runs to the run's end, where the last copy is made, and the folder is the run's. `at`: when,
+ *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
+ *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; words?: unknown } | null | undefined;
+  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; words?: unknown; at?: unknown } | null | undefined;
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words };
+  return { reason: data.code === "timeout" ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
 }
 
 /** The run's newest usage row, which carries its cost. */

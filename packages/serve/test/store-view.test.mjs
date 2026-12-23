@@ -114,11 +114,13 @@ test("a completed run whose last copy of its files did not land says so in folde
   await conversation(store, claim, { ask: "Write it.", answer: "Written.", usd: 0.25 });
   assert.ok(!("folder_sync_failed" in (await viewOverStore(store, "run-1", deps))), "nothing failed");
   const journal = store.journal(claim);
-  const note = async (code, words) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.folder_sync_failed", data: { words, code, timed_out: code === "timeout", deadline_ms: 15_000, provider: "daytona" } } });
-  await commitWrites(journal, [await note("timeout", "It did not finish within 15 s."), await note("gone", "It failed.")], context);
+  const note = async (code, words, at) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.folder_sync_failed", data: { words, code, timed_out: code === "timeout", deadline_ms: 15_000, provider: "daytona", ...(at === undefined ? {} : { at }) } } });
+  await commitWrites(journal, [await note("timeout", "It did not finish within 15 s.")], context);
+  assert.deepEqual((await viewOverStore(store, "run-1", deps)).folder_sync_failed, { reason: "timeout", message: "It did not finish within 15 s.", at: null }, "a note with no time");
+  await commitWrites(journal, [await note("gone", "It failed.", T0 + 4_000)], context);
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Written.", costUsd: 0.25, endedAt: T0 + 5_000 });
   const view = await viewOverStore(store, "run-1", deps);
-  assert.deepEqual(view.folder_sync_failed, { reason: "computer_gone", message: "It failed." });
+  assert.deepEqual(view.folder_sync_failed, { reason: "computer_gone", message: "It failed.", at: iso(T0 + 4_000) });
   assert.equal(view.status, "completed");
   assert.equal(view.result.final_answer, "Written.");
   assert.equal(view.error, null);
