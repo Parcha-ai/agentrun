@@ -277,6 +277,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
+      // A run that waits for its caller's own key is none of a firing's to open: skipped, once, in the refusal's words.
+      if (error instanceof ApiError && error.code === "model_key_required") return { skipped: error.message };
       // It ended between its write turn's read and its door: read again, a run that completed opens again with the
       // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
       // before it: a run read completed, opened again since, took the queue's door and may have ended once more.

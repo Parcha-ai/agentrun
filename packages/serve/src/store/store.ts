@@ -2900,6 +2900,12 @@ export interface StoreSchemaState {
  *  once a message lowered the run's cap: the run has gone on since its sender read it. Nothing is written. */
 export class CapFenced extends Error {}
 
+/** A reopen that hands no launch secrets, of a run that asked to wait on a spent key: its end erased its caller's key, so
+ *  the turn would run on the server's. Nothing is written. */
+export class RunKeyNeeded extends Error {
+  constructor() { super("This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn."); }
+}
+
 /** The run's `after_message_id`: the id of its newest message (its newest steer that names one and was not refused), and
  *  null while the start alone has opened its turns. */
 export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
