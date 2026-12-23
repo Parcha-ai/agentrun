@@ -241,6 +241,10 @@ describe("AgentEditor, an agent's Jev switch", () => {
     expect(jev(page.host)?.getAttribute("aria-checked")).toBe("true");
     await act(async () => { jev(page.host)!.click(); });
     expect(jev(page.host)!.getAttribute("aria-checked")).toBe("false");
+    // Off is ranking and picking only: the words never say that nothing is sent.
+    const words = jev(page.host)!.parentElement!.textContent;
+    expect(words).toContain("The safety check still runs where this server has it on.");
+    expect(words).not.toContain("nothing is sent");
     await page.click(/^Save revision$/);
     expect(page.saves[0].tool_settings).toEqual({ web_search: { jev: "off" } });
   });

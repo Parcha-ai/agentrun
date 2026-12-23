@@ -12,6 +12,8 @@ import { FAUX_ENV, FAUX_PROVIDER, GATEWAY_KEY_ENV, hostModel, modelKeys, PROVIDE
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { BROWSER_FIELDS, keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "../run-secrets.js";
 import { BUILTIN_OWN_KEYS } from "../harness-table.js";
+import { pageGuardFrom } from "../env-switch.js";
+import { checkOn } from "../web-run.js";
 import { DECISION_KEYS, withoutSecrets } from "../secrets.js";
 import { getSealedKey, getSealedKeys } from "../server-keys.js";
 import { handingBack, PLAN_PROVIDER, planOf, type PlanReader, planReaderOf, withPlan } from "../chatgpt-plan.js";
@@ -83,7 +85,7 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  a model key's name, TypeSafe's (key-words.ts; model.ts PROVIDER_KEYS typesafe), is a decision key (secrets.ts
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
-export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
+export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold" | "modelAccess">, runId?: string): Promise<NodeJS.ProcessEnv> {
   const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
@@ -121,10 +123,17 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const browserComputer = revision.kind === "agentic" && revision.body.computer?.kind === "browser";
-  const jevWeb = !keyless && handsJevWeb(launch.plane ?? {}, working, needs.harness, browserComputer);
+  const webAsksJev = !keyless && handsJevWeb(launch.plane ?? {}, working, needs.harness, browserComputer);
+  // A run on its host's model login is laid no TypeSafe key for its web tools: the server's key may be spent on its page
+  // checks and nothing else (model-access.ts), and whoever holds a key can ask anything of it. The runner keeps it and
+  // answers the run's checks, as on the operator's route: a binding of a guard alone, with no provider to rank, pick or
+  // decide with (held-jev.ts), and none where the guard is off.
+  const keptKey = webAsksJev && launch.modelAccess && jevRoute(working) === "typesafe" ? working[JEV_KEY_ENV] : undefined;
+  const jevWeb = webAsksJev && keptKey === undefined;
   const decision = decisionKeysFor(working, { providers: needs.decisionProviders, parallelWeb: launch.plane ? handsParallel(launch.plane) : false, jevWeb });
   // A decision key is a plain value, as before, under a model key's name too (OpenRouter's, which Jev's nodes use).
   for (const [name, value] of Object.entries(decision)) Object.defineProperty(env, name, { value, enumerable: true, writable: true, configurable: true });
+  if (keptKey !== undefined && pageGuardFrom(env).mode !== "off") bindJev(env, { route: "run_gateway", guard: checkOn(env, keptKey) });
   // The run's own tool keys, sealed with its launch: each one its revision declares, over the server's by the same name.
   // Opened by a runner, which holds the seal key; a run's own process is handed them with the rest of its claim's keys.
   if (runId !== undefined && deps.sealKey && deps.store.runs) {

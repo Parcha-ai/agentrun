@@ -2698,6 +2698,9 @@ When a check cannot fit, gate withholds the content. Shadow and warn record the 
 reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
 Runs in the runner process use the same ceiling for operator decisions and checks. A page held by a
 positive ceiling there can be retried. Operator ranking requires an isolated run with a ranking handle.
+The ceiling holds the checks of the operator routes (`AGENTRUN_JEV_ROUTE`) and those a runner makes for a host-login run
+(below). It does not hold the checks a run makes on a server's own TypeSafe key, with Jev on or off: there `0` does not
+stop them, and turning the guard off does.
 
 A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
 Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
@@ -3508,7 +3511,25 @@ A workflow's model nodes may each run on another tier's model, so a workflow's `
 it is Parallel on the server's key, else keyless Firecrawl, or the provider picked, and a pick of `native` alone is
 unavailable for a workflow.
 
-**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
+**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. It is `shadow` unless set,
+but `off` where `AGENTRUN_WEB_JEV_OFF=1` and it is not set, so a server that set that switch to send TypeSafe nothing
+does not start sending on an upgrade. A mode that is set always applies, and an agent's own `jev: "off"` never changes
+it. `AGENTRUN_WEB_JEV_OFF=1` with neither `AGENTRUN_PAGE_GUARD` nor `AGENTRUN_RESULT_GUARD` set sends TypeSafe nothing
+of a web read or an MCP result (a workflow's own Jev decision nodes still ask it). Set the switch on every runner host
+too, or that host's page guard default (`shadow`) sends page text.
+
+The check runs on the server's TypeSafe key, or the operator's on a hosted service, and is billed to no run. With no
+such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
+`gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
+
+A run on a host's own model login (`model_access`) with Jev off has its reads checked on the server's key where the page
+guard is on (`shadow` is the default). That key is never handed to the run: the runner makes its checks, and with the
+page guard on holds its page and MCP result checks to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run, on TypeSafe's key too. On
+TypeSafe's key with the page guard off, its MCP results are not held to that ceiling: a key saved on the server checks
+them without one, and with the key in the server's environment alone Jev does not check them (the host's own result check
+still runs). With Jev on, such a run with web tools is refused on a server that would rank on its own key, as before.
+
+The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.
 The run redacts the URL and page content before a guard request or its log. In `shadow` and `warn`,
 `web_fetch` sends the URL and first 16,000 characters of body text to TypeSafe when the direct route is
@@ -3539,6 +3560,11 @@ For pages the location omits the URL query and fragment. For `web_search`, the q
 It covers the selected titles, URLs, snippets and any provider answer after ranking and size limits.
 The caller's objective and search queries are excluded as separate fields. A refusal covers the entire
 set. `AGENTRUN_WEB_JEV_OFF` controls ranking independently.
+
+Jev's injection check of an MCP result goes with `AGENTRUN_RESULT_GUARD` (`shadow` unless set); `AGENTRUN_PAGE_GUARD`
+does not govern MCP results. An agent's `jev: "off"` leaves the check as it is. Under `AGENTRUN_WEB_JEV_OFF=1`, Jev is
+asked about MCP results only where `AGENTRUN_RESULT_GUARD` is set to `shadow` or `gate`; the host's own check goes on
+either way.
 
 All windows of one read go to the host together under
 one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
@@ -3607,7 +3633,8 @@ run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
 objective. The page guard also runs on reads without an objective. TypeSafe bills every request to the server's TypeSafe key. To
-keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.16.0`) scores each
+keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1` and leave both guards unset (see
+**Page guard**). Jev (`jev-1.16.0`) scores each
 search's results against its objective and reorders them by that score, keeping every one,
 each with its `relevance` (0 to 1), and a `sift` line saying how they were ranked, or why not (a Jev failure leaves them
 as the provider gave them). It applies wherever the run's own `web_search` runs (Parallel, keyless Firecrawl or Exa,
@@ -3615,16 +3642,18 @@ pi's hosted search), never to a harness's own search inside its CLI. Each Jev ra
 Jev's published price and booked at the cost Jev reported, never above that hold. A `web_fetch` given an objective has
 Jev pick the chunks of the page most likely to hold it, in page order (`found`, each with its `relevance`), its requests
 held and booked the same way. A fetch with no objective keeps the requested part unless the page guard withholds it. A server with only an
-OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns Jev off for every run created while it is
-set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
+OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns ranking and picking off for every run
+created while it is set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
 runner's own switch can add off for the runs that host claims, never turn it back on. `GET /capabilities`' `why` for
-each tool says what it sends TypeSafe, or that Jev is off: for `web_search` `…; Jev (jev-1.16.0) ranks results …; each
+each tool says what it sends TypeSafe, or what is off: for `web_search` `…; Jev (jev-1.16.0) ranks results …; each
 search sends that and each result's URL, title, snippet and published date to TypeSafe …`, for `web_fetch` `…; a fetch given an
 objective sends the page's text and the objective to TypeSafe …`, and for either `…; Jev off: no TypeSafe key` or
-`…; Jev off (AGENTRUN_WEB_JEV_OFF)`.
-An agent's own `jev: "off"` on `web_search` or `web_fetch` (`definition.tool_settings.web_search.jev`) turns Jev off for
-both of that agent's web tools the same way: its runs' planes carry it and no TypeSafe key is handed. `off` is its one
-value; the server's own tool settings refuse it, and leaving it out runs Jev as the server has it.
+`…; Jev off (AGENTRUN_WEB_JEV_OFF)`, or, where the page guard still runs,
+`…; Jev ranking and picking off (AGENTRUN_WEB_JEV_OFF); Jev (jev-1.16.0) checks …`.
+An agent's own `jev: "off"` on `web_search` or `web_fetch` (`definition.tool_settings.web_search.jev`) turns ranking
+and picking off for both of that agent's web tools the same way: its runs' planes carry it. It never turns the safety
+check off: the page guard runs in the server's mode, so its runs are still handed the key where the check needs it.
+`off` is its one value; the server's own tool settings refuse it, and leaving it out runs Jev as the server has it.
 
 | | `claude-agent` | `codex` | pi |
 | --- | --- | --- | --- |
@@ -3752,7 +3781,7 @@ The ceiling covers `web_search` and `web_fetch`, not every way a run reaches the
 - `browser` sends each URL to its provider, and `bash` (`curl`) and MCP or catalog tools reach the web on their own; set
   them to `deny` to stop them.
 - Jev, where it is on, sends a kernel fetch's page text, or a native pi search's query and result URLs, to TypeSafe;
-  `AGENTRUN_WEB_JEV_OFF=1` turns it off.
+  `AGENTRUN_WEB_JEV_OFF=1` turns ranking and picking off, and `AGENTRUN_PAGE_GUARD=off` the page check.
 - A workflow's typed questions on the `parallel` decision provider send the workflow's state to Parallel, which answers
   from live web research, whatever `web_search` says. A server `deny` on `parallel` refuses it to learned workflows; a
   workflow agent's own decision nodes run on it wherever the server holds `PARALLEL_API_KEY`.

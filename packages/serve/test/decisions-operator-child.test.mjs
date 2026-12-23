@@ -689,8 +689,6 @@ test("the host counts unmirrored child tools and model holds without counting mi
 
 for (const [why, options, settings] of [
   ["operator off", {}, { AGENTRUN_PAGE_GUARD: "off" }],
-  ["web Jev off", {}, { AGENTRUN_WEB_JEV_OFF: "1" }],
-  ["launch off", { plane: { jev: "off" } }],
   ["fetch denied", { plane: { web_fetch: "unavailable: denied" } }],
   ["no tools", { tools: [], route: "run_gateway" }],
 ]) test(`the host refuses a child page check before booking when the claim has ${why}`, async t => {
@@ -703,6 +701,24 @@ for (const [why, options, settings] of [
   assert.notEqual(result, "ok");
   assert.equal(f.gw.requests.length, 0);
   assert.equal(await f.operator(), undefined);
+});
+
+for (const [why, options, settings] of [
+  ["web Jev off", { tools: ["web_fetch", "web_search"] }, { AGENTRUN_WEB_JEV_OFF: "1" }],
+  ["ranking off", { tools: ["web_fetch", "web_search"], plane: { jev: "off" } }],
+  ["the agent's jev off", { tools: ["web_fetch", "web_search"], toolSettings: { web_search: { jev: "off" } } }],
+]) test(`with ${why} the runner checks the child's page and refuses its ranking and its free questions`, async t => {
+  const f = await fixture(t, options);
+  Object.assign(f.env, { AGENTRUN_PAGE_GUARD: "gate" }, settings);
+  const got = await f.start(async ({ env, init, ctx, decide, page, outcome, siftRequest }) => {
+    env.AGENTRUN_PAGE_GUARD = "gate";
+    const ranked = await outcome((await init.jev.ranking()).decide(siftRequest("find it", [{ url: "https://example.test", title: "a", snippet: "b" }]), ctx));
+    return { ranked, asked: await outcome(decide()), page: (await page("page")).injection };
+  });
+  assert.equal(got.page, 0.92);
+  assert.equal(got.ranked.code, "invalid_request", JSON.stringify(got));
+  assert.equal(got.asked.code, "invalid_request", JSON.stringify(got));
+  assert.equal(f.gw.requests.length, 1, "the page check alone was sent");
 });
 
 test("a browser claim can still check a page with the operator guard enabled", async t => {

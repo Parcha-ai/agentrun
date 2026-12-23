@@ -1341,7 +1341,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     const { tools, decisionProviders } = await (needs ??= needsOf(revision as Revision));
     if (kind === "decision" && (decisionProviders.includes("jev") || learnsWorkflows(revision.kind, learnedFlows))) return true;
     const { body } = revision as Revision;
-    if (webJevOff(deps.env) || launch.plane?.jev === "off" || agentJevOff(body.toolSettings)) return false;
+    // Jev off for the server, the run or its agent refuses ranking and picking, never the page check.
+    if (kind !== "page" && (webJevOff(deps.env) || launch.plane?.jev === "off" || agentJevOff(body.toolSettings))) return false;
     const allowed = (tool: "web_fetch" | "web_search" | "browser") => tools.includes(tool) &&
       body.toolSettings?.[tool]?.permission !== "deny" && !launch.toolSettings?.[tool] && !isUnavailable(launch.plane?.[tool]);
     if (kind === "decision") return allowed("web_fetch") || allowed("web_search");

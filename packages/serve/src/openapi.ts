@@ -1113,7 +1113,7 @@ const EMAIL_SCOPE = {
 /** agentjev/1: Jev off for an agent's web tools, in its own tool settings (tool-plane.ts agentJevOff). */
 const JEV_OFF = {
   const: "off",
-  description: "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev off for both of this agent's web tools, as AGENTRUN_WEB_JEV_OFF does for every agent: their results are not ranked, a fetch's objective picks no chunks, and a run of it is handed no TypeSafe key and sends TypeSafe nothing. capabilities' why for this agent's web tools then ends with \"Jev off (this agent's setting)\"; with the server's switch on, the server's words. Left out, Jev runs as the server has it.",
+  description: "An agent's own setting on web_search or web_fetch only, never the server's. off on either turns Jev's ranking and picking off for both of this agent's web tools: search results are not ranked and a fetch's objective picks no chunks. It never turns the safety check off: the server's page guard and result guard check what this agent reads as they do for every agent, on the server's TypeSafe key, billed to no run. Left out, Jev runs as the server has it.",
   "x-agentrun-serve": "agentjev/1",
 };
 /** filed-results/1: an MCP tool's file setting (filed-tool.ts), in an agent's own tool settings and a package's mcp need. */
