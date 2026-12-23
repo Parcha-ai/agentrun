@@ -4306,6 +4306,51 @@
     },
     "triggers": []
   },
+  "trigger_holds": {
+    "columns": {
+      "held_until": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "holder": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "key": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "kind": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "trigger_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "trigger_id",
+      "key",
+      "holder",
+      "kind"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "trigger_scopes": {
     "columns": {
       "kind": {

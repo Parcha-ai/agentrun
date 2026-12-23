@@ -2539,3 +2539,54 @@ test("an edit that leaves the clock alone keeps the next time a timer moved on w
   const renamed = await triggers.update(made.id, { name: "renamed" });
   assert.deepEqual([renamed.name, Date.parse(renamed.next_at)], ["renamed", moved]);
 });
+
+test("two servers on one store hand a due firing to the host once, and count each other's toward max_active_runs", async (t) => {
+  const host = await heldHost(t);
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const one = await engine(t, { launchHook: host.launchHook }, { on });
+  const made = await one.triggers.create({ ...hookBody, max_active_runs: 1 });
+  await one.triggers.receive(made.id, "evt-a", "{}");
+  await until(() => host.open.length === 1, "the first server hands a over, and the host holds its answer");
+  // The second server drives what is due as it starts: a, still due while the first has it in hand.
+  const two = await engine(t, { launchHook: host.launchHook }, { on });
+  await two.triggers.receive(made.id, "evt-b", "{}");
+  const [a, b] = ["evt-a", "evt-b"].map((id) => firingKey("webhook", made.id, id));
+  await until(async () => (await on.store.triggers.firing(made.id, b)).waitsOn !== null, "b waits for the trigger's one place");
+  assert.match((await on.store.triggers.firing(made.id, b)).reason, /max_active_runs 1/);
+  // The host starts a's run through the second server before it answers the first's hook.
+  assert.deepEqual(await two.triggers.handedStart({ trigger_id: made.id, firing_id: a }, "a", hostRun(on.store, a, "run-a")), { run_id: "run-a", replayed: false });
+  host.open[0].writeHead(200).end();
+  await sleep(100);
+  assert.deepEqual([host.open.length, (await on.store.triggers.firing(made.id, a)).runId, (await on.store.triggers.firing(made.id, b)).status], [1, "run-a", "due"]);
+});
+
+test("two servers driving two firings at once give a trigger's one place to one of them", async (t) => {
+  const host = await heldHost(t);
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const servers = [await engine(t, { launchHook: host.launchHook }, { on }), await engine(t, { launchHook: host.launchHook }, { on })];
+  for (let round = 0; round < 10; round += 1) {
+    const made = await servers[0].triggers.create({ ...hookBody, name: `inbox-${round}`, max_active_runs: 1 });
+    const before = host.open.length;
+    await Promise.all(servers.map(({ triggers }, i) => triggers.receive(made.id, `evt-${i}`, "{}")));
+    const rows = () => Promise.all([0, 1].map((i) => on.store.triggers.firing(made.id, firingKey("webhook", made.id, `evt-${i}`))));
+    await until(async () => host.open.length > before && (await rows()).some((row) => row.waitsOn !== null), "one handed, the other waiting");
+    assert.equal(host.open.length, before + 1);
+  }
+});
+
+test("a firing in the hand of a server that went down is another's once its hold has passed", async (t) => {
+  const starts = [];
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const { clock, triggers, store } = await engine(t, { start: async (_target, _input, origin) => (starts.push(origin.firing_key), { run_id: "run-1" }) }, { on });
+  const made = await triggers.create(hookBody);
+  const key = firingKey("webhook", made.id, "evt-1");
+  const at = Date.parse("2026-06-01T00:00:00Z");
+  for (const kind of ["drive", "room"]) await store.triggers.hold(made.id, { key, holder: "a-server-gone", kind }, { now: at, until: at + 60_000 });
+  await triggers.receive(made.id, "evt-1", "{}");
+  await until(() => clock.timer !== null, "the timer armed for the firing still due");
+  assert.deepEqual([starts, (await store.triggers.firing(made.id, key)).status], [[], "due"]);
+  await armed(clock, "2026-06-01T00:01:01Z");
+  clock.to("2026-06-01T00:01:01Z");
+  await until(() => starts.length === 1, "its start");
+  assert.deepEqual(starts, [key]);
+});
