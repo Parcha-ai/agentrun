@@ -112,6 +112,25 @@ test("a run waiting on a spent key never goes on on the server's own key: a mess
   assert.ok(!at.posts().some(onOwnKey), "never the server's own");
 });
 
+/** A webhook trigger of conversations on agent `spender` of `server`, and how to send its thread one event: the firing once
+ *  it is no longer due. */
+async function conversationOf(server) {
+  const created = await server.api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "spender", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: secret } = created.body;
+  const event = async (at, text) => {
+    const body = JSON.stringify({ conversation: "T01:C02:1", text });
+    const [msg, stamp] = [`msg_${randomBytes(8).toString("hex")}`, Math.floor(Date.now() / 1000)];
+    const res = await fetch(`${at.baseUrl}/hooks/${id}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": msg, "webhook-timestamp": String(stamp), "webhook-signature": new Webhook(secret).sign(msg, new Date(stamp * 1000), body) }, body });
+    const { key } = await res.json();
+    return until(async () => {
+      const firing = (await at.api("GET", `/triggers/${id}/firings/${key}`)).body;
+      return firing.status !== "due" && firing;
+    }, 30_000, "the firing settled");
+  };
+  return { event };
+}
+
 // The doors besides POST /messages that open a run again, on a server that holds a key of its own.
 const NEEDS_KEY = /spends only its caller's model keys/;
 
@@ -175,19 +194,7 @@ test("a conversation trigger's next event never opens a run started to wait on t
   // The host starts the conversation's run; the server then serves without its hook and delivers the next event itself.
   const at = await behindGateway(t, "pi", { ...OWN_KEY, server: { data, launchHook: { url: hook.url, secret: signing } } });
   api = at.api;
-  const created = await api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "spender", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
-  assert.equal(created.status, 201, JSON.stringify(created.body));
-  const { id, signing_secret: secret } = created.body;
-  const event = async (server, text) => {
-    const body = JSON.stringify({ conversation: "T01:C02:1", text });
-    const [msg, stamp] = [`msg_${randomBytes(8).toString("hex")}`, Math.floor(Date.now() / 1000)];
-    const res = await fetch(`${server.baseUrl}/hooks/${id}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": msg, "webhook-timestamp": String(stamp), "webhook-signature": new Webhook(secret).sign(msg, new Date(stamp * 1000), body) }, body });
-    const { key } = await res.json();
-    return until(async () => {
-      const firing = (await server.api("GET", `/triggers/${id}/firings/${key}`)).body;
-      return firing.status !== "due" && firing;
-    }, 30_000, "the firing settled");
-  };
+  const { event } = await conversationOf(at);
   const opened = await event(at, "First.");
   assert.equal(opened.status, "started", JSON.stringify(opened));
   await at.settle(opened.run_id);
@@ -212,6 +219,33 @@ test("a run started to wait asks its person: the answer brings no model_key and 
   assert.equal(done.status, "completed", JSON.stringify(done));
   assert.ok(at.posts().length === 2 && at.posts().every((post) => post.headers.authorization === `Bearer ${KEY_ONE}`), "the run's own key, both turns");
 });
+
+for (const [on, env, asked] of [["a run started to wait", OWN_KEY.env, { on_model_key_spent: "wait" }], ["a server with no key of its own", {}, {}]]) {
+  test(`a host's own delivery of a conversation's event without a model_key is still 422 on ${on}`, { timeout: 200_000 }, async (t) => {
+    let api, hand;
+    const signing = mintSecret();
+    const hook = await hookServer(t, async (res, sent) => {
+      let ok = true;
+      if (sent.kind === "message") hand = sent;
+      else ok = (await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 1, model_key: KEY_ONE, ...asked, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } })).status < 300;
+      res.writeHead(ok ? 202 : 500, { "content-type": "application/json" }).end("{}");
+    });
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+    const at = await behindGateway(t, "pi", { env, server: { launchHook: { url: hook.url, secret: signing } } });
+    api = at.api;
+    const { event } = await conversationOf(at);
+    const opened = await event(at, "First.");
+    assert.equal(opened.status, "started", JSON.stringify(opened));
+    await at.settle(opened.run_id);
+    const sent = await event(at, "Second.");
+    assert.equal(sent.status, "sent", JSON.stringify(sent));
+    const before = (await at.store.commands(opened.run_id, 0)).length;
+    const delivered = await api("POST", `/runs/${opened.run_id}/messages`, { content: hand.input.content, trigger_firing: { trigger_id: hand.trigger_id, firing_id: hand.firing_id } });
+    assert.deepEqual([delivered.status, delivered.body.error?.code], [422, "model_key_required"], JSON.stringify(delivered.body));
+    assert.equal((await at.store.commands(opened.run_id, 0)).length, before, "nothing is written");
+    assert.equal(at.posts().length, 1);
+  });
+}
 
 test("a learning agent's spent-key wait asks nothing more and learns nothing of the unfinished job", { timeout: 200_000 }, async (t) => {
   const at = await behindGateway(t, "pi", { definition: { learning: { draft_after: 1, serve_after: 1 } } });
