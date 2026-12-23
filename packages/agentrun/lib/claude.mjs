@@ -82,9 +82,9 @@ function frameOf(op, payload) {
 }
 
 /** The run's socket on `socket`, past its 101 (`rest`, what came after it), as the shim reads one: `send`, `close`,
- *  `readyState`, and `message`, `ping` and `close` events. Text messages in (codex.mjs textMessages), each ping answered, a close
- *  answered; text out. Read from the next turn, once the shim listens. Its `close()` ends the connection within CLOSE_MS,
- *  whatever the server does, so a server gone quiet never holds the CLI's exit. */
+ *  `readyState`, and `data` (bytes came), `message`, `ping` and `close` events. Text messages in (codex.mjs textMessages),
+ *  each ping answered, a close answered; text out. Read from the next turn, once the shim listens. Its `close()` ends the
+ *  connection within CLOSE_MS, whatever the server does, so a server gone quiet never holds the CLI's exit. */
 function socketOf(socket, rest) {
   const ws = new EventTarget();
   const fire = (type, fields) => ws.dispatchEvent(Object.assign(new Event(type), fields));
@@ -101,7 +101,7 @@ function socketOf(socket, rest) {
   const read = textMessages((data) => fire("message", { data }), { lost: () => socket.destroy(), onClose: (code, reason) => ((why = { code, reason }), shut()), onPing: (payload) => (socket.write(frameOf(10, payload)), fire("ping", {})) });
   socket.on("error", () => {}).once("close", () => ((ws.readyState = 3), fire("close", why)));
   socket.pause();
-  setImmediate(() => (read(rest), socket.on("data", read).resume()));
+  setImmediate(() => (read(rest), socket.on("data", (chunk) => (fire("data", {}), read(chunk))).resume()));
   return ws;
 }
 

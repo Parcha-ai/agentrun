@@ -82,7 +82,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404. */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
   let status = first;
   const sockets = new Set();
@@ -127,8 +127,9 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     const history = frame(1, JSON.stringify(HISTORY));
     const head = Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     socket.write(historyWith101 ? Buffer.concat([head, history]) : head);
-    // `historyAfterMs`: the history sent that late (a run slow to read its conversation).
-    if (!historyWith101) setTimeout(() => socket.writable && socket.write(history), historyAfterMs);
+    // `historyAfterMs`: the history sent that late (a run slow to read its conversation). `historyCutMs`: in two parts, each that late.
+    if (historyCutMs) [history.subarray(0, 20), history.subarray(20)].forEach((part, n) => setTimeout(() => socket.writable && socket.write(part), (n + 1) * historyCutMs));
+    else if (!historyWith101) setTimeout(() => socket.writable && socket.write(history), historyAfterMs);
     if (closeWith) setTimeout(async () => {
       while (closeWith.once !== undefined && !existsSync(closeWith.once) && socket.writable) await sleep(20);
       if (endsWith) status = endsWith;
@@ -325,6 +326,15 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
   assert.equal(ws.readyState, 1);
   ws.close();
   assert.equal(passing.seen.upgrades.length, 3, "two passing failures, then the socket");
+
+  // Told of bytes as they come, and of the message once it is whole.
+  const slow = await standIn(t, { historyCutMs: 200 });
+  const line = await attachOf(target(slow.base), "/v2/runs/run-7/attach/claude")();
+  const told = [];
+  for (const type of ["data", "message"]) line.addEventListener(type, () => told.push(type));
+  await once(line, "message");
+  line.close();
+  assert.deepEqual(told, ["data", "data", "message"]);
 
   const gone = await standIn(t, { refused: { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "Run run-7 has ended: start a new one." } }) } });
   await assert.rejects(attachOf(target(gone.base), "/v2/runs/run-7/attach/claude", { backoffMs: 50 })(), { status: 404, message: "Run run-7 has ended: start a new one." }, "the status goes with the words: a paused run is told by its 404");

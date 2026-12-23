@@ -43,9 +43,10 @@ function standIn(history = { history: fixture("history.jsonl"), open: false }) {
     setImmediate(() => hub.history && hub.send(hub.history));
     return ws;
   };
-  hub.send = (frame) => hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+  hub.bytes = (ws = hub.sockets.at(-1)) => ws.dispatchEvent(new Event("data"));
+  hub.send = (frame) => (hub.bytes(), hub.sockets.at(-1).dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) })));
   hub.drop = (code) => hub.sockets.at(-1).close(code, "");
-  hub.ping = (ws = hub.sockets.at(-1)) => ws.dispatchEvent(new Event("ping"));
+  hub.ping = (ws = hub.sockets.at(-1)) => (hub.bytes(ws), ws.dispatchEvent(new Event("ping")));
   return hub;
 }
 
@@ -416,6 +417,15 @@ test("pings and nothing else keep a line: it is not cut", async (t) => {
   const hub = standIn();
   await shimOf(t, hub, { silentMs: 200 });
   for (let n = 0; n < 12; n++) (hub.ping(), await quietly(50));
+  assert.equal(hub.sockets.length, 1);
+  assert.equal(hub.sockets[0].readyState, 1);
+});
+
+test("a long message still coming in is no silence, though no ping gets past it", async (t) => {
+  const hub = standIn();
+  await shimOf(t, hub, { silentMs: 200 });
+  hub.ping();
+  for (let n = 0; n < 12; n++) (hub.bytes(), await quietly(50));
   assert.equal(hub.sockets.length, 1);
   assert.equal(hub.sockets[0].readyState, 1);
 });

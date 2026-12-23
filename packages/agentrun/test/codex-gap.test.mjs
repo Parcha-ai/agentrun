@@ -227,8 +227,8 @@ for (const drop of ["close", "lost"]) {
   });
 }
 
-// A line that dies without a word sends no close. The server pings (codex-run-front.ts); the CLI drops a link that has
-// pinged and then gone silent for the limit, and the usual redial follows. The limit here is short.
+// A line that dies without a word sends no close. The server pings; the CLI drops a link that has pinged and then gone
+// silent for the limit, and the usual redial follows. The limit here is short.
 const SILENT = { AGENTRUN_LINE_SILENT_MS: "600" };
 const ENDED = { code: 1000, reason: "the run ended" };
 

@@ -377,11 +377,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       let left = false;
       let watch;
       ws.addEventListener("message", (event) => {
-        if (left) return;
-        heard = Date.now();
-        if (typeof event.data === "string") onFrame(event.data);
+        if (!left && typeof event.data === "string") onFrame(event.data);
       });
-      ws.addEventListener("ping", () => left || ((pinged = true), (heard = Date.now())));
+      // Bytes, not whole messages: a long one still coming in holds the pings behind it, and is no silence.
+      ws.addEventListener("data", () => (heard = Date.now()));
+      ws.addEventListener("ping", () => (pinged = true));
       ws.addEventListener("error", () => {});
       const { code, reason } = await new Promise((resolve) => {
         ws.addEventListener("close", (event) => left || resolve({ code: event.code, reason: event.reason }));
