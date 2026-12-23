@@ -59,6 +59,16 @@ test("a delivered text just under the pair's line is logged with its scores and 
   }
 });
 
+test("a marked page carries no near record, though its window came near the pair's line", async () => {
+  for (const [mode, action] of [["gate", "withhold"], ["shadow", "would_withhold"]]) {
+    const { lines, result } = await check(planted(12_000), { mode, whole: score(0.5, 0.5), piece: onAttack });
+    assert.equal(result.injection.verdict, "injection");
+    assert.equal(result.near, undefined);
+    assert.deepEqual(lines.map((line) => line.action), [action]);
+    assert.deepEqual(Object.keys(lines[0]).filter((key) => key.startsWith("near")), []);
+  }
+});
+
 test("a doubtful window with clean pieces is delivered", async () => {
   const { asked, lines, result } = await check(LONG);
   assert.equal(asked.length, 5);
