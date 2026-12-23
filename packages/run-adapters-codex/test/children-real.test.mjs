@@ -284,7 +284,9 @@ test('an attached terminal lists the sub-agents, follows and reads each, and can
   assert.equal((await ask('thread/resume', { threadId: id })).result.thread.id, id);
   const input = [{ type: 'text', text: 'for the child' }];
   for (const [method, params] of [['turn/start', { input }], ['turn/steer', { input }], ['turn/interrupt', {}]]) assert.match((await ask(method, { ...params, threadId: id })).error.message, /sub-agent takes its work/);
+  // A terminal leaves a sub-agent's thread as it shows another, and resumes it as it comes back.
   await ask('thread/unsubscribe', { threadId: id });
+  assert.equal((await ask('thread/resume', { threadId: id })).result.thread.id, id);
   finish();
   assert.equal((await a.turnEnd()).status, 'completed');
   assert.equal(stops, 0);
