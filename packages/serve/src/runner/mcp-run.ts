@@ -23,7 +23,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
 import { type AskStore, connectorResultCheckOf, LEARNING_JUDGE_KEY, readLearningJudge } from "../learning-judge.js";
-import { resultGuardFrom, webJevOff } from "../env-switch.js";
+import { resultGuardFrom, asksJevOfResults } from "../env-switch.js";
 import { errLine } from "../line-out.js";
 import { JEV_KEY_ENV } from "../decisions.js";
 import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
@@ -259,9 +259,7 @@ export async function resultGuardForClaim(options: ResultGuardClaim): Promise<Se
   const check = await connectorResultCheckOf(settings, options.data);
   if (!check) return undefined;
   const { agentId, labels } = await claimed();
-  // Jev's injection check of an MCP result goes with the result guard, not the page guard. Under AGENTRUN_WEB_JEV_OFF,
-  // once the way to send TypeSafe nothing, it asks only where AGENTRUN_RESULT_GUARD is set.
-  const asksJev = !webJevOff(env) || Boolean(env.AGENTRUN_RESULT_GUARD?.trim());
+  const asksJev = asksJevOfResults(env);
   if (hostedJev(env)) {
     return { runId, agentId, labels, mode, check, decider: asksJev ? hostedGuard(env) : undefined, log: line => errLine(line, "info", runId) };
   }

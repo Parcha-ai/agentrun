@@ -2685,6 +2685,9 @@ When a check cannot fit, gate withholds the content. Shadow and warn record the 
 reason `operator_jev_ceiling`. Off skips the check. A refused decision or ranking fails its step.
 Runs in the runner process use the same ceiling for operator decisions and checks. A page held by a
 positive ceiling there can be retried. Operator ranking requires an isolated run with a ranking handle.
+The ceiling holds the checks of the operator routes (`AGENTRUN_JEV_ROUTE`) and those a runner makes for a host-login run
+(below). It does not hold the checks a run makes on a server's own TypeSafe key, with Jev on or off: there `0` does not
+stop them, and turning the guard off does.
 
 A missing operator key makes operator checks unavailable. A bad route or gateway makes Jev unavailable.
 Neither selection uses a saved gateway, direct TypeSafe key or OpenRouter as a fallback. Capabilities report
@@ -3506,10 +3509,12 @@ The check runs on the server's TypeSafe key, or the operator's on a hosted servi
 such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
 `gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
 
-A run on a host's own model login (`model_access`) with Jev off is checked like any other, on the server's key, where a
-guard is on (`shadow` is the default); set the guard to `off` to send nothing. That key is never handed to the run: the
-runner makes its checks, and on TypeSafe's key too holds them to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run. With Jev on,
-such a run with web tools is refused on a server that would rank on its own key, as before.
+A run on a host's own model login (`model_access`) with Jev off has its reads checked on the server's key where the page
+guard is on (`shadow` is the default). That key is never handed to the run: the runner makes its checks, and with the
+page guard on holds its page and MCP result checks to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run, on TypeSafe's key too. On
+TypeSafe's key with the page guard off, its MCP results are not held to that ceiling: a key saved on the server checks
+them without one, and with the key in the server's environment alone Jev does not check them (the host's own result check
+still runs). With Jev on, such a run with web tools is refused on a server that would rank on its own key, as before.
 
 The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.

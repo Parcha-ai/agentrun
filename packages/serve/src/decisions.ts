@@ -15,7 +15,7 @@ import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
 import { type DecisionProvider, DecisionProviderError } from "@parcha/agentrun-dsl";
 import { openRouterApp } from "@parcha/agentrun-kernel/host";
 import { JEV_MODEL } from "@parcha/agentrun-web";
-import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff } from "./env-switch.js";
+import { pageGuardFrom, WEB_JEV_OFF_ENV, webJevOff, asksJevOfResults } from "./env-switch.js";
 import { FAUX_ENV } from "./model.js";
 import { keyNeeded } from "./key-words.js";
 import { gatewayDecision, HOSTED_JEV_MODELS, hostedJev, hostedModelsOnly, jevGatewayBase } from "./jev-operator.js";
@@ -113,12 +113,21 @@ export function webModelSpends(env: NodeJS.ProcessEnv, jevOff: boolean): boolean
   return handedKeyOf(env, JEV_KEY_ENV) !== undefined;
 }
 
-export function pageGuardStatus(env: NodeJS.ProcessEnv) {
-  const { mode } = pageGuardFrom(env);
+/** Where the server's own check goes under `env`, where `asked` of it at all. */
+function checkRoute(env: NodeJS.ProcessEnv, asked: boolean) {
   const hosted = hostedJev(env);
   const available = hosted ? Boolean(hosted.guard) : isSet(env[JEV_KEY_ENV]);
-  return { mode, route: (webJevOff(env) && mode === "off") || !available ? "unavailable" : hosted ? "operator_gateway" : "direct" } as const;
+  return !asked || !available ? "unavailable" : hosted ? "operator_gateway" : "direct";
 }
+
+export function pageGuardStatus(env: NodeJS.ProcessEnv) {
+  const { mode } = pageGuardFrom(env);
+  return { mode, route: checkRoute(env, !(webJevOff(env) && mode === "off")) } as const;
+}
+
+/** What judges an MCP result's injection under `env` (GET /capabilities' result_guard.injection): the result guard's own
+ *  judge, whatever the page guard's mode. */
+export const resultInjectionRoute = (env: NodeJS.ProcessEnv) => checkRoute(env, asksJevOfResults(env));
 
 /** Where a claim's environment holds the run's own model key for Jev on the gateway route: a reader, asked at each
  *  request, never the key itself (claim-secrets.ts layJevRunKey lays it). A symbol, so no spawn, no JSON and no list of

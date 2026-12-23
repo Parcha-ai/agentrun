@@ -10,11 +10,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CANARY as JEV_KEY } from "./fixtures/faux-jev.mjs";
 import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
-import { paidBookings, toolLedger } from "./support.mjs";
+import { paidBookings, serve, toolLedger, withEnv } from "./support.mjs";
 import { pageGuardFrom } from "../dist/env-switch.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { guardResult } from "../dist/result-guard.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { resultGuardForClaim } from "../dist/runner/mcp-run.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
@@ -177,4 +178,27 @@ test("an MCP result's injection check runs whatever the agent says; under the se
   assert.equal((await guardOf(SERVER_OFF)).decider, undefined, "the switch alone asks Jev nothing");
   assert.equal((await guardOf({ ...SERVER_OFF, AGENTRUN_PAGE_GUARD: "gate" })).decider, undefined, "the page guard does not govern MCP results");
   assert.equal(fake.questions().length, before);
+});
+
+test("capabilities and the startup log name the MCP result's own judge, not the page guard's", async (t) => {
+  const keyed = { TYPESAFE_API_KEY: JEV_KEY };
+  for (const [off, page, result, key, injection] of [
+    ["1", "gate", "gate", keyed, "direct"],
+    ["1", undefined, "shadow", keyed, "direct"],
+    ["1", "gate", undefined, keyed, "unavailable"],
+    ["1", undefined, undefined, keyed, "unavailable"],
+    [undefined, undefined, undefined, keyed, "direct"],
+    [undefined, "off", "gate", keyed, "direct"],
+    ["1", "gate", "gate", {}, "unavailable"],
+    [undefined, "gate", "gate", {}, "unavailable"],
+  ]) {
+    await t.test(`switch ${off ?? "off"}, page guard ${page ?? "unset"}, result guard ${result ?? "unset"}, ${key.TYPESAFE_API_KEY ? "a key" : "no key"}`, async (t) => {
+      const set = { AGENTRUN_WEB_JEV_OFF: off, AGENTRUN_PAGE_GUARD: page, AGENTRUN_RESULT_GUARD: result, TYPESAFE_API_KEY: key.TYPESAFE_API_KEY };
+      withEnv(t, Object.fromEntries(Object.entries(set).filter(([, value]) => value !== undefined)), Object.keys(set).filter((name) => set[name] === undefined));
+      const logs = [];
+      const { api } = await serve(t, { launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() }, log: (line) => logs.push(line) });
+      assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: result ?? "shadow", injection });
+      assert.match(logs.find((line) => line.includes("event=result_guard_config ")), new RegExp(`injection=${injection === "direct" ? "yes" : "no"}\\b`));
+    });
+  }
 });
