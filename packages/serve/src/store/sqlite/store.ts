@@ -73,7 +73,7 @@ import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteVa
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
-import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -2651,7 +2651,7 @@ class SqliteStore implements Store, LeaseStore {
           }
           let acknowledgement;
           if (turn && epoch !== undefined && endedAt !== undefined) {
-            if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended' AND epoch = ? AND ended_at = ? AND purged_at IS NULL", runId, epoch, endedAt)) {
+            if (!await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${followableTurn} AND epoch = ? AND ended_at = ? AND purged_at IS NULL`, runId, epoch, endedAt)) {
               throw new TurnConflict();
             }
             const advanced = await consumeUsageEndCut(tx, {

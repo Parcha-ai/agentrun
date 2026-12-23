@@ -421,6 +421,15 @@ for (const kind of ["stopped", "model_key_spent"]) test(`a ${kind} end waits for
   ]);
 });
 
+test("a turn its run's model login stopped says why in the notice, and none of the words", async () => {
+  const { waits, frame, listeners, deliveries } = watchClaim();
+  listeners.add("hook");
+  frame.view = { ...question, state: "idle", pending: { kind: "stopped", reason: "model_login_plan_limit", message: "model_login_plan_limit: reached", plan_limit: { status: "rejected" } } };
+  assert.equal(await waits.tell({ ...heldRow, state: "stopped", runner: null, endedAt: 1_000 }), true);
+  const pending = { kind: "stopped", reason: "model_login_plan_limit" };
+  assert.deepEqual(deliveries, [["hook", "stopped:1970-01-01T00:00:01.000Z", { ...firstNotice, pending }, pending]]);
+});
+
 test("a browser handover uses the time it was asked even if the timeline still shows an earlier question", async () => {
   const { poll, frame, listeners, deliveries } = watchClaim();
   const browser = { ...heldRow, summary: "Waiting for you in the browser" };

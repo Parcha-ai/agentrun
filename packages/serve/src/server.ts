@@ -333,6 +333,7 @@ import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { embeddedGrantsFrom, grantedDevice, grantsEmbedded, reservedPairing, retiredReservation } from "./workspace/embedded-grant.js";
 import { type AttachTiming, ATTACH_TOKEN_PREFIX, bearerOf as deviceBearer, createAttachRoutes, liveRelays, pairedView, sha256Hex } from "./computer-attach.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
+import { PairedPresence } from "./workspace/paired-presence.js";
 import { readRoute } from "./workspace/paired-route.js";
 import { computerToolDefs, hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
@@ -1514,7 +1515,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A handoff stands by on the Postgres owner lock alone: a SQLite store is one file one server opens.
   if (options.handoff && onSqlite) throw new TypeError(`${HANDOFF_ENV}=1 applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store is one file, which a second server never opens beside the first. Unset ${HANDOFF_ENV}.`);
   if (options.sharedStore) {
-    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, sealKeyGiven: Boolean(handedSecret(SEAL_KEY_ENV)?.trim()), pairedDevices: Boolean(process.env.AGENTRUN_EMBEDDED_GRANT || process.env.AGENTRUN_EMBEDDED_GRANTS) });
+    const problem = sharedStoreProblem({ postgres: !onSqlite, migratesItself: migrateMode(process.env) !== "off", apiOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, tokenGiven: options.token !== undefined || (options.tokens?.length ?? 0) > 0, sealKeyGiven: Boolean(handedSecret(SEAL_KEY_ENV)?.trim()) });
     if (problem !== undefined) throw new TypeError(problem);
   }
   const store = await whileReplaced(() => (options.openStore ?? openStore)({
@@ -1627,6 +1628,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, hub: attachHub, embeddedGrant, machinesOnly: options.apiOnly === true, runnerApart: options.runnerApart === true, relayed: relayedNow,
     relay: { runners: store.runners, reach },
     beside,
+    ...(options.sharedStore ? { presence: new PairedPresence(store.settings, randomUUID()) } : {}),
     ...(options.attachTiming ? { timing: options.attachTiming } : {}),
     log: attachLog,
   });
@@ -2201,7 +2203,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Archil's sandboxes in Mode 2's region (archil-settings.ts archilProviderSettings), read at each call as the claim reads it.
     settings: async () => archilProviderSettings(await loadArchilSettings(store, process.env)),
     // Each with its route (who holds it, on which runner, and why a route was refused), and online while relayed.
-    paired: { rows: () => store.pairedComputers.list(), viewOf: async (row, serves, runsRefused) => pairedView(row, attachHub, serves, runsRefused, await readRoute(store.settings, row.id), attach.relayedTo(row.id) !== undefined) },
+    paired: { rows: () => store.pairedComputers.list(), viewOf: async (row, serves, runsRefused) => pairedView(row, attachHub, serves, runsRefused, await readRoute(store.settings, row.id), attach.relayedTo(row.id) !== undefined || (await attach.elsewhere(row.id)) !== undefined) },
     runnerApart: options.runnerApart === true,
     relayed: relayedNow,
     ...(options.faux
@@ -2236,6 +2238,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A paired computer is one more provider of the registry (workspace/attached-computers.ts), ready while its driver is
   // attached: to this process's hub, or relayed to the runner that holds a run of it. `noFolder`: a computer held with no
   // agent (POST /v2/computers/held), which holds no run's folder in either mode (resolve-computer.ts resolveComputer).
+  /** Whether a reserved board is in this server's hub, or another's. One a relay carries is not: a relay can be open
+   *  before the runner accepts the board's hello. */
+  const boardOnline = async (id: string): Promise<boolean> => attachHub.online(id) || (await attach.elsewhere(id)) === "hub";
   const pairedAllowed = async (workspace: string | null | undefined, setting: { kind: string; provider: string }) =>
     grantsEmbedded(embeddedGrant, workspace, setting) && !!grantedDevice(embeddedGrant, await store.pairedComputers.get(setting.provider));
 
@@ -2245,7 +2250,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     } = {}) => {
     const paired = await store.pairedComputers.list();
     const row = paired.find((one) => one.id === setting.provider);
-    const offline = row ? pairedRefusal(row, { online: (id) => attachHub.online(id) || attach.relayedTo(id) !== undefined }) : undefined;
+    const attached = row !== undefined && (attachHub.online(row.id) || attach.relayedTo(row.id) !== undefined || (await attach.elsewhere(row.id)) !== undefined);
+    const offline = row ? pairedRefusal(row, { online: () => attached }) : undefined;
     if (offline) return { refused: offline };
     const defaults = await loadArchilSettings(store, process.env);
     const check = async (target?: { region: string }) => {
@@ -4887,7 +4893,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             const { computer: provider, profile } = grant;
             const row = await store.pairedComputers.get(provider);
             const status = !row ? "unpaired" : retiredReservation(grant, row) ? "retired" :
-              !grantedDevice(embeddedGrant, row) ? "unavailable" : attachHub.online(provider) ? "online" : "offline";
+              !grantedDevice(embeddedGrant, row) ? "unavailable" : (await boardOnline(provider)) ? "online" : "offline";
             return { provider, profile, status };
           }));
           return send(res, 200, { devices }, { "cache-control": "no-store" });
@@ -4915,8 +4921,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           await attach.remove(row.id);
           return void res.writeHead(204, { "cache-control": "no-store" }).end();
         }
-        // A relay can be open before the runner accepts the board's hello.
-        return send(res, 200, { provider: row.id, online: attachHub.online(row.id) });
+        return send(res, 200, { provider: row.id, online: await boardOnline(row.id) });
       }
       case "listComputers":
       case "saveComputerKeys":

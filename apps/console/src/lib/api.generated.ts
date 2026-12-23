@@ -1209,6 +1209,12 @@ export interface components {
       reason: "host_login";
       message: string;
     };
+    plan_limit?: {
+      limit?: string;
+      status: "allowed" | "allowed_warning" | "rejected";
+      used_percent?: number;
+      resets_at?: string;
+    };
     github?: "operator";
     egress?: "open";
     cap_pricing?: "expected";
@@ -1349,6 +1355,14 @@ export interface components {
       expires_at: string;
     } | {
       kind: "stopped";
+      reason?: string;
+      message?: string;
+      plan_limit?: {
+        limit?: string;
+        status: "allowed" | "allowed_warning" | "rejected";
+        used_percent?: number;
+        resets_at?: string;
+      };
     } | {
       kind: "model_key_spent";
       said: string;
@@ -2010,6 +2024,14 @@ export interface components {
       expires_at: string;
     } | {
       kind: "stopped";
+      reason?: string;
+      message?: string;
+      plan_limit?: {
+        limit?: string;
+        status: "allowed" | "allowed_warning" | "rejected";
+        used_percent?: number;
+        resets_at?: string;
+      };
     } | {
       kind: "model_key_spent";
       said: string;

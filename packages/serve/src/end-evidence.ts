@@ -4,6 +4,8 @@ import { CAP_TOLERANCE } from "./cap.js";
 import { providerStatus } from "./key-refusal.js";
 import { LEARNING_LABEL } from "./learning.js";
 import type { errorOfRow } from "./run-failure.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
+import { MODEL_LOGIN_FAILURES, modelLoginStop } from "./model-access.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
 import type { FailureCause } from "./runner/failure-cause.js";
@@ -119,6 +121,25 @@ export function fallbackFailure(summary: string | null, stop?: EndData["stop"]):
 interface FailedRun {
   readonly failureCause?: FailureCause;
   readonly launch: RunLaunch | undefined;
+  readonly planLimit?: PlanLimit;
+}
+
+/** A plan's standing as a run's read says it (openapi planlimit/1): its reset time as a date. */
+export const planLimitBody = ({ limit, status, usedPercent, resetsAt }: PlanLimit) => ({
+  ...(limit === undefined ? {} : { limit }),
+  status,
+  ...(usedPercent === undefined ? {} : { used_percent: usedPercent }),
+  ...(resetsAt === undefined ? {} : { resets_at: new Date(resetsAt).toISOString() }),
+});
+
+/** Beside `pending` kind stopped, where the run's model login stopped the turn and no person did (its end's summary starts
+ *  with the login's code, modelLoginStop): the code, its words (`message`, undefined on a withheld run) and the plan's
+ *  limit it reached. Empty for a person's stop. */
+export function loginStopOf(run: FailedRun, summary: string | null, message: string | undefined): { reason?: string; message?: string; plan_limit?: ReturnType<typeof planLimitBody> } {
+  const reason = run.launch?.modelAccess ? modelLoginStop(summary) : undefined;
+  if (reason === undefined) return {};
+  const limit = reason === MODEL_LOGIN_FAILURES.planLimit && run.planLimit?.status === "rejected" ? { plan_limit: planLimitBody(run.planLimit) } : {};
+  return { reason, ...(message === undefined ? {} : { message }), ...limit };
 }
 
 /** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),

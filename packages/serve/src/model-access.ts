@@ -67,8 +67,8 @@ export const MODEL_ACCESS_CODES = {
   noSource: "model_login_unavailable",
 } as const;
 
-/** Why a turn on its host's login got no token (runner/host-model-login.ts, learning-judge.ts modelLoginOf): each a
- *  claim's typed refusal (failure `harness_signin`), its code the first words of its message. Never a fall to a key,
+/** Why a turn on its host's login got no token (runner/host-model-login.ts, learning-judge.ts modelLoginOf), or was
+ *  refused on one it got: each a claim's typed refusal (failure `harness_signin`), its code the first words of its message. Never a fall to a key,
  *  never a retry later on none. */
 export const MODEL_LOGIN_FAILURES = {
   /** The server has no launch hook to ask, or its row can't be read. */
@@ -86,6 +86,13 @@ export const MODEL_LOGIN_FAILURES = {
   expired: "model_login_expired",
   /** The host answered with the very token the provider refused, or the provider refused the new one, too. */
   tokenRefused: "model_login_token_refused",
+  /** A limit of the login's plan is reached: the run's `pending` names it and when it resets. */
+  planLimit: "model_login_plan_limit",
+  /** The provider answered 403: the login may not make the request, or its plan does not include the model. The answer
+   *  does not say which. */
+  forbidden: "model_login_forbidden",
+  /** The provider answered 404 for the model: no such model, or none this login has. */
+  modelUnavailable: "model_login_model_unavailable",
   /** What opened is not a token in its shape. */
   malformed: "model_login_malformed",
   /** The runner was asked for a run that is not on its host's login, or with a key not in its shape, or for a claim
@@ -98,6 +105,15 @@ export const MODEL_LOGIN_FAILURES = {
 /** Whether a turn's error is one of a host's login (MODEL_LOGIN_FAILURES, its first word): this server's own words, which
  *  the run's error keeps at its start and whose cause is `harness_signin`, mid-turn as before its CLI starts. */
 export const endedOnModelLogin = (error: string | undefined): boolean => error !== undefined && Object.values(MODEL_LOGIN_FAILURES).some((code) => error.startsWith(`${code}: `));
+
+/** The failures a person mends on the same connection, by waiting or by signing in again, and that only a turn under way
+ *  can end on: the turn ends and the run stands as at a person's stop, so a message goes on with it. Every other one fails
+ *  the run. An expired answer is among those: it refuses a claim before its turn takes its message, so a run left standing
+ *  would be claimed for that message again at once. */
+export const MODEL_LOGIN_STOPS: readonly string[] = [MODEL_LOGIN_FAILURES.planLimit, MODEL_LOGIN_FAILURES.tokenRefused];
+
+/** The code of a turn's error, or of the summary of the end it gave its run, that leaves the run standing (MODEL_LOGIN_STOPS). */
+export const modelLoginStop = (error: string | null | undefined): string | undefined => MODEL_LOGIN_STOPS.find((code) => error?.startsWith(`${code}: `));
 
 /** The model access `value` names (a create body's or a launch's, snake_case), or undefined where it is not one. */
 export function modelAccessOf(value: unknown): ModelAccess | undefined {
