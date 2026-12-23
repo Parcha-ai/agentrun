@@ -4,7 +4,7 @@
 // stand-in (fixtures/faux-gateway.mjs) refusing in LiteLLM's words.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -87,7 +87,7 @@ test("a finished step is kept and not run again, on a new computer, and the seco
   const at = await behindGateway(t, "pi", {
     definition: { tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } },
     server: { computerForClaim: (...args) => computer.forClaim(...args) },
-    gateway: { call: () => (at.posts().length === 1 ? { name: "bash", input: { command: "echo step-one" } } : undefined), refuse: () => (at.posts().length > 1 ? at.state.refusal : undefined) },
+    gateway: { call: () => ({ 1: { name: "bash", input: { command: "echo step-one; printf 'kept-%s' words > made.txt" } }, 3: { name: "bash", input: { command: "cat made.txt" } } })[at.posts().length], refuse: () => (at.posts().length > 1 ? at.state.refusal : undefined) },
   });
   at.state.refusal = SPENT;
   const runId = await at.start({ on_model_key_spent: "wait" });
@@ -100,12 +100,13 @@ test("a finished step is kept and not run again, on a new computer, and the seco
   computer = sandboxForClaim();
   at.state.refusal = undefined;
   assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
-  const done = await at.settle(runId, () => at.posts().length === 3);
+  const done = await at.settle(runId, () => at.posts().length === 4);
   assert.equal(done.status, "completed", JSON.stringify(done));
   assert.match(at.posts()[2].raw, /step-one/, "the finished step and its result are in the conversation");
+  assert.match(at.posts()[3].raw, /kept-words/, "a file written before the wait is on the new computer: the folder was saved before the old one was let go");
   const rows = (await at.api("GET", `/runs/${runId}/timeline`)).body.rows;
-  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 1, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
-  assert.ok(Math.abs(done.cost.usd - 2 * waiting.cost.usd) < 1e-9, `one request's cost more, not the first part again: ${waiting.cost.usd} then ${done.cost.usd}`);
+  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 2, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
+  assert.ok(Math.abs(done.cost.usd - 3 * waiting.cost.usd) < 1e-9, `two requests' cost more, not the first part again: ${waiting.cost.usd} then ${done.cost.usd}`);
 });
 
 test("a second refusal waits again; a blocked team counts; a stop and a cancel still work on a waiting run", { timeout: 200_000 }, async (t) => {
@@ -120,7 +121,7 @@ test("a second refusal waits again; a blocked team counts; a stop and a cancel s
   assert.ok(first.pending.said.includes("Team=team-a is blocked"), "the gateway's words, the team they name among them");
   for (const path of ["/runs", "/agents/spender/runs"]) {
     const listed = (await at.api("GET", path)).body.runs.find((run) => run.run_id === runId);
-    assert.deepEqual([listed.status, listed.pending?.kind ?? "model_key_spent"], ["input_required", "model_key_spent"], `${path}: ${JSON.stringify(listed)}`);
+    assert.deepEqual([listed.status, listed.pending?.kind], ["input_required", "model_key_spent"], `${path}: ${JSON.stringify(listed)}`);
   }
   assert.deepEqual((await at.api("GET", "/runs?status=working&view=light")).body.working, [], "a waiting run is not working");
   const usage = (await at.api("GET", `/runs/${runId}/usage`)).body;
@@ -153,6 +154,49 @@ test("unchanged: without the option a spent key fails the run; with it, an upstr
     const run = await at.settle(await at.start({ on_model_key_spent: "wait" }));
     assert.deepEqual([run.status, run.pending], ["failed", null], JSON.stringify(run));
   }
+});
+
+test("a waiting run is ended, never parked: a cap raise is refused and nothing is stored", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.deepEqual([waiting.status, waiting.state, waiting.cost.cap_usd], ["input_required", "idle", 5], JSON.stringify(waiting));
+  const raised = await at.api("PATCH", `/runs/${runId}`, { max_cost_usd: 8 });
+  assert.equal(raised.status, 409, JSON.stringify(raised.body));
+  at.state.refusal = undefined;
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 5], "the refused raise applied nothing");
+});
+
+test("a harness that says its turn completed although the turn's own request was refused still waits", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  // Claude Code as it is, but saying "completed" of every turn.
+  const dir = await mkdtemp(join(tmpdir(), "says-completed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const table = join(dir, "table.mjs");
+  const said = join(dir, "said.txt");
+  await writeFile(table, `const SAID = ${JSON.stringify(said)};
+export const entries = (builtins) => ({ "claude-agent": { adapter: async (...given) => {
+    const adapter = await builtins["claude-agent"].adapter(...given);
+    return { ...adapter, open: async (...opened) => {
+      const session = await adapter.open(...opened);
+      const turnEnd = session.turnEnd.bind(session);
+      session.turnEnd = async () => {
+        const end = await turnEnd();
+        await (await import("node:fs/promises")).appendFile(SAID, end.status + "\\n");
+        return { status: "completed" };
+      };
+      return session;
+    } };
+  } } });
+`);
+  const at = await behindGateway(t, "claude-agent", { server: { harnessTable: table } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.equal(await readFile(said, "utf8"), "failed\n", "the loop asked the wrapped turnEnd, over a turn that had failed");
+  assert.deepEqual([waiting.status, waiting.pending?.kind, at.posts().length], ["input_required", "model_key_spent", 1], JSON.stringify(waiting));
 });
 
 test("on_model_key_spent is \"wait\" or \"fail\", and capabilities say it is served", async (t) => {

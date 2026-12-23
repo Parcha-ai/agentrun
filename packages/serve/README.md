@@ -2618,8 +2618,10 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
 and `at`). The refused request costs nothing and is not asked again. A message with a new `model_key` starts the next
-turn of the same run, its conversation, files and finished steps kept; a tool call or sub-agent still in flight is cut
-as a stop cuts it. A cancel ends the waiting run; a stop changes nothing, as on any stopped run. The default, `fail`,
+turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
+in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
+on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
+if that last save fails. A cancel ends the waiting run; a stop changes nothing, as on any stopped run. The default, `fail`,
 fails the run, as does every other refusal: a provider's 402 or rate limit, a revoked key, the run's own cap. It acts
 on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media
 program, a backend SDK run and cursor fail as before. A run that took the option reads `on_model_key_spent: "wait"`, in
