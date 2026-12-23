@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
@@ -25,6 +26,7 @@ import { callerProof } from "../dist/run-caller.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
+import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
 import { runFolder } from "../dist/workspace/index.js";
@@ -624,13 +626,15 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const typed = randomUUID();
     tui.send({ event: { type: "user", uuid: typed, message: { role: "user", content: "typed before the Esc" } }, ack: "a2" });
     await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
+    // Taken is stored; the runner places it in the turn in flight a moment later. Only then is it what this test is about.
+    const written = async (one) => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(one);
+    await until(() => written(({ kind, data }) => kind === "kernel.submission" && data.kind === "steer" && data.id === typed), "the message in the turn in flight", 60_000);
     const attaches = JSON.stringify(await store.agentAttaches.of(id));
     tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
     if (twice) {
-      // As the message's turn starts, before its CLI has read it. On a machine so slow that it has, this Esc finds the
-      // answer given: runner-cli-steer.test.mjs pins the case with no clock.
+      // As the message's turn starts: its record says the turn covers the message before its CLI is started to read it.
       await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await until(() => written(({ kind, data }) => kind === "kernel.start" && data.name === "covers" && data.input.ids.includes(typed)), "the message's turn starting", 60_000);
       tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
     }
     await until(() => said(tui, "assistant", "Claude read it.") && results(tui) >= 2, "the message's own turn", 120_000);
