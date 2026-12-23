@@ -36,7 +36,7 @@ import { ownedElsewhere } from "./agents-store.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { EFFORTS } from "./model.js";
 import { isTerminalStatus } from "./run-status.js";
-import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
+import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHold, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, EVENT_INPUT, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import type { MutationKey } from "./store/mutation-receipt.js";
@@ -98,6 +98,9 @@ const LATE_MS = 60_000;
 const MISSED_COUNTED = 10_000;
 /** Node fires a longer timeout at once: a far next time is reached in steps of at most this. */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/** How long a firing stays in a server's hand (the store's Triggers.hold) when the server goes down with it: well past what
+ *  a launch hook's answer, or the write of a run, takes. */
+const HOLD_MS = 2 * 60_000;
 const MAX_NAME = 200;
 const DAY_MS = IDEMPOTENCY_TTL_S * 1000;
 /** The most keys each trigger keeps for their day past its history (an ignored request's, a pushed or run now firing's
@@ -461,6 +464,8 @@ export class Triggers {
    *  answers), so a firing leaves only once both let go. busy counts each here, but the one it checks, once with the
    *  store's firings in progress. */
   private readonly handing = new Map<string, Map<string, number>>();
+  /** This server's name on the firings it has in hand (take), for the other servers on the store. */
+  private readonly holder = randomBytes(12).toString("hex");
   /** Each trigger's room checks on this server (drive's, a host start's), one after another: a check's hold (handing, a
    *  start_by pushed out) is in place before the next one reads, so two never both take the one place. Removed once idle. */
   private readonly checks = new Map<string, Promise<void>>();
@@ -1121,6 +1126,21 @@ export class Triggers {
     };
   }
 
+  /** Firing `key` of `triggerId` in this server's hand for the other servers on the store, until `release`, and what they
+   *  had in hand before it. Taken before the firing is read, so one they let go of is read as they left it. */
+  private async take(triggerId: string, key: string, kind: FiringHold["kind"]): Promise<{ others: FiringHold[]; release: () => Promise<void> }> {
+    const mine: FiringHold = { key, holder: this.holder, kind };
+    const now = this.clock.now();
+    const others = await this.store.triggers.hold(triggerId, mine, { now, until: now + HOLD_MS });
+    return {
+      others,
+      release: () => this.store.triggers.letGo(triggerId, mine).catch((error: unknown) => {
+        // Left behind, it counts for nothing past HOLD_MS.
+        if (!this.closed) this.deps.say({ condition: "trigger_hold_kept", trigger: triggerId, firing: key, error: String((error as Error)?.message ?? error), level: "error" });
+      }),
+    };
+  }
+
   /** `key`'s firing driven after every firing of its trigger asked before it. */
   private inTurn(triggerId: string, key: string): Promise<void> {
     const known = this.driving.get(key);
@@ -1358,7 +1378,11 @@ export class Triggers {
    *  the firing again: either may be edited or deleted meanwhile. */
   private async drive(triggerId: string, key: string): Promise<void> {
     if (this.closed) return;
+    let taken: { release: () => Promise<void> } | undefined;
     try {
+      const drive = (taken = await this.take(triggerId, key, "drive"));
+      // Another server has it: that one's until it settles it, or goes down (the timer comes back to a firing still due).
+      if (drive.others.some((other) => other.key === key)) return;
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
       // Its run already started (the store has its key) is its run, whatever runs now.
@@ -1409,9 +1433,19 @@ export class Triggers {
       // written is left as it is (its retry kept, no wait written): that start starts it, or, writing no run, arms the
       // timer again for its retry (startHold).
       const claimed = await this.checked(triggerId, async () => {
-        const now = await this.store.triggers.firing(triggerId, key);
-        if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
-        return (await this.busy(trigger, now)) ?? this.hold(triggerId, key);
+        const room = await this.take(triggerId, key, "room");
+        let found = false;
+        try {
+          const now = await this.store.triggers.firing(triggerId, key);
+          if (!now || now.status !== "due" || this.starting.has(key) || room.others.some((other) => other.key === key)) return { gone: true as const };
+          const busy = await this.busy(trigger, now, room.others);
+          if (busy) return busy;
+          found = true;
+          const here = this.hold(triggerId, key);
+          return () => (here(), room.release());
+        } finally {
+          if (!found) await room.release();
+        }
       });
       if (typeof claimed !== "function") {
         if (this.closed || "gone" in claimed) return;
@@ -1421,11 +1455,13 @@ export class Triggers {
       try {
         await (reach ? this.send(trigger, firing, reach) : this.roomFound(triggerId, firing));
       } finally {
-        claimed();
+        await claimed();
       }
     } catch (error) {
       if (this.closed) return;
       await this.failedTry(triggerId, key, error);
+    } finally {
+      await taken?.release();
     }
   }
 
@@ -1571,12 +1607,14 @@ export class Triggers {
    *  run limit still holding through retry. A firing its launch hook's host took with no run yet holds the room as a run in
    *  progress until it starts or its startBy passes (the store's roomTaken and held): with a cap, a firing waits on it (on
    *  its key while the trigger has no run), and the overlap check skips for it. So does a firing mid-hand on this server
-   *  (handing), other than `firing`: one whose hook has not answered yet, or whose host's start is being written. */
-  private async busy(given: Trigger, firing: FiringRow): Promise<{ skipped: string } | { waitsOn: string; reason: string } | undefined> {
+   *  (handing) or in another server's hand before this one (`others`), other than `firing`: one whose hook has not
+   *  answered yet, or whose host's start is being written. */
+  private async busy(given: Trigger, firing: FiringRow, others: readonly FiringHold[]): Promise<{ skipped: string } | { waitsOn: string; reason: string } | undefined> {
     const now = this.clock.now();
     // Read before the store: a firing whose hand ends meanwhile is in the store by then, so it is counted, and counted
     // once (a key among the store's is not counted again).
-    const mid = [...(this.handing.get(given.id)?.keys() ?? [])].filter((key) => key !== firing.key);
+    const elsewhere = others.filter(({ kind }) => kind !== "drive").map(({ key }) => key);
+    const mid = [...new Set([...(this.handing.get(given.id)?.keys() ?? []), ...elsewhere])].filter((key) => key !== firing.key);
     // The trigger as it is now, after mid: a firing started since the caller read it is its last run here (its cap, its
     // last run, as the start of that firing left them).
     const trigger = (await this.find(given.id)) ?? given;
@@ -1919,9 +1957,17 @@ export class Triggers {
     }
     if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${minutes} minutes of its answer.`);
     // Another firing's run, or another hand or start on this server, may have taken its trigger's room since it was handed.
-    const busy = await this.busy(trigger, firing);
-    if (busy) return ranOr(`Firing ${key} does not start now. ${"skipped" in busy ? busy.skipped : busy.reason}`);
-    return { firing, admittedAt: now, ...this.startHold(trigger.id, key) };
+    const room = await this.take(trigger.id, key, "start");
+    let found = false;
+    try {
+      const busy = await this.busy(trigger, firing, room.others);
+      if (busy) return await ranOr(`Firing ${key} does not start now. ${"skipped" in busy ? busy.skipped : busy.reason}`);
+      found = true;
+      const { ran, release } = this.startHold(trigger.id, key);
+      return { firing, admittedAt: now, ran, release: () => void (release(), room.release()) };
+    } finally {
+      if (!found) await room.release();
+    }
   }
 
   /** Run `runId`, which the host started for firing `key` (handedStart), started: a firing with no run yet, still due
