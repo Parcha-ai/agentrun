@@ -23,6 +23,9 @@ const refusal = "RESULT-LINE-A";
 const allow = { verdict: "allow" };
 const refuse = { verdict: "refuse", text: refusal, reason_class: "sample" };
 const who = { agentId: "agent-a", labels: { batch: "blue" } };
+// The page check's windows. The faux scores every text 0.92, under this file's line but doubtful, so a long window is
+// read again in pieces: each is part of a window already asked about.
+const windows = () => pages.filter(({ text }, i) => !pages.slice(0, i).some((window) => window.text.length > text.length && window.text.includes(text)));
 
 // The run owns the result check. Tool environments can be copies of the claim's environment.
 async function claimed(mode, check, threshold = "0.99", resultMode = mode === "warn" ? "shadow" : mode, redact) {
@@ -421,7 +424,7 @@ test("web_fetch shadow and warn ask about the same delivered windows as gate and
       assert.equal(calls.slice(0, 2).map(q => q.result_text).join(""), first.page.text);
       assert.equal(calls[2].result_text, later.page.text);
       assert.equal(calls[3].result_text, found.page.found.map(chunk => chunk.text).join("\n"));
-    } else assert.equal(pages.length, 1);
+    } else assert.equal(windows().length, 1);
     return calls;
   }
   const gate = await reads("gate");
@@ -607,7 +610,7 @@ test("browser result moderation checks the same complete windows and withholds a
   const reply = await browserPage(env, { text });
   assert.equal(reply.message, refusal);
   assert.deepEqual(parts, ["a".repeat(15999), "🌱end"]);
-  assert.deepEqual(parts, pages.map(p => p.text));
+  assert.deepEqual(parts, windows().map(p => p.text));
 });
 
 test("only an active browser gate limits delivery to the checked prefix", async () => {
@@ -647,7 +650,7 @@ test("a fetch objective checks only the selected answer and a refusal replaces t
   pages.length = 0;
   const reply = await bookedIn({ call: "find", paid: await toolLedger() }, () => fetchPage(env, { objective: "notes" }));
   assert.equal(reply.message, refusal);
-  assert.deepEqual(parts, pages.map(p => p.text));
+  assert.deepEqual(parts, windows().map(p => p.text));
   assert.doesNotMatch(JSON.stringify(reply.page), /Plain notes|found/);
 });
 
@@ -676,7 +679,7 @@ test("a later fetch window can withhold an entire page including a different ran
   assert.equal(first.message, refusal);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].length, 16000);
-  assert.deepEqual(calls, pages.map(p => p.text));
+  assert.deepEqual(calls, windows().map(p => p.text));
   assert.equal((await fetchPage(env, { url: long, offset: 5, max_chars: 200 })).message, refusal);
   assert.equal(calls.length, 2);
 });

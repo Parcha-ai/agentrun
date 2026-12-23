@@ -44,8 +44,9 @@ test("a later window at the page threshold withholds the whole result", async ()
   const parts = [];
   const result = await guardResult({ ...ask, text: "a".repeat(15999) + "🌱b" }, {
     mode: "gate", check: allow, decider: { async guard(_url, _status, text) {
-      parts.push(text);
-      return { wall: null, injection: parts.length === 2 ? 0.77 : 0.76, disclosure: 0.01 };
+      // Just under the line the first window is doubtful and is read again in pieces; only the windows are counted.
+      if (text.length > 4_000 || !text.startsWith("a")) parts.push(text);
+      return { wall: null, injection: text.startsWith("🌱") ? 0.77 : 0.76, disclosure: 0.01 };
     } },
   });
   assert.deepEqual(parts, ["a".repeat(15999), "🌱b"]);
@@ -60,7 +61,7 @@ test("gate delivers exactly the prefix both checks saw and clips JSON arguments 
   const text = "b".repeat(63999) + "🌱end";
   const result = await guardResult({ ...ask, text, arguments: { q: "c".repeat(3993) + "🌱more" } }, {
     mode: "gate", check(q) { question = q; return allow(); },
-    decider: { async guard(_url, _status, part) { seen.push(part); return { wall: null, injection: 0.76, disclosure: 0.01 }; } },
+    decider: { async guard(_url, _status, part) { if (part.length > 4_000) seen.push(part); return { wall: null, injection: 0.76, disclosure: 0.01 }; } },
   });
   assert.equal(question.result_chars, text.length);
   assert.equal(question.result_text, text.slice(0, 63999));

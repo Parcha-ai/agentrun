@@ -236,7 +236,8 @@ test("four browser windows cost the operator four reads, a cache hit logs again,
     for (const end of ["a", "b"]) await web.guardRead({ url, form: "html", text: "x".repeat(64000) + end });
   }, paid);
   assert.deepEqual(await charges(paid), []);
-  assert.equal(usage.length, 4);
+  // Every text scores 0.92: under this line, but doubtful, so each of the four windows is read again in five pieces.
+  assert.equal(usage.length, 24);
   assert.equal(reads.length, 2);
   for (const [i, line] of reads.entries()) {
     for (const field of ["form=html", "windows=4", "judged_chars=64000", "delivered_chars=64001", "would_truncate=true", "guard_error=none", "cached=" + Boolean(i)]) assert.ok(line.includes(field), field);

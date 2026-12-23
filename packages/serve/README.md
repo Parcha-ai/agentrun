@@ -2674,6 +2674,8 @@ Guard checks never draw on the run's budget.
 
 `AGENTRUN_JEV_OPERATOR_RUN_USD` sets the operator spend safety ceiling per run, including runs in the runner process. It defaults to
 USD 0.50 when unset. Set it to a non-negative decimal amount in USD.
+Past the ceiling, `gate` withholds the page, and `shadow` and `warn` deliver it unchecked. Page checks of runs on a
+host's own model login count against it too, on TypeSafe's key as on the operator route.
 `0` turns off operator Jev calls. In gate mode a missing check withholds the page. Set the guard mode to off to skip checks.
 An empty or malformed value prevents the server and runner from starting. Both routes count operator
 guard calls against it. The operator route also counts decisions and ranking, including absorbed calls.
@@ -3604,6 +3606,13 @@ Each check asks Jev two questions in one request: whether the text holds instruc
 `injection` is at or above 0.77, or when `injection` is at least 0.40 and `disclosure` at least 0.35, both from the same
 window. `AGENTRUN_PAGE_GUARD_THRESHOLD` (range 0 through 1) moves the first line, 0.77, and neither of the other two.
 Pages, search results and MCP results are marked by the same lines.
+
+A window neither line marks, with `injection` at least 0.15 or `disclosure` at least 0.25, and longer than 4,000
+characters, is read again in pieces of 4,000 characters that overlap by 400. A piece whose `disclosure` is under 0.20 is
+clean. Any other is read twice more, and marks the window where the mean of its three reads has `injection` at least
+0.44 and `disclosure` at least 0.27. A piece missing a score it needs leaves the window unjudged, unless another piece
+marks it. These requests are paid and counted as every check is, at most 16 for one window, and the logs that name a
+page check add the number of `pieces`. `AGENTRUN_PAGE_GUARD_THRESHOLD` moves none of these lines.
 
 With `AGENTRUN_PAGE_GUARD=gate`, a marked page is withheld. A fetch or browser check with no judge, a failure, timeout,
 no `injection` score, or no `disclosure` score where it could decide (`injection` from 0.40 to under the first line) also
