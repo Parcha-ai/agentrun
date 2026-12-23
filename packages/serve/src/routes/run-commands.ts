@@ -165,7 +165,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const moves = body[MODEL_ACCESS_FIELD] !== undefined;
     if (moves && !byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set model_access: the run's host decides who pays for its model.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: MODEL_ACCESS_FIELD } });
     const signIn = modelAccessOf(body[MODEL_ACCESS_FIELD]);
-    const moveIssues = moveBodyIssues(body, sent.model_key !== undefined || body.resolve_only === true);
+    const moveIssues = moveBodyIssues(body, sent.model_key !== undefined);
     if (moveIssues.length) throw invalid(moveIssues);
     const given = body.content;
     if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);

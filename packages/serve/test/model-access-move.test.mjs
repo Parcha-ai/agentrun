@@ -263,6 +263,11 @@ test("a message moves a run to a newer sign-in of its connection, more than once
     const again = await send(id, newer(6), { "idempotency-key": `first-${id}` });
     assert.deepEqual([again.status, again.body.message_id], [202, sent.body.message_id]);
     assert.equal((await store.commands(id, 0)).length, 1);
+    // A key beside it is refused under that key too, and where the answer alone is asked for: neither answers for it.
+    for (const over of [{}, { resolve_only: true, expect_mode: "follow_up", follow_up_after: "1.1" }]) {
+      const keyed = await send(id, { ...newer(6), ...over, model_key: "not-a-secret-key" }, { "idempotency-key": `first-${id}` });
+      assert.deepEqual([keyed.status, keyed.body.error?.fields?.map((one) => [one.field, one.code])], [422, [["model_key", "model_access_model_key"]]], JSON.stringify(keyed.body));
+    }
     const plain = await send(id, { content: "More." });
     assert.deepEqual([plain.status, plain.body.mode], [202, "follow_up"]);
     await ran(store, id);

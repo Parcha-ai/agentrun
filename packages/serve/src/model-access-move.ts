@@ -31,9 +31,9 @@ export const MODEL_KEY_ACCESS = "model_key";
 
 const issue = (code: string, message: string, reason = "not_allowed", field: string = MODEL_ACCESS_FIELD): InputIssue => ({ field, reason, code, message });
 
-/** What is wrong with a message body that asks for a move, before anything is read of the run. `hasKey`: it hands a
- *  `model_key`. */
-export function moveBodyIssues(body: Json, hasKey: boolean): InputIssue[] {
+/** What is wrong with a message body that asks for a move, before anything is read of the run. `keySent`: it hands a
+ *  `model_key`, which an ask for an earlier answer alone (`resolve_only`) leaves out. */
+export function moveBodyIssues(body: Json, keySent: boolean): InputIssue[] {
   const value = body[MODEL_ACCESS_FIELD];
   if (value === undefined) return [];
   const signIn = modelAccessOf(value) !== undefined;
@@ -41,7 +41,8 @@ export function moveBodyIssues(body: Json, hasKey: boolean): InputIssue[] {
     return [issue(MODEL_ACCESS_CODES.shape, 'On a message, model_access is { "kind": "model_key" }, and the run leaves its host\'s model login for the model_key sent with it, or the run\'s own model_access as its start takes it, with a higher generation, and the run goes on at that newer sign-in.', "wrong_type")];
   }
   const out: InputIssue[] = [];
-  if (!signIn && !hasKey) out.push({ field: "model_key", reason: "missing", code: MODEL_ACCESS_CODES.moveKey, message: "Send model_key with model_access: the key that pays for the run from this message on." });
+  if (signIn && keySent) out.push(issue(MODEL_ACCESS_CODES.modelKey, "A run that goes on at a newer sign-in of its host's model login takes no model_key: its model requests go on the login alone.", "not_allowed", "model_key"));
+  if (!signIn && !keySent && body.resolve_only !== true) out.push({ field: "model_key", reason: "missing", code: MODEL_ACCESS_CODES.moveKey, message: "Send model_key with model_access: the key that pays for the run from this message on." });
   if (body.expect_mode !== undefined && body.expect_mode !== "follow_up") out.push(issue(MODEL_ACCESS_CODES.moveTurn, "A message with model_access starts the run's next turn: send expect_mode follow_up, or none.", "not_allowed", "expect_mode"));
   for (const field of ["question_asked_at", "trigger_firing"]) if (body[field] !== undefined) out.push(issue(MODEL_ACCESS_CODES.moveTurn, `A message with model_access starts the run's next turn, so it takes no ${field}.`, "not_allowed", field));
   return out;
