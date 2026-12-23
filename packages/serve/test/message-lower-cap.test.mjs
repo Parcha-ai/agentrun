@@ -8,7 +8,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { message } from "../dist/runs-over-store.js";
-import { lastMessageId } from "../dist/store/store.js";
+import { CapFenced, lastMessageId, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { refuseMovedOn } from "../dist/store/sqlite/run-patch.js";
 import { queue, stores } from "./runner-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { client, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
@@ -568,3 +569,53 @@ test("the deny a message declined an approval with is a message: a sender that r
   const rows = await server.commands("run-1", 0);
   assert.deepEqual([rows.length, lastMessageId(rows)], [2, messageId], "a deny without a message_id is no message");
 });
+
+test("a withdrawn message that lowered the cap is still the newest one; one that lowered nothing is not", async () => {
+  const row = (id, more = {}, refused = null) => ({ kind: "steer", body: { message_id: id, ...more }, refused });
+  const lower = { max_cost_usd: 2, cap_fence: true };
+  const store = (rows) => ({ all: async () => rows.map((one) => ({ ...one, body: JSON.stringify(one.body) })) });
+  const lowered = [row("m1"), row("m2", lower, WITHDRAWN_BY_STOP)], plain = [row("m1"), row("m2", {}, WITHDRAWN_BY_STOP)];
+  assert.deepEqual([lastMessageId(lowered), lastMessageId(plain), lastMessageId([row("m1", lower), row("m2", {}, WITHDRAWN_BY_STOP)])], ["m2", "m1", "m1"]);
+  for (const named of ["m1", undefined, null]) await assert.rejects(refuseMovedOn(store(lowered), "run", named, true), CapFenced, `a raise naming ${named}`);
+  await assert.rejects(refuseMovedOn(store(lowered), "run", "m1"), CapFenced, "a message naming m1");
+  await refuseMovedOn(store(lowered), "run", "m2", true);
+  await refuseMovedOn(store(plain), "run", "m1", true);
+});
+
+for (const end of ["stop", "cancel"]) {
+  test(`a ${end} before the turn withdraws the message that lowered the cap: the lower cap stays, and what was written before that message is refused`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const { runId } = await at.waiting();
+    const old = (await at.read(runId)).after_message_id;
+    await at.closeRunner();
+    const lower = await at.send(runId, { max_cost_usd: 2 });
+    assert.equal(lower.status, 202, JSON.stringify(lower.body));
+    // A claim that ends before it takes the message, as a runner whose computer is not up yet does.
+    const claim = await at.store.claim(runId, "runner-gone", { leaseMs: 30_000 });
+    assert.ok(claim, "the message opened the run");
+    assert.ok((await at.api("POST", `/runs/${runId}/${end}`, {})).status < 300);
+    await at.store.runs.update(claim, { state: "stopped", ...(end === "stop" ? { summary: "stopped by a person", outcome: "stopped" } : { summary: "cancelled", outcome: "cancelled" }) });
+    const run = await at.read(runId), id = lower.body.message_id;
+    assert.deepEqual([run.refused_messages.map((one) => one.message_id), run.after_message_id, at.posts().length], [[id], id, 2], JSON.stringify(run));
+    const rows = async () => (await at.store.commands(runId, 0)).length;
+    const before = await rows();
+    // A stopped run takes no raise until a message opens it, whatever the raise names; a cancelled one is over.
+    const raises = [];
+    for (const body of [{}, { after_message_id: old }, { after_message_id: id }]) raises.push((await at.raise(runId, { max_cost_usd: 4, ...body })).body.error?.code);
+    assert.deepEqual(raises, end === "stop" ? ["raise_superseded", "raise_superseded", "not_continuable"] : ["not_continuable", "not_continuable", "not_continuable"]);
+    const stale = await at.send(runId, { max_cost_usd: 4, after_message_id: old });
+    assert.equal(stale.status, 409, JSON.stringify(stale.body));
+    assert.equal(await rows(), before, "nothing is written");
+    if (end === "cancel") return;
+    assert.equal((await at.read(runId)).cost.cap_usd, 2, "the lower cap stays");
+    const close = await startInProcessRunner(at.data, { runnerTiming: { name: at.beside.runner, incarnation: at.beside.incarnation } });
+    t.after(() => close());
+    assert.equal(stale.body.error?.code, "raise_superseded");
+    const keyless = await at.send(runId, { model_key: undefined, after_message_id: id });
+    assert.deepEqual([keyless.status, keyless.body.error?.code, await rows()], [422, "model_key_required", before], JSON.stringify(keyless.body));
+    const next = await at.send(runId, { after_message_id: id });
+    assert.equal(next.status, 202, JSON.stringify(next.body));
+    const done = await at.settle(runId, () => at.posts().length === 3);
+    assert.deepEqual([done.status, done.cost.cap_usd, done.after_message_id, at.posts().length], ["completed", 2, next.body.message_id, 3], JSON.stringify(done));
+  });
+}

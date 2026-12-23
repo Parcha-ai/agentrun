@@ -2950,9 +2950,10 @@ export class RunKeyNeeded extends Error {
 }
 
 /** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
- *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+ *  message declined an approval with), and null while the start alone has opened its turns. A refused message does not
+ *  count, save one that lowered the run's cap (`cap_fence`): that cap stays, so what was written before it is still old. */
 export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
-  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && (!command.refused || (command.body as { cap_fence?: unknown } | null)?.cap_fence === true) && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
   return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 
