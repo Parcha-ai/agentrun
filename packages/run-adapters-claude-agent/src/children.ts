@@ -104,9 +104,11 @@ export class Children<T> {
   /** The hook of a call: whose it is. */
   async join(callId: string, agentId: string | undefined): Promise<T | undefined> {
     if (agentId === undefined) return void this.callers.set(callId, undefined);
-    const talk = await this.talk(agentId, true);
-    // One that does not work now was stopped already.
-    this.callers.set(callId, { id: agentId, run: this.running(agentId) ?? 'stopped' });
+    // Read before any wait. One that does not work now was stopped already: no request of new work leaves before its start
+    // is known (`recorded`).
+    const now = this.known.has(agentId) ? this.running(agentId) ?? 'stopped' : undefined;
+    const talk = await this.talk(agentId);
+    this.callers.set(callId, { id: agentId, run: now ?? this.running(agentId) ?? 'stopped' });
     return talk;
   }
 

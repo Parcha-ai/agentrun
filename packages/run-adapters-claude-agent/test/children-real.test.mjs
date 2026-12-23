@@ -18,12 +18,13 @@ const CUT = 'interrupted before they finished';
 
 /** A session's world: `script(who, asked, request)` gives each answer, `who` the work the sub-agent was started with
  *  (`CHILD-a`) and `asked` how many requests of its the model had before this one. */
-async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
+async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', search = false, subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-claude-children-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const w = { asked: [], ran: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
+  const w = { asked: [], own: [], ran: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
   const provider = await fakeAnthropic({
     reply: async (request) => {
+      if (request.body.tools?.some(({ type }) => type?.startsWith('web_search'))) return { search: { query: 'otters', results: [], text: 'Otters swim.' } };
       const who = /CHILD-\w+/.exec(JSON.stringify(request.messages[0]))?.[0] ?? MAIN;
       assert.equal(request.headers['x-claude-code-agent-id'], undefined, 'the provider is not told whose it is');
       const k = w.bodies.filter((one) => one.who === who).length;
@@ -34,13 +35,14 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
   t.after(() => provider.close());
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
   w.open = async (signal = new AbortController().signal, as = gate) => {
-    const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents } : {}), attach: true });
+    const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents } : {}), ...(search ? { webSearch: true } : {}), attach: true });
     const writer = await w.store.open('s1');
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
       // Its log takes a while: what a request waits for is there when it leaves, however slow.
       writer: { ...writer, append: async (records) => { await new Promise((r) => setTimeout(r, w.slow ?? 0)); return writer.append(records); } }, signal,
       models: { beforeRequest: async ({ conversation: id }) => { w.asked.push(id); if (id && !JSON.stringify(await w.store.read('s1')).includes(`"id":"${id}","run":`)) w.early = id; return { turn: 0 }; }, afterRequest: async () => {} },
       onEvent: (event) => w.events.push(event),
+      ownCalls: { opened: async (id, name, input, conversation) => void w.own.push(['opened', id, name, input.query, conversation]), ended: async (id, _text, failed) => void w.own.push(['ended', id, failed]) },
       gate: async (one) => { w.gated.push(one); return as(one); },
     });
     t.after(() => session.close());
@@ -230,6 +232,20 @@ for (const replay of ['never', 'safe']) {
   });
 }
 
+test("a sub-agent's own web search is on the host's record, as its own", { skip, timeout: 60_000 }, async (t) => {
+  const w = await world(t, async (who, k) => {
+    if (k > 0) return { text: 'done' };
+    return who === MAIN ? { tools: [spawn('a')] } : { tool: { name: 'WebSearch', input: { query: 'otters' } } };
+  }, { search: true });
+  const a = await w.open();
+  await a.send('go');
+  await completed(a);
+  await a.close();
+  const { callId, conversation } = w.gated.find(({ tool }) => tool === 'WebSearch');
+  assert.deepEqual(w.own, [['opened', callId, 'web_search', 'otters', conversation], ['ended', callId, false]]);
+  assert.equal(conversation, w.children().get('a').id);
+});
+
 test('a call is held to the run it came in: a stop since, new work since, and a call that comes after the stop', async () => {
   const journal = { records: () => [], append: () => {}, flush: async () => {} };
   const children = new Children({ ctx: { live: () => {} }, journal, store: { notified: () => false }, open: () => 'talk', waitMs: 50 });
@@ -242,12 +258,10 @@ test('a call is held to the run it came in: a stop since, new work since, and a 
   assert.deepEqual(['c1', 'c1/nested'].map(stopped), [false, false]);
   stop('r1');
   assert.deepEqual(['c1', 'c1/nested'].map(stopped), [true, true]);
-  await Promise.all([children.join('c2', 'a'), new Promise((r) => setTimeout(r, 80))]);
-  assert.ok(stopped('c2'), 'it came once the sub-agent was stopped');
-  // Its start is still on the way when its first call's hook comes.
-  const joined = children.join('c3', 'a');
+  const late = children.join('c2', 'a');
   start('r2');
-  await joined;
+  await late;
+  await children.join('c3', 'a');
   assert.deepEqual(['c1', 'c2', 'c3', 'asked-again'].map(stopped), [true, true, false, false]);
 });
 

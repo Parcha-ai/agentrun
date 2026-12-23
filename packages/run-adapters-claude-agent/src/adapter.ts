@@ -610,10 +610,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // A call of the CLI's own (BuiltinCalls says so), its intent in the session's records: on the host's record at its
         // start, under the host's name for it, after what the model said before it, and ended with its end and what it
         // returned, as Codex's own calls are (SessionIO.ownCalls). The host's tools, on this stream too, say theirs through
-        // the bridge, whatever their names. A sub-agent's search is asked about and booked as its own, and has no row here.
-        if (e?.type === "tool_start" && e.builtin === true && !("conversation" in whose) && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId)) {
+        // the bridge, whatever their names.
+        if (e?.type === "tool_start" && e.builtin === true && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId)) {
           own.add(e.callId);
-          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {});
+          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {}, whose.conversation);
         }
         if (e?.type === "tool_end" && typeof e.callId === "string" && own.has(e.callId)) {
           own.delete(e.callId);
