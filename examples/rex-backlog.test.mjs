@@ -287,6 +287,15 @@ test("what reaches the main agent while it is told something is told next", asyn
   assert.match(w.told[1], /@main two/);
 });
 
+test("a change too long to show whole is left to the person", async () => {
+  const w = world("Cart");
+  await w.board.start();
+  await w.handIn("1");
+  assert.doesNotMatch(await w.board.review("1"), /ask the person/);
+  w.card("1").pr.files = [{ path: "src/cart.mjs", patch: "+".repeat(50_000) }];
+  assert.match(await w.board.review("1"), /The rest is too long to show here\. Do not approve/);
+});
+
 test("two fixes approved together are merged one at a time, the second with the first in it", async () => {
   const w = world("Cart", "Export");
   await w.board.start();

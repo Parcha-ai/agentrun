@@ -62,8 +62,10 @@ async function openAgentRun() {
   const ready = join(data, ".server.json");
   rmSync(ready, { force: true });
   const args = ["--data", data, "--port", "0", "--max-runs", "12"];
+  // Settings in your shell for another AgentRun server, such as its database, are not for this one.
+  const env = Object.entries(process.env).filter(([name]) => !name.startsWith("AGENTRUN_"));
   start("agentrun", join(HERE, "node_modules/.bin/agentrun"), args, {
-    ...process.env,
+    ...Object.fromEntries(env),
     AGENTRUN_MCP_ALLOW_LOOPBACK: "1", // the agents' tools are the board's, on this machine
   });
   while (!existsSync(ready)) await sleep(200);

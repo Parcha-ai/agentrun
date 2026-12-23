@@ -17,6 +17,8 @@ const ISSUES_MS = 15_000; // between two looks for new issues
 const RETRY_MS = 15_000; // after something failed
 const REST_MS = 15_000; // between an agent's breaks
 
+const DIFF_CHARS = 40_000; // of a change, for the main agent to read at once
+
 const COLUMNS = {
   backlog: "in the backlog",
   working: "in progress",
@@ -228,11 +230,13 @@ export class Board {
     const card = this.find(id);
     if (card.column !== "review") fail(`#${card.id} is not in review: it is ${COLUMNS[card.column]}`);
     const { pr } = card;
-    const patches = pr.files.map((file) => `--- ${file.path}\n${file.patch}`);
+    const change = pr.files.map((file) => `--- ${file.path}\n${file.patch}`).join("\n");
+    const cut = change.length > DIFF_CHARS;
     return [
       `#${card.id} ${card.title}\n${card.about}`,
       `Its pull request, #${pr.number}, whose checks read "${pr.verdict}":\n${pr.body}`,
-      `The change:\n${patches.join("\n").slice(0, 40_000)}`,
+      `The change:\n${change.slice(0, DIFF_CHARS)}`,
+      ...(cut ? ["The rest is too long to show here. Do not approve this one: ask the person to read it."] : []),
     ].join("\n\n");
   }
 
