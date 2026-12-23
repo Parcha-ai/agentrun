@@ -297,7 +297,7 @@ export function testMatrix(shards, consumers = ['packages', 'source']) {
 }
 
 /** The Postgres job's jobs when it runs every file, and the most it is given. */
-export const PG_SHARDS = 5;
+export const PG_SHARDS = 6;
 
 /** Every serve test file that opens the store (packages/serve/scripts/test-pg-files.mjs), from the root; none without serve. */
 export async function pgTests(root) {

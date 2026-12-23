@@ -18,7 +18,7 @@ import { bootDial, fakeDialHost, PUBLIC_URL } from "./fake-dial-host.mjs";
 const HERE = fileURLToPath(new URL("..", import.meta.url));
 const daemonOf = (dir, arch = "amd64") => join(dir, "dist", `computerd-linux-${arch}`);
 const NO_DAEMON = !existsSync(daemonOf(HERE)) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)";
-const RUNS = NO_DAEMON || (process.arch !== "x64" && "the amd64 daemon says its version here, and this machine is not x86-64");
+const RUNS = NO_DAEMON || ((process.platform !== "linux" || process.arch !== "x64") && "the daemon runs here, and it is built for Linux on x86-64");
 
 const TIMEOUTS = { requestMs: 2_000, createMs: 1_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 };
 const SPEC = { image: "img", lifetimeMs: 600_000, network: "none" };
@@ -106,8 +106,8 @@ test("a daemon of other bytes, or one that says another version, is still refuse
 	const again = new AttachHub({ helloMs: 1_000 });
 	const env = vendor.calls.find(([call]) => call === "create")[1].boot.env;
 	const { machine } = bootDial(env, { tokens: minted, hub: again }, { daemon: here.bytes });
-	machine.box.hello = { ...machine.box.hello, version: `${DAEMON_VERSION.slice(0, -1)}9` };
+	machine.box.hello = { ...machine.box.hello, version: `${DAEMON_VERSION}9` };
 	const refused = await providerOf(here, vendor, minted, again).connect(ref);
 	assert.equal(refused.ok, false);
-	assert.match(refused.error.message, new RegExp(`hello: the daemon reports version "?${DAEMON_VERSION.slice(0, -1)}9"?, expected ${DAEMON_VERSION}`));
+	assert.match(refused.error.message, new RegExp(`hello: the daemon reports version "?${DAEMON_VERSION}9"?, expected ${DAEMON_VERSION}`));
 });
