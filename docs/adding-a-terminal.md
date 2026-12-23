@@ -35,7 +35,7 @@ Each step can be proved before the next one starts.
 | # | Build | Where to look | Done when |
 |---|---|---|---|
 | 1 | **The hub.** The harness's session gets `attach(client, door)`: history first, then live messages to every client. A client's turn goes to `door`. | `packages/run-adapters-codex/src/attach.ts`, `packages/run-adapters-claude-agent/src/attach.ts`, `packages/serve/src/runner/adapters/pi-attach.ts` | A fake client joins, sees the history, sends a turn and sees its answer. |
-| 2 | **The rule for which runs take it.** Add the tool to `RUN_ATTACH_CLIS` and `runAttachCliOf`. | `packages/serve/src/attach-clis.ts` | A run of another harness, or one with no sandbox, answers as a missing run. |
+| 2 | **The rule for which runs take it.** Add the tool to `RUN_ATTACH_CLIS` and `runAttachCliOf`. | `packages/serve/src/attach-clis.ts` | A run of another harness answers as a missing run. So does one with no sandbox, if the tool needs one (pi does). |
 | 3 | **The screen on the server.** A list of what may go out and what may come in. Everything else is dropped or refused. Each message out is rebuilt from known fields and redacted whole. | `packages/serve/src/runner/claude-run-screen.ts`, `pi-run-screen.ts` | A held secret printed by a tool never reaches a client, in history or live. |
 | 4 | **The front.** Open it on the run's session, and hand the run's loop its holds: clients, background commands, idle pause. | `packages/serve/src/runner/run-front-open.ts`, `codex-run-front.ts`, and `attached` in `cli-run-spec.ts` | The run stays open between turns while a client is there, and ends after the last one leaves. |
 | 5 | **The command.** `agentrun <tool>`, with `--agent`, `--run`, `--task` and `--max-cost-usd`. Reuse the shared start, wait and end words. | `packages/agentrun/lib/pane.mjs`, `claude.mjs`, `codex.mjs`, `pi.mjs` | With no flags it starts a run and opens the screen, or says the next step. |
@@ -63,7 +63,7 @@ Look in three places each time: the terminal, `agentrun runs get RUN_ID`, and th
 | Attach again within 30 seconds. | The same conversation, with what happened while you were away. |
 | Stay away longer. Then send the run a message and attach. | The run had ended. The message continues it, with the history kept. |
 | Cut the network for 20 seconds with text half typed. | The terminal says it is reconnecting, comes back by itself and keeps the text. What was sent meanwhile is shown once. |
-| Cut it for longer than 30 seconds while the run is idle. | The run has ended, as when a terminal leaves. The terminal says so and how to continue it. |
+| Cut it for 2 minutes while the run is idle. | The run has ended: the server drops a silent terminal after about a minute, then holds the run 30 seconds. The terminal says so and how to continue it. |
 | Attach to a wrong id, an ended run, and a run of another harness. | Each is refused in words. |
 | Take the caller's key away while attached. | The terminal closes within seconds. |
 
@@ -161,8 +161,8 @@ background shell off: it would run on the wrong machine and end with the turn.
 
 ## Upgrade the tool, and go back
 
-The tool's version is part of AgentRun. A person's own copy of the tool is never used, and the pinned one never updates
-itself.
+The tool's version is part of AgentRun. The command runs a copy of exactly that version, unless the
+person names another one with a flag. The pinned copy never updates itself.
 
 1. Change the version and the checksum of every platform, in the command and in the server together.
 2. Record the tool's messages again and compare them with the last version's. Look for new messages, new commands and

@@ -234,6 +234,15 @@ test("a run with no session to dial again is read for why: one that waits for an
   assert.equal(run.over(), false, run.err());
   assert.equal(asked.seen.upgrades.length, 4, "the wait's probe, then the TUI's dials until the run had a session again");
 
+  // Left while it waits: what it waits for is said, never that it ends in a short while.
+  const parked = await standIn(t, { agents: { box: SANDBOX }, answers: [101, ...Array(20).fill(gone)], status: "input_required", pending: { kind: "approval", tool: "bash" } });
+  const left = pi(t, ["--run", "run-7", "--base-url", parked.base]);
+  await until(async () => left.over() || (await left.term.screen()).includes("waits for your approval of bash"), "the approval said");
+  left.term.type("\x04");
+  assert.equal(await within(left.code), 0, left.err());
+  assert.match(left.err(), /^agentrun pi: run run-7 waits for your approval of bash in the console, and goes on once it has your answer\. To attach again then: agentrun pi --run run-7/m);
+  assert.doesNotMatch(left.err(), /then ends/);
+
   const capped = await standIn(t, { agents: { box: SANDBOX }, answers: [101, gone], status: "input_required", pending: { kind: "budget", cap_usd: 0.15, suggested_cap_usd: 0.18 } });
   const atCap = pi(t, ["--run", "run-7", "--base-url", capped.base]);
   assert.equal(await within(atCap.code), 1, atCap.err());

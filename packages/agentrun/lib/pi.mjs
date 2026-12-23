@@ -24,7 +24,7 @@ const END_READ_MS = 2_000;
 /** How long between two dials of a run that has no session now. */
 const AWAY_MS = 2_000;
 /** What the TUI's footer says while the run has no session: what it waits for (its read's `pending`), else reconnecting. */
-const waitingOn = (pending, shown) => (pending?.kind === "approval" ? `waits for your approval of ${shown(pending.tool) || "a tool call"} in the console` : pending?.kind ? "waits for you in the console" : "reconnecting");
+const waitingOn = (pending, shown) => (pending?.kind === "approval" ? `waits for your approval of ${shown(pending.tool) || "a tool call"} in the console` : pending?.kind ? "waits for you in the console" : undefined);
 
 export const PI = {
   command: ["pi"],
@@ -114,11 +114,14 @@ export const PI = {
     // words, which ends the TUI. Node's WebSocket would close a refused handshake as 1006, which the TUI dials again at.
     // One for the whole TUI: it knows the run was attached, so a server gone for a while is dialed until it is back.
     let dial;
+    // What the run waits for while it has no session (waitingOn), said on a leave meanwhile.
+    let waiting;
     const attach = async ({ signal, say: link }) => {
       for (;;) {
         try {
           const ws = await (dial ??= attachOf(target, path, { signal }))();
           ws.addEventListener("message", () => void (heard = true), { once: true });
+          waiting = undefined;
           return ws;
         } catch (error) {
           if (error?.status !== 404) throw error;
@@ -131,7 +134,7 @@ export const PI = {
         if (waits) throw new Error(`run ${runId} ${waits}.`);
         const status = endOf(read?.answer);
         if (status) end(status);
-        else link(waitingOn(read?.answer?.pending, shown));
+        else link((waiting = waitingOn(read?.answer?.pending, shown)) ?? "reconnecting");
         await sleep(AWAY_MS, undefined, { signal }).catch(() => {});
       }
     };
@@ -165,6 +168,10 @@ export const PI = {
         io.stderr.write(`${say}: ${words}\n`);
       } else io.stderr.write(`${say}: ${words}\n  To attach again: ${back}\n`);
       return 1;
+    }
+    if (waiting) {
+      io.stderr.write(`${say}: run ${runId} ${waiting}, and goes on once it has your answer. To attach again then: ${back}\n`);
+      return 0;
     }
     io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To attach again meanwhile: ${back}\n  To continue it later: agentrun runs message ${runId} --content TEXT${targetFlags(values)}, or the console\n`);
     return 0;
