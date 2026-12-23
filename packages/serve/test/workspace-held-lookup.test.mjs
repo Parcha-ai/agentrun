@@ -50,6 +50,12 @@ test("a request key answers its one computer while up and after release, and not
   assert.deepEqual(await b("GET", lookup), { status: 200, body: { computers: [], id: other.body.id } });
   assert.deepEqual(await a("GET", lookup), match);
   assert.equal((await b("DELETE", "/" + other.body.id)).body.released, true);
+  // Its run deleted, a lookup by the key still says a computer was started under it; the other workspace's key says what it did.
+  const purged = await fetch(`${server.url}/v2/runs/${made.body.id}`, { method: "DELETE", headers: { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" } });
+  assert.equal(purged.status, 204);
+  const deleted = none(await a("GET", lookup));
+  assert.deepEqual([deleted.status, deleted.error.code, deleted.error.details], [404, "not_found", { reason: "run_deleted", id: made.body.id }]);
+  assert.deepEqual(await b("GET", lookup), { status: 200, body: { computers: [], id: other.body.id } });
   assert.deepEqual(seam.opened, { "faux-desktop": 2 });
   assert.deepEqual(seam.released, [made.body.id, other.body.id]);
 });
@@ -78,7 +84,7 @@ test("lookup never answers a normal agent's ID, and passes an in-progress replay
   await assert.rejects(route(async () => answer(200, { run_id: "other", status: "running" })), (error) => error.code === "not_found" && error.extra.details === undefined);
   const busy = answer(409, { error: { code: "idempotency_in_progress" } });
   assert.deepEqual(await route(async () => busy), { status: 409, body: { error: { code: "idempotency_in_progress" } } });
-  for (const query of ["lookup_only=", "lookup_only=a&lookup_only=b", "name=a&lookup_only=b", "lookup_only=%0A", "lookup_only=" + "x".repeat(201)]) {
+  for (const query of ["lookup_only=", "lookup_only=a&lookup_only=b", "name=a&lookup_only=b", "lookup_only=%0A", "lookup_only=a%20", "lookup_only=%20a", "lookup_only=" + "x".repeat(201)]) {
     await assert.rejects(route(async () => assert.fail("no dispatch for a malformed lookup"), query), { code: "input_invalid" });
   }
 });

@@ -13,6 +13,7 @@ import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { KINDS } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
+import { COMPUTER_LABEL, heldKeyUsed } from "../../held-key-used.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
 import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
@@ -1117,6 +1118,16 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
   await tx.run("UPDATE learning_spend SET workflow = NULL, digest = NULL WHERE run_id = ?", runId);
 }
 
+/** Before a held computer's run loses its origin and its labels: the mark that its start's key was used
+ *  (held-key-used.ts), so a lookup by that key never says that nothing was started. */
+async function markHeldKeyUsed(tx: Tx, runId: string, at: number): Promise<void> {
+  const labels = (await tx.get<{ labels: string | null }>("SELECT labels FROM runs WHERE id = ?", runId))?.labels;
+  if (!labels || (JSON.parse(labels) as Record<string, unknown>)[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value) return;
+  for (const { key } of await tx.all<{ key: string }>("SELECT key FROM run_origins WHERE run_id = ?", runId)) {
+    await tx.run(PUT_SETTING, heldKeyUsed(key), json({ run: runId }), null, at);
+  }
+}
+
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
@@ -1127,6 +1138,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
+  await markHeldKeyUsed(tx, runId, at);
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);

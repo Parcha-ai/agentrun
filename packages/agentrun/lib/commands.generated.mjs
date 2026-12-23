@@ -1321,7 +1321,7 @@ export const COMMANDS = [
         "name": "lookup_only",
         "type": "string",
         "required": false,
-        "description": "In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`; a start still at work under it is 409 idempotency_in_progress."
+        "description": "In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`, and a run deleted since is one with `run_deleted` and its `id`; a start still at work under it is 409 idempotency_in_progress."
       }
     ],
     "headers": [],

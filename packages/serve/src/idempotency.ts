@@ -9,6 +9,7 @@ import type { Store } from "./store/index.js";
 import type { ReplayAnswer, ReplayRecords, ReplayWindow } from "./store/replay-records.js";
 import { shownTrigger } from "./trigger-adapters.js";
 import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
+import { heldKeyUsed, RUN_DELETED } from "./held-key-used.js";
 import { IDEMPOTENCY_TTL_S, isObject, type Json, stable } from "./validate.js";
 import { scopedSlot, slotPath } from "./workspace-scope.js";
 
@@ -348,7 +349,8 @@ export function createIdempotency({
    *     a key starts one run at most, so a create still at work under it can only answer that run;
    *   - else, while a create under the key is at work on any server on the store (keyAtWork) or in this one's map,
    *     409 idempotency_in_progress, retryable;
-   *   - else 404 not_found: no run was started under the key.
+   *   - else 404 not_found: no run was started under the key, or, with details.reason run_deleted and its
+   *     id, a held computer's was and has been deleted since (held-key-used.ts).
    *  The body is the run's read (GET /runs/{run_id}): it holds none of the launch secrets its create was handed (mcp_auth,
    *  model_key, keys: sealed with its launch, handedLaunchSecrets), and its words are cut of their values.
    *  The key's slot is the create's own (the route's path, the request's workspace), and so is its origin, the slot hashed:
@@ -375,6 +377,12 @@ export function createIdempotency({
     const view = first && (await readRun(first.runId, req));
     if (first && view) return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
     if (known || marks.length > stale.length) throw inProgress();
+    const used = heldKeyUsed(origin);
+    const mark = (await settings.all({ prefix: used })).find((row) => row.key === used);
+    if (mark) {
+      const id = isObject(mark.value) && typeof mark.value.run === "string" ? { id: mark.value.run } : {};
+      throw new ApiError("not_found", "the run started under this Idempotency-Key was deleted", { details: { reason: RUN_DELETED, ...id } });
+    }
     throw new ApiError("not_found", "no run was started under this Idempotency-Key");
   }
 
