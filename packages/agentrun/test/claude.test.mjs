@@ -390,10 +390,12 @@ test("the run's end closes the TUI and says so; a message too large for the run'
   assert.ok(tooBig.err.includes(`agentrun claude: a message was too large for the run's connection, so the server closed it. The run goes on.\n  To attach again: agentrun claude --run run-7 --base-url ${big.base}\n`), tooBig.err);
 
   // A session that went and is refused since: a run that waits at its cap is said to, with the raise its server suggests;
-  // one that ended meanwhile is said to have. Neither gets the refusal's bare 404.
+  // one that ended meanwhile is said to have. Neither gets the refusal's bare 404. One stopped at its cap between two
+  // turns has its session closed as a run's end is, and is still said to wait.
   const waiting = { status: "input_required", pending: { kind: "budget", cap_usd: 1.06, suggested_cap_usd: 5 } };
-  for (const [endsWith, words, code] of [[waiting, /run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun claude --run run-7/, 1], [{ status: "cancelled" }, /run run-7 ended \(cancelled\): its Claude Code session with it\n$/, 0]]) {
-    const gone = await standIn(t, { closeWith: { code: 1001, reason: "", afterMs: 300 }, endsWith });
+  const waits = /run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun claude --run run-7/;
+  for (const [endsWith, words, code, closeWith] of [[waiting, waits, 1], [waiting, waits, 1, { code: 1000, reason: "the run ended" }], [{ status: "cancelled" }, /run run-7 ended \(cancelled\): its Claude Code session with it\n$/, 0]]) {
+    const gone = await standIn(t, { closeWith: { code: 1001, reason: "", ...closeWith, afterMs: 300 }, endsWith });
     const said = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", gone.base, "--claude", claude], { cwd: dir });
     assert.match(said.err, words);
     assert.doesNotMatch(said.err, /refused/);
