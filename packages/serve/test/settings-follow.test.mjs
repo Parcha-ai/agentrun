@@ -9,14 +9,26 @@ import { storeOn, T0 } from "./store-helpers.mjs";
 import { API_KEY_SETTING, ApiKeys } from "../dist/api-keys.js";
 import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { followSettings } from "../dist/settings-follow.js";
+import { deleteTemplate, importTemplate, loadImported, templateNames } from "../dist/template-import.js";
+import { TemplateRegistry } from "../dist/templates.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
 import { toolSettingsOverStore } from "../dist/tool-settings-store.js";
+import { inWorkspace } from "../dist/workspace-scope.js";
 
 const SEAL = randomBytes(32);
 const PASSWORD = "not-a-secret";
 /** Made-up tool keys, no real ones. */
 const [FIRST, SECOND, THIRD] = ["first", "second", "third"].map((nth) => `not-a-secret-${nth}`);
 const quiet = () => {};
+/** A template package; DOES is its description. */
+const NOTES = `---
+name: notes
+version: 1.0.0
+description: DOES
+tools: []
+---
+Answer the question.
+`;
 /** Waits until `held` answers true: a few looks at most (FOLLOW_MS), 15 s on a slow machine. */
 async function until(what, held) {
   const end = Date.now() + 15_000;
@@ -31,7 +43,7 @@ test("a group's mark moves when one of its rows is added, replaced or removed, a
   const { store } = await storeOn(t, { clock });
   const watched = { one: { keys: ["a", "b"] }, many: { prefix: "p:" } };
   let was = await store.settings.marks(watched);
-  assert.deepEqual(Object.keys(was).sort(), ["many", "one", "sealed_keys", "trigger_settings"]);
+  assert.deepEqual(Object.keys(was).sort(), ["imported_templates", "many", "one", "sealed_keys", "trigger_settings"]);
   const moved = async (write) => {
     clock.now += 1;
     await write();
@@ -48,6 +60,10 @@ test("a group's mark moves when one of its rows is added, replaced or removed, a
   assert.deepEqual(await moved(() => store.sealedKeys.put("K", new Uint8Array([1]))), ["sealed_keys"]);
   assert.deepEqual(await moved(() => store.triggerSettings.put({ adapter: "x", scope: "s", field: "f", sealed: "AA==" })), ["trigger_settings"]);
   assert.deepEqual(await moved(() => store.triggerSettings.removeScope("x", "s")), ["trigger_settings"]);
+  const row = { id: "upload:a", source: "upload:a", sha: "a".repeat(64), publisher: "", files: {} };
+  assert.deepEqual(await moved(() => store.importedTemplates.put(row)), ["imported_templates"]);
+  assert.deepEqual(await moved(() => store.importedTemplates.put(row)), ["imported_templates"], "imported again");
+  assert.deepEqual(await moved(() => store.importedTemplates.remove(row.id)), ["imported_templates"]);
 });
 
 test("an API key revoked on one server opens nothing on the other, and one made there opens it", async (t) => {
@@ -169,6 +185,59 @@ test("a part is read again when its mark moves, tried again when its read failed
   assert.deepEqual(await look(), [], "nothing is read once stopped");
 });
 
+/** An upload of the package `notes`, described as `does`. */
+const upload = (does) => ({ files: [{ path: "agent.md", encoding: "utf8", content: NOTES.replace("DOES", does) }] });
+const importing = (deps, does) => importTemplate(deps, upload(does), AbortSignal.timeout(30_000));
+
+test("a template imported, replaced or deleted on one server is so on the other, in its own workspace alone", async (t) => {
+  const { store } = await storeOn(t);
+  const server = async () => {
+    const deps = { registry: new TemplateRegistry([]), store };
+    return { deps, look: await loadImported(deps, (id, why) => assert.fail(`${id}: ${why}`)) };
+  };
+  const [one, two] = [await server(), await server()];
+  const served = ({ deps }, workspace = null) => deps.registry.get("upload:notes", workspace)?.origin.sha;
+
+  const first = await importing(one.deps, "Answers a question.");
+  assert.equal(served(two), undefined, "not read yet");
+  await two.look();
+  assert.equal(served(two), first.pkg.origin.sha);
+  assert.equal(served(two, "w1"), undefined);
+
+  const own = await inWorkspace("w1", () => importing(one.deps, "Answers w1."));
+  const second = await importing(one.deps, "Answers another.");
+  await two.look();
+  assert.deepEqual([served(two), served(two, "w1")], [second.pkg.origin.sha, own.pkg.origin.sha]);
+  const kept = two.deps.registry.get("upload:notes", "w1");
+
+  await deleteTemplate(one.deps, "upload:notes");
+  await two.look();
+  assert.equal(served(two), undefined, "deleted for both");
+  assert.equal(two.deps.registry.get("upload:notes", "w1"), kept, "one that did not change is not read again");
+});
+
+test("a look does not wait for an import under way here, and a package this build does not take is said once", async (t) => {
+  const { store } = await storeOn(t);
+  const skipped = [];
+  const deps = { registry: new TemplateRegistry([]), store };
+  const look = await loadImported(deps, (id) => skipped.push(id));
+  await importing({ registry: new TemplateRegistry([]), store }, "Answers a question.");
+  let end;
+  const held = templateNames(deps.registry).hold("upload:notes", () => new Promise((done) => (end = done)));
+  await look();
+  assert.equal(deps.registry.get("upload:notes", null), undefined, "left to the import that holds its name");
+  end();
+  await held;
+  await look();
+  assert.ok(deps.registry.get("upload:notes", null));
+
+  await store.importedTemplates.put({ id: "upload:notes", source: "upload:notes", sha: "b".repeat(64), publisher: "", files: {} });
+  await look();
+  await look();
+  assert.deepEqual(skipped, ["upload:notes"]);
+  assert.equal(deps.registry.get("upload:notes", null), undefined, "as a start would have it");
+});
+
 test("a running server takes up what another on its store saves: a tool denied, a tool key, an API key revoked", async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: SEAL.toString("base64") });
   const server = await serve(t, { accounts: true, openSetup: true, runner: false });
@@ -193,4 +262,11 @@ test("a running server takes up what another on its store saves: a tool denied, 
   await until("the tool key saved there is set here", async () => (await parallel()).source === "stored");
   await other.toolKeys.remove("parallel");
   await until("the tool key removed there is gone here", async () => (await parallel()).set === false);
+
+  const templates = { registry: new TemplateRegistry([]), store: server.store };
+  await importing(templates, "Answers a question.");
+  const template = async () => (await server.api("GET", `/templates/${encodeURIComponent("upload:notes")}`)).status;
+  await until("the template uploaded there is here", async () => (await template()) === 200);
+  await deleteTemplate(templates, "upload:notes");
+  await until("the template deleted there is gone here", async () => (await template()) === 404);
 });

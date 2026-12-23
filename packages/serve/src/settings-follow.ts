@@ -1,6 +1,6 @@
 // What this server holds in memory of the store's settings, kept in step with what another server on the store writes.
-// The settings a request reads (the tool settings, the saved keys, the API keys, each trigger source's sealed settings)
-// are answered off a copy, read once at the start and kept with this server's own writes. Another server's write reaches
+// The settings a request reads (the tool settings, the saved keys, the API keys, each trigger source's sealed settings) and
+// the imported template packages are answered off a copy, read once at the start and kept with this server's own writes. Another server's write reaches
 // that copy here: every FOLLOW_MS one read of the store answers a mark for each part (Settings.marks), and a part whose
 // mark moved is read again. So a key revoked, a tool denied or a secret replaced on one server holds on the others within
 // about that time.

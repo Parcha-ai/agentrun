@@ -1959,11 +1959,13 @@ export interface Settings {
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
-  /** A mark for the rows of each group of `watched` keys, and for the sealed keys and the trigger settings whole, in one
-   *  read of no value: a mark differs once a row of its group was added, replaced or removed (settings-follow.ts). It is
+  /** A mark for the rows of each group of `watched` keys, and for each MarkedTable whole, in one read of no value: a mark differs once a row of its group was added, replaced or removed (settings-follow.ts). It is
    *  made of the rows' count and times, so two writes of one row in one millisecond read as one. */
-  marks<Group extends string>(watched: Readonly<Record<Group, SettingGroup>>): Promise<Record<Group | "sealed_keys" | "trigger_settings", string>>;
+  marks<Group extends string>(watched: Readonly<Record<Group, SettingGroup>>): Promise<Record<Group | MarkedTable, string>>;
 }
+
+/** The tables beside the settings that `Settings.marks` answers a mark for. */
+export type MarkedTable = "sealed_keys" | "trigger_settings" | "imported_templates";
 
 /** Settings watched together: these keys, or every key under this prefix. */
 export type SettingGroup = { readonly keys: readonly string[] } | { readonly prefix: string };
