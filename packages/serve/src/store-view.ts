@@ -69,7 +69,7 @@ import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, paneBudgetNowOf, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -747,7 +747,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // The run's cap as it stands, through the one reader the runner's gate reads too (capNowOf): a raise taken shows in the
   // run's cost.cap_usd and its budget card, never the old cap.
   const paneBudget = launch?.pane ? paneBudgetNowOf(launch, records.entries) : undefined;
-  const capUsd = paneBudget ? paneBudget.capUsd : capNowOf(launch?.maxCostUsd, records.entries);
+  // A lower cap a message carried reads from that message's write, before the claim journals it.
+  const capUsd = paneBudget ? paneBudget.capUsd : (loweringOf(commands, records.entries)?.capUsd ?? capNowOf(launch?.maxCostUsd, records.entries));
   // The budgets that cap is split into, as its newest raise its runner took left them (read only for a run that has them).
   const limits = launch?.limits ? limitsNowOf(launch.limits, await commandsNow()) : undefined;
   const meta: RunViewMeta = {

@@ -307,8 +307,8 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   for (const entry of entries) {
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
     else if (entry.kind === KINDS.raise && park) {
-      const named = (entry.data as { pause?: unknown } | undefined)?.pause;
-      if (named !== undefined && String(named) === park.id) park = undefined;
+      const { pause: named, lowers } = (entry.data ?? {}) as { pause?: unknown; lowers?: unknown };
+      if (lowers !== undefined || (named !== undefined && String(named) === park.id)) park = undefined;
     }
   }
   return park;

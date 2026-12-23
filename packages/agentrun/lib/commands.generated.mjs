@@ -4666,6 +4666,12 @@ export const COMMANDS = [
         "description": "At most `limits.max_message_chars`. Not only whitespace."
       },
       {
+        "name": "max_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": "A new, LOWER cap for the whole run, written with the message and in force before the next turn's first request. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap names, as `after_message_id`, the message that opened its newest turn. A server whose `capabilities.features.message_lowers_cap` is not true refuses the field."
+      },
+      {
         "name": "question_asked_at",
         "type": "string",
         "required": false,
@@ -4766,6 +4772,12 @@ export const COMMANDS = [
     "query": [],
     "headers": [],
     "bodyFlags": [
+      {
+        "name": "after_message_id",
+        "type": "string",
+        "required": false,
+        "description": "Once a message lowered this run's cap (MessageCreate `max_cost_usd`): the `message_id` of the message that opened the run's newest turn. Missing or another message's: 409 `raise_superseded`, nothing written. Ignored on a run whose cap no message lowered."
+      },
       {
         "name": "ceiling_usd",
         "type": "number",

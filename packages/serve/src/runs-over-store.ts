@@ -55,8 +55,8 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -335,7 +335,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, questionMark, beside }: { beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside }: { /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -343,6 +343,7 @@ export async function message(
   if (steerOnly || questionMark !== undefined) await refuseExpectModeWhileEarlierRunner(store.runners, steerOnly ? undefined : beside);
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
+  if (lower) await refuseLowerCapWhileEarlierRunner(store.runners, beside);
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
   if (moment.harness !== undefined) await refuseHarnessWhileEarlierRunner(store.runners, moment.harness);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
@@ -399,6 +400,15 @@ export async function message(
   const body: Record<string, unknown> = { text: content, message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
+  if (lower) {
+    const { capUsd, endedAt } = lower;
+    // Never the steer path: the cap is written with the reopen of the stop it was checked against, or not at all.
+    await store.runs.reopen(moment.id, { kind: "steer", body: { ...body, max_cost_usd: capUsd, cap_fence: true } }, { endedAt, launchSealed, receipt: receipt?.("follow_up", messageId) }).catch((error: unknown) => {
+      if (error instanceof RunFinal) throw new ApiError("not_continuable", "The run moved on while this message was written, so nothing was: read the run again.");
+      throw error;
+    });
+    return { mode: "follow_up", messageId };
+  }
   if (completed) {
     // A working harness can also report follow_up. Never send this as a steer.
     if (!receipt || mode !== "follow_up") throw modeNotExpected(mode);
@@ -445,6 +455,29 @@ export async function message(
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode);
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
+}
+
+/** A lower cap and the stopped end it was checked against. */
+export type LowerCap = { readonly capUsd: number; readonly endedAt: number };
+
+/** Checks a message's `max_cost_usd` against the run as it stands, `row` read before `view`: only a run a stop or a spent
+ *  key left waiting, only below its cap, and only over a spend that is final (no bound, nothing unpriced or still held),
+ *  so no later booking leaves more room than the new cap was chosen for. */
+export async function lowerCapOf(store: Pick<Store, "runs" | "toolAdmissions">, row: { readonly id: string; readonly state: string; readonly endedAt: number | null }, view: Record<string, any>, capUsd: number): Promise<LowerCap> {
+  const refuse = (message: string) => invalid([{ field: "max_cost_usd", reason: "not_allowed", message }]);
+  const launch = (await store.runs.launch(row.id)).body as { limits?: unknown; mediaProgram?: unknown; features?: { turn_budget_v1?: boolean } } | null;
+  if (launch?.limits !== undefined) throw refuse("This run was started with budgets (limits): a message cannot lower them.");
+  if (launch?.features?.turn_budget_v1 || launch?.mediaProgram) throw refuse("This run's cap cannot be lowered with a message.");
+  const waits = view.status === "input_required" && view.state === "idle" && (view.pending?.kind === "stopped" || view.pending?.kind === "model_key_spent");
+  if (!waits || row.state !== "stopped" || row.endedAt === null) throw new ApiError("not_continuable", "A cap is lowered only with a message to a run that is stopped or waiting on a spent key.");
+  const { cap_usd: cap, usd, upper_bound, unknown, unpriced, repair } = view.cost ?? {};
+  if (typeof cap !== "number") throw refuse("This run has no cap to lower.");
+  if (typeof usd !== "number" || upper_bound || unknown || unpriced || repair || await store.toolAdmissions.hasUnsettledTools(row.id)) {
+    throw refuse("What this run has spent is not final yet (an unknown cost, or a call still held), so its cap cannot be lowered.");
+  }
+  if (!(capUsd < cap - CAP_TOLERANCE)) throw invalid([{ field: "max_cost_usd", reason: "invalid", message: `A message only lowers the cap: name less than the run's ${money(cap)}, or raise it with PATCH.` }]);
+  if (capUsd < usd - CAP_TOLERANCE) throw invalid([{ field: "max_cost_usd", reason: "invalid", message: `The run has already spent ${money(usd)}: a cap cannot be below it.` }]);
+  return { capUsd, endedAt: row.endedAt };
 }
 
 /** A steer command row, as message() writes it. */
@@ -522,9 +555,13 @@ async function raiseState(store: RunsStore, moment: RunMoment) {
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
  *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
+  const superseded = () => new ApiError("raise_superseded", "A message lowered this run's cap: a raise names, as after_message_id, the message that opened the run's newest turn. Nothing was written.");
+  // Before the retry check below, which answers an older raise of the same figure as done. The store checks again in the write.
+  const fence = (await store.commands(moment.id, 0)).findLast((row) => row.kind === "steer" && (row.body as { cap_fence?: unknown } | null)?.cap_fence === true);
+  if (fence && (fence.body as { message_id?: unknown }).message_id !== afterMessageId) throw superseded();
   let from = moment.maxCostUsd;
   if (from === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
   // A run whose cap is split into budgets is raised by its budgets (raiseBudgets): a cap alone would not say which. The
@@ -556,8 +593,9 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
   try {
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
+    if (error instanceof CapFenced) throw superseded();
     if (error instanceof CommandRaced && boundUsd !== undefined) throw new ApiError("precondition_failed", "Another raise changed the pane's budget. Read the run and retry the raise.");
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
     // until a message reopens it: refused in words, nothing written. (Main took the raise and held it for the run's next

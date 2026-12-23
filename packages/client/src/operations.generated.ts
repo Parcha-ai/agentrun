@@ -1353,6 +1353,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  max_cost_usd?: number;
   question_asked_at?: string;
   follow_up_after?: string;
   resolve_only?: true;
@@ -1378,6 +1379,7 @@ export type MessageResult = {
   status: RunStatus;
   state: RunState;
   poll_after_ms: number;
+  max_cost_usd?: number;
 };
 
 export type RunCreate = {
@@ -1890,6 +1892,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  message_lowers_cap?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
@@ -7145,6 +7148,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  after_message_id?: string;
   ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {

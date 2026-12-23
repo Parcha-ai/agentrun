@@ -10824,6 +10824,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    max_cost_usd: float
     question_asked_at: str
     follow_up_after: str
     resolve_only: Literal[True]
@@ -10849,13 +10850,17 @@ class MessageCreateTriggerFiring(TypedDict):
 SendMessageResponse: TypeAlias = "MessageResult"
 
 
-class MessageResult(TypedDict):
+class _MessageResultRequired(TypedDict):
     run_id: Id
     message_id: Id
     mode: Literal["steer", "answer", "follow_up"]
     status: RunStatus
     state: RunState
     poll_after_ms: int
+
+
+class MessageResult(_MessageResultRequired, total=False):
+    max_cost_usd: float
 
 
 class PauseRunResponse(TypedDict):
@@ -10865,6 +10870,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
+    after_message_id: str
     ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
@@ -11694,6 +11700,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    message_lowers_cap: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool

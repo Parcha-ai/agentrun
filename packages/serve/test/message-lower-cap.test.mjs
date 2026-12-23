@@ -1,0 +1,217 @@
+// A message that continues a stopped or waiting run may lower the run's cap (max_cost_usd) in the same write, before any
+// request of the new turn. From then on a raise of that run names the message that opened its newest turn
+// (after_message_id), so an older raise never undoes the lower cap. The gateway is a loopback stand-in.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
+
+const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
+const KEY = (n) => `not-a-secret-${"lower-cap-key"}-${n}`;
+const SPENT = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
+
+/** A pi run behind a gateway: its first request calls a tool no one has (a booked step, no computer), the next is answered
+ *  as `state` says. */
+async function behindGateway(t, { definition = {}, server: options = {}, gateway = {}, price = "10,20" } = {}) {
+  const state = { refusal: undefined };
+  const gw = await startFauxGateway({
+    text: "Answered.",
+    call: () => (posts().length === 1 ? { name: "nothing_here", input: {} } : undefined),
+    refuse: () => (posts().length > 1 ? state.refusal : undefined),
+    ...gateway,
+  });
+  const posts = () => gw.requests.filter((request) => request.method === "POST");
+  t.after(() => gw.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: price }, NAMES);
+  const server = await serve(t, { faux: undefined, ...options });
+  const made = await server.api("POST", "/agents", agent("spender", { max_cost_usd: 5, ...definition }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const read = async (runId) => (await server.api("GET", `/runs/${runId}`)).body;
+  const settle = async (runId, done) => {
+    await follow(server.api, runId, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 150_000, ...(done ? { done } : {}) });
+    return read(runId);
+  };
+  const start = async (extra = {}) => {
+    const started = await server.api("POST", "/agents/spender/runs", { input: { content: "Remember the word heron." }, model_key: KEY(1), on_model_key_spent: "wait", ...extra });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    return started.body.run_id;
+  };
+  /** A run waiting on a spent key, its first request booked. */
+  const waiting = async (extra) => {
+    state.refusal = SPENT;
+    const runId = await start(extra);
+    const run = await settle(runId);
+    assert.equal(run.pending?.kind, "model_key_spent", JSON.stringify(run));
+    assert.ok((price === "0,0" || run.cost.usd > 0) && !run.cost.upper_bound, JSON.stringify(run.cost));
+    state.refusal = undefined;
+    return { runId, spent: run.cost.usd };
+  };
+  const send = (runId, body, headers) => server.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY(2), ...body }, headers);
+  const raise = (runId, body) => server.api("PATCH", `/runs/${runId}`, body);
+  return { ...server, gw, state, posts, start, settle, waiting, read, send, raise };
+}
+
+test("a message lowers the cap, the read and the answer say it, and a replay changes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  assert.equal((await at.api("GET", "/capabilities")).body.features.message_lowers_cap, true);
+  const { runId } = await at.waiting();
+  const headers = { "idempotency-key": "lower-1" };
+  const sent = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal(sent.body.max_cost_usd, 2);
+  assert.equal((await at.read(runId)).cost.cap_usd, 2);
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
+  const replay = await at.send(runId, { max_cost_usd: 2 }, headers);
+  assert.deepEqual([replay.status, replay.body], [202, sent.body]);
+  assert.equal(at.posts().length, 3, "one message, one request");
+  const plain = await at.send(runId, {});
+  assert.equal(plain.status, 202, JSON.stringify(plain.body));
+  assert.ok(!("max_cost_usd" in plain.body), "absent when the message sent none");
+});
+
+test("the new turn is held to the lower cap before its first request", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId, spent } = await at.waiting();
+  const cap = spent * 1.0001;
+  assert.equal((await at.send(runId, { max_cost_usd: cap })).status, 202);
+  const paused = await at.settle(runId, async () => false).catch(() => at.read(runId));
+  assert.equal(paused.pending?.kind, "budget", JSON.stringify(paused));
+  assert.equal(at.posts().length, 2, "no request past the lower cap");
+});
+
+test("a refused lower cap writes nothing, the message included", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId, spent } = await at.waiting();
+  const before = (await at.store.commands(runId, 0)).length;
+  for (const [body, status] of [
+    [{ max_cost_usd: 5 }, 422],
+    [{ max_cost_usd: 7 }, 422],
+    [{ max_cost_usd: spent / 2 }, 422],
+    [{ max_cost_usd: 0 }, 422],
+    [{ max_cost_usd: "2" }, 422],
+    [{ max_cost_usd: 2, expect_mode: "steer" }, 422],
+  ]) {
+    const refused = await at.send(runId, body);
+    assert.equal(refused.status, status, `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal((await at.store.commands(runId, 0)).length, before);
+  const run = await at.read(runId);
+  assert.deepEqual([run.pending?.kind, run.cost.cap_usd, at.posts().length], ["model_key_spent", 5, 2]);
+  assert.equal((await at.send(runId, {})).status, 202);
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  const late = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(late.status, 409, JSON.stringify(late.body));
+});
+
+test("a run started with budgets takes no lower cap", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  at.state.refusal = SPENT;
+  const runId = await at.start({ max_cost_usd: undefined, limits: { time_usd: 0, allowances: [], other_usd: 5 } });
+  await at.settle(runId);
+  const refused = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.fields[0].field, "max_cost_usd");
+});
+
+test("a run a person stopped takes a lower cap above what its cut request was booked at", { timeout: 200_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  const at = await behindGateway(t, { gateway: { wait: (request) => (request.method === "POST" && at.posts().length === 2 ? held : undefined) } });
+  const runId = await at.start();
+  for (let tries = 0; at.posts().length < 2 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok((await at.api("POST", `/runs/${runId}/stop`, {})).status < 300);
+  const stopped = await at.settle(runId);
+  assert.equal(stopped.pending?.kind, "stopped", JSON.stringify(stopped));
+  const cap = stopped.cost.usd + 0.5;
+  const sent = await at.send(runId, { max_cost_usd: cap });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await at.read(runId)).cost.cap_usd, cap);
+});
+
+test("a spend that is not final takes no lower cap", async () => {
+  const { lowerCapOf } = await import("../dist/runs-over-store.js");
+  const store = (unsettled = false) => ({ runs: { launch: async () => ({ body: {} }) }, toolAdmissions: { hasUnsettledTools: async () => unsettled } });
+  const row = { id: "run_1", state: "stopped", endedAt: 1, epoch: 1 };
+  const view = (cost = {}) => ({ status: "input_required", state: "idle", pending: { kind: "stopped" }, cost: { usd: 3, cap_usd: 8, ...cost } });
+  assert.deepEqual(await lowerCapOf(store(), row, view(), 6), { capUsd: 6, endedAt: 1 });
+  for (const cost of [{ upper_bound: true }, { usd: null }, { usd: null, unknown: "booking_unread" }, { unpriced: 1 }, { repair: "pending" }, { cap_usd: null }]) {
+    await assert.rejects(lowerCapOf(store(), row, view(cost), 6), { code: "input_invalid" }, JSON.stringify(cost));
+  }
+  await assert.rejects(lowerCapOf(store(true), row, view(), 6), { code: "input_invalid" });
+  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "not_continuable" });
+});
+
+test("a paid tool call past the lower cap is refused, its provider never reached", { timeout: 200_000 }, async (t) => {
+  const { FAUX, PARALLEL_KEYLESS } = await import("./support.mjs");
+  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+  withEnv(t, { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }), PARALLEL_API_KEY: "not-a-secret-parallel", AGENTRUN_SERVE_FAUX: FAUX, AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname }, [PARALLEL_KEYLESS]);
+  const at = await behindGateway(t, {
+    price: "0,0",
+    definition: { tools: ["web_search"] },
+    gateway: { call: () => (at.posts().length === 2 ? { name: "web_search", input: { objective: "What herons eat.", queries: ["herons diet"] } } : undefined), refuse: () => (at.posts().length === 1 ? at.state.refusal : undefined) },
+  });
+  const { runId } = await at.waiting();
+  assert.equal((await at.send(runId, { max_cost_usd: 0.0005 })).status, 202);
+  const paused = await at.settle(runId, async () => false).catch(() => at.read(runId));
+  assert.equal(paused.pending?.kind, "budget", JSON.stringify(paused));
+  assert.equal(paused.cost.usd, 0);
+});
+
+test("once lowered, a raise names the message that opened the newest turn", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  at.state.refusal = SPENT;
+  const second = await at.send(runId, { max_cost_usd: 2 });
+  await at.settle(runId, () => at.posts().length === 3);
+  const id2 = second.body.message_id;
+  // A raise sent while the run waits: refused, nothing stored, with the id or without it.
+  const before = (await at.store.commands(runId, 0)).length;
+  for (const body of [{ max_cost_usd: 3 }, { max_cost_usd: 3, after_message_id: id2 }]) assert.equal((await at.raise(runId, body)).status, 409);
+  assert.equal((await at.store.commands(runId, 0)).length, before);
+  // A message that lowers nothing opens the next turn: its id replaces the lowering one.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  at.state.refusal = undefined;
+  await at.closeRunner();
+  const third = await at.send(runId, {});
+  assert.equal(third.status, 202, JSON.stringify(third.body));
+  for (const body of [{ max_cost_usd: 3 }, { max_cost_usd: 3, after_message_id: id2 }, { max_cost_usd: 2, after_message_id: id2 }, { max_cost_usd: 3, after_message_id: "msg_other" }]) {
+    const refused = await at.raise(runId, body);
+    assert.deepEqual([refused.status, refused.body.error?.code], [409, "raise_superseded"], `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal((await at.read(runId)).cost.cap_usd, 2);
+  const raised = await at.raise(runId, { max_cost_usd: 3, after_message_id: third.body.message_id });
+  assert.equal(raised.status, 200, JSON.stringify(raised.body));
+});
+
+test("a raise written after the message and before its claim lands on top of the lower cap", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const { runId } = await at.waiting();
+  await at.closeRunner();
+  const sent = await at.send(runId, { max_cost_usd: 2 });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await at.read(runId)).cost.cap_usd, 2);
+  assert.equal((await at.raise(runId, { max_cost_usd: 3, after_message_id: sent.body.message_id })).status, 200);
+  const close = await startInProcessRunner(at.data, { runnerTiming: { name: at.beside.runner, incarnation: at.beside.incarnation } });
+  t.after(() => close());
+  const done = await at.settle(runId, () => at.posts().length === 3);
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 3], JSON.stringify(done));
+});
+
+test("a lowering entry drops the older raise's ceiling and key figure, and an earlier build's runner refuses the message", async () => {
+  const entries = [
+    { kind: KINDS.raise, data: { capUsd: 8, takes: [1], ceilingUsd: 9, keyUsd: 8 } },
+    { kind: KINDS.raise, data: { capUsd: 6, takes: [], lowers: 2 } },
+  ];
+  assert.deepEqual([capNowOf(5, entries), ceilingNowOf(10, entries), keyNowOf(entries)], [6, undefined, undefined]);
+  assert.equal(keyNowOf([...entries, { kind: KINDS.raise, data: { capUsd: 7, takes: [3], keyUsd: 7 } }]), 7);
+  const live = (version) => ({ live: async () => [{ runner: "r", incarnation: "i", version }] });
+  const { refuseLowerCapWhileEarlierRunner } = await import("../dist/runner/presence.js");
+  await assert.rejects(refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1199")), { code: "unavailable" });
+  await refuseLowerCapWhileEarlierRunner(live("0.1.0-beta.1300"));
+});

@@ -313,6 +313,8 @@
         "Limits.fal_quote_max_body_bytes",
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
+        "MessageResult.max_cost_usd",
+        "MessageCreate.max_cost_usd",
         "MessageCreate.question_asked_at",
         "MessageCreate.follow_up_after",
         "MessageCreate.resolve_only",
@@ -553,6 +555,7 @@
         "Features.learning",
         "Features.caller",
         "Features.caller_revoke",
+        "Features.message_lowers_cap",
         "Features.model_key_spent_wait",
         "Features.replay_only",
         "Features.tool_quotas",
@@ -647,6 +650,7 @@
         "Meter.compute_time",
         "ErrorCode.name_taken",
         "ErrorCode.agent_archived",
+        "ErrorCode.raise_superseded",
         "ErrorCode.request_timeout",
         "ErrorCode.key_set_by_server",
         "ErrorCode.budget_reached",
@@ -1721,6 +1725,11 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "after_message_id": {
+                    "type": "string",
+                    "description": "Once a message lowered this run's cap (MessageCreate `max_cost_usd`): the `message_id` of the message that opened the run's newest turn. Missing or another message's: 409 `raise_superseded`, nothing written. Ignored on a run whose cap no message lowered.",
+                    "x-agentrun-serve": "lowercap/1"
+                  },
                   "ceiling_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -63629,6 +63638,7 @@
           "unavailable",
           "name_taken",
           "agent_archived",
+          "raise_superseded",
           "request_timeout",
           "key_set_by_server",
           "budget_reached",
@@ -65586,6 +65596,11 @@
             "type": "boolean",
             "description": "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.",
             "x-agentrun-serve": "caller/1"
+          },
+          "message_lowers_cap": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/messages takes `max_cost_usd`, a lower cap (MessageCreate `max_cost_usd`). Absent on an earlier server.",
+            "x-agentrun-serve": "lowercap/1"
           },
           "model_key_spent_wait": {
             "type": "boolean",
@@ -75530,6 +75545,12 @@
             "description": "At most `limits.max_message_chars`. Not only whitespace.",
             "pattern": "\\S"
           },
+          "max_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "A new, LOWER cap for the whole run, written with the message and in force before the next turn's first request. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap names, as `after_message_id`, the message that opened its newest turn. A server whose `capabilities.features.message_lowers_cap` is not true refuses the field.",
+            "x-agentrun-serve": "lowercap/1"
+          },
           "question_asked_at": {
             "type": "string",
             "minLength": 1,
@@ -75703,6 +75724,11 @@
           "poll_after_ms": {
             "type": "integer",
             "minimum": 0
+          },
+          "max_cost_usd": {
+            "type": "number",
+            "description": "The run's whole-run cap in USD after the message, when the message sent `max_cost_usd`; absent otherwise.",
+            "x-agentrun-serve": "lowercap/1"
           }
         }
       },

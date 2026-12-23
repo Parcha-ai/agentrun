@@ -2625,6 +2625,16 @@ on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model k
 program, a backend SDK run and cursor fail as before. A run that took the option reads `on_model_key_spent: "wait"`, in
 its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
 
+**Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
+`max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first
+request. The answer carries `max_cost_usd`, on a replay too. A message only lowers: a cap at or above the run's (raise
+it with `PATCH`), below what it spent, or over a spend that is not final yet (a bound, an unknown cost, a call still
+held) is 422, and so is one on a run started with `limits`; a run in any other state, or that moved on meanwhile, is 409
+`not_continuable`. Nothing is written then, the message included. From then on every `PATCH` of the run's cap names, as
+`after_message_id`, the `message_id` of the message that opened its newest turn, and is 409 `raise_superseded` without
+it: a raise written for an earlier turn never undoes the lower cap. `capabilities.features.message_lowers_cap` says the
+server takes it.
+
 **The revoke contract: `learning_work`.** The write that ends a run's turn erases its key from the store. Every model
 request tied to the turn finishes before then: the job, its subagents, its learned workflows' nodes, its end-of-run
 compile turn. A run that learns also starts learning work on its key at its end: a learned workflow's check (replay

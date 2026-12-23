@@ -23,7 +23,7 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -240,6 +240,9 @@ export interface AdapterRunSpec {
    *  names and the next raise is checked against. */
   readonly cap?: {
     readonly capUsd: number;
+    /** A lower cap a message carried that `entries` has not journaled yet (journal-kinds.ts loweringOf, over the run's
+     *  command rows). Absent: the harness takes no such message. */
+    lowering?(entries: Parameters<typeof loweringOf>[1]): Promise<ReturnType<typeof loweringOf>>;
     park(refusal: { message: string; forGood: boolean; figures?: Refusal["figures"] }, capUsd: number): { outcome: "parked"; pending: BudgetData["pending"]; words: string } | { outcome: "failed"; error: string };
     /** The kernel cap's raise rule (checkRaise), as E2 hands it in: the loop never imports the cap. Absent: a raise is
      *  refused, the run having no cap rule to raise by. */
@@ -3205,7 +3208,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // run (a resume, another runner's, a restarted server's) holds it to the raise, never the launch's cap.
         // Its allowances the same way (allowancesNowOf: the same raise's, else the launch's from the spec).
         if (spec.cap) {
-          const entries = await entriesOf(gate.journal, root.id, context);
+          let entries = await entriesOf(gate.journal, root.id, context);
+          // A lower cap the message that reopened the run carried: journaled before anything else reads the cap.
+          const lowered = await spec.cap.lowering?.(entries);
+          if (lowered) {
+            const [journalOf, rootOf] = [harness, root];
+            await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind: KINDS.raise, data: { capUsd: lowered.capUsd, takes: [], lowers: lowered.id } }), context);
+            entries = await entriesOf(gate.journal, root.id, context);
+          }
           // The park rule can name the guard even without a run cap.
           // Only an explicit launch cap can be restored or raised.
           const launched = spec.runCap.turnBudget ? spec.runCap.capUsd() : spec.cap.capUsd;

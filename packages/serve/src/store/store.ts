@@ -2894,6 +2894,10 @@ export interface StoreSchemaState {
   readonly known: number;
 }
 
+/** A raise of a run whose cap a message lowered, which does not name (`after_message_id`) the message that opened the
+ *  run's newest turn: written before the lower cap, or for an earlier turn. Nothing is written. */
+export class CapFenced extends Error {}
+
 /** A command written on the newest command of its kind its writer read (CommandWrite `after`), when another of that kind
  *  has landed since: nothing is written, and the writer reads again. */
 export class CommandRaced extends Error {

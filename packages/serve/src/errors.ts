@@ -22,6 +22,8 @@ export const ERROR_STATUS = {
   idempotency_in_progress: 409,
   not_continuable: 409,
   quote_invalid: 409,
+  // A raise of a run whose cap a message lowered, which does not name the message that opened its newest turn.
+  raise_superseded: 409,
   precondition_failed: 412,
   payload_too_large: 413,
   request_timeout: 408,
