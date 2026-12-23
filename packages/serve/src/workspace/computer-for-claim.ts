@@ -85,7 +85,7 @@ import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
-import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeKept, untakeKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeKept, untakeKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -2826,6 +2826,8 @@ export async function computerForClaim(
       const row: Kept = kept.row;
       /** The keep's end on this process's clock: its length from the stamp, its own timer and its live view count from it. */
       const localUntil = kept.stamped + kept.keepMs;
+      // A stop of a run parked at its cap leaves the keep for the raise (keptForRaise). One not written ends it then.
+      if (cause === "cap" || cause === "refusal") await settings.put(capKeepKeyOf(launch.runId), capKeepOf(row)).catch(() => undefined);
       await writes.kept(keeps.entry, ref.id);
       // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
       // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
