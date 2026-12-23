@@ -6895,9 +6895,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    - **What is refused**, with nothing written: another connection or provider (422 `model_access_connection`), a
      generation that is the run's own or lower (422 `model_access_generation`), a `model_key` beside it (422
      `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`).
-   - **Send it first.** A turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run
-     takes no message. So once the host stops answering for a generation, the next message of each run on it names the
-     new one.
+   - **Send it first.** The host must send the new generation with the first message to each run after a new sign-in. A
+     turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
 
 #### A sealed model login kept on the workspace's disk
 
