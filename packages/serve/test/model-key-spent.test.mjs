@@ -565,6 +565,43 @@ for (const verb of ["stop", "cancel"]) {
   });
 }
 
+test("a person's stop taken by the spent-key end reads as stopped, and no key starts the run by itself", { timeout: 200_000 }, async (t) => {
+  let reached, release;
+  const inEnd = new Promise((resolve) => (reached = resolve)), held = new Promise((resolve) => (release = resolve));
+  let holding = true;
+  // The end reads the run's MCP names for its metrics, before it reads the stops that came while it was written.
+  const watchRunnerStore = (store) => {
+    const pin = store.mcp.pin.bind(store.mcp);
+    store.mcp.pin = async (...args) => {
+      if (holding && /\bwriteEnd\b/.test(new Error().stack)) {
+        holding = false;
+        reached();
+        await held;
+      }
+      return pin(...args);
+    };
+  };
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 60;
+  t.after(() => void (Error.stackTraceLimit = limit));
+  const at = await behindGateway(t, "pi", { server: { watchRunnerStore } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await inEnd;
+  const stopped = await at.api("POST", `/runs/${runId}/stop`, {});
+  assert.equal(stopped.body.stopped, true, JSON.stringify(stopped.body));
+  const beats = at.runnerBeats();
+  await until(() => at.runnerBeats() >= beats + 20, "the runner read the stop");
+  at.state.refusal = undefined;
+  release();
+  const run = await at.settle(runId);
+  assert.deepEqual([run.status, run.pending?.kind], ["input_required", "stopped"], JSON.stringify(run));
+  // A host hands a new key only with a message: the stop left nothing that would ask with one.
+  const after = at.runnerBeats();
+  await until(() => at.runnerBeats() >= after + 20, "the runner looked again");
+  assert.deepEqual([at.posts().length, (await at.store.commands(runId, 0)).filter((row) => row.takenAt == null).length], [1, 0]);
+});
+
 test("a claim lost after the refusal asks again, and with room on the key the run goes on without running a finished step twice", { timeout: 200_000 }, async (t) => {
   await fakeDocker(t);
   const computer = sandboxForClaim();
