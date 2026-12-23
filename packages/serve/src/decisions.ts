@@ -116,7 +116,7 @@ export function pageGuardStatus(env: NodeJS.ProcessEnv) {
   const { mode } = pageGuardFrom(env);
   const hosted = hostedJev(env);
   const available = hosted ? Boolean(hosted.guard) : isSet(env[JEV_KEY_ENV]);
-  return { mode, route: webJevOff(env) || !available ? "unavailable" : hosted ? "operator_gateway" : "direct" } as const;
+  return { mode, route: (webJevOff(env) && mode === "off") || !available ? "unavailable" : hosted ? "operator_gateway" : "direct" } as const;
 }
 
 /** Where a claim's environment holds the run's own model key for Jev on the gateway route: a reader, asked at each
@@ -194,19 +194,21 @@ export type DecisionNeeds = { providers: readonly string[]; parallelWeb: boolean
 
 /** What capabilities' why says of Jev on `tool` under the server's `env`: on, on TypeSafe's route or the gateway's, naming what the tool
  *  sends TypeSafe (a search: its objective and each result's URL, title, snippet and published date; a fetch given an objective: the
- *  page's text and the objective); off by AGENTRUN_WEB_JEV_OFF; off with only an OpenRouter key (the web decider runs
+ *  page's text and the objective); ranking and picking off by AGENTRUN_WEB_JEV_OFF, naming the check that still runs; off with only an OpenRouter key (the web decider runs
  *  on TypeSafe's route alone). Nothing with no Jev key at all. */
 export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetch" | "browser" = "web_search"): string | undefined {
-  if (webJevOff(env)) return `Jev off (${WEB_JEV_OFF_ENV})`;
-  const route = jevRoute(env);
   const status = pageGuardStatus(env);
   const guards = status.mode !== "off" && status.route !== "unavailable";
+  const off = webJevOff(env);
+  if (off && !guards) return `Jev off (${WEB_JEV_OFF_ENV})`;
+  const route = jevRoute(env);
   if (tool === "browser") {
     return guards ? `Each browser read or snapshot can send its URL and up to four windows of 16,000 characters each (64,000 total) of redacted content to TypeSafe for Jev (${JEV_MODEL}) at the operator's expense${status.route === "operator_gateway" ? " through the model gateway" : ""}. The same check applies to text and JSON results from run scripts only in gate mode.` : undefined;
   }
   const guard = status.mode === "gate"
     ? `Jev (${JEV_MODEL}) checks the URL, title and returned text and links or selected chunks in windows of up to 16,000 characters with TypeSafe at the operator's expense`
     : `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe at the operator's expense`;
+  if (off) return `Jev ranking and picking off (${WEB_JEV_OFF_ENV}); ${guard}`;
   const plain = guards ? guard : "a fetch without an objective sends TypeSafe nothing";
   if (hostedJev(env)) {
     const payment = route === "operator_gateway" ? "the operator" : "the run's own model key when present";

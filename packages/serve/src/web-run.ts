@@ -198,8 +198,27 @@ function operatorGuard(guard?: WebDecider["guard"]): WebDecider["guard"] {
 
 export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> | undefined {
   const binding = hostedJev(env);
-  if (!binding || planeOf(env).jev === "off" || webJevOff(env)) return undefined;
+  if (!binding) return undefined;
   return { guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) };
+}
+
+// Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
+const jevSend = (env: NodeJS.ProcessEnv) => async (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+  ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
+
+/** Jev on the server's TypeSafe key `key`, its page check the operator's: booked to no run. */
+function keyedJev(env: NodeJS.ProcessEnv, key: string) {
+  const direct = jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: jevSend(env) });
+  return { ...direct, decider: { ...direct.decider, guard: operatorGuard(direct.decider.guard) } };
+}
+
+/** The page and result check alone, on the server's TypeSafe key, whether or not Jev ranks for the run: an agent's
+ *  `jev: "off"` turns ranking and picking off, never the check. None without the key, or on the operator's route, whose
+ *  check is hostedGuard's. */
+export function keyedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> | undefined {
+  if (hostedJev(env)) return undefined;
+  const key = handedKeyOf(env, JEV_KEY_ENV);
+  return key === undefined ? undefined : { guard: keyedJev(env, key).decider.guard };
 }
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.16.0; the Web ranks what it scores): on the TypeSafe key the claim handed
@@ -212,8 +231,7 @@ export function hostedGuard(env: NodeJS.ProcessEnv): Pick<WebDecider, "guard"> |
  *  faux Jev under --faux, priced at Jev's published price for the run's cap. */
 export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() => WebDecider | undefined); model: typeof JEV_MODEL } | undefined {
   if (planeOf(env).jev === "off" || webJevOff(env)) return undefined;
-  // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
-  const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
+  const send = jevSend(env);
   const binding = hostedJev(env);
   if (binding?.route === "unavailable") return undefined;
   if (binding?.provider) {
@@ -225,10 +243,7 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
     return { decider: { ...rank, guard: binding.relayed && binding.guard ? binding.guard : operatorGuard(binding.guard) }, model: JEV_MODEL };
   }
   const key = binding ? undefined : handedKeyOf(env, JEV_KEY_ENV);
-  if (key !== undefined) {
-    const direct = jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: send });
-    return { ...direct, decider: { ...direct.decider, guard: operatorGuard(direct.decider.guard) } };
-  }
+  if (key !== undefined) return keyedJev(env, key);
   const base = binding?.base ?? jevGatewayBase(env);
   const read = jevRunKeyOf(env);
   if (base === undefined || read === undefined) return undefined;
@@ -471,7 +486,7 @@ export function webOf(env: NodeJS.ProcessEnv, runnerBudget?: ReturnType<typeof a
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { requireRanking: operatorRank, decider: jev?.decider ?? (() => undefined), guardDecider: hostedGuard(env), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
+    judge: { requireRanking: operatorRank, decider: jev?.decider ?? (() => undefined), guardDecider: hostedGuard(env) ?? (jev ? undefined : keyedGuard(env)), pageGuard, resultGuard, checkResult, uncheckedResult, checkResultLogsAbort: true },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
