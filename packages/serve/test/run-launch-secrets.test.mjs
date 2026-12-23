@@ -124,7 +124,7 @@ test("a start and a message each seal for the gateway in force after their await
   await post(messages, { content: "Change", model_key: bad }, 202, null, "msg", true);
   await post(messages, { content: "More", model_key: bad }, 422, invalid);
   await post(messages, { content: "More", model_key: second, keys: { OPENAI_API_KEY: keys.PARALLEL_API_KEY } }, 422,
-    "26cb5b3ce5f2353704763a45267c1d37789d05bfed4fdbf81890200f068dee6a");
+    "c9ee7efcbca428256faa1abe2b16eb3b6a5d3153525d08b8e3b2f71b81a4a217");
   assert.deepEqual(await checkSeal(updated), after);
   const commands = await store.commands(run, 0);
   clean(commands);

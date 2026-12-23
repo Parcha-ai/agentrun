@@ -312,12 +312,12 @@ export type DefinitionInput = {
       permission?: "allow" | "deny";
     };
     web_fetch?: {
-      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_search?: {
-      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
@@ -2082,7 +2082,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
+    key?: "firecrawl" | "deepseek-search" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -8611,7 +8611,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
+    id: "firecrawl" | "deepseek-search" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     kind: "tool" | "model" | "vault";
     label: string;
     unlocks: Array<string>;
@@ -8657,11 +8657,11 @@ export type SaveToolKeyBody = {
 /** The server's tool settings (GET /settings/tools). */
 export type GetToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -8689,11 +8689,11 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   web_fetch?: {
-    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   web_search?: {
-    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
@@ -8758,11 +8758,11 @@ export type PutToolSettingsBody = {
 };
 export type PutToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {

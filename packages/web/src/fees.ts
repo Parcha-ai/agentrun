@@ -77,6 +77,23 @@ export function parallelChargeOf(fee: Fee, path: string, json: unknown, status: 
   return { usd: charged, basis: billed === 0 ? "Parallel's usage billed no URL: it listed each in errors" : `Parallel's usage billed ${urls(billed)}, at its list price` };
 }
 
+/** DeepSeek's price of a search or a fetch: $0.75 per 1,000 successful requests, whatever the count of results
+ *  (https://api-docs.deepseek.com/guides/search, read 2026-12-23). An answer with no result, and any that is not a 200, is
+ *  not billed. */
+export const DEEPSEEK_REQUEST_USD = 0.00075;
+export function deepseekFeeOf(path: string): Fee | undefined {
+  const op = path === "/v1/tools/search" ? "search" : path === "/v1/tools/fetch" ? "fetch" : undefined;
+  return op && { name: `DeepSeek's ${op}`, by: "deepseek", usd: DEEPSEEK_REQUEST_USD, basis: `DeepSeek's list price for a ${op}` };
+}
+/** What an answer of `status` held at `fee` is charged: $0 for a failure or a search with no results. A 200 this server
+ *  cannot read is charged its fee: an unknown is never free. */
+export function deepseekChargeOf(fee: Fee, _path: string, json: unknown, status: number): { usd: number; basis: string } {
+  if (status !== 200) return { usd: 0, basis: `DeepSeek answered ${status}, which it does not bill` };
+  const { results, content } = (json ?? {}) as { results?: unknown; content?: unknown };
+  if ((Array.isArray(results) && !results.length) || content === "") return { usd: 0, basis: "DeepSeek answered nothing found, which it does not bill" };
+  return { usd: fee.usd, basis: fee.basis };
+}
+
 /** Exa's search types priced here (https://exa.ai/pricing, read 2026-11-24): per request, 10 results included. A search
  *  in a type with no price here is sent unpriced (unpricedCost). */
 export type ExaSearchType = "lite" | "instant" | "auto" | "fast" | "deep-lite" | "deep" | "deep-reasoning";

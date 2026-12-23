@@ -52,7 +52,7 @@ function searchRun(env, now = Date.now, bounds) {
 }
 
 test("with no key, web_search and web_fetch resolve to keyless Firecrawl on every harness that has no native search; a Firecrawl key wins for both, then a Parallel key, each with the guarded direct fetch behind it for web_fetch; explicit picks keep their meaning", () => {
-  assert.deepEqual(PROVIDERS.web_fetch, ["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"], "Firecrawl's options first after auto");
+  assert.deepEqual(PROVIDERS.web_fetch, ["auto", "firecrawl", "firecrawl-keyless", "deepseek", "parallel", "kernel"], "Firecrawl's options first after auto");
   assert.deepEqual(PROVIDERS.web_search.slice(0, 3), ["auto", "firecrawl", "firecrawl-keyless"], "Firecrawl's options first after auto");
   for (const harness of ["pi", "opencode"]) {
     assert.equal(explainCapability("web_search", { ...base, harness }).resolves, "firecrawl-keyless", harness);

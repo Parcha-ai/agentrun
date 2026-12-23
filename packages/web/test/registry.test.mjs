@@ -5,7 +5,7 @@ import { test } from "node:test";
 import * as web from "./fixtures/web-entries.mjs";
 
 const parts = { pay: web.unmetered, now: () => 0 };
-const IDS = ["parallel", "exa", "firecrawl", "firecrawl-keyless", "exa-keyless", "native", "direct"];
+const IDS = ["parallel", "exa", "firecrawl", "firecrawl-keyless", "exa-keyless", "deepseek", "native", "direct"];
 
 test("each provider is registered once, and made into what its ops need: a search for web_search, a read for web_fetch", () => {
   assert.deepEqual(web.PROVIDERS.map(({ id }) => id), IDS, "each once, in the registry's order");
@@ -21,8 +21,8 @@ test("each provider is registered once, and made into what its ops need: a searc
   }
   assert.deepEqual(web.PROVIDERS.filter(({ fetch }) => fetch?.ends).map(({ id }) => id), ["direct"], "one provider ends a fetch order: the guarded direct fetch");
   assert.deepEqual(web.SAID, ["parallel"], "Parallel alone says a turn the guard refused, and records every turn");
-  assert.deepEqual(web.AHEAD, ["parallel", "exa", "firecrawl", "firecrawl-keyless"], "every provider asked ahead of the direct fetch says why it gave none");
-  assert.deepEqual(IDS.map(web.providerName), ["Parallel", "Exa", "Firecrawl", "keyless Firecrawl", "keyless Exa", web.providerOf("native").label, "the guarded direct fetch"], "a keyless provider is named so");
+  assert.deepEqual(web.AHEAD, ["parallel", "exa", "firecrawl", "firecrawl-keyless", "deepseek"], "every provider asked ahead of the direct fetch says why it gave none");
+  assert.deepEqual(IDS.map(web.providerName), ["Parallel", "Exa", "Firecrawl", "keyless Firecrawl", "keyless Exa", "DeepSeek", web.providerOf("native").label, "the guarded direct fetch"], "a keyless provider is named so");
 });
 
 test("an id no provider has is refused by name, never read as another provider", () => {
@@ -48,7 +48,7 @@ test("an order naming a provider for a tool it does not serve is refused when th
 
 test("a keyed provider made with no key sends nothing: its search and its read each say the run holds no key", async () => {
   const keyed = web.PROVIDERS.filter(({ key }) => key);
-  assert.deepEqual(keyed.map(({ id, key }) => [id, key.env]), [["parallel", "PARALLEL_API_KEY"], ["exa", "EXA_API_KEY"], ["firecrawl", "FIRECRAWL_API_KEY"]]);
+  assert.deepEqual(keyed.map(({ id, key }) => [id, key.env]), [["parallel", "PARALLEL_API_KEY"], ["exa", "EXA_API_KEY"], ["firecrawl", "FIRECRAWL_API_KEY"], ["deepseek", "DEEPSEEK_SEARCH_API_KEY"]]);
   for (const provider of keyed) {
     let sent = 0;
     const run = provider.make({ ...parts, send: async () => (sent++, new Response("{}")) });
