@@ -1,6 +1,6 @@
-// Going back from pi 1.11.0: a conversation pi 1.11.0 stored opens and goes on under the pi this workspace runs. Pi 1.11.0
-// raised the stored version of a conversation's live state (pi.live, 3 to 4) and of its tool tasks (pi.tool, 4 to 5), and
-// an unpatched 1.8.0 refuses both; the workspace's patch of pi-durable (scripts/pnpm-patches) reads them. The
+// A conversation pi 1.11.0 stored opens and goes on under the pi this workspace runs. Pi 1.11.0 raised the stored version
+// of a conversation's live state (pi.live, 3 to 4) and of its tool tasks (pi.tool, 4 to 5). The release before it, on pi
+// 1.8.0, reads both through a patch and passes this same test, which is what lets a server go back to it. The
 // conversations in the fixture were recorded with pi-durable 1.11.0's own JSONL store and a scripted model: one that
 // ended its turn, and three whose process was killed: in a tool call, in an answer, and waiting to retry a failed one.
 import assert from "node:assert/strict";

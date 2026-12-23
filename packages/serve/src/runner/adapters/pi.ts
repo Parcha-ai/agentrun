@@ -192,7 +192,7 @@ export interface PiAdapterOptions {
 
 const PROVIDER = "agentrun-session";
 
-/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.8.0) sends in a
+/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.11.0) sends in a
  *  run's first model request before the agent's own prompt: pi writes no system prompt of its own, so it is serve's (the
  *  environment line and the wrapper around the agent's instructions) and the host's code mode tool, which every run is
  *  offered, with no tool granted.

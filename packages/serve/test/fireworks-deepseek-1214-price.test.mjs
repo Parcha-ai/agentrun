@@ -1,6 +1,7 @@
 // DeepSeek V4.1 Flash 1214 on Fireworks costs $0.15 input, $0.003 cached input and $0.60 output a million tokens
-// (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21), a cache write billed as input. pi-ai 1.8.0 does not list
-// it, so serve adds its own row (local-models.ts ADDED_MODELS, GATEWAY_PRICE_IDS); without it a capped run on a gateway's
+// (https://docs.fireworks.ai/serverless/pricing, read 2026-12-21), a cache write billed as input. pi-ai 1.11.0
+// lists that write at $0 and the model as accounts/fireworks/models/deepseek-v4p1-flash-1214 alone, so serve sets both
+// (local-models.ts PRICE_OVERRIDES, GATEWAY_PRICE_IDS); without them a capped run on a gateway's
 // fireworks/deepseek-v4.1-flash-1214 is refused for having no price. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
