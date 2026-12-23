@@ -375,6 +375,8 @@ export interface AdapterRunSpec {
     pausing?(): void;
     /** This claim woke the run from an idle pause. */
     readonly woken?: boolean;
+    /** pi's alone: the run was paused idle since its last end. */
+    readonly pausedOnce?: boolean;
     /** A start's answer on the record said that its end is told: this claim holds the run for it, with no terminal yet. */
     promised?(): void;
     /** The run's background commands alive now, for its terminal's list. */
@@ -3307,7 +3309,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Woken from an idle pause: the message that woke it is this claim's turn, sent the same way. With none (a
           // terminal's wake), the claim goes on holding for its clients.
           // A turn still open here is one an Esc stopped before the pause: settled, never recovered.
-          if (!endsRoot && !inFlight && spec.record === "loop" && spec.attached?.woken) {
+          // pi's session reads that turn open on every later claim too, one after a woken claim lost (pausedOnce) among them.
+          if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn"))) {
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = {};
           }

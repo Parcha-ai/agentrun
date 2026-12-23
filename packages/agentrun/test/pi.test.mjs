@@ -52,9 +52,12 @@ const HISTORY = { history: [{ role: "user", content: "hello from the history", t
 /** The server. Agents by id (`agents`, each a definition; one POSTed is kept); `hosted` answers capabilities as AgentRun
  *  cloud's; the run run-7, read `status` and `pending`. Each upgrade is answered by `answers` in turn (a status, or `{ status, body }`
  *  a refusal), else 101 and the history; `closeWith` ({ code, reason }) closes each socket past the first (the TUI's,
- *  after the wait's probe) once its history is out. */
-async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, status = "running", pending } = {}) {
-  const seen = { requests: [], made: [], creates: [], upgrades: [], cancels: 0 };
+ *  after the wait's probe) once its history is out, or with `closeOnce` the first of them alone. The read says what `run`
+ *  holds, the test's to change; each upgrade is noted with `wake` where it asked to wake the run. */
+async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, closeOnce = false, status = "running", pending } = {}) {
+  const seen = { requests: [], made: [], creates: [], upgrades: [], wakes: [], cancels: 0 };
+  const run = { run_id: "run-7", status, pending };
+  let closes = 0;
   const sockets = new Set();
   const server = createServer(async (req, res) => {
     let body = "";
@@ -76,13 +79,14 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status, pending });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, run);
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
     notFound();
   });
   server.on("upgrade", (req, socket) => {
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
+    seen.wakes.push(req.headers["agentrun-wake"] !== undefined);
     sockets.add(socket);
     socket.on("error", () => {}).on("data", () => {});
     const answer = answers.shift();
@@ -91,12 +95,12 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     socket.write(frame(1, JSON.stringify(HISTORY)));
-    if (closeWith && seen.upgrades.length > 1) setTimeout(() => socket.writable && socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)]))), 300);
+    if (closeWith && seen.upgrades.length > 1 && !(closeOnce && closes++)) setTimeout(() => socket.writable && socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)]))), 300);
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (sockets.forEach((socket) => socket.destroy()), server.closeAllConnections(), server.close()));
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+  return { seen, run, sockets, base: `http://127.0.0.1:${server.address().port}/v2` };
 }
 
 /** `agentrun pi ARGV` in this process, as main runs it, on a terminal of its own (a TTY) where the real TUI draws:
@@ -252,4 +256,57 @@ test("a run with no session to dial again is read for why: one that waits for an
   const ended = pi(t, ["--run", "run-7", "--base-url", over.base]);
   assert.equal(await within(ended.code), 0, ended.err());
   assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
+});
+
+const PAUSED = { code: 1000, reason: "the run is paused" };
+const PAUSED_FOOTER = "paused, press Enter to wake it";
+/** Until `run`'s footer says paused. */
+const saidPaused = (run, ms) => until(async () => run.over() || (await run.term.screen()).includes(PAUSED_FOOTER), "the paused footer", ms);
+
+test("a paused run keeps the TUI open and undialed; Enter wakes it, its dial alone asking for that; a message from elsewhere has it dialed again with no wake", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, { closeWith: PAUSED, closeOnce: true });
+  stand.run.idle_paused = true;
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await saidPaused(run);
+  await sleep(1_000);
+  assert.equal(run.over(), false, run.err());
+  assert.deepEqual(stand.seen.wakes, [true, false], "the command's own wait, then the TUI's dial: none since the pause");
+  delete stand.run.idle_paused;
+  run.term.type("\r");
+  await until(async () => run.over() || (stand.seen.wakes.length === 3 && !(await run.term.screen()).includes("waking")), "the wake");
+  assert.deepEqual(stand.seen.wakes, [true, false, true]);
+
+  const elsewhere = await standIn(t, { closeWith: PAUSED, closeOnce: true });
+  elsewhere.run.idle_paused = true;
+  const other = pi(t, ["--run", "run-7", "--base-url", elsewhere.base]);
+  await saidPaused(other);
+  delete elsewhere.run.idle_paused;
+  await until(() => other.over() || elsewhere.seen.wakes.length === 3, "the dial once it is woken", 20_000);
+  assert.deepEqual(elsewhere.seen.wakes, [true, false, false], "a redial by itself wakes nothing");
+  await until(async () => !(await other.term.screen()).includes(PAUSED_FOOTER), "the footer");
+});
+
+test("a pause the TUI did not hear is found by a read, the socket still open or lost; Ctrl+D then leaves the run paused and says how to come back", { timeout: 60_000 }, async (t) => {
+  // The socket stays open: the watching read says it.
+  const open = await standIn(t);
+  const run = pi(t, ["--run", "run-7", "--base-url", open.base]);
+  await drawn(run);
+  open.run.idle_paused = true;
+  await saidPaused(run);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.ok(run.err().includes(`agentrun pi: run run-7 stays paused; a message wakes it. To attach again: agentrun pi --run run-7 --base-url ${open.base}\n`), run.err());
+  assert.doesNotMatch(run.err(), /then ends/);
+  assert.deepEqual(open.seen.wakes, [true, false]);
+
+  // The connection lost: the dial finds no session, and its read says why. No dial follows it.
+  const lost = await standIn(t, { answers: [undefined, undefined, ...Array(20).fill({ status: 404 })], closeWith: { code: 1012, reason: "restarting" }, closeOnce: true });
+  lost.run.idle_paused = true;
+  const gone = pi(t, ["--run", "run-7", "--base-url", lost.base]);
+  await saidPaused(gone);
+  await sleep(3_000);
+  assert.deepEqual(lost.seen.wakes, [true, false, false], "one dial found it paused");
+  gone.term.type("\x04");
+  assert.equal(await within(gone.code), 0, gone.err());
+  assert.match(gone.err(), /run run-7 stays paused/);
 });

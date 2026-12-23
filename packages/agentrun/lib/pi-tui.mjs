@@ -9,6 +9,9 @@
 // back, as it sends a line from the console, MCP or another terminal: nothing shows twice, and nothing shows that the
 // run did not take. The editor is this machine's: while the run is away (reconnecting), what is typed stays in it.
 //
+// A run paused with nothing to do leaves the TUI open and undialed: Enter wakes it (a message typed is sent once it is
+// back), as a message from elsewhere does. Only that Enter's dial asks the server to wake it.
+//
 // Every frame is cut of its control characters as it is read (inert), before any part of it reaches a component: the
 // conversation is the model's words and the tools' output, and a terminal runs the escape sequences it is written.
 // pi's components (`P`) and its terminal UI (`T`), this package's own dependencies at the version of the pi the server
@@ -16,6 +19,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
+import { RUN_PAUSED, wokenOf } from "./pane.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
 export const CWD = "/workspace";
@@ -37,6 +41,8 @@ export const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const REDIAL_MAX_MS = 5_000;
 /** What a message still waiting on the run's answer gets when the connection goes. */
 const LOST = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+/** The footer of a run paused with nothing to do. */
+const PAUSED_LINK = "paused, press Enter to wake it";
 
 const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
@@ -230,13 +236,17 @@ let themed = false;
  *  line, the editor, the footer), fed by `frame` with each frame of the run's after it is made inert. `send` sends a
  *  command to the run and resolves with its ack; `quit` leaves. */
 export class PiScreen {
-  constructor({ terminal, send, quit, runId }) {
+  constructor({ terminal, send, quit, runId, wake }) {
     if (!themed) {
       P.initTheme(undefined, false);
       themed = true;
     }
     this.send = send;
     this.quit = quit;
+    this.wake = wake;
+    /** Whether the run is paused and nothing has woken it, and the message typed meanwhile, sent once it is back. */
+    this.asleep = false;
+    this.queued = undefined;
     this.keys = new T.KeybindingsManager({ ...T.TUI_KEYBINDINGS, ...APP_KEYS });
     T.setKeybindings(this.keys);
     // No OSC 8 hyperlinks: a link's target is the model's, and a terminal that draws them hides it behind the text
@@ -351,8 +361,28 @@ export class PiScreen {
     this.setLink(why);
   }
 
+  /** The run paused: the chat stays, and a message still waiting for it goes back to the editor. */
+  pause() {
+    this.asleep = true;
+    this.working = false;
+    this.pending.clear();
+    if (this.queued) this.editor.setText([this.queued.text, this.editor.getText()].filter(Boolean).join("\n"));
+    this.queued = undefined;
+    this.detached(PAUSED_LINK);
+    this.drawStatus();
+  }
+
   submit(text, followUp) {
     const asked = commandFor(text, { working: this.working, followUp });
+    // Paused: Enter wakes the run, and a message goes to it once it is back.
+    if (this.asleep && (!asked || asked.send)) {
+      if (asked) {
+        this.editor.addToHistory?.(text.trim());
+        this.queued = { text, followUp };
+        this.say("Waking the run: your message is sent once it is back.");
+      }
+      return this.wake();
+    }
     if (!asked) return;
     this.editor.addToHistory?.(text.trim());
     if (asked.local === "quit") return this.quit("quit");
@@ -405,6 +435,9 @@ export class PiScreen {
     for (const text of this.held.splice(0)) this.say(text, "error");
     this.setLink("attached");
     this.drawStatus();
+    const queued = this.queued;
+    this.queued = undefined;
+    if (queued) this.submit(queued.text, queued.followUp);
   }
 
   addMessage(message) {
@@ -485,14 +518,19 @@ export class PiScreen {
  * refused handshake (401, 403) itself, since Node's WebSocket closes a socket refused before it opened with 1006, which
  * the TUI redials at.
  *
+ * A run paused with nothing to do (its close RUN_PAUSED, an `attach` that resolves nothing, or a read saying so) is not
+ * dialed until Enter or a read that finds it woken. `attach` is told `wake` for Enter's dial alone. `pausing` is handed
+ * `{ asleep(), looking() }`: `looking()`, called before a read of the run, answers what to hand that read's answer to.
+ *
  * `terminal`: where it draws and reads keys, pi-tui's ProcessTerminal on this process's stdin and stdout unless given (a
  * test's own); the caller checks both are a TTY. `redialMs`: the first wait before a redial.
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal"; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). The screen is stopped before it resolves.
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A `left` of a paused run says `paused`, one with a
+ * message still waiting for the run `unsent`. The screen is stopped before it resolves.
  */
-export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal(), ended, redialMs = 250 }) {
+export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -505,9 +543,44 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
   });
-  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }) });
+  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }), wake: () => wake(true) });
   let leaving = false;
   const off = new AbortController();
+  /** While paused: the promise of what wakes it (true: Enter, whose dial asks the server to), and its resolver. */
+  let parked;
+  /** Enter's dial is out: a read may still say paused. */
+  let waking = false;
+  /** Lets go of the open socket, as of one closed for a pause. */
+  let drop;
+  /** Counts pauses, wakes and connections: a read begun before the latest says nothing. */
+  let turn = 0;
+  const pause = () => {
+    if (parked || waking || leaving) return;
+    turn++;
+    let resolve;
+    parked = { promise: new Promise((settle) => (resolve = settle)) };
+    parked.resolve = resolve;
+    screen.pause();
+    drop?.();
+  };
+  const wake = (asked) => {
+    if (!parked) return;
+    turn++;
+    screen.asleep = false;
+    screen.setLink(asked ? "waking" : "reconnecting");
+    parked.resolve(asked);
+  };
+  pausing?.({
+    asleep: () => screen.asleep,
+    looking: () => {
+      const at = turn;
+      return (answer) => {
+        if (at !== turn) return;
+        if (answer?.idle_paused === true) pause();
+        else if (wokenOf(answer)) wake(false);
+      };
+    },
+  });
 
   /** One text frame of the run's: parsed, made inert whole, then an ack's answer handed to its sender, any other drawn.
    *  A frame that is no JSON object, or that cannot be drawn, is dropped; the next history draws the screen anew. */
@@ -533,26 +606,49 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
 
   const dial = async () => {
     for (let delay = redialMs; !leaving; ) {
+      const asked = parked ? await parked.promise : false;
+      if (leaving) return;
+      parked = undefined;
+      waking = asked;
       let ws;
       try {
-        ws = await attach({ say: (phase) => screen.setLink(phase), signal: off.signal });
+        ws = await attach({ say: (phase) => screen.asleep || screen.setLink(phase), signal: off.signal, wake: asked });
       } catch (error) {
         return void finished({ failed: error });
       }
+      waking = false;
       // A leave while it dialed: the new socket goes too, and nothing holds the process open.
       if (leaving) return void ws?.close(1000);
+      // Paused, as the dial found it or a read did meanwhile.
+      if (!ws || parked) {
+        ws?.close(1000);
+        pause();
+        continue;
+      }
+      turn++;
       socket = ws;
-      ws.addEventListener("message", (event) => typeof event.data === "string" && onFrame(event.data));
+      ws.addEventListener("message", (event) => socket === ws && typeof event.data === "string" && onFrame(event.data));
       ws.addEventListener("error", () => {});
-      const { code, reason } = await new Promise((resolve) => ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason })));
+      const { code, reason } = await new Promise((resolve) => {
+        ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason }));
+        drop = () => resolve(RUN_PAUSED);
+      });
+      drop = undefined;
       socket = undefined;
       const drew = screen.synced;
+      const paused = !leaving && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason;
       const again = !leaving && REDIAL.has(code);
       // Detached first, so what the waiting messages are told is said again under the next history.
-      if (again) screen.detached("reconnecting");
+      if (paused) pause();
+      else if (again) screen.detached("reconnecting");
       for (const resolve of waiting.values()) resolve({ error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
+      if (paused) {
+        ws.close(1000);
+        delay = redialMs;
+        continue;
+      }
       if (!again) return void finished({ closed: { code, reason } });
       // Again soon after a connection that drew its history; slower each time one closes before it does.
       delay = drew ? redialMs : Math.min(delay * 2, REDIAL_MAX_MS);
@@ -572,5 +668,5 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   for (const signal of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return result;
+  return { ...result, ...(result.left && screen.asleep ? { paused: true } : {}), ...(result.left && screen.queued ? { unsent: true } : {}) };
 }

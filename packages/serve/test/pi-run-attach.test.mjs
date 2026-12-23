@@ -17,6 +17,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { raw } from "./store-target.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
@@ -352,11 +353,12 @@ async function sandboxServe(t, more = {}) {
 }
 
 /** A client on the attach route of run `runId`, once the run's front is handed over. */
-async function attachPi(t, url, token, runId) {
+async function attachPi(t, url, token, runId, more = {}) {
   for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
-    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/pi`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/pi`, { headers: { authorization: `Bearer ${token}`, ...more }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
+    const closed = once(ws, "close").then(([code, reason]) => [code, String(reason)], () => []);
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
     // A run that ends closes its clients: one already closed has no close left to wait for.
     const close = async () => {
@@ -367,7 +369,7 @@ async function attachPi(t, url, token, runId) {
     const opened = await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))));
     if (opened) {
       await until(() => got.some((f) => Array.isArray(f.history)), "its history first");
-      return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)), answer: (ack) => got.find((f) => f.ack === ack), close };
+      return { ws, got, closed, send: (frame) => ws.send(JSON.stringify(frame)), answer: (ack) => got.find((f) => f.ack === ack), close };
     }
     if (Date.now() > end) assert.fail("the route never took the client");
   }
@@ -470,6 +472,155 @@ test("a background command holds a pi run no longer than its bound once the term
   const { api, id } = await watcherLeft(t, { more: {}, bounds: { attachGraceMs: 500, attachBackgroundMs: 3_000 }, seconds: 600 });
   const { rows } = await follow(api, id, ["completed"], { deadlineMs: 60_000 });
   assert.equal(answers(rows).at(-1), "Started.");
+});
+
+// A held run with nothing to do pauses (idle-pause.ts): its claim is released, and a message wakes it, or a terminal that
+// asks to. IDLE: the bound these rows shorten it to.
+const IDLE = 3_000;
+// A grace shorter than that: a terminal that leaves ends the run, never pauses it.
+const PAUSE_BOUNDS = { attachIdleMs: IDLE, attachGraceMs: 1_000 };
+const WAKE = { "agentrun-wake": "1" };
+const read = async (api, id) => (await api("GET", `/runs/${id}`)).body;
+const paused = (api, id) => until(async () => { const run = await read(api, id); return run.idle_paused === true && run.claim === null; }, "paused idle, its claim released", 120_000);
+
+/** A sandbox pi run with its terminal attached, the run's first turn `words`, answered. */
+async function idleRun(t, { more = {}, words = "first words" } = {}) {
+  const served = await sandboxServe(t, { ...more, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  const id = await blankRun(served.api, served.store);
+  const tui = await attachPi(t, served.url, served.token, id);
+  tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
+  return { ...served, id, tui };
+}
+
+for (const [where, more] of MODES) {
+  test(`${where}: a sandbox pi run with its terminal open and nothing to do pauses, its end not written; a message wakes it once on the same conversation, and a terminal that asks wakes it with no model request`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const { api, url, token, id, tui } = await idleRun(t, { more });
+    await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
+    await paused(api, id);
+    assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+    const first = await read(api, id);
+    assert.deepEqual([first.state, first.ended_at, first.claim], ["idle", null, null], JSON.stringify(first));
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "wake words" })).status, 202);
+    await until(async () => (await read(api, id)).idle_paused !== true, "woken", 60_000);
+    await paused(api, id);
+    // A terminal that asks: the run is claimed, holds for it, and pauses again with nothing asked of the model.
+    const again = await attachPi(t, url, token, id, WAKE);
+    assert.deepEqual(transcript(again), ["user: first words", "assistant: On first words: done.", "user: wake words", "assistant: On wake words: done."], "one conversation, the message once");
+    assert.ok(!(await read(api, id)).idle_paused, "claimed, its paused words off the row");
+    await paused(api, id);
+    const last = await attachPi(t, url, token, id, WAKE);
+    assert.deepEqual(transcript(last), transcript(again), "nothing sent to the model by a wake with no message");
+    last.send({ event: { type: "prompt", message: "after the wake" }, ack: "a2" });
+    await until(() => answered(last, "On after the wake: done."), "the next turn", 120_000);
+    await last.close();
+    const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
+    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["first words", "wake words", "after the wake"]);
+    assert.equal(rows.findLast((row) => row.kind === "usage")?.usage?.requests, 3, "a model request a message, none for a wake");
+  });
+}
+
+// An agent whose output schema no answer here meets: a turn read again after a pause is never asked for more either.
+const SCHEMA = { type: "object", required: ["done"], properties: { done: { type: "boolean" } } };
+/** The store's claim on run `id` taken from its runner, as a lost one's. */
+async function loseClaim(data, id) {
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+}
+
+for (const later of [false, true]) {
+  test(`a pi run's ${later ? "later" : "first"} turn an Esc stopped before the pause never comes back: not on a terminal's wake, a lost runner's or the next message`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const served = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+    const { api, url, token, store, data } = served;
+    const made = await api("POST", "/agents", agent("asked", { computer: { kind: "sandbox", provider: "docker" }, output_schema: SCHEMA }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const id = (await api("POST", "/agents/asked/runs", { input: { content: "" } })).body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
+    const tui = await attachPi(t, url, token, id);
+    const words = later ? "Slowly, please." : "Take your time";
+    if (later) {
+      tui.send({ event: { type: "prompt", message: "first words" }, ack: "a0" });
+      await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
+    await until(() => transcript(tui).includes(`user: ${words}`), "the turn going", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+    assert.ok(!(await read(api, id)).idle_paused && (await read(api, id)).claim !== null, "a turn still runs");
+    tui.send({ event: { type: "abort" }, ack: "a2" });
+    await paused(api, id);
+    const again = await attachPi(t, url, token, id, WAKE);
+    const said = transcript(again);
+    // The woken claim's runner is lost: the next one holds the run and pauses it, never ends it on the stopped turn.
+    const { epoch } = await store.runs.get(id);
+    await loseClaim(data, id);
+    await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
+    await paused(api, id);
+    assert.equal((await read(api, id)).status, "working");
+    const last = await attachPi(t, url, token, id, WAKE);
+    assert.deepEqual(transcript(last), said, "nothing sent to the model by a wake with no message");
+    assert.ok(!answered(last, "Done slowly."));
+    await paused(api, id);
+    assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the stop" })).status, 202);
+    await until(async () => {
+      const after = await attachPi(t, url, token, id, WAKE);
+      const heard = transcript(after);
+      await after.close();
+      assert.ok(!heard.includes("assistant: Done slowly."), "the stopped turn's answer");
+      assert.ok(heard.filter((line) => line === `user: ${words}`).length === 1, "the stopped turn's words once");
+      return heard.includes("assistant: On after the stop: done.");
+    }, "the message's turn", 120_000);
+    const stopped = await api("POST", `/runs/${id}/stop`);
+    assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
+  });
+}
+
+test("a sandbox pi run started blank pauses before its first message, which wakes it as its first turn", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, url, token, store } = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  const id = await blankRun(api, store);
+  const tui = await attachPi(t, url, token, id);
+  await paused(api, id);
+  assert.deepEqual(await tui.closed, [1000, "the run is paused"]);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "first of all" })).status, 202);
+  await until(async () => (await read(api, id)).result?.final_answer === "On first of all: done.", "its first turn", 120_000);
+  assert.equal((await read(api, id)).cost.tokens.requests, 1);
+});
+
+test("a pi run does not pause while it waits on its person, and one with no terminal ends with its turn as before", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, url, token, store } = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  const made = await api("POST", "/agents", agent("asker", { computer: { kind: "sandbox", provider: "docker" }, tools: ["ask_person"] }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const id = (await api("POST", "/agents/asker/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
+  const tui = await attachPi(t, url, token, id);
+  tui.send({ event: { type: "prompt", message: "first words" }, ack: "a1" });
+  await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
+  tui.send({ event: { type: "prompt", message: "Ask me now." }, ack: "a2" });
+  await until(async () => (await read(api, id)).status === "input_required", "waiting on its question", 120_000);
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  const waiting = await read(api, id);
+  assert.ok(!waiting.idle_paused && waiting.pending, JSON.stringify(waiting.pending));
+  assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+  const alone = (await api("POST", "/agents/box/runs", { input: { content: "no terminal" } })).body.run_id;
+  await until(async () => (await store.runs.get(alone)).state === "ended", "ended with its turn", 120_000);
+});
+
+test("a pi run does not pause while a background command runs; once its end is told it pauses, and a stop of the paused run ends it", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const served = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  const { api, url, token, store } = served;
+  const made = await api("POST", "/agents", agent("watcher", { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash", "bash_background", "bash_output"] }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const id = (await api("POST", "/agents/watcher/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
+  const tui = await attachPi(t, url, token, id);
+  tui.send({ event: { type: "prompt", message: "Start a watcher of 15 seconds." }, ack: "a1" });
+  await until(() => answered(tui, "Started."), "the command started", 120_000);
+  await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
+  assert.ok(!(await read(api, id)).idle_paused, "a command still runs");
+  await until(() => answered(tui, "Saw it end."), "its end told", 60_000);
+  await paused(api, id);
+  assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+  await until(async () => (await store.runs.get(id)).state === "stopped", "the paused run stopped", 30_000);
 });
 
 test("a terminal joins a pi run the API started, mid-turn: it is sent the run's input as history, and its Esc stops that turn: a message sent through the API is the next", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
