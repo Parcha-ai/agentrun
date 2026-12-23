@@ -13,7 +13,7 @@ The **Exposed** column has four values:
 The library exposes what changes the agent's context (how many characters reach it, and from where) and its quality
 (search depth, freshness, sources). Everything else is fixed or left at the provider's default.
 
-This page covers the three keyed providers. Each key is passed in `WebConfig.keys` under the provider's id: the
+This page covers the four keyed providers. Each key is passed in `WebConfig.keys` under the provider's id: the
 package reads no environment variables, and each heading names the variable AgentRun's server reads it from. The
 keyless providers, `firecrawl-keyless` and `exa-keyless`, take no settings and book no fee.
 
@@ -215,6 +215,24 @@ not in this text]`. A `pdfMaxPages` set past 200 is sent as set: a PDF Firecrawl
 then a failed fetch, charged nothing. A run whose cap has less than one page's credit left cannot `web_fetch`
 through keyed Firecrawl: nothing is sent, and the next provider in the fetch order is asked.
 
+## DeepSeek (`"deepseek"`, `keys.deepseek`, from `DEEPSEEK_SEARCH_API_KEY`)
+
+Docs, read on 2026-12-23: https://api-docs.deepseek.com/guides/search/
+
+Both endpoints authenticate with `Authorization: Bearer`. The variable is not `DEEPSEEK_API_KEY`, the model key. DeepSeek
+takes no settings here. A search or a fetch is **$0.00075**; one that fails or finds nothing is charged nothing.
+
+| Endpoint | Parameter | Exposed |
+|---|---|---|
+| `POST /v1/tools/search` | `query` | call: the first of `queries`, else the objective, with ` after:YYYY-MM-DD` when the call gives `after` |
+| | `count` | call: `n` |
+| | `ori_question` | call: `objective` |
+| `POST /v1/tools/fetch` | `url` | call: the URL |
+
+A result's URL ends with a passage number (`#1`), which the library takes off; passages of one page are one result.
+A 401 refuses the key for the run. A fetch's 403 (a URL DeepSeek's policy denies) or 404 (a page it could not read, for
+whatever reason) is that page's failure only.
+
 ## Best and cheapest configurations
 
 Each provider's best configuration, and its cheapest, as priced here. Where an option does not change the price, it is
@@ -228,3 +246,4 @@ the same in both.
 | Exa | fetch | no settings (compact, links kept) | no settings | $0.001 |
 | Firecrawl | search | no settings (highlights on) | no settings, one query | 2 credits per query of up to 10 results: one query $0.00198, three $0.00594 |
 | Firecrawl | fetch | no settings (`onlyMainContent: true`) | `pdfMaxPages` low | the credits reported: 1 ($0.00099) for a page, a PDF its pages; held at 200 ($0.198), or `pdfMaxPages` |
+| DeepSeek | search and fetch | no settings | no settings | $0.00075 |

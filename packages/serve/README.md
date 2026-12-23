@@ -2747,7 +2747,7 @@ Parallel and OpenRouter retain their own provider keys.
 
 A caller can hand a run its own tool keys with `keys` on `POST /v2/runs`, `POST /v2/agents/{agent_id}/runs` and
 `POST /v2/runs/{run_id}/messages`: `{"PARALLEL_API_KEY": "..."}`. The run's tools use each one in place of the server's
-key of that name. The names a run can carry are the tool keys: `FIRECRAWL_API_KEY` (`web_search`, `web_fetch`), `PARALLEL_API_KEY`
+key of that name. The names a run can carry are the tool keys: `FIRECRAWL_API_KEY` and `DEEPSEEK_SEARCH_API_KEY` (`web_search`, `web_fetch`), `PARALLEL_API_KEY`
 (`web_search`, `web_fetch`, Parallel decisions), `MONID_API_KEY`, `BROWSERBASE_API_KEY` with `BROWSERBASE_PROJECT_ID` or `KERNEL_API_KEY` (`browser`) and
 `TYPESAFE_API_KEY` (Jev). A model key goes in `model_key`, above.
 
@@ -3723,6 +3723,7 @@ check off: the page guard runs in the server's mode, so its runs are still hande
 | `web_fetch`, `firecrawl-keyless` | Firecrawl's public MCP scrape, the guarded direct fetch behind it: Firecrawl is sent each URL | the same | the same |
 | `web_fetch`, `kernel` | the guarded direct fetch | the same | the same |
 | either, `parallel` | Parallel's search and extract, host tools | the same | the same |
+| either, `deepseek` | DeepSeek's search and fetch on the server's `DEEPSEEK_SEARCH_API_KEY`, host tools, the guarded direct fetch behind its fetch: DeepSeek is sent each query and URL. Only ever a pick: `auto` never asks it | the same | the same |
 
 With `FIRECRAWL_PROXY_BASE_URL` set (the base of the host's own Firecrawl relay), a run's `FIRECRAWL_API_KEY` must be a Firecrawl web token, the run owner's own connection: `fwt1.<route id>.<route generation>.<expiry, unix seconds>.<job id, 32 hex>.<signature, 43 base64url>`. The run sends only Firecrawl's search and scrape, each `POST <base>/r/<route id>/op/firecrawl_search` or `.../op/firecrawl_scrape`, with the token unchanged as its bearer and no redirect followed. The relay checks the token and forwards the call with the Route's own bearer to its Credential Proxy, which calls Firecrawl on the connection's account. A run never holds a Route bearer (`cfr1.`, fixed and never expiring): one, or any other key, is refused before anything is sent. Firecrawl bills the connection's account, so each call through the relay is booked at $0 by `firecrawl`, and the spend cap never holds or fits it.
 
@@ -3735,8 +3736,8 @@ where none is set; `PUT /settings/tools` takes the same map and replaces it (a c
 default). An agent's `definition.tool_settings` has the same shape and is over the server's, except under the server's
 `kernel` for `web_fetch`, or its `native` or `off` for `web_search`, a ceiling no agent's pick raises, and a `deny`,
 which no agent's setting reaches past. A provider is one offered
-for its capability (`auto`, `firecrawl`, `firecrawl-keyless`, `parallel`, `exa-keyless`, `native` or `off` for `web_search`;
-`auto`, `firecrawl`, `firecrawl-keyless`, `parallel` or `kernel` for `web_fetch`;
+for its capability (`auto`, `firecrawl`, `firecrawl-keyless`, `deepseek`, `parallel`, `exa-keyless`, `native` or `off` for `web_search`;
+`auto`, `firecrawl`, `firecrawl-keyless`, `deepseek`, `parallel` or `kernel` for `web_fetch`;
 `auto`, `browserbase`, `kernel` or `chrome` for `browser`, [below](#tools)); an
 unknown capability or provider is `422`. Any tool's settings also take a `permission`, `allow`, `ask` or `deny`, which the
 tool gate holds every call to (an ask parks the run for the owner's approval), and an MCP tool's a `pin`, the arguments
@@ -3747,14 +3748,14 @@ settings are kept in the data directory
 `GET /capabilities` is the one tool catalog: each of the three tools there gives the providers offered (`providers`), the
 server's (`provider`, its default where it sets none), the built-in default (`default_provider`) and `resolves`, what it
 resolves to on each harness under the server's settings and default model (`native`, `kernel`, `firecrawl`, `firecrawl-keyless`,
-`exa-keyless`, `parallel`, or `unavailable: <reason>`), with `why`, keyed the same, one plain sentence for each (`Codex's own search`,
+`exa-keyless`, `deepseek`, `parallel`, or `unavailable: <reason>`), with `why`, keyed the same, one plain sentence for each (`Codex's own search`,
 `behind a gateway Codex has no own search; your Parallel key (saved)`, where `saved` is a key saved on Tool keys and
 `server` one in the server's environment), both recomputed at each `PUT` and each key saved or deleted. `GET /agents/{id}` projects it onto the agent:
 `tools`, each tool its current revision grants in the same order, and for one with a choice the provider in force,
 `provider_from` (`agent`, its own `tool_settings`; `server`; or `default`), `default_provider` (the server's) and
 `resolved`, on its harness and model. Parallel picked where
-the server holds no `PARALLEL_API_KEY` resolves `unavailable: parallel picked, no PARALLEL_API_KEY`, and Firecrawl picked
-where it holds no `FIRECRAWL_API_KEY` `unavailable: firecrawl picked, no FIRECRAWL_API_KEY`, never to another
+the server holds no `PARALLEL_API_KEY` resolves `unavailable: parallel picked, no PARALLEL_API_KEY`, and Firecrawl or DeepSeek picked
+without its key the same way (`unavailable: deepseek picked, no DEEPSEEK_SEARCH_API_KEY`), never to another
 provider: a revision naming the tool saves with a warning, and its run is `409` with `details.missing`.
 
 The server resolves a run's tools at its first launch, from its pinned revision and the settings then, keeps the outcome
@@ -4186,10 +4187,10 @@ keys: a run's process gets it over its pipe, never in its environment.
 
 ## Tool keys
 
-A tool's key comes from one of two places. The server's own environment, through its launcher: `FIRECRAWL_API_KEY`,
+A tool's key comes from one of two places. The server's own environment, through its launcher: `FIRECRAWL_API_KEY`, `DEEPSEEK_SEARCH_API_KEY`,
 `PARALLEL_API_KEY`, `MONID_API_KEY`, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` are among the secrets it hands the server over its pipe. Or the page, by name:
 `PUT /v2/settings/tool-keys/{id}` with `{values: {NAME: "..."}}` saves one, field by field (`firecrawl` takes `FIRECRAWL_API_KEY`, which unlocks `web_search` and `web_fetch` and is
-the first key their `auto` asks, `parallel`
+the first key their `auto` asks, `deepseek-search` `DEEPSEEK_SEARCH_API_KEY`, for the same two tools, `parallel`
 `PARALLEL_API_KEY`, `monid` `MONID_API_KEY`, `browserbase` `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`,
 `kernel` `KERNEL_API_KEY`, `typesafe` `TYPESAFE_API_KEY`, which unlocks Jev's decisions, `decisions.jev`), and `DELETE` forgets it. A model
 provider's key is saved the same way (`anthropic`, `openai`, `particle` and `openrouter`, each `kind: "model"`, the others

@@ -80,7 +80,7 @@ export function toolGates(raw: unknown): ToolGate[] {
   return ((raw ?? []) as ToolGate[]).map(({ name, permission, default_permission, permissions, ask_needs }) => ({ name, permission, default_permission, permissions, ...(ask_needs === "password" ? { ask_needs } : {}) }));
 }
 
-const PROVIDER: Record<string, string> = { auto: "auto", firecrawl: "Firecrawl", native: "native", kernel: "kernel fetch", "firecrawl-keyless": "Firecrawl keyless", "exa-keyless": "Exa keyless", parallel: "Parallel" };
+const PROVIDER: Record<string, string> = { auto: "auto", firecrawl: "Firecrawl", native: "native", kernel: "kernel fetch", "firecrawl-keyless": "Firecrawl keyless", "exa-keyless": "Exa keyless", deepseek: "DeepSeek Search & Fetch", parallel: "Parallel" };
 /** web_fetch's own help, where its ids mean another thing than search's (tool-plane.ts explainCapability): its auto is the
  *  built-in web_fetch, which reads through Firecrawl's key, else Parallel's, else keyless Firecrawl; Firecrawl, keyed or not, is sent each URL it reads.
  *  The browser's own names and help: its providers are another set from search's and fetch's, and two of its ids
@@ -94,6 +94,7 @@ const BY_TOOL: Record<string, { label: Record<string, string>; help: Record<stri
     help: {
       auto: "Built in (our web_fetch). Its engine: Firecrawl on its key where this server holds one; else Parallel's extract where it holds that key; else keyless Firecrawl. Firecrawl is sent each URL read. The guarded direct fetch is behind each.",
       firecrawl: "Firecrawl's scrape on the Firecrawl key: a third party, sent each URL read (never a private or local one). This server's own fetch is behind it.",
+      deepseek: "DeepSeek's fetch on the DeepSeek Search & Fetch key: a third party, sent each URL read (never a private or local one). This server's own fetch is behind it.",
       "firecrawl-keyless": "Firecrawl's keyless fetch: no key, a third party, sent each URL read (never a private or local one). This server's own fetch is behind it.",
     },
   },
@@ -117,6 +118,7 @@ const HELP: Record<string, string> = {
   native: "The harness's own search, or the model provider's hosted one, never a third party: unavailable where there is none.",
   "firecrawl-keyless": "Firecrawl's keyless search: no key, a third party, with keyless Exa behind it.",
   "exa-keyless": "Exa's keyless search: no key, a third party.",
+  deepseek: "DeepSeek's search: needs the DeepSeek Search & Fetch key.",
   parallel: "Parallel: needs the Parallel key.",
   kernel: "This server's own fetch, guarded against private addresses.",
 };

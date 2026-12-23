@@ -110,6 +110,7 @@ makes it. The receipt is for you and your logs, and never holds a key. The first
 | `parallel` | yes | yes | `PARALLEL_API_KEY` |
 | `exa` | yes | yes | `EXA_API_KEY` |
 | `firecrawl` | yes | yes | `FIRECRAWL_API_KEY` |
+| `deepseek` | yes | yes | `DEEPSEEK_SEARCH_API_KEY` |
 | `native` | yes | no | none: your model provider's own search, passed as `native` |
 | `direct` | no | yes | none: the page fetched through your guard |
 
