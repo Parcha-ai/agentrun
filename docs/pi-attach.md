@@ -27,8 +27,8 @@ The frames are Claude's envelope with pi's own shapes inside; the hub's header s
 (`packages/serve/src/runner/adapters/pi-attach.ts`). Once, first: `{history, open, model?, truncated?, error?}`, the
 conversation's user, assistant and tool result messages from the journal. Then, live to every client, pi's events:
 `agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`; and
-`background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger looks the same as one's own. No streamed text: a message
-reaches a client once its entry is committed.
+`background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger
+looks the same as one's own. No streamed text: a message reaches a client once its entry is committed.
 
 ## The door
 
@@ -72,17 +72,17 @@ The run's loop looks after them as it does for a Codex or Claude Code run.
   that already said so is enough. The text goes in through pi's own steer and journal, since a pi run keeps its own
   record.
 - **It holds the run.** A run with a command going stays open after its last terminal leaves, for up to an hour.
-- **The terminal counts them.** Every client is sent `{type: "background", tasks: [{task_id, description}]}` when the list
-  changes, and after its history when there are any. The footer shows how many. `bash_list` has the details.
+- **The terminal counts them.** Every client is sent `{type: "background", tasks: [{task_id, description}]}` when the
+  list changes, and after its history when there are any. The footer shows how many. `bash_list` has the details.
 
 ## Idle pause
 
 A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet left, gives up its runner and reads
 `idle_paused: true`. A command going keeps it from pausing.
 
-- `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation. Text
-  typed there is sent once the run is back.
+- `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation.
+  Text typed there is sent once the run is back.
 - A message from the console, the API or a trigger wakes it too.
 - A terminal that reconnects by itself does not wake it. Only a person's action does.
-- A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each later
-  claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
+- A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each
+  later claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
