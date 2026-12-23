@@ -140,7 +140,7 @@ for (const model of [CODE, CLASSIC]) {
         if (told && !w.followed) return ((w.followed = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })]);
         return told ? [words('all done')] : [agent('wait_agent', { timeout_ms: 60_000 })];
       }
-      return k === 0 ? [lookupBy(model, 'x')] : [words('child done')];
+      return k < 2 ? [lookupBy(model, ['x', 'y'][k])] : [words('child done')];
     }, { gate: async () => (parked(), { park: true }) });
     const stop = new AbortController();
     const a = await w.open_(stop.signal);
@@ -157,8 +157,8 @@ for (const model of [CODE, CLASSIC]) {
     assert.equal(b.state, 'open_turn');
     await b.recover();
     assert.equal((await b.turnEnd()).status, 'completed');
-    assert.deepEqual(w.ran, ['x'], 'the approved call ran once');
-    assert.deepEqual(w.gated.map((call) => call.conversation), [id, id]);
+    assert.deepEqual(w.ran, ['x', 'y'], 'the approved call ran once, and its next one after it');
+    assert.deepEqual(w.gated.map((call) => call.conversation), [id, id, id]);
     assert.equal(w.gated[0].callId, w.gated[1].callId);
     assert.ok(w.events.some((e) => e.type === 'child' && e.id === id && e.state === 'unknown'), 'it was cut off');
     const main = w.bodies.filter((one) => one.who === ROOT).at(-1).body;
