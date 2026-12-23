@@ -3,7 +3,7 @@
 // real run ledger; the vendor is a fake whose connection, machine and answers each test sets.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -50,9 +50,9 @@ function syncedComputer(root, epoch) {
   return computer;
 }
 
-/** A claim of one Modal sandbox, or one Daytona desktop with the run's folder synced into it, at $0.002 a second, its
+/** A claim of one Modal sandbox, or a Daytona one or desktop with the run's folder synced into it (`synced`), at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd = 100, parks } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -62,13 +62,14 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd =
   const pass = (ms) => { clock.now += ms; t.mock.timers.tick(ms); };
   const sessions = journalSessions(harness, ctx, store);
   const paid = await runCap({ sessions, capUsd: () => capUsd, now: () => clock.now, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  const vendor = kind === "desktop" ? "daytona" : "modal";
+  const vendor = synced ? "daytona" : "modal";
   const disk = new FakeArchilDisk();
   const seen = { created: [], released: [], hows: [], attaches: 0, sent: [], notes: [], lines: [], connects: 0, closed: 0, ticks: [], paused: [] };
   const machines = new Map();
   const newMachine = (id) => {
-    const machine = { id, root: join(dir, id), computer: kind === "desktop" ? syncedComputer(join(dir, id), held.epoch) : fakeComputer(dir), up: true, live: new Set(), attach: undefined, connect: undefined, connecting: undefined, releaseFails: false,
-      /** The connection dies; the machine runs on. `up` false: it takes no new one either. */
+    const machine = { id, root: join(dir, id), computer: synced ? syncedComputer(join(dir, id), held.epoch) : fakeComputer(dir), up: true, live: new Set(), attach: undefined, connect: undefined, connecting: undefined, releaseFails: false, dials: false,
+      /** The connection dies; the machine runs on. `up` false: it takes no new one either. `dials`: a machine that dials
+       *  in, whose client refuses one call after a redial and sends the later ones over the new connection. */
       cut(up = false) { this.up = up; for (const end of [...this.live]) end(); } };
     machines.set(id, machine);
     return machine;
@@ -86,12 +87,14 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd =
       if (machine.connect) return machine.connect;
       if (!machine.up) return err("gone", { goneReason: "not_connected" });
       let dead = false;
+      let told = false;
       const pending = new Set();
       const end = () => { dead = true; machine.live.delete(end); for (const one of pending) one(err("gone")); };
       machine.live.add(end);
       const client = {
         async call(method, params, options) {
-          if (dead) return err("gone", { goneReason: "not_connected" });
+          if (dead && machine.dials && machine.up && told) dead = false;
+          if (dead) { told = machine.up; return err("gone", { goneReason: "not_connected" }); }
           seen.sent.push([id, method, params]);
           return new Promise((resolve) => {
             pending.add(resolve);
@@ -120,9 +123,9 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", capUsd =
   /** The run's claim at `epoch`, by the same runner: a later one takes back what the one before kept or left. */
   const claimAt = (epoch) => computerForClaim({ runId: "run-1", server: "0123456789ab", startedAt: T0, epoch, computer: { kind, provider: vendor }, holder: { runner: "runner", incarnation: "one" } }, store, {
     mode: 2, kinds: KINDS, startNow: true, now: () => clock.now, reconnect,
-    keyOf: async () => "fixture", providers: { [vendor]: () => provider },
+    keyOf: async (name) => (name === "DAYTONA_ARCHIL_EGRESS" ? undefined : "fixture"), providers: { [vendor]: () => provider },
     spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "open", cpus: 2, memoryMb: 4096 }),
-    workspace: kind === "desktop" ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch }, revokeMount: async () => {},
+    workspace: synced ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch }, revokeMount: async () => {},
     compute: { env: { [`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_${vendor.toUpperCase()}`]: "0.001" }, ledger: { paid, pause: async (refusal) => void seen.paused.push(refusal) }, every: (tick) => (seen.ticks.push(tick), () => {}) },
     onComputerNote: (words) => void seen.notes.push(words), log: (line) => void seen.lines.push(line), ...(signal ? { signal } : {}),
   });
@@ -296,6 +299,77 @@ test("a vendor that fails for a moment, and a machine still starting, are waited
   assert.deepEqual([seen.created, seen.released], [["c1"], []]);
   await answer.release();
 });
+
+test("a machine still starting when its time is up is this run's own: given up, deleted once, its time ended, and one new one", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await claim(t);
+  pass(10_000);
+  assert.equal((await call(...STAT)).ok, true);
+  machine.connect = err("refused", { standing: "starting" });
+  machine.cut(true);
+  assert.match((await call(...STAT)).error.message, /did not come back within/);
+  pass(60_000);
+  await until(() => seen.released.length === 1);
+  assert.equal((await call(...STAT)).ok, true);
+  pass(2_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 2_000 });
+  assert.deepEqual([seen.created, seen.released], [["c1", "c2"], ["c1"]]);
+  await answer.release();
+  assert.deepEqual(seen.released, ["c1", "c2"]);
+});
+
+/** A paused machine whose attach answers each of `answers` in turn, the last one from then on; `run` it answers as it did. */
+const pausedWith = (machine, answers) => {
+  const asked = { attaches: 0 };
+  machine.connect = err("refused", { standing: "paused" });
+  machine.attach = () => {
+    const answer = answers[Math.min(asked.attaches++, answers.length - 1)];
+    if (answer.ok) machine.connect = machine.attach = undefined;
+    return answer;
+  };
+  machine.cut(true);
+  return asked;
+};
+
+test("a paused machine whose resume fails for the moment is asked again: back, nothing deleted, no second one", async (t) => {
+  for (const failure of [err("vendor"), err("timeout"), err("refused", { standing: "starting" }), err("refused")]) {
+    const { seen, answer, call, machine } = await claim(t);
+    const asked = pausedWith(machine, [failure, failure, ok({})]);
+    assert.equal((await call(...STAT)).ok, true, JSON.stringify(failure));
+    assert.equal(asked.attaches, 3);
+    assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+    await answer.release();
+    t.mock.timers.reset();
+  }
+});
+
+test("a paused machine that reads paused a while after its resume is waited for, not lost", async (t) => {
+  const { seen, answer, call, machine } = await claim(t);
+  machine.connect = err("refused", { standing: "paused" });
+  machine.attach = () => ok({});
+  machine.cut(true);
+  setTimeout(() => (machine.connect = machine.attach = undefined), 80);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.release();
+});
+
+for (const [name, answer_, deleted] of [
+  ["says another claim holds it", err("refused", { standing: "other" }), false],
+  ["says its vendor no longer has it", err("not_found"), true],
+  ["fails until its time is up", err("vendor"), true],
+  ["is refused with no reason until its time is up", err("refused"), false],
+]) {
+  test(`a paused machine whose resume ${name}: ${deleted ? "lost, deleted once, and one new one" : "left alone, never deleted"}`, async (t) => {
+    const { seen, answer, call, machine } = await claim(t);
+    pausedWith(machine, [answer_]);
+    assert.equal((await call(...STAT)).ok, false);
+    assert.equal((await call(...STAT)).ok, true);
+    assert.deepEqual([seen.created, seen.released], [["c1", "c2"], deleted ? ["c1"] : []]);
+    await answer.release();
+    assert.deepEqual(seen.released, deleted ? ["c1", "c2"] : ["c2"]);
+  });
+}
 
 test("a machine that started again, that does not say, or whose folder reads back otherwise never passes for the same one", async (t) => {
   for (const change of [
@@ -526,6 +600,60 @@ test("a desktop that is gone at the run's end: its last copy fails, so the run s
   await answer.release();
   assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
 });
+
+/** The machine dials in again having started anew a second ago, its folder empty. */
+const restartEmpty = ({ machine, pass }) => {
+  pass(5_000);
+  for (const name of readdirSync(machine.root)) rmSync(join(machine.root, name), { recursive: true });
+  machine.computer.upMs = 1_000;
+  machine.cut(true);
+};
+/** The files of the run's folder on its disk. */
+const onDisk = (disk) => [...disk.files.keys()].filter((key) => /\.txt$/.test(key)).map((key) => key.slice(SYNCED.length + 1)).sort();
+
+/** The kinds of computer that hold a synced folder: one that is replaced once lost, and one that never is. */
+const SYNCS = [["sandbox", (t) => claim(t, { synced: true })], ["desktop", (t) => desktop(t)]];
+/** A claim of one that dials in, two files of its folder saved by the copy after a command. */
+async function savedOnce(t, open) {
+  const one = await open(t);
+  one.machine.dials = true;
+  for (const file of ["a.txt", "b.txt"]) writeFileSync(join(one.machine.root, file), file);
+  assert.equal((await one.call(...RUN)).ok, true);
+  assert.deepEqual(onDisk(one.disk), ["a.txt", "b.txt"], "saved before anything happens");
+  return one;
+}
+
+for (const [name, open] of SYNCS) for (const found of ["the last copy", "a call before it"]) {
+  test(`a ${name} that dials in again with an empty folder, found by ${found}: lost, and no later copy reads that folder, so every file saved before stays`, async (t) => {
+    const one = await savedOnce(t, open);
+    const { seen, answer, client, disk } = one;
+    restartEmpty(one);
+    const sent = seen.sent.length;
+    // Outside the run's tool calls: it finds the loss, and starts no new one.
+    if (found !== "the last copy") {
+      assert.equal((await client.call(...STAT)).ok, false);
+      await until(() => seen.notes.some((words) => words.includes("may be missing")));
+    }
+    assert.equal((await answer.finalSync.sync()).ok, false, "the last copy says it failed");
+    await answer.release().catch(() => undefined);
+    assert.deepEqual(onDisk(disk), ["a.txt", "b.txt"], "nothing was removed");
+    assert.deepEqual(seen.sent.slice(sent).filter(([, method]) => /^(files|tar)\./.test(method)), [], "nothing of its folder was read");
+    assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]]);
+  });
+}
+
+for (const [name, open] of SYNCS) {
+  test(`a ${name} that dials in again with its folder whole: the last copy lands, a file made and one removed since included`, async (t) => {
+    const { seen, answer, machine, disk } = await savedOnce(t, open);
+    writeFileSync(join(machine.root, "c.txt"), "c.txt");
+    rmSync(join(machine.root, "a.txt"));
+    machine.cut(true);
+    assert.equal((await answer.finalSync.sync()).ok, true);
+    assert.deepEqual(onDisk(disk), ["b.txt", "c.txt"]);
+    await answer.release();
+    assert.deepEqual([seen.created, seen.released], [["c1"], ["c1"]]);
+  });
+}
 
 /** The run's end making its last copy of `files` slow files (runner/final-sync.ts: `stillMs` without a movement, and at
  *  most `spareMs` more while it moves), the connection cut once the copy is well under way. `back`: ms until the machine

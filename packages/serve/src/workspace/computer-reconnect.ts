@@ -142,9 +142,10 @@ export async function within<T>(work: Promise<T>, signals: readonly (AbortSignal
 
 /**
  * Waits for `line`'s computer: tries until one says it is back, lost or not this claim's, or until bounds.withinMs passed
- * since the wait began. A paused one is attached, which runs it again, once. Past its time it is lost, save where the
- * last answer was a refusal that gave no reason: that may be a machine held by someone else, so it is left alone. `asked`:
- * told each answer, with how long it took. `resume`: the attach of a paused one.
+ * since the wait began. A paused one is attached, which runs it again; an attach that fails says of the computer what a
+ * failed try does, so one that fails for the moment is made again. Past its time it is lost, save where the last answer
+ * was a refusal that gave no reason: that may be a machine held by someone else, so it is left alone. `asked`: told each
+ * answer, with how long it took. `resume`: the attach of a paused one.
  */
 export async function comeBack(line: Pick<Line, "reconnect">, given: { readonly bounds: ReconnectBounds; readonly signal: AbortSignal; readonly resume: (signal: AbortSignal) => Promise<Result<unknown>>; readonly asked?: (tried: Tried, ms: number) => void }): Promise<Ended> {
   const { bounds, signal, resume, asked } = given;
@@ -163,10 +164,18 @@ export async function comeBack(line: Pick<Line, "reconnect">, given: { readonly 
       last = tried.error;
       if (tried.is === "lost" || tried.is === "foreign") return { is: tried.is, error: last };
       if (tried.is === "paused") {
-        if (resumed) return { is: "lost", error: last };
-        resumed = true;
-        await within(resume(cut).catch(() => undefined), [cut]);
-        continue;
+        const from = Date.now();
+        const ran = await within(resume(cut).catch((error: unknown): Result<never> => ({ ok: false, error: { code: "unreachable", message: String(error) } })), [cut]);
+        if (ran === undefined) break;
+        if (!ran.ok) {
+          const refused = triedOf(ran.error);
+          asked?.(refused, Date.now() - from);
+          last = ran.error;
+          if (refused.is === "lost" || refused.is === "foreign") return { is: refused.is, error: last };
+        } else if (!resumed) {
+          resumed = true;
+          continue;
+        }
       }
       await within(new Promise<never>(() => {}), [cut], bounds.pausesMs[Math.min(n, bounds.pausesMs.length - 1)] ?? 0);
     }
@@ -174,5 +183,5 @@ export async function comeBack(line: Pick<Line, "reconnect">, given: { readonly 
     clearTimeout(timer);
   }
   if (signal.aborted) return { is: "stopped" };
-  return { is: last.code === "refused" ? "foreign" : "lost", error: last, gaveUp: true };
+  return { is: last.code === "refused" && last.standing === undefined ? "foreign" : "lost", error: last, gaveUp: true };
 }

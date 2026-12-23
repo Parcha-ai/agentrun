@@ -1492,6 +1492,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   const lost = new WeakSet<ProviderComputer>();
   const foreign = new WeakSet<ProviderComputer>();
+  /** Those whose wait ended without the connection back: never shown to be the machine they were. */
+  const unproven = new WeakSet<ProviderComputer>();
   /** The wait for the current one's connection, while one goes on: `done` settles once it is back (true), or the claim
    *  has gone on without it. `told`: a call of the run's was answered that it was cut, never yet that it was lost. */
   type Cut = { readonly held: ProviderComputer; readonly stop: AbortController; readonly done: Promise<boolean>; told: "nothing" | "cut" | "lost" };
@@ -1521,6 +1523,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         ? { is: "lost", error: why }
         : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms) });
       clearTimeout(noted);
+      if (end.is !== "back") unproven.add(held);
       if (kept) {
         cut = undefined;
         return false;
@@ -1577,14 +1580,16 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** `held`'s own client, for a synced folder's sync, which stays on the machine it holds and starts nothing: a loss it
    *  finds while `held` is the current one marks it lost as any call's does (lose), so the run's next call starts the new
    *  one before it runs. A dead connection is waited for before a call of its own is sent, never while one was in flight:
-   *  that one fails, and the sync is made again whole (synced-folder.ts syncOf). Its answers on a machine already lost or
-   *  replaced stand. */
+   *  that one fails, and the sync is made again whole (synced-folder.ts syncOf). Nothing is sent to one that was lost, or
+   *  whose connection was not made again: a machine that dials in is reached on whatever connection it made since, and one
+   *  that started again may hold an empty folder, which a sync would read as every file removed. */
   const ownOf = (held: ProviderComputer): ComputerClient => ({
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       // A claim stopped before this began is ending: its last copy waits all the same, inside its own bound.
       const signals = [options?.signal, renewal.signal?.aborted ? undefined : renewal.signal];
       for (let tries = 0; ; tries += 1) {
-        const waiting = state.loss ? undefined : cutOf(held);
+        if (unproven.has(held)) return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
+        const waiting = cutOf(held);
         if (waiting && !(await within(waiting.done, signals))) {
           if (lost.has(held) && waiting.told === "nothing") waiting.told = "lost";
           return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
