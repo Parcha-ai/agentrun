@@ -29,14 +29,14 @@ import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from ".
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
-import { AGENT_ATTACHES, AGENT_NAMED_PANES, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
+import { AGENT_ATTACHES, AGENT_NAMED_PANES, TRIGGER_HOLDS, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
-  type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
+  type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHold, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
-  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
+  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingGroup, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
@@ -878,6 +878,8 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         { sql: AGENT_PANES },
         // Nor any pane by name (schema.ts AGENT_NAMED_PANES): a live agent_panes row with none is the agent's pane `main`.
         { sql: AGENT_NAMED_PANES },
+        // Nor any firing in a server's hand (schema.ts TRIGGER_HOLDS): one in hand when it went down is due again.
+        { sql: TRIGGER_HOLDS },
         { sql: COMPUTER_INTERVALS },
         { sql: COMPUTER_INTERVALS_RUN },
         // Nor any computer time owed (schema.ts COMPUTER_OWED): a claim lost before it dropped what its ledger refused.
@@ -1813,6 +1815,19 @@ class SqliteStore implements Store, LeaseStore {
         (await db.get<{ key: string }>(
           `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow,
         ))?.key,
+      hold: (triggerId, { key, holder, kind }, { now: clockNow, until }) =>
+        db.transaction(async (tx) => {
+          await d.lockRow(tx, "triggers", "id", triggerId);
+          await tx.run("DELETE FROM trigger_holds WHERE trigger_id = ? AND held_until < ?", triggerId, clockNow);
+          const others = await tx.all<FiringHold>("SELECT key, holder, kind FROM trigger_holds WHERE trigger_id = ? AND holder != ? ORDER BY key, holder, kind", triggerId, holder);
+          await tx.run(
+            "INSERT INTO trigger_holds (trigger_id, key, holder, kind, held_until) VALUES (?, ?, ?, ?, ?) ON CONFLICT (trigger_id, key, holder, kind) DO UPDATE SET held_until = excluded.held_until",
+            triggerId, key, holder, kind, until,
+          );
+          return others;
+        }),
+      letGo: async (triggerId, { key, holder, kind }) =>
+        void (await db.write([{ sql: "DELETE FROM trigger_holds WHERE trigger_id = ? AND key = ? AND holder = ? AND kind = ?", params: [triggerId, key, holder, kind] }])),
       prune: async (triggerId, { history, dayMs, keepByKey, kept, now: clockNow }) =>
         db.transaction(async (tx) => {
           const at = now();
@@ -3314,6 +3329,17 @@ class SqliteStore implements Store, LeaseStore {
         await db.write([{ sql: "DELETE FROM settings WHERE key = ?", params: [key] }]);
       },
       all: (filter) => settingsRows(db, filter),
+      marks: async (watched) => {
+        const mark = "CAST(COUNT(*) AS TEXT) || ':' || CAST(COALESCE(SUM(updated_at), 0) AS TEXT) AS mark";
+        const groups = (Object.entries(watched) as [string, SettingGroup][]).map(([name, group]) => {
+          const { clause, params } = "prefix" in group ? settingsPrefix(group.prefix) : { clause: `key IN (${group.keys.map(() => "?").join(", ")})`, params: [...group.keys] };
+          return { name, sql: `SELECT ${mark} FROM settings WHERE ${clause}`, params };
+        });
+        const parts = [...groups, ...["sealed_keys", "trigger_settings"].map((table) => ({ name: table, sql: `SELECT ${mark} FROM ${table}`, params: [] as string[] }))];
+        // Each part's place in the list names it: a bound name would need a type on Postgres.
+        const rows = await db.all<{ part: number | string; mark: string }>(parts.map(({ sql }, place) => sql.replace("SELECT ", `SELECT ${place} AS part, `)).join(" UNION ALL "), ...parts.flatMap(({ params }) => params));
+        return Object.fromEntries(rows.map((row) => [parts[Number(row.part)]!.name, row.mark])) as Record<keyof typeof watched | "sealed_keys" | "trigger_settings", string>;
+      },
     };
 
     this.nativeCommands = {

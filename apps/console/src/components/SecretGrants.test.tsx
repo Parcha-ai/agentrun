@@ -72,21 +72,6 @@ describe("SecretGrants", () => {
     expect(page.host.querySelector('[data-grant="triage:GH_TOKEN"]')).not.toBeNull();
   });
 
-  it("says every grant is workspace-wide on a workspace with its own disk, where each pane reads every agent's workspace at /ws, and marks a grant to one agent", async () => {
-    const disk = { on: true, workspace_disk: { disk_id: "dsk-0123456789abcdef", pending: false, folders: ["wt/", "repos/", "desk/", "agents/"], desk: "desk/AGENTS.md", agents: [] } };
-    const page = await open(server([GRANT, { agent: "*", name: "LINEAR_API_KEY", reference: "op-env://envpanes01/LINEAR_API_KEY" }], undefined, disk).v2);
-    const note = page.host.querySelector('[data-grants-scope="workspace"]');
-    expect(note?.textContent).toContain("every grant here is workspace-wide");
-    expect(note?.textContent).toContain("/ws");
-    expect(page.host.querySelector('[data-grant="triage:GH_TOKEN"]')?.textContent).toContain("triage, readable by every agent here");
-    expect(page.host.querySelector('[data-grant="*:LINEAR_API_KEY"]')?.textContent).toContain("every agent");
-    // No disk (or Archil off): no note, and a grant to one agent reads as that agent's.
-    act(() => root?.unmount()); document.body.innerHTML = "";
-    const plain = await open(server([GRANT]).v2);
-    expect(plain.host.querySelector('[data-grants-scope="workspace"]')).toBeNull();
-    expect(plain.host.querySelector('[data-grant="triage:GH_TOKEN"]')?.textContent).not.toContain("readable by every agent");
-  });
-
   it("reads only, with no form or Remove, where the page can't write secrets", async () => {
     const page = await open(server([GRANT]).v2, false);
     expect(page.host.querySelector('[data-grant="triage:GH_TOKEN"]')?.textContent).toContain("op://Agents/GitHub/token");

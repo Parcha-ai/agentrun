@@ -18,6 +18,7 @@
 // runner opens a claim's own at its claim (openHarnessKeys), for that run's recipe alone, and lays them on its adapter's
 // environment where only the agent's start reads them (runner/cli-run-spec.ts): never on its tools, never another run's.
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { ApiError, invalid } from "./errors.js";
 import { HARNESS_KEY_REENTER, type Opened, openSealed, putSealedKey, removeSealedKey, sealFingerprint } from "./server-keys.js";
 import type { PlanRecipe } from "./harness-table.js";
@@ -225,13 +226,29 @@ export class HarnessKeysOverStore {
       const opened = openSealed(this.sealKey, row.name, row.sealed, undefined);
       if (!("value" in opened)) continue;
       const of = row.name.slice(0, row.name.lastIndexOf(":") + 1);
-      retired.set(of, [...(retired.get(of) ?? []), { row: row.name, value: opened.value, at: row.updatedAt }]);
+      // Its number is its name's (retire), never the row's time: two retired in one millisecond keep their order, and the
+      // next one takes a name of its own.
+      retired.set(of, [...(retired.get(of) ?? []), { row: row.name, value: opened.value, at: Number(row.name.slice(of.length)) }]);
     }
     for (const list of retired.values()) list.sort((a, b) => a.at - b.at);
     this.binds = binds;
     this.current = current;
     this.retired = retired;
     this.mark();
+  }
+
+  /** Reads the rows again, another server on the store having written: whether a key, or what it is bound to, changed. In
+   *  the writes' turn, so a read from before a write never lands over it. */
+  async reload(): Promise<boolean> {
+    let changed = false;
+    await this.serial(async () => {
+      // When a key was saved is this server's clock on its own save and the row's on a read: no change by itself.
+      const held = () => [[...this.current].map(([row, { opened, recipe }]) => [row, opened, recipe]).sort(), [...this.retired.values()].flat().map(({ row }) => row).sort()];
+      const was = held();
+      await this.load();
+      changed = !isDeepStrictEqual(was, held());
+    });
+    return changed;
   }
 
   /** `key`'s row for `recipe` when its runs get it: it opens, and is bound to this recipe file. */
@@ -319,6 +336,8 @@ export class HarnessKeysOverStore {
     const value = admit(recipe, key, body);
     const row = harnessKeyRow(recipe.id, key);
     await this.serial(async () => {
+      // Another server on the store may have saved or bound a key since this one last read.
+      await this.load();
       const was = this.current.get(row);
       const wasValue = was && "value" in was.opened ? was.opened.value : undefined;
       if (wasValue === value && was?.recipe === recipe.digest && this.binds.get(row)?.seal === this.seal) return;
@@ -342,6 +361,7 @@ export class HarnessKeysOverStore {
     known(held, key, true);
     const row = harnessKeyRow(held.id, key);
     await this.serial(async () => {
+      await this.load();
       const was = this.current.get(row);
       if (was && "value" in was.opened) await this.retire(held.id, key, was.opened.value);
       await removeSealedKey(this.store, row);

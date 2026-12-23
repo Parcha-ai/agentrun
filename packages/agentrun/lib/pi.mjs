@@ -7,18 +7,19 @@
 // One run is one conversation. Each start is a new run (its input --task, else none: its first turn is the TUI's first
 // message), `--run RUN_ID` attaches to one still going, and a new conversation is a new run. The run holds between turns
 // while a client is attached and a short while after the last one leaves, then ends as any run does; a message (the
-// console's, `agentrun runs message`) continues one that ended. The agent is chosen as `agentrun claude` chooses its own
+// console's, `agentrun runs message`) continues one that ended. A run held with nothing to do for long enough pauses, and
+// the TUI stays open to wake it. The agent is chosen as `agentrun claude` chooses its own
 // (pane.mjs startPaneRun), on the pi harness. The server attaches a terminal to a pi run only on a sandbox, so every
 // agent this runs is checked for one, and the one made for the person names one (on AgentRun cloud, on PI_MODEL).
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
-/** The model of the agent this command makes on AgentRun cloud when there is none to run. Any other server's own model is
- *  the one its agents are made on: it may reach no other. */
-export const PI_MODEL = "particle-1";
+/** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
+ *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
+export const PI_MODEL = "agent-model/particle-1";
 /** How long the CLI reads a run whose socket closed, for its status's words alone. */
 const END_READ_MS = 2_000;
 /** How long between two dials of a run that has no session now. */
@@ -104,10 +105,19 @@ export const PI = {
     const reads = new AbortController();
     let end;
     const ended = new Promise((resolve) => (end = resolve));
-    const watch = setInterval(async () => {
-      const status = endOf((await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer);
+    // The same reads tell the TUI of a pause it did not hear, and of a paused run woken from elsewhere.
+    let pausing;
+    let watch;
+    const look = async () => {
+      const saw = pausing?.looking();
+      const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
+      if (reads.signal.aborted) return;
+      const status = endOf(answer);
       if (status) end(status);
-    }, WATCH_MS);
+      else saw?.(answer);
+      watch = setTimeout(look, pausing?.asleep() ? PAUSED_POLL_MS : WATCH_MS);
+    };
+    watch = setTimeout(look, WATCH_MS);
     // Whether the run has sent the TUI anything, on any of its connections: until it has, the person never saw the run.
     let heard = false;
     // Each dial is claude.mjs attachOf's: this CLI's token in the handshake's header, and a refusal thrown in the server's
@@ -116,10 +126,10 @@ export const PI = {
     let dial;
     // What the run waits for while it has no session (waitingOn), said on a leave meanwhile.
     let waiting;
-    const attach = async ({ signal, say: link }) => {
+    const attach = async ({ signal, say: link, wake }) => {
       for (;;) {
         try {
-          const ws = await (dial ??= attachOf(target, path, { signal }))();
+          const ws = await (dial ??= attachOf(target, path, { signal }))({ wake });
           ws.addEventListener("message", () => void (heard = true), { once: true });
           waiting = undefined;
           return ws;
@@ -127,9 +137,13 @@ export const PI = {
           if (error?.status !== 404) throw error;
         }
         // A 404: the run has no session now, and its read says why. An end closes the TUI as the watch's does, and a cap
-        // is said with its raise. A run that waits on a person, or whose session is not up yet, is dialed again.
+        // is said with its raise. A run paused with nothing to do is left to the TUI. A run that waits on a person, or whose
+        // session is not up yet, is dialed again.
+        // The server has answered Enter's wake: the dials after it are by themselves, and wake nothing.
+        wake = false;
         const read = await readRun(AbortSignal.any([signal, AbortSignal.timeout(WATCH_MS)]));
         if (read?.refused?.status === 404) throw new Error(`Run ${runId} was not found.`);
+        if (read?.answer?.idle_paused === true) return;
         const waits = atCap(read?.answer, runId, targetFlags(values));
         if (waits) throw new Error(`run ${runId} ${waits}.`);
         const status = endOf(read?.answer);
@@ -138,11 +152,11 @@ export const PI = {
         await sleep(AWAY_MS, undefined, { signal }).catch(() => {});
       }
     };
-    const running = runPiTui({ runId, attach, ended });
+    const running = runPiTui({ runId, attach, ended, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;
-    clearInterval(watch);
+    clearTimeout(watch);
     reads.abort();
     // Left by a SIGTERM or SIGHUP: the run goes on, and a terminal hung up takes nothing.
     if (how.left === "signal") return 1;
@@ -154,11 +168,16 @@ export const PI = {
       const status = endOf((await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
       if (status || how.closed.reason === "the run ended") finished = { status };
     }
+    if (how.unsent) io.stderr.write(`${say}: your last message was not sent: the run was not ready.\n`);
     if (finished) {
       io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${goOn(finished.status, runId, targetFlags(values))}\n`);
       return 0;
     }
     const back = againCommand(say, values, runId, agent);
+    if (how.paused) {
+      io.stderr.write(`${say}: run ${runId} stays paused; a message wakes it. To attach again: ${back}\n`);
+      return 0;
+    }
     if (how.closed || how.failed) {
       const { code, reason } = how.closed ?? {};
       const words = how.failed ? shown(how.failed.message ?? how.failed).replace(/^agentrun: /, "") : code === 1009 ? "a message was too large for the run's connection, so the server closed it. The run goes on." : [1008, 4401, 4403].includes(code) ? shown(reason) || "Attaching a terminal to this run was refused." : `the server closed the run's connection (${code}${reason ? `: ${shown(reason)}` : ""}).`;

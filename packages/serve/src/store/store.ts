@@ -1060,6 +1060,10 @@ export interface MessageFiring {
   /** The server clock at the host's delivery check. Without prior admission, use the store's clock. */
   readonly admittedAt?: number;
 }
+/** A firing a server has in hand (Triggers.hold): `drive`, being driven; `room`, given its trigger's room, with what came
+ *  of it not written yet; `start`, its host's start of the run being written. */
+export type FiringHold = { readonly key: string; readonly holder: string; readonly kind: "drive" | "room" | "start" };
+
 /** What holds a trigger's room toward max_active_runs (Triggers.roomTaken), once each: a run in progress, by its `id`, or
  *  a firing its launch hook's host took with no run yet, by its key as its `id`. `keys`: the trigger's firings it is
  *  reached by (the run's opener and the follow-ups sent to it, or the held firing itself), so a firing being handed
@@ -1372,6 +1376,11 @@ export interface Triggers {
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
    *  startBy not passed): its key, or undefined. */
   held(triggerId: string, now: number): Promise<string | undefined>;
+  /** `hold` of the trigger kept until `until`, under its row lock, and the holds other holders had on the trigger's
+   *  firings before it, live at `now`. So of two servers that each take one, exactly one sees the other's. */
+  hold(triggerId: string, hold: FiringHold, times: { readonly now: number; readonly until: number }): Promise<FiringHold[]>;
+  /** `hold` let go. */
+  letGo(triggerId: string, hold: FiringHold): Promise<void>;
   /** The history kept to `history` shown firings: older ones a sender's key names (manual, pushed) are kept for their day
    *  (shown 0), others removed; shown-0 rows past `dayMs` removed, then the oldest past `kept` of them. Never a due
    *  firing, a failure not yet told, a started firing whose run has not ended, nor a sent one whose startBy is not before
@@ -1950,7 +1959,14 @@ export interface Settings {
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
+  /** A mark for the rows of each group of `watched` keys, and for the sealed keys and the trigger settings whole, in one
+   *  read of no value: a mark differs once a row of its group was added, replaced or removed (settings-follow.ts). It is
+   *  made of the rows' count and times, so two writes of one row in one millisecond read as one. */
+  marks<Group extends string>(watched: Readonly<Record<Group, SettingGroup>>): Promise<Record<Group | "sealed_keys" | "trigger_settings", string>>;
 }
+
+/** Settings watched together: these keys, or every key under this prefix. */
+export type SettingGroup = { readonly keys: readonly string[] } | { readonly prefix: string };
 
 export type BrowserHoldChange =
   | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
