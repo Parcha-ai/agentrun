@@ -26,7 +26,7 @@ const TURN_STREAM = 'codex.child-turn';
 /** How long a sub-agent's turn may take to end once interrupted. */
 const STOP_MS = 10_000;
 
-interface ChildRecord {
+export interface ChildRecord {
   /** The session's thread it belongs to: a thread started in place of that one has none of it. */
   root: string;
   threadId: string;

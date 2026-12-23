@@ -94,7 +94,7 @@ import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
-import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
+import { CHILD_ASKS_NOBODY, deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin } from "../model-access.js";
@@ -3160,6 +3160,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             record.inChild(call.callId, call.conversation);
             // A sub-agent's call that comes once the run is stopped is held, never asked about: its card could not be answered.
             if (loopStop.snapshot.reason) return { park: true };
+            // The person is asked by the run's own conversation alone, as pi's sub-agents are never given the tool.
+            if (endsTurn(call.tool)) {
+              await record.refused(call.callId, call.tool, call.args ?? {}, false, CHILD_ASKS_NOBODY).catch(unlessSealed);
+              return { deny: CHILD_ASKS_NOBODY };
+            }
           }
           const answer = await bridgeGate(call, hookContext);
           if (answer === "allow" || "deny" in answer) await learnedEntry(call, answer);

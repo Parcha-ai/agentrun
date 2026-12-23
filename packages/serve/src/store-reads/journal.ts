@@ -76,19 +76,20 @@ export function reflectOf(records: Pick<Records, "entries" | "submissions">): Pi
 }
 
 /** A run's sub-agents a CLI harness started itself, by the harness's id for each: the entries that say its start and its
- *  newest facts, and the last thing it said. */
-type Child = { first: EntryLike; last: EntryLike; facts: ChildData; said: string };
+ *  newest facts, and the last thing it said since its newest work began (`since`). */
+type Child = { first: EntryLike; last: EntryLike; facts: ChildData; said: string; since: EntryLike };
 export function childrenOf(entries: readonly EntryLike[]): Map<string, Child> {
   const children = new Map<string, Child>();
   for (const entry of entries) {
     if (entry.kind !== KINDS.child) continue;
     const facts = entry.data as ChildData;
-    children.set(facts.id, { first: children.get(facts.id)?.first ?? entry, last: entry, facts, said: "" });
+    const before = children.get(facts.id);
+    children.set(facts.id, { first: before?.first ?? entry, last: entry, facts, said: "", since: facts.state === "running" && before?.facts.state !== "running" ? entry : before?.since ?? entry });
   }
   const at = new Map([...children.values()].map((child) => [child.facts.conversation, child]));
   if (at.size) for (const entry of entries) {
     const child = entry.kind === KINDS.message ? at.get(entry.conversationId ?? 0) : undefined;
-    if (child) child.said = String((entry.data as { text?: unknown }).text ?? "");
+    if (child && (entry.id ?? 0) >= (child.since.id ?? 0)) child.said = String((entry.data as { text?: unknown }).text ?? "");
   }
   return children;
 }

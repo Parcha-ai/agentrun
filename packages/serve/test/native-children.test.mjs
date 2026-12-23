@@ -18,7 +18,7 @@ const { asksOf } = await import("../dist/run-view.js");
 const { childrenOf, inLogOrder, piShaped } = await import("../dist/store-reads/journal.js");
 const { groupTimeline, timelineOf } = await import("../dist/timeline/index.js");
 const { traceSpans } = await import("../dist/run-trace.js");
-const { STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
+const { CHILD_ASKS_NOBODY, STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
 const { ASK_TOOL } = await import("../dist/tools.js");
 const { momentOverStore } = await import("../dist/store-view.js");
 
@@ -166,6 +166,16 @@ test("a child whose work failed reads as failed on the Timeline, until later wor
   assert.deepEqual(CHILDREN.map(status), CHILDREN.map((id) => (id === "child-a" ? "success" : "failed")));
 });
 
+test("a child's result says what it said in its newest work, never in work before it", () => {
+  const at = (id, state, more) => ({ kind: KINDS.child, id, conversationId: 1, data: { id: "a", conversation: 2, state, ...more } });
+  const said = (id, text) => ({ kind: KINDS.message, id, conversationId: 2, data: { role: "model", text } });
+  const resultOf = (entries) => timelineOf(piShaped(entries), { settled: true }).find((row) => row.kind === "tool_result" && row.tool_use_id === "a").tool_result_preview;
+  const first = [at(1, "running"), said(2, "First answer."), at(3, "idle", { failed: false })];
+  assert.match(resultOf(first), /First answer/);
+  assert.match(resultOf([...first, at(4, "running"), at(5, "running", { model: "m-1" }), at(6, "idle", { failed: true })]), /ended before it answered/);
+  assert.match(resultOf([...first, at(4, "running"), said(5, "Second answer."), at(6, "running", { model: "m-1" }), at(7, "idle")]), /Second answer/);
+});
+
 test("the Timeline nests each child's rows under a call of its own, says it as pi's are said, and answers in the run's words alone", async (t) => {
   let running;
   const { records } = await runOf(t, { gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"), during: async (server, view) => {
@@ -235,12 +245,14 @@ test("what a child says while the run parks on another's call is kept", async (t
 });
 
 for (const by of [undefined, "child-a"]) {
-  test(`${by ? "a child's question ends no turn of the main conversation's" : "the run waits for the answer to its own question, whatever a child does since"}`, async (t) => {
+  test(`${by ? "a child's question is refused, and ends no turn of the main conversation's" : "the run waits for the answer to its own question, whatever a child does since"}`, async (t) => {
     let went = false;
     const turn = async (io, spec) => {
       const call = async (tool, callId, conversation) => {
         const whose = conversation ? { conversation } : {};
-        assert.equal(await io.gate({ callId, tool, args: { q: callId }, ...whose }), "allow");
+        const answer = await io.gate({ callId, tool, args: { q: callId }, ...whose });
+        if (conversation && tool === ASK_TOOL) return assert.deepEqual(answer, { deny: CHILD_ASKS_NOBODY });
+        assert.equal(answer, "allow");
         await spec.tools.find(({ name }) => name === tool).call({ q: callId, question: "Which?" }, { callId, signal: io.signal });
       };
       io.onEvent({ type: "child", id: "child-a", callId: "spawn", state: "running" });
@@ -256,7 +268,7 @@ for (const by of [undefined, "child-a"]) {
     const { of, moment, records } = await runOf(t, { turn, state: by ? "ended" : "parked" });
     assert.equal(went, by !== undefined);
     assert.deepEqual(of(), ["Find them.", ...(by ? ["Main answers."] : ["start ask", "done ask"])]);
-    assert.ok(of("child-a").includes("Child on."));
+    assert.deepEqual(of("child-a"), [...(by ? ["start ask", "refused ask"] : ["start look", "done look"]), "Child on."]);
     assert.equal(moment.awaitingAnswer, !by, "the run reads as waiting on the person");
     const kept = inLogOrder(records.entries);
     const entries = [...kept, { ...kept.findLast((entry) => entry.kind === KINDS.child), id: 9_998 }, { kind: KINDS.message, id: 9_999, conversationId: 1, data: { role: "person", text: "This one." } }];

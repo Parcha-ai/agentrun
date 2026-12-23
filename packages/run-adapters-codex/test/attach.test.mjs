@@ -948,11 +948,12 @@ test('a list of sub-agents holds those under the thread a client names, at any d
   tui.close();
 });
 
-test('a sub-agent is sent no turn while no app-server is linked', async () => {
-  const hub = new CodexAttachHub({ log: () => {} });
-  const link = { init: {}, threadId: 'run-thread', children: () => new Map([['child-thread', false]]), request: async () => ({}) };
-  hub.link(link);
-  hub.unlink(link);
+for (const before of ['once one was linked', 'on a session just opened again', 'as its app-server starts']) test(`a sub-agent is sent no turn while no app-server knows it: ${before}`, async () => {
+  const was = before === 'once one was linked';
+  const hub = new CodexAttachHub({ log: () => {}, ...(was ? {} : { children: () => ['child-thread'] }) });
+  const link = { init: {}, threadId: 'run-thread', children: () => new Map(was ? [['child-thread', false]] : []), request: async () => ({}) };
+  if (before !== 'on a session just opened again') hub.link(link);
+  if (was) hub.unlink(link);
   const sent = [];
   let answered;
   const answer = new Promise((resolve) => (answered = resolve));

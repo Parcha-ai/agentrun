@@ -182,9 +182,10 @@ export class CodexAttachHub implements AttachPoint {
   /**
    * `used`: whether the session already holds a submission with this id (one an earlier turn took): a client's
    * repeated id is replaced, as the session would replace it, before its start is waited on.
+   * `children`: the sub-agents' threads the session's log holds, known before a drive links.
    */
   /** `host`: the session's host signal, whose abort is a stop. */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -408,7 +409,7 @@ export class CodexAttachHub implements AttachPoint {
   /** The sub-agent whose thread a request names. */
   private childOf(params: unknown): string | undefined {
     const id = (params as { threadId?: unknown } | null | undefined)?.threadId;
-    return typeof id === 'string' && (this.live ? this.live.children?.() : this.rested)?.has(id) ? id : undefined;
+    return typeof id === 'string' && ((this.live ? this.live.children?.() : this.rested)?.has(id) || this.options.children?.().includes(id)) ? id : undefined;
   }
 
   private async answer(method: string, raw: unknown, door: AttachDoor, own: Set<string>, took: () => void): Promise<unknown> {
