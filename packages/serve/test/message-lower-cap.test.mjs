@@ -7,6 +7,9 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
+import { message } from "../dist/runs-over-store.js";
+import { lastMessageId } from "../dist/store/store.js";
+import { queue, stores } from "./runner-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { client, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -67,13 +70,16 @@ test("a message lowers the cap, the read and the answer say it, and a replay cha
   assert.equal((await at.read(runId)).cost.cap_usd, 2);
   assert.equal((await at.read(runId)).after_message_id, sent.body.message_id);
   const done = await at.settle(runId, () => at.posts().length === 3);
-  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
+  assert.deepEqual([done.status, done.cost.cap_usd, done.after_message_id], ["completed", 2, sent.body.message_id], JSON.stringify(done));
   const replay = await at.send(runId, { max_cost_usd: 2 }, headers);
   assert.deepEqual([replay.status, replay.body], [202, sent.body]);
   assert.equal(at.posts().length, 3, "one message, one request");
-  const plain = await at.send(runId, {});
+  const plain = await at.send(runId, { after_message_id: done.after_message_id });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
   assert.ok(!("max_cost_usd" in plain.body), "absent when the message sent none");
+  const next = await at.settle(runId, () => at.posts().length === 4);
+  const keyed = await at.send(runId, { after_message_id: next.after_message_id }, { "idempotency-key": "lower-2" });
+  assert.deepEqual([next.after_message_id, keyed.status], [plain.body.message_id, 202], JSON.stringify(keyed.body));
 });
 
 test("the new turn is held to the lower cap before its first request", { timeout: 200_000 }, async (t) => {
@@ -538,4 +544,18 @@ test("a repeat of an accepted message after a raise leaves the raised cap", { ti
   await at.settle(runId, () => at.posts().length === 3);
   assert.deepEqual((await at.send(runId, body, headers)).body, sent.body);
   assert.equal((await at.read(runId)).cost.cap_usd, 3);
+});
+
+// message() is called past the route's early check, so each refusal here is the write's own: a sender that lost the race.
+test("the deny a message declined an approval with is a message: a sender that read before it is refused, nothing written", async () => {
+  const { server } = await stores({ runners: 0 });
+  await queue(server, "run-1");
+  const moment = { id: "run-1", agentId: "agent-1", kind: "agentic", cancelled: false, terminal: false, working: false, waitsOnPerson: true, waitingApprovalId: "c1" };
+  const { messageId } = await message(server, moment, "no");
+  const superseded = { code: "raise_superseded", status: 409 };
+  await assert.rejects(message(server, { ...moment, waitingApprovalId: undefined }, "late", { afterMessageId: null }), superseded);
+  await assert.rejects(server.command("run-1", { kind: "raise", body: { capUsd: 8, after_message_id: null } }), superseded);
+  await server.command("run-1", { kind: "deny", body: { approval: "c2" } });
+  const rows = await server.commands("run-1", 0);
+  assert.deepEqual([rows.length, lastMessageId(rows)], [2, messageId], "a deny without a message_id is no message");
 });

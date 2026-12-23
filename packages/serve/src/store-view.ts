@@ -738,7 +738,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // stop's answer and its end.
   const commands = terminal ? [] : await commandsNow();
   const asked = !terminal && stopAsked(row, runRow, commands) && (!working || standsOnPerson(approvals, records.entries, commands));
-  const afterMessageId = lastMessageId(commands);
+  const afterMessageId = lastMessageId(await commandsNow()); // an ended run says it too
   // A call asked before an end in the journal reads withdrawn in that end's words; a stopped or failed run's (states no
   // reopen leaves) whose journal holds no end, by its row (answersOf `final`); every call still waiting once a stop is
   // asked (stopAsked).

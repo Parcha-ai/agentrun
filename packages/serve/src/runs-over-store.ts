@@ -532,13 +532,11 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   }
 }
 
-const superseded = () => new ApiError("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message lowered a run's cap, a raise must name it. Nothing was written.");
-
 /** The store's check of `after_message_id`, read ahead of the write so its refusal is the one answered. */
 export async function refuseSuperseded(store: Pick<RunsStore, "commands">, runId: string, named: string | null | undefined, raise?: true): Promise<void> {
   const commands = await store.commands(runId, 0);
   if (named === undefined && !(raise && commands.some((row) => (row.body as { cap_fence?: unknown } | null)?.cap_fence === true))) return;
-  if (named !== lastMessageId(commands)) throw superseded();
+  if (named !== lastMessageId(commands)) throw new CapFenced();
 }
 
 /** The last raise for the retry check. On a pane with a ceiling, account for earlier raises even before the runner
@@ -607,7 +605,6 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
     await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
-    if (error instanceof CapFenced) throw superseded();
     if (error instanceof CommandRaced && boundUsd !== undefined) throw new ApiError("precondition_failed", "Another raise changed the pane's budget. Read the run and retry the raise.");
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
     // until a message reopens it: refused in words, nothing written. (Main took the raise and held it for the run's next
