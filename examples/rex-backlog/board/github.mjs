@@ -6,9 +6,9 @@ export const LABEL = "backlog";
 
 const PULL_FIELDS = [
   "number", "url", "title", "body", "state", "mergeable", "createdAt",
-  "headRefOid", "headRefName", "baseRefName", "commits", "comments",
+  "headRefOid", "headRefName", "baseRefName", "commits", "comments", "statusCheckRollup",
 ];
-const PASSED = ["success", "neutral", "skipped"];
+const PASSED = ["SUCCESS", "NEUTRAL", "SKIPPED"];
 
 export class GitHub {
   constructor(repo) {
@@ -47,7 +47,7 @@ export class GitHub {
   async pull(number) {
     const pull = await this.json("pr", "view", String(number), "--json", PULL_FIELDS.join(","));
     const sha = pull.headRefOid;
-    const checks = await this.checks(sha);
+    const checks = readChecks(pull.statusCheckRollup ?? []);
     return {
       number,
       sha,
@@ -74,26 +74,6 @@ export class GitHub {
     };
   }
 
-  /** The workflows GitHub Actions ran for a commit, the latest run of each. */
-  async checks(sha) {
-    const fields = "workflowName,status,conclusion,url,startedAt,updatedAt";
-    const runs = await this.json("run", "list", "--commit", sha, "--json", fields);
-    const latest = new Map();
-    for (const run of runs) {
-      if (!latest.has(run.workflowName)) latest.set(run.workflowName, run);
-    }
-    return [...latest.values()].map((run) => {
-      const check = { name: run.workflowName, url: run.url };
-      if (run.status !== "completed") return { ...check, state: "running" };
-      const took = Date.parse(run.updatedAt) - Date.parse(run.startedAt);
-      return {
-        ...check,
-        state: PASSED.includes(run.conclusion) ? "pass" : "fail",
-        seconds: Math.round(took / 1000),
-      };
-    });
-  }
-
   /** The files a pull request changes. They are read once for each commit. */
   async files(number, sha) {
     const known = this.diffs.get(number);
@@ -117,10 +97,33 @@ export class GitHub {
   }
 }
 
-/** All checks in one word: "none" before GitHub has started any. */
+/** The checks of a commit, the latest of each: jobs of GitHub Actions, and what other services report. */
+export function readChecks(rollup) {
+  const latest = new Map();
+  for (const check of rollup.toSorted((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt))) {
+    latest.set(`${check.workflowName}/${check.name ?? check.context}`, check);
+  }
+  return [...latest.values()].map((check) => {
+    const read = {
+      name: check.name ?? check.context,
+      url: check.detailsUrl ?? check.targetUrl,
+      workflow: check.workflowName,
+    };
+    const result = check.conclusion || check.state;
+    if (!result || ["PENDING", "EXPECTED"].includes(result)) return { ...read, state: "running" };
+    const took = Date.parse(check.completedAt) - Date.parse(check.startedAt);
+    return {
+      ...read,
+      state: PASSED.includes(result) ? "pass" : "fail",
+      seconds: took ? Math.round(took / 1000) : undefined,
+    };
+  });
+}
+
+/** All checks in one word: "none" before the repository's own workflow has started. */
 export function verdict(checks) {
-  if (!checks.length) return "none";
   if (checks.some((check) => check.state === "fail")) return "fail";
+  if (!checks.some((check) => check.workflow)) return "none";
   if (checks.some((check) => check.state === "running")) return "running";
   return "pass";
 }

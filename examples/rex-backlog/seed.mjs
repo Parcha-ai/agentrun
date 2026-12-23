@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { exec } from "./board/exec.mjs";
 import { LABEL } from "./board/github.mjs";
 
+const EMAIL = "backlog@example.com"; // of the shop's first commit, so that nothing else is taken for it
 const SHOP = new URL("./shop/", import.meta.url);
 const TICKETS = JSON.parse(readFileSync(new URL("./tickets.json", import.meta.url), "utf8"));
 
@@ -40,14 +41,15 @@ async function seed(repo) {
 /** Makes the shop the repository's main, in a commit on top of what is there. */
 async function pushShop(repo, dir) {
   const settings = [
-    "user.name=Backlog", "user.email=backlog@example.com", "commit.gpgsign=false",
+    "user.name=Backlog", `user.email=${EMAIL}`, "commit.gpgsign=false",
     "credential.helper=", "credential.helper=!gh auth git-credential",
   ].flatMap((setting) => ["-c", setting]);
   const git = (...args) => exec("git", ["-C", dir, ...settings, ...args]);
 
   await git("clone", "-q", `https://github.com/${repo}.git`, ".");
   const files = readdirSync(dir).filter((name) => name !== ".git");
-  if (files.length && !isShop(dir)) {
+  const isShop = files.length && (await git("log", "--max-parents=0", "--format=%ae")).trim() === EMAIL;
+  if (files.length && !isShop) {
     throw new Error(`${repo} has something else in it: name a new repository, and this makes it`);
   }
   if (!files.length) await git("symbolic-ref", "HEAD", "refs/heads/main");
@@ -55,16 +57,9 @@ async function pushShop(repo, dir) {
   cpSync(SHOP, dir, { recursive: true });
   await git("add", "--all");
   if (!(await git("status", "--porcelain"))) return;
-  await git("commit", "-q", "-m", files.length ? "Start the shop over" : "The Mug Shop");
+  const message = files.length ? "Start the shop over" : "The Mug Shop";
+  await git("commit", "-q", `--author=Backlog <${EMAIL}>`, "-m", message);
   await git("push", "-q", "origin", "HEAD:main");
-}
-
-function isShop(dir) {
-  try {
-    return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name === "mug-shop";
-  } catch {
-    return false;
-  }
 }
 
 seed(process.argv[2]).catch((error) => {

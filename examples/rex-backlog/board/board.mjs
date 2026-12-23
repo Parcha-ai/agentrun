@@ -1,7 +1,7 @@
 // The board: which column every ticket is in, and what moves it. One ticket is one run on AgentRun.
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { AGENTS, BREAKS, brief, mainMoved, notReady } from "./agents.mjs";
+import { AGENTS, BREAKS, brief, mainMoved, notReady, notWithMain } from "./agents.mjs";
 import { isBusy, isDead, isOver, questionOf } from "./agentrun.mjs";
 import { queue } from "./queue.mjs";
 import { parseQuestion } from "./timeline.mjs";
@@ -172,11 +172,10 @@ export class Board {
   }
 
   async drop(card) {
+    const run = card.run && (await this.agentrun.run(card.run));
+    if (run && run.status !== "completed" && !isDead(run)) await this.agentrun.cancel(card.run);
     this.closeQuestion(card, "cancelled");
     this.move(card, "cancelled", "cancelled");
-    if (!card.run) return;
-    const run = await this.agentrun.run(card.run);
-    if (run.status !== "completed" && !isDead(run)) await this.agentrun.cancel(card.run);
   }
 
   /** Says something to a ticket's agent: an answer to its question, a correction, or a review comment. */
@@ -237,7 +236,10 @@ export class Board {
     ].join("\n\n");
   }
 
-  /** Merges a ticket's pull request: the commit its agent handed in, once its checks have passed. */
+  /**
+   * Merges a ticket's pull request: the commit its agent handed in, once its checks have passed. When main has
+   * moved since, the branch catches up first, and is merged once its checks have passed on that too.
+   */
   async approve(id, by, comment) {
     const card = this.find(id);
     if (card.column !== "review") fail(`#${card.id} is not in review: it is ${COLUMNS[card.column]}`);
@@ -247,6 +249,20 @@ export class Board {
     if (card.pr.verdict !== "pass") {
       card.told = false;
       fail(`#${card.id} is not ready to merge: its checks have not passed. You will hear when they have`);
+    }
+
+    const sha = await this.clone.catchUp(card.branch);
+    if (!sha) {
+      await this.sendBack(card, "it conflicts with main", mainMoved);
+      fail(`#${card.id} conflicts with main, so its agent has to look first`);
+    }
+    if (sha !== card.sha) {
+      await this.clone.push(card.branch);
+      card.sha = sha;
+      card.pullAt = this.now() + CHECKS_MS;
+      card.approved = { by, comment };
+      this.says(card, "approved, and tested with the latest main");
+      return `Main has moved, so #${card.id} is tested with it first. It is merged when that passes.`;
     }
 
     await this.github.merge(card.pr);
@@ -324,6 +340,15 @@ export class Board {
         }
       }),
     );
+    // One at a time, since each merge moves main for the next.
+    for (const card of this.cards.filter(({ approved }) => approved)) {
+      if (card.pr.sha !== card.sha || card.pr.verdict !== "pass") continue;
+      const { by, comment } = card.approved;
+      card.approved = undefined;
+      await this.approve(card.id, by, comment).catch(({ message }) => {
+        this.news.push(`#${card.id} was approved and could not be merged: ${message}.`);
+      });
+    }
     await this.findIssues();
     if (this.news.length && (await this.lead.tell(this.news.join("\n\n")))) this.news = [];
   }
@@ -389,10 +414,10 @@ export class Board {
     const handed = bundle
       ? await this.clone.take(card.branch, bundle)
       : { refused: "there is no fix.bundle" };
-    if (card.sentBack && handed.sha === card.sha) handed.refused ??= "nothing new is committed";
+    if (card.sentBack && handed.sha === card.handed) handed.refused ??= "nothing new is committed";
     if (handed.refused) return this.sendBack(card, handed.refused, notReady(handed.refused));
 
-    if (handed.sha !== card.sha) {
+    if (handed.sha !== card.handed) {
       await this.clone.push(card.branch);
       const number = await this.github.open({
         branch: card.branch,
@@ -400,7 +425,7 @@ export class Board {
         body: await this.describe(card),
       });
       card.pr = await this.github.pull(number);
-      card.sha = handed.sha;
+      card.sha = card.handed = handed.sha;
     }
     card.sentBack = false;
     card.told = false;
@@ -429,9 +454,9 @@ export class Board {
     if (pr.verdict === "fail") {
       const failed = pr.checks.filter((check) => check.state === "fail").map((check) => check.name);
       const why = `${failed.join(", ")} failed on GitHub`;
-      return this.sendBack(card, why, notReady(why));
+      return this.sendBack(card, why, card.approved ? notWithMain(why) : notReady(why));
     }
-    if (pr.verdict === "pass" && !card.told) {
+    if (pr.verdict === "pass" && !card.told && !card.approved) {
       card.told = true;
       this.says(card, "ready for review");
       this.news.push(`#${card.id} ${card.title} is ready for review.`);
@@ -459,6 +484,7 @@ export class Board {
   async sendBack(card, why, message) {
     if (card.tries >= TRIES) return this.block(card, why, `was sent back ${TRIES} times, and ${why}`);
     const run = await this.agentrun.run(card.run);
+    if (this.paused || questionOf(run)) return; // for later: a paused agent rests, and only the person answers
     await this.agentrun.send(run, message, { mcpAuth: card.mcpAuth });
     if (message !== mainMoved) card.tries++; // a conflict is nobody's mistake
     card.sentBack = true;
@@ -475,6 +501,7 @@ export class Board {
     card.column = column;
     card.movedAt = this.now();
     if (column === "working") card.finishedAt = undefined;
+    if (column !== "review") card.approved = undefined;
     this.says(card, says);
   }
 

@@ -9,7 +9,7 @@ import { AgentRun } from "./rex-backlog/board/agentrun.mjs";
 import { BREAKS } from "./rex-backlog/board/agents.mjs";
 import { Board } from "./rex-backlog/board/board.mjs";
 import { Clone } from "./rex-backlog/board/clone.mjs";
-import { GitHub, parseDiff, verdict } from "./rex-backlog/board/github.mjs";
+import { GitHub, parseDiff, readChecks, verdict } from "./rex-backlog/board/github.mjs";
 import { Lead } from "./rex-backlog/board/lead.mjs";
 import { checkPath } from "./rex-backlog/board/media.mjs";
 import { serve } from "./rex-backlog/board/server.mjs";
@@ -106,7 +106,7 @@ function world(...titles) {
   const now = () => w.clock;
   w.agentrun = new FakeAgentRun({});
   w.github = new FakeGitHub();
-  w.clone = { take: async () => w.handed, push: async (branch) => w.pushed.push(branch) };
+  w.clone = { take: async () => w.handed, catchUp: async () => w.handed.sha, push: async (branch) => w.pushed.push(branch) };
   w.timeline = new Timeline({ now, tell: (id, text) => w.board.mail(id, text) });
   w.told = [];
   w.lead = { status: {}, tell: async (text) => w.told.push(text) };
@@ -217,6 +217,82 @@ test("a fix that conflicts with main goes back to its agent, which is nobody's m
 
   await w.handIn("1");
   assert.match(w.lastHeard("1").content, /nothing new is committed/);
+});
+
+test("an approved fix is merged once it has passed with the latest main, or goes back to its agent", async () => {
+  const w = world("Cart");
+  await w.board.start();
+  await w.handIn("1");
+  w.clone.catchUp = async () => "sha-1-and-main";
+  assert.match(await w.board.approve("1", "You"), /tested with it first/);
+  assert.equal(w.pushed.length, 2);
+  await w.tick();
+  assert.equal(w.github.pulls.get(101).state, "open", "GitHub still shows the commit before");
+
+  w.github.set(101, { sha: "sha-1-and-main", verdict: "fail", checks: [{ name: "Tests", state: "fail" }] });
+  await w.tick();
+  assert.match(w.lastHeard("1").content, /does not work with what teammates merged since: Tests failed/);
+  await w.handIn("1");
+  assert.match(w.lastHeard("1").content, /nothing new is committed/);
+
+  w.handed = { sha: "sha-2" };
+  w.github.set(101, { sha: "sha-2", verdict: "pass" });
+  await w.handIn("1");
+  assert.match(await w.board.approve("1", "You"), /tested with it first/);
+  w.github.set(101, { sha: "sha-1-and-main" });
+  await w.tick();
+  assert.deepEqual(w.columns(), ["done"]);
+  assert.equal(w.card("1").by, "You");
+});
+
+test("two fixes approved together are merged one at a time, the second with the first in it", async () => {
+  const w = world("Cart", "Export");
+  await w.board.start();
+  await w.handIn("1");
+  await w.handIn("2");
+  const merged = [];
+  w.github.merge = async ({ number, sha }) => {
+    merged.push([number, sha]);
+    w.github.set(number, { state: "merged" });
+  };
+  w.clone.catchUp = async (branch) => (branch.endsWith("-2") && merged.length ? "sha-1-and-main" : "sha-1");
+  assert.equal(await w.board.approve("1", "Main agent"), "#1 merged.");
+  await w.board.approve("2", "Main agent");
+  assert.deepEqual(merged, [[101, "sha-1"]]);
+  w.github.set(102, { sha: "sha-1-and-main" });
+  await w.tick();
+  assert.deepEqual(merged, [[101, "sha-1"], [102, "sha-1-and-main"]]);
+});
+
+test("failed checks wait while everybody is paused, and are never an answer to an agent's question", async () => {
+  const w = world("Cart", "Export");
+  await w.board.start();
+  await w.handIn("1");
+  await w.handIn("2");
+  await w.ask("2");
+  const heard = () => ["1", "2"].map((id) => w.run(id).heard.length);
+  await w.board.pause();
+  const before = heard();
+  for (const number of [101, 102]) w.github.set(number, { verdict: "fail", checks: [{ name: "Tests", state: "fail" }] });
+  await w.tick();
+  assert.deepEqual(heard(), before);
+  assert.deepEqual(w.columns(), ["review", "review"]);
+
+  w.board.paused = false;
+  await w.tick();
+  assert.deepEqual(w.columns(), ["working", "review"]);
+  assert.equal(w.run("2").heard.length, before[1]);
+});
+
+test("a cancel that AgentRun refuses can be given again", async () => {
+  const w = world("Cart");
+  await w.board.start();
+  const { cancel } = AgentRun.prototype;
+  w.agentrun.cancel = async () => refuse(503);
+  assert.match(await w.board.cancel(["1"]), /Nothing moved\. #1: refused: 503/);
+  w.agentrun.cancel = cancel;
+  assert.equal(await w.board.cancel(["1"]), "#1 cancelled.");
+  assert.equal(w.run("1").status, "cancelled");
 });
 
 test("a question becomes a poll the team votes in, and the person's vote is the answer", async () => {
@@ -647,27 +723,47 @@ test("a bundle with no commits, nothing new, or a change to the checks is refuse
   assert.match(await refused(readFileSync(join(home, "other.bundle"))), /do not start from main/);
 });
 
+test("a branch catches up with main, or says that it conflicts", POSIX, async (t) => {
+  const { home } = fakeGitHub(t, {});
+  const { remote, bundle } = repository(home, "you/shop");
+  const clone = new Clone("you/shop", join(home, "clone.git"));
+  await clone.open();
+  const { sha } = await clone.take("crumb/issue-1", bundle({ "cart.mjs": "export const total = 3;\n" }));
+  assert.equal(await clone.catchUp("crumb/issue-1"), sha, "main has not moved");
+
+  const other = join(home, "other");
+  execFileSync("git", ["clone", "-q", remote, other]);
+  commit(other, { "club.mjs": "" }, "Another fix");
+  git(other, "push", "-q", "origin", "main");
+  const caught = await clone.catchUp("crumb/issue-1");
+  assert.deepEqual(git(clone.dir, "ls-tree", "--name-only", caught).split("\n"), ["cart.mjs", "club.mjs"]);
+  assert.equal(git(clone.dir, "rev-parse", "crumb/issue-1"), caught);
+
+  commit(other, { "cart.mjs": "export const total = 2;\n" }, "The same line");
+  git(other, "push", "-q", "origin", "main");
+  assert.equal(await clone.catchUp("crumb/issue-1"), undefined);
+});
+
 test("a pull request is read with its checks, its commits and its diff", POSIX, async (t) => {
-  const run = {
-    workflowName: "Tests", status: "completed", url: "u",
-    startedAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:21Z",
-  };
+  const run = { name: "test", workflowName: "Tests", status: "COMPLETED", detailsUrl: "u" };
+  const passed = { conclusion: "SUCCESS", startedAt: "2026-01-01T00:05:00Z", completedAt: "2026-01-01T00:05:21Z" };
+  const failed = { conclusion: "FAILURE", startedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:00:09Z" };
   const { calls } = fakeGitHub(t, {
     "pr list": [{ number: 12 }],
     "pr view": {
       url: "https://github.com/you/shop/pull/12", title: "Cart", body: "Adds up.<!-- app -->", state: "OPEN",
       mergeable: "MERGEABLE", createdAt: "2026-01-01T00:00:00Z", headRefOid: "abc", headRefName: "crumb/issue-1",
       baseRefName: "main", commits: [{ oid: "abcdef0123", messageHeadline: "Fix it" }], comments: [],
+      statusCheckRollup: [{ ...run, ...passed }, { ...run, ...failed }],
     },
     "pr diff": "diff --git a/cart.mjs b/cart.mjs\n--- a/cart.mjs\n+++ b/cart.mjs\n@@ -1 +1 @@\n-1\n+3\n",
-    "run list": [{ ...run, conclusion: "success" }, { ...run, conclusion: "failure" }],
     "pr merge": "",
   });
   const github = new GitHub("you/shop");
   assert.equal(await github.open({ branch: "crumb/issue-1", title: "Cart", body: "" }), 12, "it has one already");
   const pull = await github.pull(12);
   assert.deepEqual([pull.body, pull.state, pull.conflicts, pull.verdict], ["Adds up.", "open", false, "pass"]);
-  assert.deepEqual(pull.checks, [{ name: "Tests", url: "u", state: "pass", seconds: 21 }], "the latest run counts");
+  assert.deepEqual(pull.checks, [{ name: "test", workflow: "Tests", url: "u", state: "pass", seconds: 21 }], "the latest counts");
   assert.deepEqual(pull.commits, [{ sha: "abcdef0", title: "Fix it" }]);
   assert.deepEqual(pull.files, [{ path: "cart.mjs", plus: 1, minus: 1, patch: "@@ -1 +1 @@\n-1\n+3" }]);
   await github.merge(pull);
@@ -686,11 +782,16 @@ Binary files a/logo.png and b/logo.png differ
 `;
   const files = parseDiff(diff).map(({ path, plus, minus }) => [path, plus, minus]);
   assert.deepEqual(files, [["old.mjs", 0, 1], ["logo.png", 0, 0]]);
-  const of = (...states) => verdict(states.map((state) => ({ state })));
+  const of = (...states) => verdict(states.map((state) => ({ state, workflow: "Tests" })));
   assert.equal(of(), "none");
   assert.equal(of("pass", "running"), "running");
   assert.equal(of("running", "fail"), "fail");
   assert.equal(of("pass"), "pass");
+
+  const status = (state) => readChecks([{ context: "deploy", state, startedAt: "2026-01-01T00:00:00Z" }]);
+  assert.equal(verdict(status("ERROR")), "fail", "another service's check counts");
+  assert.equal(verdict(status("PENDING")), "none");
+  assert.equal(verdict(status("SUCCESS")), "none", "and does not stand in for the repository's own");
 });
 
 test("seeding fills an empty repository, starts the shop over, and leaves any other alone", POSIX, (t) => {
@@ -718,7 +819,7 @@ test("seeding fills an empty repository, starts the shop over, and leaves any ot
   assert.equal(seed("you/shop").status, 0);
   assert.deepEqual(log("shop"), ["Start the shop over", "A fix", "The Mug Shop"]);
 
-  push("other", { "diary.txt": "mine" }, "Mine");
+  push("other", { "package.json": '{ "name": "mug-shop" }' }, "Mine");
   const before = calls().length;
   const refused = seed("you/other");
   assert.match(refused.stderr, /has something else in it/);

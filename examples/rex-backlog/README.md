@@ -13,7 +13,7 @@ You need:
 - [`gh`](https://cli.github.com), signed in with `gh auth login --scopes workflow`
 - Docker, running
 - Rex 1.1.0-preview.2 or newer, both the app and the `rex` command
-- Node 24.22.3 or newer, git, and `curl`
+- Node 24.22.3 or newer, git 2.38 or newer, and `curl`
 - `ffmpeg`, if you want to see the films the agents make
 
 Then, with your GitHub name for `you`:
@@ -61,7 +61,7 @@ AgentRun ── nine agents and the main agent, each in a sandbox
 - **The board opens the pull request.** It fetches the bundle into a bare clone, pushes the branch and calls `gh`.
   No agent holds a GitHub key, and nothing an agent wrote runs on your machine outside its sandbox.
 - **GitHub runs the tests.** A failed check or a conflict goes back to the agent. After three failures the issue
-  waits for you.
+  waits for you. An approved fix is tested together with the latest `main` before it is merged.
 - **The main agent has the board's tools**: start, pause, cancel, message, review and approve. The other agents
   only have the timeline's. When an issue leaves a decision to you, its agent calls `ask_person`, and the board
   shows the question as a poll.
@@ -156,7 +156,5 @@ Or give this README to your coding agent, and describe the view you want.
 ## Good to know
 
 - Rex's block API is experimental. A later preview may need changes here.
-- A pull request's checks ran against `main` as it was when they started. Two fixes that pass alone can still break
-  each other once both are merged.
 - An agent can post twelve times. Nothing leaves the board: the timeline is not published anywhere.
 - `node --test examples/rex-backlog.test.mjs` tests all this without a key, Docker or Rex.

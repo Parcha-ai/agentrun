@@ -112,6 +112,11 @@ A message that starts with [timeline] is a post that mentions you, or a break. A
 export const notReady = (why) => `Your fix is not ready: ${why}.
 Sort it out, run npm test, commit, and hand it in again: ${HAND_IN}`;
 
+/** What an engineer is told when its approved fix fails together with what was merged since. */
+export const notWithMain = (why) => `Your fix was approved, but it does not work with what teammates merged since: ${why}.
+In your clone run: git pull -q --no-rebase origin main
+Then run npm test, sort it out, commit, and hand it in again: ${HAND_IN}`;
+
 /** What an engineer is told when main has moved under its branch. */
 export const mainMoved = `Teammates' fixes were merged while you worked, and yours now conflicts with main.
 In your clone run: git pull -q --no-rebase origin main

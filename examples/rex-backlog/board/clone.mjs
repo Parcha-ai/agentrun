@@ -7,6 +7,8 @@ import { queue } from "./queue.mjs";
 
 const SETTINGS = [
   "core.hooksPath=/dev/null",
+  "user.name=Backlog",
+  "user.email=backlog@example.com",
   "fetch.fsckObjects=true",
   "credential.helper=",
   "credential.helper=!gh auth git-credential",
@@ -65,6 +67,27 @@ export class Clone {
       return { refused: ".github is not part of a ticket, so take your change to it out" };
     }
     return { sha: (await this.git("rev-parse", branch)).trim() };
+  }
+
+  /** Merges main into the branch when main has moved. Returns the branch's commit, or nothing on a conflict. */
+  catchUp(branch) {
+    return this.inTurn(async () => {
+      await this.fetchMain();
+      const sha = (await this.git("rev-parse", branch)).trim();
+      const behind = await this.git("rev-list", "--max-count=1", `${branch}..main`);
+      if (!behind) return sha;
+      let tree;
+      try {
+        tree = await this.git("merge-tree", "--write-tree", branch, "main");
+      } catch (error) {
+        if (error.code === 1) return undefined;
+        throw error;
+      }
+      const merge = ["commit-tree", tree.trim(), "-p", branch, "-p", "main", "-m", "Merge main"];
+      const merged = (await this.git(...merge)).trim();
+      await this.git("update-ref", `refs/heads/${branch}`, merged);
+      return merged;
+    });
   }
 
   /** Puts the branch on GitHub. It is the board's own branch, so an older go at it is replaced. */

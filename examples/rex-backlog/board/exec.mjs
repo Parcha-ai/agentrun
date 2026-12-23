@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
-/** Runs a program and returns what it printed. An error carries the first line of what it said. */
+/** Runs a program and returns what it printed. An error carries the first line of what it said, and its exit code. */
 export async function exec(command, args, options = {}) {
   try {
     const { stdout } = await run(command, args, { maxBuffer: 64 * 1024 * 1024, ...options });
@@ -11,6 +11,6 @@ export async function exec(command, args, options = {}) {
   } catch (error) {
     if (error.code === "ENOENT") throw new Error(`${command} is not installed`);
     const [line] = (error.stderr || error.message).trim().split("\n");
-    throw new Error(`${command} ${args[0]}: ${line}`);
+    throw Object.assign(new Error(`${command} ${args[0]}: ${line}`), { code: error.code });
   }
 }

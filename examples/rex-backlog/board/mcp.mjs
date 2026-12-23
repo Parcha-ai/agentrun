@@ -59,7 +59,7 @@ export function backlogTools(board) {
       run: (args) => board.review(args.ticket),
     },
     approve: {
-      description: "Approve and merge the pull request of a ticket in review.",
+      description: "Approve the pull request of a ticket in review. It is merged now, or once it has passed with the latest main.",
       input: input({
         ticket: text("Its number."),
         comment: text("What you checked in the change, in one or two sentences. It goes on the pull request."),
