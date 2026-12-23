@@ -2,11 +2,16 @@
 // claim): runner/final-sync.ts. What it answered is said on the run's root when it failed or ran out of time, and on
 // the runner's log as one alertable line; the run goes on to its end whatever it answered.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import * as durable from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncRelease, keepOf, registerComputerRelease } from "../dist/runner/final-sync.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import { computerHere } from "../dist/runner/run-child-deps.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { hostLifecycle } from "../dist/runner/adapter-loop.js";
 import { computeMeter } from "../dist/compute-cost.js";
@@ -306,6 +311,50 @@ test("a copy that never stops moving ends 45 s after it began, said as files tha
   assert.deepEqual(booked, [["daytona", "sb-1", took]], "the whole wait, booked once");
   assert.equal(spent.length, new Set(spent).size);
   assert.equal(spent.length, 2, "its CPU and its memory, once each");
+});
+
+/** `finalSync` as a run in a process of its own holds it: the runner's, handed over their channel (run-child-deps.ts
+ *  computerHere), where every function answers with a promise of its own. */
+async function overChannel(t, finalSync) {
+  const [left, right] = duplexPair();
+  const [runner, child] = [new Channel(left), new Channel(right)];
+  t.after(() => (child.close(), runner.close()));
+  runner.expose("held", async () => ({ finalSync }));
+  const here = await computerHere(await child.call("held", "computer", []));
+  assert.equal(typeof here.finalSync.moves().then, "function", "read across the channel");
+  return here.finalSync;
+}
+
+test("a copy read over the run's channel that stands still is given up at its deadline, with nothing of the allowance used; one whose count is never answered too", async (t) => {
+  for (const moves of [() => 7, () => new Promise(() => {}), () => { throw new Error("gone"); }]) {
+    const root = await runRoot(t);
+    const [lines, room, spare] = [[], roomOf(), { ms: 20_000 }];
+    const still = await overChannel(t, { provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves });
+    const began = Date.now();
+    await finalSyncRelease(still, { ...told(lines), deadlineMs: 400 }, spare)(root.harness, room);
+    assert.ok(Date.now() - began < 10_000, "given up, not held");
+    assert.deepEqual([spare.ms, room.ms], [20_000, 0]);
+    const [{ data }] = await root.said();
+    assert.deepEqual([data.code, data.timed_out], ["timeout", true]);
+  }
+});
+
+test("a copy read over the run's channel that still moves at its deadline is let finish", async (t) => {
+  const root = await runRoot(t);
+  const [lines, room] = [[], roomOf()];
+  await finalSyncRelease(await overChannel(t, moving(t, { everyMs: 20, forMs: 1_500 })), { ...told(lines), deadlineMs: 500 }, { ms: 20_000 })(root.harness, room);
+  assert.deepEqual([await root.said(), lines], [[], []]);
+  assert.ok(room.ms > 0);
+});
+
+test("a wait on a copy holds no process open once its release has left it", async () => {
+  const module = JSON.stringify(new URL("../dist/runner/final-sync.js", import.meta.url).href);
+  const script = `const { finalSyncRelease } = await import(${module});
+let moves = 0;
+void finalSyncRelease({ provider: "daytona", sync: () => new Promise(() => {}), moves: () => (moves += 1) }, { runId: "r", log: () => {}, deadlineMs: 50_000 })({ commit: async () => {} }, { extend: () => {} });
+setTimeout(() => console.log("moves", moves > 0), 1_200);`;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 40_000 });
+  assert.equal(stdout.trim(), "moves true", "the wait was under way");
 });
 
 test("one limit a claim: what the copy before a look-back used past its deadline is gone for the final one", async (t) => {

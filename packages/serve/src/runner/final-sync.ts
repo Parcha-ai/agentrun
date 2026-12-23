@@ -36,22 +36,51 @@ async function sayLost(lost: LostCopy, provider: string, deadlineMs: number, har
   await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
 }
 
-/** How often a copy waited on is read for having moved. */
+/** How often a copy waited on is read for having moved, and how long one such read is waited for. */
 const MOVED_EVERY_MS = 1_000;
 
 /** `copy`, waited for while it works: `deadlineMs` whether it moves or not, and past it for as long as it moved (`moves`
  *  reads another number) within the last `deadlineMs` and `spare` has room, each stretch taken from `spare` and told to
  *  `room`. Undefined when it landed; else why not, and how long it was waited for. `left`: `room` took it over
  *  (ReleaseRoom.leaving), so its caller says nothing of it. A copy still running then is left, as
- *  lostWithin leaves one. With no `moves` or no `room`, `deadlineMs` is all it has. */
-async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, spare: Spare, moves?: () => number, room?: ReleaseRoom): Promise<(LostCopy & { readonly waitedMs: number }) | "left" | undefined> {
-  const answered = Promise.resolve().then(copy).then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" }));
+ *  lostWithin leaves one. With no `moves` or no `room`, `deadlineMs` is all it has. `moves` answers over the run's
+ *  channel where the run has a process of its own (run-channel.ts), so its answer is waited for, never compared as it
+ *  comes; one that does not answer, or answers no number, says no movement. */
+async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, spare: Spare, moves?: () => number | Promise<number>, room?: ReleaseRoom): Promise<(LostCopy & { readonly waitedMs: number }) | "left" | undefined> {
   const began = performance.now();
-  let [seen, movedAt, held] = [moves?.(), 0, 0];
+  const elapsed = (): number => performance.now() - began;
+  const answered = Promise.resolve().then(copy).then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" }));
+  /** `answered`, or "tick" once `ms` passed or `sooner` settled. */
+  const orTick = async (ms: number, sooner?: Promise<void>): Promise<LostCopy | "tick" | undefined> => {
+    let timer: NodeJS.Timeout | undefined;
+    const tick = new Promise<"tick">((resolve) => void (timer = setTimeout(() => resolve("tick"), Math.max(1, Math.ceil(ms)))));
+    // A wait its release has left holds no process open.
+    timer?.unref?.();
+    try {
+      return await Promise.race([answered, tick, ...(sooner ? [sooner.then(() => "tick" as const)] : [])]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  let seen: number | undefined;
+  let [movedAt, held] = [0, 0];
+  let reading: Promise<void> | undefined;
+  /** `moves` read once, one read at a time: another number than the last is a movement, as of when it was asked. */
+  const read = (): Promise<void> => {
+    const at = elapsed();
+    return (reading ??= Promise.resolve().then(() => moves?.()).then((now) => {
+      if (typeof now !== "number" || now === seen) return;
+      if (seen !== undefined) movedAt = at;
+      seen = now;
+    }, () => undefined).finally(() => void (reading = undefined)));
+  };
+  const done = (lost: LostCopy | undefined) => lost && { ...lost, waitedMs: Math.round(elapsed()) };
   for (;;) {
-    const waited = performance.now() - began;
-    const now = moves?.();
-    if (now !== seen) [seen, movedAt] = [now, waited];
+    if (moves) {
+      const looked = await orTick(Math.min(MOVED_EVERY_MS, deadlineMs + held + spare.ms - elapsed()), read());
+      if (looked !== "tick") return done(looked);
+    }
+    const waited = elapsed();
     if (room?.leaving?.()) return "left";
     if (waited >= deadlineMs) {
       const timeout = { ...LATE, waitedMs: Math.round(waited) };
@@ -63,11 +92,8 @@ async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, 
       if (spare.ms <= 0) return timeout;
     }
     const next = waited < deadlineMs ? Math.min(MOVED_EVERY_MS, deadlineMs - waited) : Math.min(MOVED_EVERY_MS, movedAt + deadlineMs - waited, spare.ms);
-    let timer: NodeJS.Timeout | undefined;
-    const tick = new Promise<"tick">((resolve) => void (timer = setTimeout(() => resolve("tick"), Math.max(1, Math.ceil(next)))));
-    const first = await Promise.race([answered, tick]);
-    clearTimeout(timer);
-    if (first !== "tick") return first && { ...first, waitedMs: Math.round(performance.now() - began) };
+    const first = await orTick(next);
+    if (first !== "tick") return done(first);
   }
 }
 
