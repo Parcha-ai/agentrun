@@ -1768,11 +1768,28 @@ async function listedEnd(deps: ComputersDeps, run: RunRead): Promise<string> {
   return run.status === "cancelled" ? "cancel" : "start_failed";
 }
 
+/** GET /computers/held?lookup_only=<key>: the first run a start made under its Idempotency-Key in the caller's workspace,
+ *  as `id`, whether it is up or has ended; releasing it lets the whole walk go (releaseAnswer). It reads and nothing
+ *  else: replayAnswer, sweepWalks and stepOf can each move a walk on to another provider. No run under the key is 404
+ *  with details.reason no_start_under_key, the only answer that says there is none; a create at work is 409. */
+async function lookupAnswer(call: Dispatch, key: string, alone: boolean): Promise<HeldAnswer> {
+  if (workspaceNow() === undefined || !alone || key.length < 1 || key.length > MAX_KEY || /[\x00-\x1f\x7f]/.test(key)) {
+    throw invalid([issue("lookup_only", "not_allowed", `lookup_only is a workspace's, given as the only parameter: a start's Idempotency-Key, 1 to ${MAX_KEY} characters`)]);
+  }
+  const made = await madeUnder(call, key);
+  if (made === undefined) throw new ApiError("not_found", "no held computer was started under this key", { details: { reason: "no_start_under_key" } });
+  const run = await readRun(call, made);
+  if (!run || !walkFirst(run)) throw notHeld(made);
+  return { status: 200, body: { computers: [], id: made } };
+}
+
 /** GET /computers/held: the computers these routes started that are still held, and those let go in the last day (GET
  *  /runs by their label, or by their name's with `name`, then GET /runs/{id} for each): each one's id, provider, kind,
  *  state (waiting while it is up for calls; ended once let go, with ended_by), until, size, name, limits, age_s and
  *  gpu_seconds (jobOf), so a client that lost its ids finds what ran and its GPU-seconds, including attempts that never came up. */
 async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchParams): Promise<HeldAnswer> {
+  const key = query.get("lookup_only");
+  if (key !== null) return lookupAnswer(call, key, query.size === 1);
   const name = query.get("name") ?? undefined;
   const bad = nameIssue("name", name);
   if (bad) throw invalid([bad]);

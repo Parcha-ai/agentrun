@@ -6604,6 +6604,7 @@ export interface operations {
         age_s: number | null;
         gpu_seconds: number;
       }[];
+      id?: components["Id"];
     };
   };
   listHomeFiles: {

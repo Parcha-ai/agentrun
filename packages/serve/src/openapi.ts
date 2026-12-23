@@ -3783,9 +3783,12 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     get: {
       operationId: "listHeldComputers", tags: ["computers"], summary: "The computers held for you now, and those let go in the last day",
-      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start.",
-      parameters: [{ name: "name", in: "query", required: false, description: "Only the computers whose start gave this name.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME } }],
-      responses: { "200": json(closed({ computers: { type: "array", items: HELD_LISTED } }), "The computers held, and those let go in the last day."), ...errors(401, 422, 429, 500) },
+      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. Each provider attempt is listed, including a failed or timed-out start. With `lookup_only`, no list: the one computer started under that key.",
+      parameters: [
+        { name: "name", in: "query", required: false, description: "Only the computers whose start gave this name.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME } },
+        { name: "lookup_only", in: "query", required: false, description: "In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`; a start still at work under it is 409 idempotency_in_progress.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_KEY } },
+      ],
+      responses: { "200": json(closedWith({ computers: { type: "array", items: HELD_LISTED } }, { id: { ...ref("schemas/Id"), description: "With `lookup_only` alone: the first run made under that key." } }), "The computers held, and those let go in the last day; with `lookup_only`, the run made under that key."), ...errors(401, 404, 409, 422, 429, 500) },
       ...HELD_MARK,
     },
   },
