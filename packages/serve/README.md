@@ -886,6 +886,33 @@ refuses every call and its process exits. Set the platform's grace period above 
 throughout. The switch is refused on SQLite. What is checked only once the new server holds the store (a seal key that
 is not the store's, a migration `AGENTRUN_MIGRATE=auto` applies) can still fail after the old server has gone.
 
+### Several servers on one store (Postgres)
+
+With `AGENTRUN_SHARED_STORE=1` on each of them, several servers serve one Postgres store at once behind one address. A
+request may reach any of them: what one takes the others read, and an `Idempotency-Key` sent to two of them starts one
+run. One that stops or dies leaves the others serving.
+
+- **What it needs.** `AGENTRUN_API_ONLY=1`, `--no-runner` with the runners started apart, `AGENTRUN_TOKEN` or
+  `AGENTRUN_TOKENS` and `AGENTRUN_SEAL_KEY` the same on each, the runs' folders on Archil, and `AGENTRUN_MIGRATE=off`
+  with the migrations applied before the start. A start that lacks one is refused, and says which.
+- **Scripts** (`POST /v2/scripts`). A script runs on the server that took it, and its id says which: another that gets
+  its answer or its stop passes the request on, over plain HTTP to that server's own address (the one it is bound to, or
+  its IPv4 address, one in `AGENTRUN_RUNNER_HOSTS` first). The servers must reach each other on their port, so one
+  that listens on loopback alone refuses a script, 501 `unsupported_here`: start it with `--listen 0.0.0.0`. The limits on
+  how many run at once are each server's. A server that stops takes its scripts with it, past its drain.
+- **Deploys.** Set `AGENTRUN_HANDOFF=1` too. A server sent SIGTERM drains as above, and leaves its callers to
+  another server once that one answers them, not while it still starts.
+- **Turning it on or off.** Each server holds the store's owner lock shared. One with the switch off, or a build from
+  before it, holds the lock alone: it waits for every sharing server to stop, and they wait for it, so the two kinds never
+  serve together. Turn it on with one server first, then add the second. To turn it off, or to go back to a build from
+  before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
+- **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
+  answered 409 `idempotency_in_progress`, and after that does the work.
+- **Paired computers.** Each is connected to one server, and the store says which, so the others show it online and start
+  runs on it. When that server dies, the others show it offline within 15 s, unless it has connected to one of them.
+- **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
+  database's limit.
+
 A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
 `AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
 `AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.
@@ -1818,10 +1845,10 @@ tried again at the next tool call, under the same request, and does not count. I
 credential, and the lost one's credential is removed. The run's folder is kept; what was on the lost sandbox outside it
 (its processes, `/tmp`) is gone. The timeline says `Its computer was lost; started a new one (<name>).` A claim starts
 at most 2 new sandboxes. The loss after that fails the run at once, whichever call finds it with error code `computer_unavailable`, in serve's
-words. A provider's failure reaches a person only as one of seven sentences (its key refused, its account out of quota
+words. A provider's failure reaches a person only as one of eight sentences (its key refused, its account out of quota
 or credit, the provider not reached, the machine refused or gone, this server's computerd build missing, this server's
-parts on different releases, anything else), each saying what to do, and each but the build's and the releases' naming
-the provider (the build is this server's: the provider's code `no_daemon` says so, and its log line says how to build
+parts on different releases, the computer not ready in time, anything else), each saying what to do, and each but the build's,
+the releases' and the one not ready naming the provider (the build is this server's: the provider's code `no_daemon` says so, and its log line says how to build
 or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mismatch`, said as no retry helps until
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
@@ -3532,12 +3559,15 @@ The check runs on the server's TypeSafe key, or the operator's on a hosted servi
 such key (a self-hosted server with none, on a model gateway or OpenRouter alone, for instance) there may be no judge:
 `gate` then withholds each page, and `shadow` and `warn` deliver it unchecked. Choose `off` to skip the check.
 
-A run on a host's own model login (`model_access`) with Jev off has its reads checked on the server's key where the page
-guard is on (`shadow` is the default). That key is never handed to the run: the runner makes its checks, and with the
+On a run on a host's own model login (`model_access`), Jev never ranks search results or picks passages, whatever its
+agent's tool settings say: the run is taken with `web_search`, `web_fetch` and `browser`, and its read (`GET /runs/{id}`)
+says so under `web_ranking`. Its reads are still checked on the server's key where the page guard is on (`shadow` is the
+default). That key is never handed to the run: the runner makes its checks, and with the
 page guard on holds its page and MCP result checks to `AGENTRUN_JEV_OPERATOR_RUN_USD` a run, on TypeSafe's key too. On
 TypeSafe's key with the page guard off, its MCP results are not held to that ceiling: a key saved on the server checks
 them without one, and with the key in the server's environment alone Jev does not check them (the host's own result check
-still runs). With Jev on, such a run with web tools is refused on a server that would rank on its own key, as before.
+still runs). A runner of a release from before the check was separated from ranking makes no page check for such a run:
+under `gate` it withholds the page, and under `shadow` and `warn` it delivers it unchecked.
 
 The default `shadow`
 and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.
@@ -4865,9 +4895,10 @@ message is built (a rename after it is not sent again), or its id when it has no
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:
 pull_request opened"), never from its input; a workflow run's from its agent's name and its input; any other run's
 from its input. `pending.kind` is `question` (an `ask_person`),
-`approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn), `budget` (a run paused at its
-cap) or `browser` (the agent asked for the owner in its browser). An agent's ask for the owner on its desktop or phone
-(the run's `pending.kind` `computer`) is told as `question`.
+`approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn; `pending.reason` says why when
+the run's model login stopped it and no person did), `budget` (a run paused at its cap) or `browser` (the agent asked
+for the owner in its browser). An agent's ask for the owner on its desktop or phone (the run's `pending.kind`
+`computer`) is told as `question`.
 
 Messages are signed by the [Standard Webhooks](https://www.standardwebhooks.com) spec, so a receiver verifies them
 with any of its libraries: `webhook-id` (the same on every try of a message, so it is the receiver's idempotency key),
@@ -5791,8 +5822,9 @@ serves these routes alone:
   (`POST /scripts/{id}/answers`, `{n, ok, value}` or `{n, ok: false, message}`); this server answers none of the calls
   and holds nothing of the backend's. `DELETE /scripts/{id}`, or the stream's close, kills the script. 8 scripts run
   at once (computers_code's among them) and 2 of one workspace's (`429 too_many_scripts`); in a workspace a script is
-  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: a deployment of more
-  than one server routes a script's requests to the one that holds it. The server's own token alone, sent for no
+  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: of [several
+  servers on one store](#several-servers-on-one-store-postgres), any passes a script's requests on to the one that holds
+  it. The server's own token alone, sent for no
   person;
 - `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
@@ -6773,14 +6805,37 @@ The server, the store's relay and the runner carry ciphertext alone.
    `packages/serve/test/fixtures/model-login-envelope.json` holds a vector to check an implementation with: fixed keys and
    nonce, the binding's text, the shared secret, the derived key, the envelope they make, and bindings and a key it must
    not open under.
-5. **Fail closed.** The turn fails, before its CLI starts or mid-turn, with cause `harness_signin` and a typed code as
-   the first words of the run's error, when: the server has no launch hook (`model_login_no_host`); the host does not
-   know the kind (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in
-   10 s, another status, an answer not in its shape, or one the server did not seal for this ask on its way through the
-   store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
+5. **Fail closed.** The turn ends, before its CLI starts or mid-turn, on a typed code. The code is the first words of
+   the run's error, with cause `harness_signin`, or `pending.reason` where it stops the turn alone (below). It ends
+   when: the server has no launch hook (`model_login_no_host`); the host does not know the kind
+   (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in 10 s,
+   another status, an answer not in its shape, or one the server did not seal for this ask on its way through the store
+   (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
    minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
    answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
+   Three more say that Anthropic refused the request and not the token. The host is asked for no new token:
+   - `model_login_plan_limit`: a limit of the plan is reached. `pending.plan_limit` says which (`limit`) and when it
+     resets (`resets_at`), each when Anthropic said it. The turn ends at the first refusal: nothing is tried again and
+     nothing waits for the reset. An ordinary 429, which names no plan limit, is tried again as before.
+   - `model_login_forbidden`: HTTP 403. The login may not make the request, or its plan does not include the model. The
+     answer does not say which, so the code does not guess.
+   - `model_login_model_unavailable`: HTTP 404 for the model. There is no such model, or this login has no access to it.
+
+   **Two of these stop the turn and not the run**: `model_login_plan_limit` and `model_login_token_refused`. Waiting, or
+   signing in again on the same connection at the same `generation` (the run keeps asking for the one it started with),
+   mends them. The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
+   go. It has no `error`: `pending` is `{"kind": "stopped", "reason": "<the code>", "message": "..."}`, with
+   `plan_limit` for a reached limit. A person's stop has no `reason`. The `run.needs_input` webhook carries
+   `pending.kind` and `pending.reason`. A message starts the next turn on the kept conversation, and a tool call that
+   ended is not run again. A message sent while the limit still holds stops the same way. The stopped turn's usage is
+   final while the run waits, and `completed_turn` names the turn for `follow_up_after`. Every other code fails the run,
+   and a failed run takes no message.
+
+   `GET /runs/{id}` says where the plan stands under `plan_limit`, whether or not the run failed: `limit`, `status`
+   (`allowed`, `allowed_warning` or `rejected`), `used_percent` (0 to 100) and `resets_at`. Only `status` is always
+   there. Anthropic mostly sends the percent only near a limit, so no `used_percent` means unknown, not zero. It is
+   written as a turn ends, so it is as old as the run's last turn, and it names no account.
    A run never falls back to a key or this machine's own Claude Code login, and never runs on none.
 6. **Held.** The worker hands the token to the run's Claude Code CLI in its environment (`CLAUDE_CODE_OAUTH_TOKEN`),
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
@@ -6792,7 +6847,7 @@ The server, the store's relay and the runner carry ciphertext alone.
      the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
      hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
      A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
-     or 529 ends the turn or is tried again on the same token, as before.
+     or 529 ends the turn (item 5 has the codes) or is tried again on the same token.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
    `AGENTRUN_SCRIPT_JAIL=required`, a script in either language is refused in words the model reads, nothing is run, and
    the run goes on with its other tools. With the setting required, scripts run jailed, as any run's do.

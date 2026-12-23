@@ -5,99 +5,20 @@
 // failed request, and each key makes one run. An old server that hangs in its drain is taken over within the takeover
 // bound; a new server that dies mid-takeover leaves the old one serving until the next one stands by.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
-import { createInterface } from "node:readline";
-import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { agent, FAUX, scratch } from "./support.mjs";
-import { client as pgClient, connectionsLeft, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
-import { front, freePort, healthStatus, load, summary } from "./fixtures/handoff-harness.mjs";
+import { client as pgClient, postgresOnly } from "./store-target.mjs";
+import { admin, deployment, health, seed, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
+import { front, healthStatus, load, summary } from "./fixtures/handoff-harness.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 const { openapiDocument } = await import("../dist/openapi.js");
 
 const { handoffSettingsOf, HANDOFF_DEFAULTS } = await import("../dist/handoff.js");
-
-const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
-const TOKEN = `ar_test_${"h".repeat(40)}`;
-const SEAL = Buffer.alloc(32, 9).toString("base64");
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Waits until `check()` is true, asked every 50 ms, for at most `ms`; fails naming `what`. */
-async function until(what, check, ms = 60_000) {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await check()) return;
-  assert.fail(`timed out waiting for ${what}`);
-}
-
-/** GET /v2/health on `port`: its status and body. */
-async function health(port) {
-  const res = await fetch(`http://127.0.0.1:${port}/v2/health`);
-  return { status: res.status, body: await res.json() };
-}
 
 /** Where a health answer (`health`) differs from GET /v2/health's schema for its status. */
 function healthProblems({ status, body }) {
   const doc = openapiDocument(() => undefined);
   const path = Object.keys(doc.paths).find((p) => /(^|\/)health$/.test(p));
   return schemaProblems(doc, doc.paths[path].get.responses[String(status)].content["application/json"].schema, body);
-}
-
-/** A deployment on one schema: `start(name)` starts a server on a data root and a port of its own, with AGENTRUN_HANDOFF
- *  and the bounds `bounds` gives; its stderr lines are kept. Every server is stopped, and the schema dropped, after the
- *  test. */
-async function deployment(t, bounds) {
-  const schema = await freshSchema();
-  const root = await scratch(t);
-  const servers = [];
-  t.after(async () => {
-    for (const s of [...servers].reverse()) {
-      if (s.child.exitCode !== null || s.child.signalCode !== null) continue;
-      s.child.kill("SIGCONT");
-      s.child.kill("SIGKILL");
-      await s.exited;
-    }
-    assert.deepEqual(await connectionsLeft([schema]), [], "every server has let its connections go");
-    await dropSchema(schema);
-  });
-  const env = {
-    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, XDG_CONFIG_HOME: join(root, "config"), TMPDIR: process.env.TMPDIR ?? root,
-    AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: TOKEN, AGENTRUN_SEAL_KEY: SEAL, AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema,
-    AGENTRUN_HANDOFF: "1", ...bounds,
-  };
-  return {
-    schema,
-    async start(name, more = {}) {
-      const port = await freePort();
-      mkdirSync(join(root, name), { recursive: true });
-      const child = spawn(process.execPath, [CLI, "--data", join(root, name), "--port", String(port), "--faux", FAUX, "--no-runner"], { env: { ...env, ...more }, stdio: ["ignore", "ignore", "pipe"] });
-      const err = [];
-      createInterface({ input: child.stderr }).on("line", (line) => err.push(line));
-      const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
-      const server = { name, port, child, err, exited, said: (pattern) => err.some((line) => pattern.test(line)) };
-      servers.push(server);
-      return server;
-    },
-  };
-}
-
-/** `text` on the test database as its own user. */
-async function admin(text, params = []) {
-  const c = await pgClient();
-  try {
-    return (await c.query(text, params)).rows;
-  } finally {
-    await c.end();
-  }
-}
-
-/** An agent and one run on the server behind `base`, for the callers to read. */
-async function seed(base) {
-  const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
-  const made = await fetch(`${base}/agents`, { method: "POST", headers, body: JSON.stringify(agent("guide")) });
-  assert.equal(made.status, 201, await made.text());
-  const started = await fetch(`${base}/agents/guide/runs`, { method: "POST", headers, body: JSON.stringify({ input: { content: "Read." } }) });
-  assert.equal(started.status, 202);
-  return (await started.json()).run_id;
 }
 
 test("a rolling deploy with AGENTRUN_HANDOFF: callers through the service address see no failed request while the old server hands the store to the new one, and each Idempotency-Key makes one run", { ...postgresOnly("a deployment's Postgres store"), timeout: 180_000 }, async (t) => {

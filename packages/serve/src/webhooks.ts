@@ -172,7 +172,7 @@ const WAITS_KEPT = 20;
 export type Emitted = "queued" | "unsaved" | "off" | "closed";
 /** What a notice says of its run: never its tools' arguments, its output or its input, which a receiver reads through the API.
  *  `agent_name`: its agent's name as the notice is built (server.ts agentNameOf), its id when the agent has no name. */
-export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "budget" | "browser" | "computer" } };
+export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "budget" | "browser" | "computer"; reason?: string } };
 /** The webhook as the store keeps it, but its secret: `secret_at`, when the secret was made (the same URL keeps it);
  *  `secret_scope`, the scope its secret is sealed under in trigger_settings, one of its own for each secret made, so the
  *  setting names the one secret that signs for its URL, and the two go live in the setting's one write. */

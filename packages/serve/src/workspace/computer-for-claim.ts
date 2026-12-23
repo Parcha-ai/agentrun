@@ -98,7 +98,7 @@ import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
-import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, syncedWithin } from "./synced-folder.js";
+import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
@@ -380,8 +380,12 @@ export interface ClaimComputer {
   /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
    *  spec's beforeRelease, runner/final-sync.ts), under the live claim: what it wrote after that claim was lost is refused
    *  by the fence, as any write. Its answer; undefined when the claim's computer was let go already (nothing to sync).
-   *  The release after it makes none. Absent: the claim's computer holds no synced folder. */
-  readonly finalSync?: { readonly provider: string; sync(): Promise<Result<void> | undefined> };
+   *  The release after it makes none. Absent: the claim's computer holds no synced folder. `copy`: the folder's delta
+   *  landed now, the computer still in use and the final sync still to come (made before a job's end is kept for the
+   *  run's look-back, from when readers serve the run as ended); undefined as for `sync`. `lostAtKeep`: why the copy
+   *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
+   *  something else kept nothing (the final sync's own failure among them, said already). */
+  readonly finalSync?: { readonly provider: string; sync(): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; lostAtKeep(): Promise<LostCopy | undefined> };
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -1027,10 +1031,12 @@ export const pushRequestId = (claim: ClaimIdentity) => `${claimRequestId(claim)}
 
 /** Whether a launch's failure `error` is its provider not reached: no answer within its bound (code timeout), a vendor not
  *  reached (unreachable), or the vendor's own failure that reads as down (a 5xx, a connection refused or reset;
- *  provider-error-words.ts). Never a refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
+ *  provider-error-words.ts); or its machine made and not ready in time (not_ready). Never a
+ *  refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
 export function launchUnreached(error: ComputerError): boolean {
   // A machine the try made and could not delete (left) was reached: another try would run beside it.
   if (error.left === true) return false;
+  if (error.code === "not_ready") return true;
   return (error.code === "timeout" || error.code === "unreachable" || error.code === "vendor") && providerErrorClass(error) === "down";
 }
 
@@ -1167,7 +1173,7 @@ async function providerLaunch(
       if ((await left((wait) => roomMs(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
-      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, ${downAnswered(error) ? "was answered with its server's error" : "was not reached"} (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, ${error.code === "not_ready" ? "was not ready in time" : downAnswered(error) ? "was answered with its server's error" : "was not reached"} (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
       await launchPause(pauseMs, signal);
       return !aborted() && inBounds(0);
     };
@@ -1577,7 +1583,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, onParking?: () => void): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, { ...(signal ? { signal } : {}), ...(onParking ? { onParking } : {}) });
-  if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" ? { refused: found.error.message } : undefined;
+  if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" || found.error.code === "not_ready" ? { refused: found.error.message } : undefined;
   const connected = await provider.connect(ref);
   if (!connected.ok) {
     const released = await provider.release(ref, "delete").catch(() => undefined);
@@ -2672,6 +2678,8 @@ export async function computerForClaim(
   const closing = new ClaimRelease();
   /** The final sync made before the run's end or park (finalSync), once asked: whether it has answered, and how. */
   let finalTaken: FinalTaken | undefined;
+  /** Why the park's keep's own copy of the folder did not land (keepRow), once it did not. */
+  let lostAtKeep: LostCopy | undefined;
   const release = (why: ViewEnd = "released"): Promise<void> =>
     closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
@@ -2718,7 +2726,16 @@ export async function computerForClaim(
       // folder's alone) has the final sync's bound (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the
       // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
       // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
-      if (started.sync && !(started.final ? await syncedWithin(started.sync, FINAL_SYNC_MS) : (await started.sync()).ok)) return undefined;
+      // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
+      // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
+      // (finalSync.lostAtKeep).
+      if (started.final && started.sync) {
+        lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
+        if (lostAtKeep) {
+          (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
+          return undefined;
+        }
+      } else if (started.sync && !(await started.sync()).ok) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();
@@ -2752,7 +2769,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),
     release,
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf(started.final, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, lostAtKeep: () => lostAtKeep }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -2875,7 +2892,7 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf(final: () => Promise<Result<void>>, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, lostAtKeep }: { final(): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; lostAtKeep(): LostCopy | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
@@ -2888,5 +2905,7 @@ function finalSyncOf(final: () => Promise<Result<void>>, provider: string, closi
       }
       return final();
     },
+    copy: async () => closing.available(copy)?.(),
+    lostAtKeep: async () => lostAtKeep(),
   };
 }

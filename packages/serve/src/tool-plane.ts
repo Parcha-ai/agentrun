@@ -28,6 +28,7 @@ import { blurbOf, isAskable, isTableTool, tableTools } from "./tool-list.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { decisionKeysOf, jevWebWhy, PARALLEL_KEY_ENV } from "./decisions.js";
 import { pageGuardFrom, webJevOff } from "./env-switch.js";
+import type { RunLaunch } from "./run-launch.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import type { InputIssue } from "./errors.js";
 import type { Settings } from "./store/index.js";
@@ -543,8 +544,9 @@ export const TOOL_PLANE_ENV = "AGENTRUN_SERVE_TOOL_PLANE";
 
 /** The Plane of a run of `tooling`, in the server's `env` (with its secrets) under its `settings`. `run`: the Plane a
  *  run's process is handed, where a capability set to deny resolves as under ask (the provider a held call would use),
- *  since the gate refuses its calls while it is denied; else the one shown and checked, where it resolves denied. */
-export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: ToolSettingsMap, { capped = false, run = false }: { capped?: boolean; run?: boolean } = {}): Plane {
+ *  since the gate refuses its calls while it is denied; else the one shown and checked, where it resolves denied.
+ *  `hostLogin`: a run on a model login its host supplies (model-access.ts), whose web tools never have Jev rank or pick. */
+export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: ToolSettingsMap, { capped = false, run = false, hostLogin = false }: { capped?: boolean; run?: boolean; hostLogin?: boolean } = {}): Plane {
   const harness = tooling.harness ?? DEFAULT_HARNESS;
   // A workflow's model nodes may each run on another tier's model, and a native search asks one model's provider: a
   // workflow's search resolves with no model (keyless Firecrawl, or Parallel where picked), never on a model a node may not use.
@@ -562,9 +564,16 @@ export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: Too
   // another harness, whose agent searches with its own tool, a learned workflow's call node (learned-workflow.ts).
   if (plane.web_search === "native" && model) plane.model = model;
   // Browser computers supply reads even on a plane with no explicit browser tool.
-  const off = agentJevOff(tooling.overrides) || webJevOff(env);
+  const off = hostLogin || agentJevOff(tooling.overrides) || webJevOff(env);
   return withJevSwitch(plane, env, off && (tooling.browserComputer === true || hasPageTools(plane)));
 }
+
+/** Why Jev ranks and picks nothing for the web tools of the run `launch` started, where it is the run's model login that
+ *  says so (a run read's `web_ranking`); undefined for any other run, whose agent's `jev` or whose server says it. */
+export const webRankingOf = (launch: Pick<RunLaunch, "modelAccess" | "plane"> | undefined): { enabled: false; reason: "host_login"; message: string } | undefined =>
+  launch?.modelAccess && launch.plane && hasPageTools(launch.plane)
+    ? { enabled: false, reason: "host_login", message: "This run is on a model login its host supplies, so no model on this server's key ranks its search results or picks passages of its pages, whatever its agent's tool settings say. The page safety check still runs where this server has it on." }
+    : undefined;
 
 const hasPageTools = (plane: Plane) => plane.web_search !== undefined || plane.web_fetch !== undefined || plane.browser !== undefined;
 

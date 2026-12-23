@@ -522,6 +522,19 @@ export type GateAnswer = "allow" | { readonly deny: string } | { readonly park: 
 /** A tool's setting on the host (SessionIO.permission): it runs, it waits for a person's answer, or it is refused. */
 export type ToolPermission = "allow" | "ask" | "deny";
 
+/** Where the person's plan a turn's model requests ran on stands with one of its limits, as its provider last said during
+ *  that turn. Only `status` is sure to be there. */
+export interface PlanLimit {
+  /** The limit, by the provider's name for it (`five_hour`, `seven_day`). An open set. */
+  limit?: string;
+  /** `rejected`: the limit is reached, and a request was refused on it. */
+  status: "allowed" | "allowed_warning" | "rejected";
+  /** How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say. */
+  usedPercent?: number;
+  /** When the limit resets, in milliseconds since the epoch. */
+  resetsAt?: number;
+}
+
 /** An event of a session, as the adapter reports it. The runner adds the node it belongs to. A call's `tool_end` is sent
  *  only once its outcome is durable in the session's records, so a host never shows a result its store does not have;
  *  `result` is the text recorded, when the adapter reports it. A call stopped before its outcome was recorded gets no
@@ -537,8 +550,9 @@ export type AdapterEvent =
   | { type: "tool_end"; callId: string; name: string; isError: boolean; result?: string; truncated?: true }
   /** `stopReason: "length"` only when the turn's final answer was cut at the model's output limit (unfinished), with that
    *  answer's output tokens when the adapter knows them: a host reads the answer as cut, never as the run's end. `capCut`:
-   *  the limit it was cut at was the run's cap's (ModelTicket.capCut), with the cap and the least cap that finishes it. */
-  | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut }
+   *  the limit it was cut at was the run's cap's (ModelTicket.capCut), with the cap and the least cap that finishes it.
+   *  `planLimit`: what the provider last said in the turn of the person's plan it ran on, when it said any. */
+  | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
    *  its host records the message where the model read it. */

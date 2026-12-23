@@ -41,6 +41,7 @@ import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
+import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
@@ -589,6 +590,12 @@ interface Held {
  *  waits for, so the hold takes that renew's claim, never the one before it. */
 type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean; answered?: Promise<void> };
 
+/** The pauses before each try again of a commit that says files of a run's folder were lost, after a store fault a retry
+ *  can mend, and how long after the first fault a try may still begin: a store that stalls each try holds a park or an
+ *  end no longer than that and one try more. */
+const LOST_FILES_RETRY_MS: readonly number[] = [100, 500, 2_000];
+const LOST_FILES_RETRY_WITHIN_MS = 5_000;
+
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export function startRunner(options: RunnerOptions): Runner {
@@ -861,6 +868,37 @@ export function startRunner(options: RunnerOptions): Runner {
       .finally(() => censusRetries.delete(runId));
   };
 
+  /** Whether a commit says files of the run's folder were lost (FOLDER_SYNC_FAILED): the computer that held them is let go
+   *  soon after, so no later claim could find out and say it. */
+  const tellsLostFiles = (batches: readonly unknown[]): boolean =>
+    batches.some((batch) => (Array.isArray(batch) ? batch : [batch]).some((write) => (write as { type?: string } | undefined)?.type === "entry" && (write as { value?: { kind?: string } }).value?.kind === FOLDER_SYNC_FAILED));
+
+  /** `send`, a commit, sent again after a store fault a retry can mend (LOST_FILES_RETRY_MS), before pi sees the fault and
+   *  fails its Session on it. Never written twice: a first one that landed unanswered holds its ids, so the store refuses
+   *  the second, and the fault stands. The last fault stands too, and a lost claim ends the tries. */
+  const sentAgain = async <T extends { kind?: string }>(send: () => Promise<T>, lost: () => boolean): Promise<T> => {
+    let fault: unknown;
+    try {
+      return await send();
+    } catch (error) {
+      fault = error;
+    }
+    const began = performance.now();
+    for (const pause of LOST_FILES_RETRY_MS) {
+      if (storeFault(fault) !== "transient" || performance.now() - began > LOST_FILES_RETRY_WITHIN_MS) break;
+      await new Promise((resolve) => setTimeout(resolve, pause));
+      if (lost()) break;
+      try {
+        const result = await send();
+        if (result?.kind === "refused") break;
+        return result;
+      } catch (error) {
+        fault = error;
+      }
+    }
+    throw fault;
+  };
+
   /** The run's journal with this runner's fence on its one write: after the claim is lost, commit throws ClaimLost. A
    *  commit that lands a final run patch (the loop's own end, which is the run's release) calls `ended` at once: from
    *  then the run is ending, before the loop's teardown, so a renew answered Fenced by that end's epoch is never a lost
@@ -959,8 +997,9 @@ export function startRunner(options: RunnerOptions): Runner {
             const sent = [await carriedOffLoop(args[0]), ...args.slice(1)];
             const revives = fence.state.revives;
             if (carrying) advance(fence, { type: "final-sent", pending: committed });
+            const send = async () => (await value.apply(target, sent)) as { stored?: number; kind?: string };
             try {
-              return (await value.apply(target, sent)) as { stored?: number };
+              return await (tellsLostFiles(batches) ? sentAgain(send, () => fence.state.lost) : send());
             } catch (error) {
               // Refused by the fence (nothing written) with a late deadline's renew sent after this commit was: the process
               // was held while it was on its way, and it reached the store after the lease ran out. The renew's answer

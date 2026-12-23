@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryId, Harness } from "@earendil-works/pi-durable";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
 import { type CallEndData, type CallStartData, type CallStatus, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnStop } from "../journal-kinds.js";
@@ -191,6 +192,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   /** What the turn in flight's cut said of itself (its turn_end's outputTokens and capCut), kept on the turn's end beside the
    *  cut: a turn cut before it said anything has no model message to carry them, and its cut may be the cap's. */
   let turnCutSaid: { outputTokens?: number; capCut?: { capUsd: number; raiseToUsd: number } } = {};
+  /** Where the plan of the turn in flight stands (its turn_end's planLimit), kept on the turn's end. */
+  let turnPlan: PlanLimit | undefined;
   // One write at a time, in the order they were asked for, a failed one never stopping the next.
   let chain: Promise<void> = Promise.resolve();
   const inTurn = (work: () => Promise<void>): Promise<void> => (chain = chain.then(work, work));
@@ -230,6 +233,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         void flushText().catch(() => undefined);
       }
       else if (event.type === "turn_end") {
+        turnPlan = event.planLimit;
         turnCut = event.stopReason === "length";
         turnCutSaid = turnCut ? { ...(event.outputTokens === undefined ? {} : { outputTokens: event.outputTokens }), ...(event.capCut === undefined ? {} : { capCut: { capUsd: event.capCut.capUsd, raiseToUsd: event.capCut.raiseToUsd } }) } : {};
         void flushText(event).catch(() => undefined);
@@ -297,12 +301,14 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       stopped = undefined;
       const cut = turnCut;
       const cutSaid = turnCutSaid;
+      const planLimit = turnPlan;
+      turnPlan = undefined;
       turnCut = false;
       turnCutSaid = {};
       return inTurn(async () => {
         if (turnsOpen === 0) return;
         const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}) } as unknown as JsonValue }), context);
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}), ...(planLimit ? { planLimit } : {}) } as unknown as JsonValue }), context);
         turnsOpen -= 1;
       });
     },

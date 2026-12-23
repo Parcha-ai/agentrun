@@ -291,7 +291,7 @@ test("a pull request's Postgres shares grow with its picks, about a minute of te
   assert.deepEqual(shares(1), ['1/1']);
   assert.deepEqual(shares(10), ['1/1'], 'ten files of 16.2 s at 2.7 at once: a minute');
   assert.deepEqual(shares(20), ['1/2', '2/2']);
-  assert.equal(shares(200).length, 5, 'never more than the full suite takes');
+  assert.equal(shares(200).length, 6, 'never more than the full suite takes');
 });
 
 test('a pool\'s "affected" is true or false', () => {
