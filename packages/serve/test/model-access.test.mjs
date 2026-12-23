@@ -89,7 +89,7 @@ test("a run on its host's login is pinned to Anthropic's own Claude model, one t
 });
 
 test("on a server whose web tools rank on the operator's key, a run on its host's login is taken with them, and its read says its ranking is off and why; a run on a key is as it was", { timeout: 120_000 }, async (t) => {
-  withEnv(t, { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "test-model-key", AGENTRUN_JEV_OPERATOR_KEY: "test-operator-key", PARALLEL_API_KEY: "test-parallel-key", ANTHROPIC_API_KEY: "test-anthropic-key" });
+  withEnv(t, { AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "not-a-secret", AGENTRUN_JEV_OPERATOR_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret", ANTHROPIC_API_KEY: "not-a-secret" });
   const { api, store } = await serve(t, { runner: false, runnerApart: true, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
   assert.equal((await api("POST", "/agents", agent("reader", { harness: "claude-agent", model: "anthropic/claude-sonnet-5-5", tools: ["web_search", "web_fetch"] }))).status, 201);
   const start = async (body) => {
