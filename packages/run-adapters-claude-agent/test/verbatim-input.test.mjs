@@ -1,7 +1,7 @@
 // A run's text reaches the model as written. The CLI reads a user message that starts with "/" as one of its own
 // commands, and expands an "@path" in it into the file at that path; each runs in the CLI's own process on the host,
-// outside the session's tools. `/heapdump` writes the CLI's heap (its env among it) into the session's HOME,
-// `/plugin-types` writes into the run folder, and "@<path>" puts a file from anywhere the CLI's user can read in front
+// outside the session's tools. `/heapdump` writes the CLI's heap (its env among it) into the session's HOME, and
+// "@<path>" puts a file from anywhere the CLI's user can read in front
 // of the model. The harness sends every message it hands the CLI (a run's prompt, a follow-up, a steer, a recovery's
 // turn) with `client_composed: true`, so the CLI delivers its text as written: no command, no expansion.
 //
@@ -77,7 +77,7 @@ async function session(t, { before, key = 'step:verbatim' } = {}) {
   return { provider, launches, sent, opened, started, release };
 }
 
-/** What the CLI's commands left: a heap dump in a launch's HOME, plugin types in its cwd. */
+/** What the CLI's commands left: a heap dump in a launch's HOME, anything in its cwd's .claude. */
 function leftBehind(launches) {
   const out = new Set();
   for (const { home, cwd } of launches) {
@@ -102,13 +102,11 @@ async function turns(t, texts, opts) {
 /** Whether the model was handed `text` as a user message of its own. */
 const handed = (s, text) => mainBodies(s.provider).some((b) => b.includes(JSON.stringify(text).slice(1, -1)));
 
-for (const command of ['/heapdump', '/plugin-types']) {
-  test(`a run's prompt "${command}" reaches the model as written, and the CLI runs nothing: no heap dump in its HOME, no file in its run folder`, { skip, timeout: 120_000 }, async (t) => {
-    const s = await turns(t, [command]);
-    assert.deepEqual(leftBehind(s.launches), [], 'the CLI ran the command');
-    assert.ok(handed(s, command), `the model was handed ${command}: ${JSON.stringify(mainBodies(s.provider).map((b) => b.slice(-200)))}`);
-  });
-}
+test('a run\'s prompt "/heapdump" reaches the model as written, and the CLI runs nothing: no heap dump in its HOME, no file in its run folder', { skip, timeout: 120_000 }, async (t) => {
+  const s = await turns(t, ['/heapdump']);
+  assert.deepEqual(leftBehind(s.launches), [], 'the CLI ran the command');
+  assert.ok(handed(s, '/heapdump'), `the model was handed /heapdump: ${JSON.stringify(mainBodies(s.provider).map((b) => b.slice(-200)))}`);
+});
 
 test('a follow-up "/heapdump", after a first prompt, reaches the model as written and leaves no heap dump', { skip, timeout: 120_000 }, async (t) => {
   const s = await turns(t, ['hello', '/heapdump']);
@@ -116,28 +114,28 @@ test('a follow-up "/heapdump", after a first prompt, reaches the model as writte
   assert.ok(handed(s, '/heapdump'), 'the model was handed /heapdump');
 });
 
-test('a steer "/plugin-types", placed while a tool call runs, reaches the model as written and writes nothing into the run folder', { skip, timeout: 120_000 }, async (t) => {
+test('a steer "/heapdump", placed while a tool call runs, reaches the model as written and leaves no heap dump', { skip, timeout: 120_000 }, async (t) => {
   const s = await session(t);
   const live = await s.opened();
   await live.send('go');
   await s.started;
-  const steered = live.steer('/plugin-types', 'steer-1');
+  const steered = live.steer('/heapdump', 'steer-1');
   setTimeout(() => s.release(), 1500);
   await steered;
   assert.equal((await live.turnEnd()).status, 'completed');
   await live.close();
   assert.deepEqual(leftBehind(s.launches), [], 'the CLI ran the command');
-  assert.ok(handed(s, '/plugin-types'), 'the model was handed /plugin-types');
+  assert.ok(handed(s, '/heapdump'), 'the model was handed /heapdump');
 });
 
-test("a recovery's turn, carrying a steer the crash left pending (\"/plugin-types\"), reaches the model as written and writes nothing", { skip, timeout: 180_000 }, async (t) => {
+test("a recovery's turn, carrying a steer the crash left pending (\"/heapdump\"), reaches the model as written and writes nothing", { skip, timeout: 180_000 }, async (t) => {
   const s = await session(t);
   const died = new AbortController();
   const first = await s.opened(died.signal);
   await first.send('go');
   await s.started;
   // Placed while the call runs, then the process dies before the model takes it: the recovery's turn carries it.
-  void first.steer('/plugin-types', 'steer-1').catch(() => {});
+  void first.steer('/heapdump', 'steer-1').catch(() => {});
   await new Promise((r) => setTimeout(r, 300));
   died.abort(new Error('the process died'));
   await first.turnEnd().catch(() => {});
@@ -149,10 +147,10 @@ test("a recovery's turn, carrying a steer the crash left pending (\"/plugin-type
   assert.equal((await next.turnEnd()).status, 'completed');
   await next.close();
   assert.equal(s.launches.length, 2, 'the recovery is a launch of its own');
-  const recovery = s.sent.filter((m) => m[LAUNCH] === 2 && /\/plugin-types/.test(JSON.stringify(m.message?.content)));
+  const recovery = s.sent.filter((m) => m[LAUNCH] === 2 && /\/heapdump/.test(JSON.stringify(m.message?.content)));
   assert.equal(recovery.length, 1, `the recovery's launch sent the steer's words: ${JSON.stringify(s.sent.map((m) => [m[LAUNCH], m.message?.content]))}`);
   assert.deepEqual(leftBehind(s.launches), [], 'the CLI ran the command');
-  assert.ok(handed(s, '/plugin-types'), 'the model was handed /plugin-types');
+  assert.ok(handed(s, '/heapdump'), 'the model was handed /heapdump');
 });
 
 /** The canary file at `path` (made, with its folder). */
@@ -200,7 +198,7 @@ test('every message the harness puts on the CLI\'s input is client-composed: the
 // command and a mention are each the CLI's without it, and neither is with it. The harness sends strings; this holds the
 // CLI to the flag for both.
 for (const shape of ['a string', 'a text block']) {
-  test(`on the pinned CLI, client_composed on ${shape}: "/plugin-types" runs nothing and an "@" mention expands nothing (and each does without it)`, { skip, timeout: 240_000 }, async (t) => {
+  test(`on the pinned CLI, client_composed on ${shape}: "/heapdump" runs nothing and an "@" mention expands nothing (and each does without it)`, { skip, timeout: 240_000 }, async (t) => {
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     const file = join(mkdtempSync(join(ROOT, 'raw-')), 'notes.txt');
     plant(file);
@@ -212,15 +210,19 @@ for (const shape of ['a string', 'a text block']) {
       t.after(() => provider.close());
       const content = shape === 'a string' ? text : [{ type: 'text', text }];
       const prompt = (async function* () { yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, ...(composed ? { client_composed: true } : {}) }; })();
-      for await (const _ of query({ prompt, options: { cwd, tools: [], settingSources: [], permissionMode: 'dontAsk', strictMcpConfig: true, maxTurns: 2, env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: provider.url, ANTHROPIC_AUTH_TOKEN: 'not-a-secret', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } } })) void _;
+      // Its own expansion is two user messages in a row, which the stand-in refuses: what it asked for is what is read here.
+      const refusedByStandIn = (error) => { if (composed || !/roles must alternate/.test(error.message)) throw error; };
+      try {
+        for await (const _ of query({ prompt, options: { cwd, tools: [], settingSources: [], permissionMode: 'dontAsk', strictMcpConfig: true, maxTurns: 2, env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: provider.url, ANTHROPIC_AUTH_TOKEN: 'not-a-secret', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } } })) void _;
+      } catch (error) { refusedByStandIn(error); }
       const bodies = provider.messages().filter((r) => r.model === MODEL || !/haiku/.test(r.model ?? '')).map((r) => JSON.stringify(r.body.messages));
-      return { wrote: filesUnder(join(cwd, '.claude')).length > 0, expanded: bodies.some((b) => b.includes(CANARY)) };
+      return { wrote: leftBehind([{ home, cwd }]).length > 0, expanded: bodies.some((b) => b.includes(CANARY)) };
     };
-    const command = { off: await once('/plugin-types', false), on: await once('/plugin-types', true) };
+    const command = { off: await once('/heapdump', false), on: await once('/heapdump', true) };
     const mention = { off: await once(`read @${file} please`, false), on: await once(`read @${file} please`, true) };
-    assert.equal(command.off.wrote, true, 'without the flag the CLI runs /plugin-types (the test reaches the CLI)');
+    assert.equal(command.off.wrote, true, 'without the flag the CLI runs /heapdump (the test reaches the CLI)');
     assert.equal(mention.off.expanded, true, 'without the flag the CLI expands the mention (the test reaches the CLI)');
-    assert.equal(command.on.wrote, false, 'with the flag the CLI ran /plugin-types');
+    assert.equal(command.on.wrote, false, 'with the flag the CLI ran /heapdump');
     assert.equal(mention.on.expanded, false, 'with the flag the CLI expanded the mention');
   });
 }

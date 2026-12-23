@@ -18,7 +18,7 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, claudeCompactEnv, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
@@ -133,7 +133,7 @@ test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (
 
 test("a Claude pane's proxy takes the beta the pinned CLI adds when it asks again after a model's refusal, so its retry is not refused as a sign-in failure", async () => {
   const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
-  // Recorded behind the run's proxy (CLI 2.1.286): the request after a `stop_reason: "refusal"`, which the CLI sends
+  // Recorded behind the run's proxy (CLI 2.1.355): the request after a `stop_reason: "refusal"`, which the CLI sends
   // "continuing once with that noted"; refused, it reads the 403 as "Please run /login".
   const retry = `claude-code-20250219,interleaved-thinking-2025-05-14,${CLAUDE_PANE_BETA},fallback-credit-2026-06-01`;
   assert.equal(policy.header("anthropic-beta", retry), retry);
@@ -189,6 +189,11 @@ test("a Claude pane of an agent with its own MCP server: the driver hands it on,
   await claudeHomeFiles(home, "/srv/data/pane-workspace", ["sandbox", "agentrun", "calc"]);
   assert.ok(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).permissions.allow.includes("mcp__calc"));
   assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", dir: "/srv/data/pane/1/private", mcp }).connect, [4100], "its port, once");
+});
+
+test("a Claude pane summarises at the model's own context window, and a model that is not Claude at 200K", () => {
+  for (const model of ["claude-opus-5-6", "claude-haiku-4-5", "anthropic/claude-sonnet-5.5"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "1000000" }, model);
+  for (const model of ["moonshotai/kimi-k3", "z-ai/glm-5", "not-claude-1"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000" }, model);
 });
 
 // The pinned CLI reads OpenRouter's "anthropic/claude-opus-5.5" as its Opus 5 entry (the dot ends its match): its
@@ -399,6 +404,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // PWD is node-pty's, the terminal's working folder (`cwd`).
   const given = /^(PATH|PWD|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|ANTHROPIC_[A-Z_]+|CLAUDE_[A-Z_]+|DISABLE_[A-Z_]+|ENABLE_TOOL_SEARCH|MCP_TOOL_TIMEOUT|AGENTRUN_PANE_[A-Z_]+)$/;
   assert.deepEqual(names.filter((name) => !given.test(name)), [], `only the setup's names: ${names.join(" ")}`);
+  // What the pinned CLI would do otherwise: summarise a 1M model's conversation at 400K, ask for its thinking as progress
+  // updates, run an MCP call as a task, and run the shell's start-up files before a command is approved.
+  for (const entry of ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000", "CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0", "CLAUDE_CODE_DISABLE_MCP_TASKS=1", "CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1"]) assert.ok(environ.includes(entry), entry);
   // Its Bash's prefix: one program beneath a path the jail lets the CLI read and execute, and beneath none it may write
   // (its home, its working folder, the private folder), which are never executable where the jail holds.
   const prefix = environ.find((entry) => entry.startsWith("CLAUDE_CODE_SHELL_PREFIX="))?.slice("CLAUDE_CODE_SHELL_PREFIX=".length) ?? "";
@@ -423,7 +431,11 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const answers = model.messages().filter((r) => r.tools.includes("Bash"));
   const offered = [...new Set(answers.flatMap((r) => r.tools))].sort();
   assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, ...["edit", "read", "write"].map((tool) => `mcp__${SANDBOX_MCP}__${tool}`)].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
-  assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
+  // The model's thinking is kept off the screen: asked for redacted, with no display of the CLI's own choice.
+  for (const r of answers) {
+    assert.deepEqual(r.body.thinking, { type: "adaptive" });
+    assert.ok(r.headers["anthropic-beta"].split(",").includes(CLAUDE_PANE_BETA), r.headers["anthropic-beta"]);
+  }
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
   // With its Bash offered, the CLI still tells the model to add no trailer of its own to a commit.
   for (const r of model.messages()) assert.doesNotMatch(JSON.stringify(r.body), /co-authored-by/i);

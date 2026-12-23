@@ -215,7 +215,7 @@ const words = (seed, bytes) => {
 };
 const SCHEMA_TEXT = JSON.stringify({ type: 'object', required: ['category', 'reason', 'filed', 'draft'], properties: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`field_${i}`, { type: 'string', description: words(i + 1, 60) }])) }, null, 2);
 const inboxSystem = [
-  { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.286; cc_entrypoint=sdk-ts;' },
+  { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.355; cc_entrypoint=sdk-ts;' },
   { type: 'text', text: 'You are an agent running within the Claude Agent SDK.', cache_control: { type: 'ephemeral' } },
   { type: 'text', text: `${words(7, 7_000)}\n\nEnd your final answer with exactly one json block that matches this JSON Schema:\n\n${SCHEMA_TEXT}`, cache_control: { type: 'ephemeral' } },
 ];
