@@ -426,15 +426,6 @@ function standInHelper(dir) {
   return helper;
 }
 
-/** standInHelper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
- *  `handed()`: every key handed so far. */
-function keepingHelper(dir) {
-  const keys = join(dir, "handed-keys");
-  const helper = join(dir, "keeps-handed-keys");
-  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
-  return { helper, handed: () => readFileSync(keys, "utf8") };
-}
-
 async function loginRun(t, connection, tools = [], start = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
@@ -695,6 +686,15 @@ test("a plan limit after a finished tool call: the follow-up after the reset has
   const blocks = run.fake.messages().at(-1).messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
   assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
 });
+
+/** standInHelper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
+ *  `handed()`: every key handed so far. */
+function keepingHelper(dir) {
+  const keys = join(dir, "handed-keys");
+  const helper = join(dir, "keeps-handed-keys");
+  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
+  return { helper, handed: () => readFileSync(keys, "utf8") };
+}
 
 /** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with.
  *  `saved`: a gateway for the test to save in Settings, which the environment names for Claude's requests alone. */
