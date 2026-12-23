@@ -145,14 +145,13 @@ callers, then removes the old one ([deploy/README.md](../../deploy/README.md#rot
 
 ### Code nodes run in a WebAssembly engine
 
-Every server runs a workflow's `code` nodes, and none runs in the server's or the runner's process. Each node gets a
-fresh JavaScript engine compiled to WebAssembly (QuickJS), in a worker thread of the runner; there is nothing to set and
-nothing to rent, on a self-hosted (Mode 1) or a hosted (Mode 2) server alike. The engine is the boundary, so it is given
-nothing of the host: no host function, no module loader, no file, network, environment, timer or output. The node's
+Each workflow `code` node gets a fresh QuickJS engine compiled to WebAssembly. A shared runner starts a separate
+`agentrun-jail exec` child for each node. A private runner uses a worker thread unless it requires the jail too.
+The engine receives no host function, module loader, file, network, environment, timer or output. The node's
 state and context go in as one JSON string, its function runs with the same shadowed names the DSL's own executor gives
 it, and its value comes back as one JSON string. A value JSON can't carry (a `BigInt`, a function) fails the node.
 
-- Limits: 30 s of time (a loop is interrupted at its next instruction, and its thread ended a second later if not), a
+- Limits: 30 s of time (a loop is interrupted at its next instruction, and its worker killed a second later if needed), a
   256 MiB heap, the engine's largest stack, and 8 MiB of JSON in and out. A node over any of them fails its run as
   `code_node_failed`, in words that name the node and the limit; the next node starts in an engine of its own.
 - The same on a replay: the engine's clock is fixed (`Date.now()` is 2000-01-01T00:00:00Z), and `Math.random` draws
@@ -1448,6 +1447,24 @@ where `bash`'s setting came from:
   then `KILL` after 3 s, and marks each with `ended` beside its log, which stays in the run's files; the server's log says
   `background_ended` with how many. A follow-up's box starts with none running, and its ids go on from the last.
 
+### Process confinement
+
+Set `AGENTRUN_PROCESS_CONFINEMENT=strict` on the server and each runner to require the Linux jail for scripts,
+workflow code and interactive panes, even on a private machine. Unknown nonempty values also select strict mode.
+Install the matching `agentrun-jail` with the runner. An unavailable jail fails the affected operation. Other tools
+and runs can still start.
+
+A runner serving others always requires these jails, even with `AGENTRUN_SCRIPT_JAIL=off`. This includes a
+standalone runner that cannot verify an owner-only server. Serve checks the server's callers at claim time,
+including on resume, and checks them again for each new terminal. The MCP endpoint checks on each script call.
+
+Strict mode also refuses ordinary CLI harness and recipe runs at claim time, before opening the run's keys,
+and refuses recipe checks. Their current launch interface cannot restrict descendants to the invocation's
+endpoints. Use pi or a supported jailed pane. With `AGENTRUN_PROCESS_CONFINEMENT` unset or `local`, ordinary
+CLI runs retain their existing access even on shared runners. Linux `no_new_privs` limits privilege changes.
+Proxy variables configure cooperative clients and leave direct network access possible. Treat CLI installation
+and sign-in as separate trusted operator actions. This setting does not change computer or host tool egress.
+
 ### A pane's jail
 
 EXPERIMENTAL (`AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`, a run started with `pane: "codex"`). A pane's agent loop (Codex's
@@ -1514,9 +1531,11 @@ of Cursor holds the owner's `CURSOR_API_KEY`, and anyone who can start or messag
 in `AGENTRUN_SERVE_HARNESSES` on a server that serves others only when everyone who reaches it may hold that key. Make a
 separate key for the server, so it can be revoked in Cursor without touching the owner's other uses.
 
-The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
-nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
-those ports is not.
+The tier and network rule are logged separately. Shared and strict panes require `network: loopback`.
+The jail checks the socket listener on the version probe and on every launch, including retries. If the
+listener fails, the CLI cannot start under the weaker rule. On a private runner outside strict mode,
+`network: port` means TCP to **any address** on the allowed ports (all at least 1024). `network: unknown`
+means the helper did not report its network rule. Upgrade the helper before sharing that runner.
 
 ### The box's image
 
@@ -3438,7 +3457,7 @@ them. None of them goes around the run's tool settings:
   deadline and the kill stay in the run's process, and only the model-written script runs in the jailed child; the run's
   process answers each tool call the script makes. One idle child of the last script's language waits for the next. A
   runner whose jail can't start (no binary, or a kernel without Landlock) answers that it can't jail scripts and runs
-  none. Unset or `off` (the default) runs scripts in the run's process, as before, except on a run on its host's model
+  none. On an owner-only server outside strict mode, unset or `off` runs scripts locally, except on a run on its host's model
   login (`model_access`), which then runs none.
   The same setting jails Codex's own code-mode host (`codex-code-mode-host`), where a Codex code-mode model's scripts
   run. The server's install of Codex puts a wrapper where Codex looks for its host. The wrapper runs the host under

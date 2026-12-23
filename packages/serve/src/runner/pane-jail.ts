@@ -26,6 +26,7 @@
 // listening on loopback (agy's language server) names how many sockets it listens on (`listens`): the jail
 // makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
 // pane_listen.go).
+import { strictProcesses } from "../process-confinement.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
@@ -45,23 +46,27 @@ export type PaneNetwork = { readonly held: true } | { readonly held: false; read
 /** How a pane's CLI is confined on this runner: the jail's tier (A, a uid of its own; B, Landlock's signal scope; or
  *  both), with that uid under A as the jail named it, or none, with why, and its network once asked (holdNetwork). */
 export type PaneIsolation =
-  | { readonly tier: "A" | "A+B"; readonly uid: number }
-  | { readonly tier: "B"; readonly uid?: never }
+  | { readonly tier: "A" | "A+B"; readonly uid: number; readonly tcp?: "loopback" | "port" }
+  | { readonly tier: "B"; readonly uid?: never; readonly tcp?: "loopback" | "port" }
   | { readonly tier: "none"; readonly uid?: never; readonly why: string; readonly network?: PaneNetwork };
 
 /** Check the tier the CLI can actually use. A dedicated account or a network rule alone does not confine files.
  *  Read the server's current facts on every start, including later terminals of an existing pane. */
 export async function checkPaneFiles(isolation: PaneIsolation, serverFacts: (() => ServesOthersFacts) | undefined): Promise<void> {
-  if (isolation.tier !== "none") return;
+  if (isolation.tier !== "none" && isolation.tcp === "loopback") return;
+  if (!(await requiresPaneJail(serverFacts))) return;
+  if (isolation.tier === "none") throw new Error("This pane needs filesystem isolation. Use a runner with a working agentrun-jail for this CLI.");
+  throw new Error("This pane needs loopback confinement. Use a runner with the current agentrun-jail and socket listener support.");
+}
+
+export async function requiresPaneJail(serverFacts: (() => ServesOthersFacts) | undefined): Promise<boolean> {
   const facts = serverFacts?.();
-  if (!facts || await servesOthers(facts)) {
-    throw new Error("This pane needs filesystem isolation. Use a runner with a working agentrun-jail for this CLI.");
-  }
+  return strictProcesses() || !facts || await servesOthers(facts);
 }
 
 /** The line a runner logs for a pane's isolation. */
 export const paneIsolationLine = (isolation: PaneIsolation): string => {
-  if (isolation.tier !== "none") return `pane_isolation: ${isolation.tier}`;
+  if (isolation.tier !== "none") return `pane_isolation: ${isolation.tier}; network: ${isolation.tcp ?? "unknown"}`;
   const network = isolation.network && `; network: ${isolation.network.held ? "TCP to its own ports on loopback alone" : `open: ${isolation.network.why}`}`;
   return `pane_isolation: none (${isolation.why}${network ?? ""})`;
 };
@@ -75,6 +80,7 @@ export type PaneAccount = { readonly helper: string; readonly slot: number; read
 /** A CLI to start in a pane's jail: its program and arguments, its working folder, its whole environment, and what the
  *  jail lets it reach. */
 export type PaneJailed = {
+  readonly requireLoopback?: boolean;
   readonly account?: PaneAccount;
   readonly terminalSession?: string;
   readonly program: string;
@@ -119,6 +125,7 @@ export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly 
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
   if (cli.terminalSession && uid !== undefined && !networkOnly) args.splice(1, 0, "--terminal-session", cli.terminalSession);
   if (uid !== undefined) args.push("--pane-uid", String(uid));
+  if (cli.requireLoopback) args.push("--require-loopback");
   if (cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
   for (const path of networkOnly ? [] : new Set(cli.write)) args.push("--write", path);
@@ -219,7 +226,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "requireLoopback" | "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 
@@ -243,16 +250,19 @@ export async function paneIsolation(jail: string, probe: PaneProbe): Promise<Pan
   if (code !== 0 || signal !== null) throw failed(`its probe ended with ${code !== null ? `exit ${code}` : signal}: ${lastWords(said)}`);
   const gate = /^agentrun-jail: (?:pane|gate): tier (A\+B|A|B)\b.*$/m.exec(end.head);
   const tier = gate?.[1];
+  const rule = gate?.[0] ?? "";
+  const network = /; network: TCP held to loopback(?:;|$)/.test(rule) ? { tcp: "loopback" as const }
+    : rule.includes("; network: TCP by port, any address:") ? { tcp: "port" as const } : {};
   if (tier === "B") {
     if (probe.account) throw failed("the gate did not confirm the assigned account");
-    return { tier };
+    return { tier, ...network };
   }
   if (gate && (tier === "A" || tier === "A+B")) {
     // Each subsequent launch uses this account, as does the PTY proxy.
     const uid = Number(/: a uid of its own \(([1-9]\d*)[),]/.exec(gate[0])?.[1]);
     if (!Number.isSafeInteger(uid) || uid >= 0xffff_ffff) throw failed("the gate named no valid dedicated uid");
     if (probe.account && uid !== probe.account.uid) throw failed("the gate named a different account");
-    return { tier, uid };
+    return { tier, uid, ...network };
   }
   throw failed(`it named no tier (${code ?? signal}): ${lastWords(said)}`);
 }
@@ -292,7 +302,7 @@ export async function holdNetwork(isolation: PaneIsolation, jail: string, probe:
 /** Starts `cli` as `isolation` says: in its jail; with none, in the network-only jail where that holds its network, or
  *  on its own; with the same environment (the driver's names alone) and the same three pipes either way. */
 export function spawnPane(cli: PaneJailed, isolation: PaneIsolation, jail = PANE_JAIL): ChildProcess {
-  if (isolation.tier !== "none") return spawnPaneJailed(cli, jail, false, isolation.uid);
+  if (isolation.tier !== "none") return spawnPaneJailed({ ...cli, requireLoopback: isolation.tcp === "loopback" }, jail, false, isolation.uid);
   if (isolation.network?.held) return spawnPaneJailed(cli, jail, true);
   return startProgram(cli, cli.program, cli.args);
 }

@@ -587,6 +587,7 @@ export const MODEL_RETRY: ConversationRetryPolicy = { enabled: true, maxRetries:
 export const MODEL_STREAM: ConversationStreamOptions = { maxRetries: 2, maxRetryDelayMs: 30_000 };
 
 export interface AdapterLoopOptions {
+  readonly shared?: boolean;
   /** How many times pi restarts a call's task cut off without progress before it ends it (restart_limit); finite.
    *  Default DEFAULT_RESTART_LIMIT. */
   readonly restartLimit?: number;
@@ -2844,6 +2845,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const deferred = defersCatalog(own.map((one) => one.name)) && (await allowed(TOOLS_SEARCH)) && (await allowed(TOOLS_CALL));
         const offered = deferred && !facts?.ownToolSearch;
         const metas = metaTools({
+          shared: options.shared,
           tools: () => [...own, ...native],
           granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
           codemode: codemodeOffer,

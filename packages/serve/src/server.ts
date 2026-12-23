@@ -5348,7 +5348,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
+  const mcp = mcpEndpoint({ shared: () => servesOthersOf(serverFacts()), route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
 
   const { liveRoute, upgradeViewer } = liveViewRoutes({
     authFailed, needRun, viewers,

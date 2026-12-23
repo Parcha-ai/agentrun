@@ -1,8 +1,7 @@
 // A worker thread that runs workflow code nodes, one at a time, each in a fresh QuickJS engine compiled to WebAssembly
 // (code-wasm.ts holds the pool and its limits).
 //
-// The engine is the boundary: a hosted run's process holds the runner's own user, so nothing under it stops code that
-// got out. So the engine is handed nothing of the host. No host function is registered in it, no module loader is
+// In a local worker thread or a one-job jailed process, the engine is handed nothing of the host. No host function is registered in it, no module loader is
 // set (an `import()` finds nothing), and its only system calls are the WASI shim's: its writes go nowhere, its clock
 // is fixed, and its randomness (Math.random among it) is drawn from the node's seed, so a replay computes the same.
 // One string goes in, the JSON of the node's state and context, and one string comes out, the JSON of its outcome (dsl
@@ -10,6 +9,7 @@
 // next instruction, and the pool ends this thread if even that never comes.
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
 import { performance } from "node:perf_hooks";
 import { parentPort } from "node:worker_threads";
 import { QuickJS } from "quickjs-wasi";
@@ -132,3 +132,14 @@ export async function runJob(job: CodeJob): Promise<CodeJobAnswer> {
 parentPort?.on("message", (job: CodeJob) => {
   void runJob(job).then((answer) => parentPort!.postMessage(answer));
 });
+
+// Only the jail starts this entry as a process. Accept one job and let the parent
+// dispose of the entire process group after reading the bounded answer.
+if (!parentPort && process.argv[2] === "workflow") {
+  const lines = createInterface({ input: process.stdin });
+  lines.once("line", async line => {
+    const answer = await runJob(JSON.parse(line) as CodeJob);
+    process.stdout.write(JSON.stringify(answer) + "\n");
+  });
+  process.stdout.write('{"t":"ready"}\n');
+}

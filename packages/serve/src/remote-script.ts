@@ -23,7 +23,7 @@ import type { SCRIPT_ROUTES } from "./api-only.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { CODEMODE_LANGUAGES, CODEMODE_MS, META_TOOLS, runScript, type ScriptAnswer, type ScriptBinding } from "./runner/meta-tools.js";
-import { SCRIPT_JAIL_ENV, scriptJailOf } from "./runner/script-jail.js";
+import { SCRIPT_JAIL_ENV } from "./runner/script-jail.js";
 import { freeScriptPlace, takeScriptPlace } from "./script-places.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
 import { workspaceNow } from "./workspace-scope.js";
@@ -168,7 +168,8 @@ function endLine(answer: ScriptAnswer): Json {
  */
 async function startScript(body: Json, res: ServerResponse, workspace: string | undefined): Promise<void> {
   const asked = started(body);
-  if (scriptJailOf().mode !== "required") throw new ApiError("script_jail_off", SCRIPT_JAIL_OFF);
+  // Requiring isolation for a shared run does not opt the server into this endpoint.
+  if (process.env[SCRIPT_JAIL_ENV]?.trim() !== "required") throw new ApiError("script_jail_off", SCRIPT_JAIL_OFF);
   const place = placeOf(workspace);
   if ((byWorkspace.get(place) ?? 0) >= SCRIPTS_PER_WORKSPACE) throw new ApiError("too_many_scripts", `A workspace runs ${SCRIPTS_PER_WORKSPACE} scripts at once here, and this one's are running: start it again once one ends.`);
   if (!takeScriptPlace()) throw new ApiError("too_many_scripts", "This server runs as many scripts as it takes at once: start it again in a few seconds.");

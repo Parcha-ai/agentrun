@@ -8,7 +8,7 @@
 
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
-//	agentrun-jail pane [--terminal-session ID] --parent PID [--pane-uid UID] [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
+//	agentrun-jail pane [--terminal-session ID] [--require-loopback] --parent PID [--pane-uid UID] [--listen N] [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
 //	    [--keep-fd FD]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- PROGRAM [ARGS...]
 //
 // The jail applies a script's layers (layers.go), each set for a program that starts its own processes, writes its own
@@ -92,6 +92,8 @@ type panePolicy struct {
 	fsize   uint64
 	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
 	networkOnly bool
+	// A shared pane may never downgrade to the port rule, including on a later start.
+	requireLoopback bool
 	// The assigned uid to verify before exec. Zero leaves account selection to the existing signal gate.
 	paneUID         int
 	terminalSession string
@@ -147,6 +149,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 		if args[0] == "--" {
 			args = args[1:]
 			break
+		}
+		if args[0] == "--require-loopback" {
+			p.requireLoopback = true
+			args = args[1:]
+			continue
 		}
 		if args[0] == "--network-only" {
 			p.networkOnly = true
@@ -699,6 +706,9 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, liste
 			if why := listenerGate(); why != nil {
 				if p.listens > 0 {
 					return "", fmt.Errorf("listening sockets require loopback confinement: %w", why)
+				}
+				if p.requireLoopback {
+					return "", fmt.Errorf("pane requires loopback confinement: %w", why)
 				}
 				network = "network: TCP by port, any address: " + why.Error()
 				net = netPortRule

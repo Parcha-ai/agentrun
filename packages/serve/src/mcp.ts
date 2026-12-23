@@ -348,7 +348,7 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
 /** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`).
  *  The computer tools (mcp-computers.ts) are always listed (tools/list is the same for every caller and clients keep
  *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
-export function mcpEndpoint({ route, authorized, authFailed, version, timing: shortened }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
+export function mcpEndpoint({ shared, route, authorized, authFailed, version, timing: shortened }: { shared?: () => Promise<boolean>; route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
   const tools = [...TOOLS, ...computerTools(), ...diskTools()];
   const schema = schemaOf(tools);
   const timing: McpTiming = { ...MCP_TIMING, ...shortened };
@@ -365,6 +365,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
    *  past the answer time. */
   function contextOf(req: IncomingMessage, requestId: string, client: Json, signal?: AbortSignal): Context {
     const context: Context = {
+      shared,
       call: inProcess(route, req, requestId, "mcp"),
       tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
       client, origin: ownOrigin(req), version, requestId, timing, schema, ...(signal ? { signal } : {}),

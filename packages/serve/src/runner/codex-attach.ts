@@ -39,7 +39,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, GRANT_MS, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { checkPaneFiles, requiresPaneJail, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneGithub } from "./pane-bridge.js";
@@ -1012,7 +1012,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
     const account = await opts.paneSlot?.prepare();
-    const probe = { ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const probe = { requireLoopback: await requiresPaneJail(opts.serverFacts), ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
     const files = await paneIsolation(jail, probe);
     await checkPaneFiles(files, opts.serverFacts);
     const isolation = await holdNetwork(files, jail, probe);
