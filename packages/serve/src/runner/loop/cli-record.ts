@@ -339,11 +339,14 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     flushText,
     async flushChildren(withinMs = 2_000) {
       const until = performance.now() + withinMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const limit = new Promise<void>((done) => (timer = setTimeout(done, withinMs)));
       let last: typeof chain;
       do {
         for (const child of [...childText.keys()]) void flushChild(child).catch(() => undefined);
-        await (last = chain).catch(() => undefined);
+        await Promise.race([(last = chain).catch(() => undefined), limit]);
       } while ((last !== chain || childText.size > 0) && performance.now() < until);
+      clearTimeout(timer);
     },
     inChild: (callId, child) => void callChild.set(callId, child),
     within: (callId) => {

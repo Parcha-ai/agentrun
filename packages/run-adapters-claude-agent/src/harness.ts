@@ -393,6 +393,8 @@ export const CLAUDE_BUILTINS_OFF = [
   'Task',
   'Agent',
 ];
+/** The built-ins a session has off: by default, with sub-agents all but their tools (children.ts); and each one `named`. */
+export const builtinsOff = (subagents: boolean, named: readonly string[] = []): string[] => [...CLAUDE_BUILTINS_OFF.filter((name) => !(subagents && (AGENT_TOOLS_WERE.includes(name) || AGENT_TOOLS.includes(name)))), ...named];
 
 /**
  * `builtins: true`: the pinned allowlist, the tools Claude Code 2.1.296 has
@@ -902,7 +904,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // The CLI's own tool search: on with MCP servers among the session's tools, off without (claudeToolSearch).
         vmEnv.ENABLE_TOOL_SEARCH = toolSearch ? 'true' : 'false';
         const sdkEnv = { ...vmEnv, CLAUDE_CONFIG_DIR: configDir };
-        const disallowed = [...CLAUDE_BUILTINS_OFF, ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(toolSearch ? [] : [CLAUDE_TOOL_SEARCH]), ...(options.disallowedTools ?? [])].filter((name) => !(skills && name === 'Skill') && !(children && (AGENT_TOOLS_WERE.includes(name) || AGENT_TOOLS.includes(name))));
+        const disallowed = [...builtinsOff(children !== undefined, options.disallowedTools), ...(providerTools.includes('web_search') ? [] : ['WebSearch']), ...(toolSearch ? [] : [CLAUDE_TOOL_SEARCH])].filter((name) => !(skills && name === 'Skill'));
         const sessionId = uuidFrom(ctx.runId);
         // A host-tool call the transcript left dangling that never started (a park held it, or the process died before
         // its intent): it runs now, the host's gate first, and its result is in the transcript before the CLI resumes it.

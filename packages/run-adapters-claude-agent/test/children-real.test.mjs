@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { findClaudeExecutable } from '../dist/binary.js';
-import { Children } from '../dist/children.js';
+import { AGENT_TOOLS, Children } from '../dist/children.js';
+import { builtinsOff, CLAUDE_BUILTINS_OFF } from '../dist/harness.js';
 import { fakeAnthropic } from '../dist/testing/index.js';
 
 const skip = findClaudeExecutable() ? false : 'Claude Code is not installed';
@@ -393,5 +394,12 @@ test('with sub-agents off, none is offered', { skip, timeout: 60_000 }, async (t
 });
 
 test('sub-agents need a route that books them', () => {
-  assert.throws(() => claudeAgentAdapter({ model: MODEL, login: {}, subagents: { maxThreads: 1, maxDepth: 1 } }), /sub-agents need/);
+  for (const login of [{}, { token: async () => 'made-up' }]) assert.throws(() => claudeAgentAdapter({ model: MODEL, login, subagents: { maxThreads: 1, maxDepth: 1 } }), /sub-agents need/);
+});
+
+test('with sub-agents, only the default list lets go of their tools', () => {
+  assert.deepEqual(builtinsOff(false), CLAUDE_BUILTINS_OFF);
+  assert.deepEqual(CLAUDE_BUILTINS_OFF.filter((name) => !builtinsOff(true).includes(name)).toSorted(), ['Agent', 'KillShell', 'SendMessage', 'Task', 'TaskStop']);
+  assert.ok(AGENT_TOOLS.every((name) => !builtinsOff(true).includes(name)));
+  assert.deepEqual(builtinsOff(true, ['SendMessage']).filter((name) => AGENT_TOOLS.includes(name)), ['SendMessage'], 'one turned off by name stays off');
 });
