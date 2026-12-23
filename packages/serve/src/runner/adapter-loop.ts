@@ -90,7 +90,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason, RELEASE_MARGIN_MS } from "./loop-contract.js";
 import { withModelError } from "./loop-trace.js";
-import { createReleaseWindow, type SettleHook } from "./loop/release.js";
+import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
@@ -425,11 +425,11 @@ export interface AdapterRunSpec {
 export interface HostLifecycle {
   readonly onConversation: readonly ((tx: Tx, conversationId: number) => void | Promise<void>)[];
   readonly beforeResume: readonly ((harness: Harness) => void | Promise<void>)[];
-  readonly beforeRelease: readonly ((harness: Harness) => void | Promise<void>)[];
+  readonly beforeRelease: readonly ((harness: Harness, room?: ReleaseRoom) => void | Promise<void>)[];
   /** Run before a job's end is kept for the run's look-back (keepJobEnd), after which every reader serves the run as
    *  ended while the look-back still runs: a computer's folder copied (runner/final-sync.ts registerComputerRelease).
    *  Never run for a run with no look-back, whose beforeRelease comes before its end is written. */
-  readonly beforeJobEnd?: readonly ((harness: Harness) => void | Promise<void>)[];
+  readonly beforeJobEnd?: readonly ((harness: Harness, room?: ReleaseRoom) => void | Promise<void>)[];
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
@@ -4191,8 +4191,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The folder is copied before that, so a reader told the run ended is told too of a copy that failed. A stop taken
         // during the copy ends the run stopped, as during the waits above.
         if (!lookingBack && !feedbackNow && spec.endOfRun) {
+          // A stop, a shutdown or a lost claim taken meanwhile leaves a copy still moving to the release's own, behind it.
+          const room: ReleaseRoom = { extend: () => undefined, leaving: () => loopStop.snapshot.reason !== undefined || deps.signal.aborted };
           for (const copy of spec.lifecycle?.beforeJobEnd ?? [])
-            await Promise.resolve(copy(harness)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
+            await Promise.resolve(copy(harness, room)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");

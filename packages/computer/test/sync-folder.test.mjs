@@ -536,3 +536,31 @@ test("push: a source that throws is a failed push in words (the push ended, no b
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.equal(closed, true, "the caller's entries are let go, as a push lets go of its tar");
 });
+
+test("moved: told as the listing, a file's bytes and each write come; a sync whose call waits or fails tells nothing more", async () => {
+	const state = { entries: [] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	let moves = 0;
+	const moved = () => void moves++;
+	state.entries = [file("a"), file("b"), dir("empty")];
+	assert.equal((await sync.sync({ moved })).ok, true);
+	// The listing, two reads, two puts and one directory at the least.
+	assert.ok(moves >= 6, `${moves}`);
+	const before = moves;
+	state.entries = [file("a"), file("b"), dir("empty"), file("c")];
+	let land;
+	const put = sink.put;
+	sink.put = () => new Promise((resolve) => (land = () => resolve({ ok: false, error: { code: "unreachable", message: "the store is down" } })));
+	const waiting = sync.sync({ moved });
+	while (land === undefined) await new Promise((resolve) => setImmediate(resolve));
+	const atPut = moves;
+	assert.ok(atPut > before);
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(moves, atPut, "a put that waits is no move");
+	land();
+	assert.equal((await waiting).ok, false);
+	assert.equal(moves, atPut, "nor is one that failed");
+	sink.put = put;
+});
