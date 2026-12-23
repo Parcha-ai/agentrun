@@ -218,7 +218,12 @@ test('a session goes on in another start\'s folders once its first are gone, wit
     await session.send(say);
     const end = await session.turnEnd();
     await session.close();
+    // The proxy refuses a request that offers any other tool, so one Grok sent without our agent ends the turn here.
     assert.equal(end.status, 'completed', `start ${at + 1}: ${end.error}`);
+    for (const request of origin.messages()) {
+      assert.deepEqual(request.body.tools.map((tool) => tool.name), GROK_MCP_TOOLS, `start ${at + 1}`);
+      assert.match(JSON.stringify(request.body.system), /You work only through the tools of the session's MCP server/, `start ${at + 1}: it runs as our agent`);
+    }
     const sent = JSON.stringify(origin.messages().at(-1).body.messages);
     for (const word of [...says.slice(0, at + 1), 'ECHO:hello from the fake model']) assert.ok(sent.includes(word), `start ${at + 1}: the model was not sent ${word}`);
     // The sealed or read-only folders first, then the whole of this start's directory.
@@ -226,4 +231,5 @@ test('a session goes on in another start\'s folders once its first are gone, wit
     rmSync(sessionsDir, { recursive: true, force: true });
   }
   assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'each later start loaded the session');
+  assert.deepEqual(logs.filter((l) => /^model proxy.*refused/.test(l.message) && l.status === 403), [], 'no start offered a tool of its own');
 });
