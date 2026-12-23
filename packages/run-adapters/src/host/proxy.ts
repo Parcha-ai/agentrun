@@ -2901,10 +2901,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const text = await upstream.text();
         let final: { message: string; code: string } | undefined;
         try {
-          const refusedKey = hooks.keySpent ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
+          // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
+          const refusedKey = hooks.keySpent && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
           if (refusedKey !== undefined) {
             final = { message: credential ? refusedKey.split(credential).join("[redacted]") : refusedKey, code: "model_key_spent" };
-            if (turnsOwn) hooks.keySpent!(final.message);
+            hooks.keySpent!(final.message);
           } else final = policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });

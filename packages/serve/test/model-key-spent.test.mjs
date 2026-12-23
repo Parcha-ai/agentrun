@@ -241,6 +241,46 @@ export const entries = (builtins) => ({ "claude-agent": { adapter: async (...giv
   assert.deepEqual([waiting.status, waiting.pending?.kind, at.posts().length], ["input_required", "model_key_spent", 1], JSON.stringify(waiting));
 });
 
+test("while a runner that would fail a waiting run is there, a start that asks to wait is 503 and nothing is written", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await behindGateway(t, "pi", { server: { runner: false } });
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+  const start = (extra) => api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, ...extra });
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1205" });
+  const refused = await start({ on_model_key_spent: "wait" });
+  assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
+  assert.deepEqual((await api("GET", "/agents/spender/runs")).body.runs, [], "nothing was written");
+  assert.equal((await start({})).status, 202, "a start that does not ask is taken");
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1210" });
+  assert.equal((await start({ on_model_key_spent: "wait" })).status, 202);
+});
+
+test("a waiting run opened by a raise, a resume or a new runner sends nothing on the server's own key", { timeout: 200_000 }, async (t) => {
+  const own = "not-a-secret-server-own-key";
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const at = await behindGateway(t, "pi", { env: { AGENT_MODEL_API_KEY: own }, gateway: { wait: () => held } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  for (let tries = 0; at.posts().length < 1 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  // A message taken while the refused request is in flight: it asks on the run's own key, and the run waits again.
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Also this." })).status, 202);
+  release();
+  await at.settle(runId);
+  const waits = async (api) => (await api("GET", `/runs/${runId}`)).body.pending?.kind;
+  assert.equal(await waits(at.api), "model_key_spent");
+  const asked = at.posts().length;
+  assert.equal((await at.api("PATCH", `/runs/${runId}`, { max_cost_usd: 8 })).status, 409);
+  assert.ok((await at.api("POST", `/runs/${runId}/resume`, {})).status >= 400);
+  // Another runner, on the restarted server: it claims nothing of a waiting run.
+  await at.stop();
+  const again = await serve(t, { faux: undefined, data: at.data });
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.deepEqual([await waits(again.api), at.posts().length], ["model_key_spent", asked]);
+  const refused = await again.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+  assert.equal(refused.body.error?.code, "model_key_required", JSON.stringify(refused.body));
+  assert.ok(at.posts().every((post) => !JSON.stringify(post.headers).includes(own)), "never the server's key");
+});
+
 test("on_model_key_spent is \"wait\" or \"fail\", and capabilities say it is served", async (t) => {
   const at = await behindGateway(t, "pi");
   const refused = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "retry" });

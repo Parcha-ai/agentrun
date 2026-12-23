@@ -759,6 +759,8 @@ export interface StartDeps {
    *  does not know them is there (runner/presence.ts refuseRunToolDeniesWhileEarlierRunner): such a runner could claim the
    *  run and run the tools its start denied. 503 unavailable, retryable. */
   refuseRunToolDenies?(): Promise<void>;
+  /** Refuses a start with `on_model_key_spent: "wait"` while a runner that would fail such a run is there. */
+  refuseRunKeyWait?(): Promise<void>;
   mediaReady?(): Promise<boolean>;
   /** The create body's field issues, before the agent is read (server.ts runBodyIssues). */
   runBodyIssues(body: Json): InputIssue[];
@@ -1575,6 +1577,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (behind !== undefined) throw new ApiError("unavailable", behind, { retry_after_ms: PRESENCE_RENEW_MS });
   // Nor one whose own denies a runner of an earlier build would read the launch without, running the tools they deny.
   if (runSettings) await deps.refuseRunToolDenies?.();
+  if (body.on_model_key_spent === "wait") await deps.refuseRunKeyWait?.();
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
   const setting = settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place);

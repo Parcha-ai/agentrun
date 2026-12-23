@@ -333,6 +333,18 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
   await refuseWhileEarlierRunner(runners, build, knowsRunToolDenies, "tool_settings", RUN_TOOL_DENIES_FLOOR, "it could claim this run and run the tools its start denies");
 }
 
+/** The first release whose runner reads a start's `on_model_key_spent: "wait"`: one before it fails the run on the
+ *  refusal. By LOWER_CAP_FLOOR's rule. */
+export const RUN_KEY_WAIT_FLOOR = "0.1.0-beta.1210";
+
+/** Refuses a start that asks to wait on a spent key while a runner that would fail it instead is there, by
+ *  refuseRunToolDeniesWhileEarlierRunner's rule. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseRunKeyWaitWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  const compatible = (version: string | null, server: string, row: RunnerRow) =>
+    knowsSince(RUN_KEY_WAIT_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+  await refuseWhileEarlierRunner(runners, build, compatible, "on_model_key_spent", RUN_KEY_WAIT_FLOOR, "it could claim this run and fail it on a spent key");
+}
+
 // One private setting per process. A restart under the same runner name must prove readiness again.
 const MEDIA_PREFIX = "runner.media.v1.";
 /** How a runner keeps its runs apart, in its own words (`uid` or `process`): a server with no runner of its own has no

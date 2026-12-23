@@ -88,7 +88,8 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   const held = new Promise((resolve) => (release = resolve));
   const answers = [async () => (await held, good()), async () => spent(), async () => spent()];
   let asked = 0;
-  const p = await startModelProxy({ policy: { ...policy, modelOf: (sent) => sent.model }, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: () => 1, log: () => {}, fetch: async () => answers[asked++]() }, KEY);
+  const ended = [];
+  const p = await startModelProxy({ onFinal: (message) => void ended.push(message), policy: { ...policy, modelOf: (sent) => sent.model }, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: () => 1, log: () => {}, fetch: async () => answers[asked++]() }, KEY);
   t.after(() => p.close());
   const send = async (model) => (await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model }) })).text();
 
@@ -101,7 +102,9 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   await running;
   assert.deepEqual(told, ['Budget has been exceeded!', undefined]);
   assert.deepEqual(booked.map((usage) => usage.usd), [0, 1]);
-  await send('a-small-model');
+  const before = ended.length;
+  const side = await send('a-small-model');
   assert.equal(told.length, 2, 'a side call');
+  assert.deepEqual([ended.length, side.includes('agentrun_proxy')], [before, false], "a side call's refusal ends no turn");
   assert.equal(asked, 3, 'nothing is asked again');
 });

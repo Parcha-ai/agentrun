@@ -5941,6 +5941,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       "x-agentrun-serve": "paidrefused/1",
     },
+    raise_after_message_id: { type: "string", description: "Once a message lowered this run's cap (MessageCreate `max_cost_usd`): what a raise of it names as `after_message_id`. Absent otherwise.", "x-agentrun-serve": "lowercap/1" },
     refused_messages: {
       type: "array",
       description: "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",

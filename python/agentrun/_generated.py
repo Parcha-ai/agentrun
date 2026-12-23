@@ -7933,6 +7933,7 @@ class Run(_RunRequired, total=False):
     idle_paused: Literal[True]
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
+    raise_after_message_id: str
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None

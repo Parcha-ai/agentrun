@@ -1031,11 +1031,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
         const halt = (reason: unknown) => {
+          // The turn in flight writes through its own journal: a later turn of this process halted through the start's
+          // would number its batch as one already written, and the take would be lost.
+          const now = rt.current ?? { ctx, journal };
           rt.halting ??= haltAfterTake({
-            take: () => mirrorInto(rt, journal),
+            take: () => mirrorInto(rt, now.journal),
             end: () => rt.agent?.kill(),
-            write: () => journal.flush(),
-            halt: () => ctx.halt?.(reason),
+            write: () => now.journal.flush(),
+            halt: () => now.ctx.halt?.(reason),
             ms: CALL_STOP_MS,
             log,
           });

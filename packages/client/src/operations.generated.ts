@@ -954,6 +954,7 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  raise_after_message_id?: string;
   refused_messages?: Array<{
     message_id: string;
     reason: string;

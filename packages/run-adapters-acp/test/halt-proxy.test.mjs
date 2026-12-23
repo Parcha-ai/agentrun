@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
-import { fakeEvents, fakeRecipe, openSession, scratch, transcript, until } from "./helpers.mjs";
+import { fakeEvents, fakeRecipe, openSession, scratch, stateOf, transcript, until } from "./helpers.mjs";
 
 const REASON = "model_key_spent: this key's budget is spent";
 
@@ -62,4 +62,20 @@ test("a halt that lands as the turn's end is written still halts the drive befor
   assert.deepEqual(await at.session.turnEnd(), { status: "failed", error: REASON });
   assert.equal(halted, true);
   assert.deepEqual(ends(at.events).map((event) => event.status), ["failed"]);
+});
+
+test("a halt in a later turn of the same process records that turn's session, in the halt's reason", { timeout: 60_000 }, async (t) => {
+  const at = await proxied(t, { script: [{ say: "one" }, { hang: true }] });
+  await at.session.send("go");
+  assert.equal((await at.session.turnEnd()).status, "completed");
+  await at.session.send("and on");
+  const outcome = at.session.turnEnd();
+  await until(() => fakeEvents(at.recipe).some((event) => event.type === "hang"), "the agent to hang");
+  const before = (await stateOf(at.store)).effectOrder.length;
+  const unwritten = [];
+  at.slow.then = (records) => unwritten.push(records);
+  at.halt();
+  assert.deepEqual(await outcome, { status: "failed", error: REASON }, "the halt's own reason");
+  assert.ok((await stateOf(at.store)).effectOrder.length > before, "the halted turn's session is recorded");
+  assert.equal(unwritten.length > 0, true);
 });

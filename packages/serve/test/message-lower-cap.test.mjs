@@ -66,6 +66,7 @@ test("a message lowers the cap, the read and the answer say it, and a replay cha
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.equal(sent.body.max_cost_usd, 2);
   assert.equal((await at.read(runId)).cost.cap_usd, 2);
+  assert.equal((await at.read(runId)).raise_after_message_id, sent.body.message_id);
   const done = await at.settle(runId, () => at.posts().length === 3);
   assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 2], JSON.stringify(done));
   const replay = await at.send(runId, { max_cost_usd: 2 }, headers);
@@ -460,7 +461,11 @@ for (const harness of ["codex"]) {
     const { epoch } = await at.store.runs.get(runId);
     const third = await at.send(runId, { content: "And then this." });
     assert.equal(third.status, 202, JSON.stringify(third.body));
+    // One older raise at the moment the queued message's turn starts, and one once it is under way.
+    const racing = at.raise(runId, { max_cost_usd: 3, after_message_id: second.body.message_id });
     releases[0]();
+    const together = await racing;
+    assert.deepEqual([together.status, together.body.error?.code], [409, "raise_superseded"], JSON.stringify(together.body));
     await posted(asked + 2);
     assert.match(at.posts()[asked + 1].raw, /And then this/);
     assert.equal((await at.store.runs.get(runId)).epoch, epoch, "the same claim");
