@@ -11,6 +11,9 @@ import { evidence } from "./turn-evidence.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { usageJournalSample } = await import("../dist/run-usage.js");
+const { readLaunchBody } = await import("../dist/run-launch.js");
+const { staysInRunner } = await import("../dist/runner/run-child-host.js");
+const { writeLearningJudge } = await import("../dist/learning-judge.js");
 const LIMIT_END = { state: "stopped", outcome: "stopped", summary: "model_login_plan_limit: made up" };
 const DONE = { state: "ended", outcome: "completed", summary: "Done." };
 const MOVE = { content: "Go on.", model_access: { kind: "model_key" }, model_key: "not-a-secret-key" };
@@ -232,4 +235,24 @@ test("GET /capabilities says a message takes the move where a start takes the lo
   const { api } = await hosted(t);
   const { features } = (await api("GET", "/capabilities")).body;
   assert.deepEqual([features.model_login, features.model_login_move], [true, true]);
+});
+
+test("a move leaves the login's held network behind: it is taken, and claimed, where a runner can't hold that network", { timeout: 120_000 }, async (t) => {
+  const { api, store, run, launch, send } = await hosted(t, { env: { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" } });
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  const id = await run(LIMIT_END);
+  assert.equal((await launch(id)).model_access.egress, "required", "positive control: its server held it");
+  await store.runners.put({ runner: "open", incarnation: "i-open", refused: null, slots: 1, version: "0.1.0-beta.9999" });
+  await store.settings.put("runner.run_isolation.v1.i-open", "uid");
+  await store.settings.put("runner.login_egress.v1.i-open", "cannot");
+  const { features } = (await api("GET", "/capabilities")).body;
+  assert.deepEqual([features.model_login, features.model_login_move], [false, true]);
+  const claim = async () => staysInRunner({ store, sealKey: Buffer.alloc(32, 9), env: process.env, data: "/nonexistent" }, "claude-agent", readLaunchBody(await launch(id)), id, { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
+  await assert.rejects(claim(), (error) => error.name === "ClaimRefused" && /can't hold its network/.test(error.message));
+  const sent = await send(id, MOVE);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const moved = await launch(id);
+  assert.equal(moved.model_access, undefined);
+  assert.doesNotMatch(JSON.stringify(moved), /egress/);
+  assert.equal((await claim()).stays, false, "a process of its own, on no login");
 });

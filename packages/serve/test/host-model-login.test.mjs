@@ -762,6 +762,29 @@ test("a move to a model key sent while no runner is there: the runner that start
   assert.ok(view.cost.usd > 0, JSON.stringify(view.cost));
 });
 
+for (const moves of [true, false]) test(`where the network of a login's CLI must be held and can't be, a run its server held ${moves ? "goes on once moved to a model key: its CLI is on the runner's network, as any run's on a key" : "stays refused while it is on its login"}`, { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const run = await refusedRun(t, "conn-ok", ["a"], LIMITED);
+  await limitedBy(run, run.view);
+  const asked = run.host.asks.length;
+  await run.stopRunner();
+  // As a server set `required` keeps it, before a runner with no jail to start a CLI in.
+  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" });
+  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
+  t.after(() => db.close());
+  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...(moves ? { model_access: { kind: "model_key" }, model_key: key } : {}) });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const view = await run.settled();
+  assert.equal(view.status, moves ? "completed" : "failed", JSON.stringify(view));
+  // The run's end as it is stored: its read still shows the stopped turn's error, the newest one on its timeline.
+  if (!moves) assert.match(db.prepare("SELECT summary FROM runs WHERE id = ?").get(run.runId).summary, /network is held to Anthropic alone.*no jail at/);
+  assert.deepEqual([...new Set(gateway.keys)], moves ? [key] : [], "the key's requests alone reached the gateway");
+  assert.deepEqual([run.host.asks.length, run.reached], [asked, ["a"]], "no login was asked for or used again");
+});
+
 test("a run's cap holds the key it moved to: the turn its login ran took none of it, and one the key can't pay for waits for a raise", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
   const gateway = await keyGateway(t);
   const cap = 0.0001; // Less than any request on a key.
