@@ -238,7 +238,7 @@ for (const [why, connection, openaiAs, code, asked, sent] of [
 }
 
 for (const [why, options] of [
-  ["a server key and the server's own ChatGPT sign-in", { env: { OPENAI_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret-either" }, plan: `fake-server-sign-in-${randomBytes(8).toString("hex")}` }],
+  ["a server key and the server's own ChatGPT sign-in", { env: { OPENAI_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret" }, plan: `fake-server-sign-in-${randomBytes(8).toString("hex")}` }],
   ["a model gateway and its key", { env: { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL: "gpt-6.1-sol" } }],
 ]) {
   test(`beside ${why}, every request still goes on the host's login`, { timeout: 120_000 }, async (t) => {
