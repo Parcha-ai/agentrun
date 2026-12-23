@@ -5369,6 +5369,14 @@ answering `{disconnected: true, triggers_off, note}`, the note "Delete the App i
 the App's credentials leave this server only, and it stays on GitHub until deleted there. Turned off, a trigger is kept:
 an agent keeps its triggers, and each goes on again once turned on with GitHub connected.
 
+To restrict the GitHub App's MCP tools to one revision, set `AGENTRUN_MCP_REPOSITORY_READ=owner/repo@<40-hex-commit>`
+on **every runner** and restart them. Use the hosted `/mcp/` endpoint. The runner requests only contents read
+permission for the matching run repository. Grant `get_file_contents` and supply exactly `owner`, `repo`, `sha`
+(as configured) and a relative `path`. Other tools, writes, extra fields and expired credentials are refused even with
+an approval. An empty or invalid setting, or a different run repository, prevents token minting for these calls.
+The setting covers `github_app` MCP tool calls only. Checkouts, operator tokens, other credentials, shell traffic and
+tool listings have separate policies. Leave it unset for the default behavior below.
+
 An MCP server saved with `auth: {type: "github_app", headers?}` (`PUT /v2/settings/mcp-servers/{name}`) uses the
 connected App's tokens and keeps none of its own: only its static headers (such as `X-MCP-Tools`), sealed as written,
 and never an `Authorization`. Its tools are listed with a token narrowed to one repository, of the first of the App's

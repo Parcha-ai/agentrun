@@ -25,6 +25,7 @@
 //    refused unsent, nothing booked. One that waited is checked again as it was before its wait (the claim's
 //    beforeCall, then what refuses a call unsent) before its approval is spent: an App disconnected, a server removed or
 //    a credential dropped meanwhile refuses it unsent, and its count is given back.
+import { allowsGithubRead, githubReadRequest, type GithubReadScope } from "./github-read-scope.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { checkedAnswer, exactRead, dispatchTarget, falReceiptKey, submissionStore, submitted, type FalEvidence, type Submission } from "./runner/fal-submissions.js";
 import { randomUUID } from "node:crypto";
@@ -74,7 +75,7 @@ export const ADMIT_WAIT_MS = 60_000;
  *  the meter that prices its other calls (`fal`: fal-price.ts). */
 export type McpPin = Record<string, { url: string; tools: McpTool[]; prices?: Record<string, number>; meter?: FalMeterName }>;
 /** Each granted server's URL now, and its credential's headers when that URL is the pinned one (the claim step's). */
-export type McpCredentials = Record<string, { url: string; /** The address a gateway server (auth `gateway`, its url a path on the model gateway) is called at now: its path on the runner's gateway (mcp-probe.ts gatewayAddress). Set only for one, with `gateway`. */ at?: string; /** A gateway server's entry: its requests go to the model gateway the runner names, as its model requests do (the claim's reach). */ gateway?: true; /** The prefix a gateway server's gateway adds to each tool name it lists: each call sends it before the recorded name (mcp-probe.ts prefixedName). Set only with `gateway`. */ tool_prefix?: string; headers?: Record<string, string>; /** What every request to it adds to its address's query for this run alone: a per-run Composio server's Composio user and connected account (the run's mcp_auth binding), never stored, held for the scrub as headers are. */ query?: Record<string, string>; /** Why its saved credential did not open: its calls are refused unsent. */ unopened?: string; /** When its credential ends (ms): a token minted for the run's launch (a github_app server's), whose calls past it are refused unsent, in words. */ expires_at?: number }>;
+export type McpCredentials = Record<string, { scope?: GithubReadScope; url: string; /** The address a gateway server (auth `gateway`, its url a path on the model gateway) is called at now: its path on the runner's gateway (mcp-probe.ts gatewayAddress). Set only for one, with `gateway`. */ at?: string; /** A gateway server's entry: its requests go to the model gateway the runner names, as its model requests do (the claim's reach). */ gateway?: true; /** The prefix a gateway server's gateway adds to each tool name it lists: each call sends it before the recorded name (mcp-probe.ts prefixedName). Set only with `gateway`. */ tool_prefix?: string; headers?: Record<string, string>; /** What every request to it adds to its address's query for this run alone: a per-run Composio server's Composio user and connected account (the run's mcp_auth binding), never stored, held for the scrub as headers are. */ query?: Record<string, string>; /** Why its saved credential did not open: its calls are refused unsent. */ unopened?: string; /** When its credential ends (ms): a token minted for the run's launch (a github_app server's), whose calls past it are refused unsent, in words. */ expires_at?: number }>;
 
 /** The servers a save pins from: each one's URL, its tools as it lists them now, its owner's prices, and either its
  *  owner's toolkit for it or, for a pin carried over, the meter it was pinned with. */
@@ -602,6 +603,13 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         delete leaving.target;
       }
     }
+    const live = credentials.get(server);
+    if (live?.scope) {
+      const actual = input instanceof Request ? input.url : String(input);
+      if (actual !== live.url || !((live.expires_at ?? 0) > Date.now()) || !githubReadRequest(live.scope, actual, init)) {
+        throw new AddressRefused("The GitHub MCP read scope refused the request");
+      }
+    }
     if (leaving) leaving.left = true;
     const sent = new Headers(init.headers);
     // Live credentials: the server's headers as they are at this request, held for the scrub before they leave.
@@ -1091,6 +1099,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: (quote?: McpApproval) => Promise<string | undefined>, bridge?: McpTools, releaseApproval?: () => Promise<void>, whole?: boolean): Promise<McpCallResult> => {
     const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
+    const scope = credentials.get(server)?.scope;
+    if (scope && !allowsGithubRead(scope, tool, args)) return said("The GitHub MCP read scope permits only get_file_contents with the pinned owner, repo, sha and a relative path. The call was not sent.", true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
     const serverMeter = meters.get(server);
     const keys = serverMeter?.keys;
