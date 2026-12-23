@@ -37,8 +37,9 @@ function ends(t) {
   return (stop) => void stops.push(stop);
 }
 
-/** Two servers over one store, their dials sent to `next.to`, else to each in turn; `sockets` counts each one's dials. */
-async function pair(t) {
+/** Two servers over one store, their dials sent to `next.to`, else to each in turn; `sockets` counts each one's dials.
+ *  `onActions` is what the computer does with a run's input before it answers. */
+async function pair(t, onActions) {
   const after = ends(t);
   const store = await openSqliteStore({ file: join(await scratch(t), "store.sqlite") });
   after(() => store.close());
@@ -73,7 +74,7 @@ async function pair(t) {
   const { code } = await servers.a.routes.createPairing();
   // Paired through one server, a computer is the store's: the other takes its dials.
   const { computer, token } = await servers.b.routes.pair({ code, name: "desk-1", hello: DRIVER_HELLO }, "127.0.0.1");
-  const driver = attachDriver({ address, token, scale: 0.02 });
+  const driver = attachDriver({ address, token, scale: 0.02, onActions });
   after(() => driver.stop());
   return { after, store, sealKey, address, ...servers, next, computer, driver };
 }
@@ -208,6 +209,37 @@ test("a dial that ends while its server tells the others is no dial: the route i
     return replaceRoute(store.settings, computer, seen, { ...route, refused: null });
   });
   await until("the route noted", async () => /not attached/.test((await readRoute(store.settings, computer)).refused ?? ""), 5_000);
+});
+
+test("a server that goes away while a run acts on its paired computer: the action fails as gone and is never sent again, and the run goes on through the other server", { timeout: 60_000 }, async (t) => {
+  let finish;
+  const all = await pair(t, () => new Promise((resolve) => (finish = resolve)));
+  const { store, a, b, next, computer, driver } = all;
+  const relay = await runnerOf(all, "runner-a");
+  const sent = (text) => driver.calls.filter((call) => call.method === "input.actions" && call.params.actions[0].text === text).length;
+  const typing = (text) => run.client.call("input.actions", { actions: [{ type: "text", text }] });
+  next.to = "a";
+  driver.start();
+  assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner: "runner-a", incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
+  await until("a relays the computer to the run's runner", () => relay.dial.hub.online(computer) && a.routes.relayedTo(computer) === "runner-a");
+  const run = relay.dial.hub.connection(computer);
+
+  const acting = typing("pay the invoice");
+  await until("the computer has the action in hand", () => sent("pay the invoice") === 1);
+  next.to = "b";
+  a.socket.destroy();
+  assert.equal((await acting).error?.code, "gone", "the run is told, not left to guess");
+  finish();
+
+  await until("b relays it to the same runner", () => relay.dial.hub.online(computer) && b.routes.relayedTo(computer) === "runner-a");
+  // What the run saw before the drop may be out of date, so its next call is refused before it is sent.
+  assert.equal((await typing("look first")).error?.code, "gone");
+  assert.equal(sent("look first"), 0);
+  const after = typing("go on");
+  await until("the computer has the next action", () => sent("go on") === 1);
+  finish();
+  assert.equal((await after).ok, true);
+  assert.equal(sent("pay the invoice"), 1, "done once");
 });
 
 test("PairedPresence: a row counts until its end, is renewed by its server alone, and a newer socket elsewhere wins it", async (t) => {
