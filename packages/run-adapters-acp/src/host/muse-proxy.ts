@@ -154,7 +154,7 @@ function ourTools(tools: unknown, options: MusePolicyOptions): void {
 export const MUSE_READ_ONLY = `Filesystem writes are disabled for this session. Work read-only and report findings instead of writing files.
 Shell execution is disabled for this session. Plan without running commands and use the read-only tools instead.`;
 /** What its model is told in place of MUSE_READ_ONLY. */
-export const MUSE_TOOLS_SAID = "Muse Code's own file and shell tools are off in this session. Do all work, files and commands included, with the tools you are offered.";
+export const MUSE_TOOLS_SAID = "Muse Code's own file and shell tools are off in this session. Use the tools you are offered for any file or command work.";
 
 /** `input` with MUSE_READ_ONLY replaced in the developer message that opens it, and nothing else changed: the same words
  *  in a person's message, a tool's result or a later item stay. */
