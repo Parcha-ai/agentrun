@@ -277,6 +277,10 @@ function usageFrom(usage: unknown): ProxyUsage | undefined {
   return { input: input - cacheRead - cacheWrite, output, cacheRead, ...(written === undefined ? {} : { cacheWrite }), ...(reasoning === undefined ? {} : { reasoning }) };
 }
 
+/** The most characters of an answer's end kept, its terminal line among them: that line repeats the request's
+ *  instructions and tools (80,000 to 90,000 characters with two tools, measured) beside the whole output. */
+const MUSE_USAGE_WINDOW = 2 * 1024 * 1024;
+
 /** The statuses a response ends in: only a response in one of them counts the whole answer. */
 const ENDED: ReadonlySet<unknown> = new Set(["completed", "incomplete", "failed"]);
 
@@ -310,6 +314,7 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     authHeaders: (credential) => ({ authorization: `Bearer ${credential}` }),
     apply: (body, _route, context) => applyMuse(body, options, context),
     usageOf: museUsage,
+    usageWindow: MUSE_USAGE_WINDOW,
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,

@@ -256,6 +256,23 @@ test('a usage only a non-terminal event carries is never booked: an answer cut s
   assert.equal(ends[0].usd, null, 'an unknown cost, never 1000 in and 0 out');
 });
 
+test('a terminal event that repeats long instructions and tools, past the 64 KiB kept of other answers, books its own usage', async (t) => {
+  const usage = { input_tokens: 25147, output_tokens: 977, input_tokens_details: { cached_tokens: 1000 } };
+  const ending = (chars) => {
+    const events = answerEvents('long', { text: 'hi' }, { usage });
+    const { usage: own, ...rest } = events.at(-1).response;
+    events.at(-1).response = { ...rest, instructions: 'i'.repeat(chars), usage: own, tools: [{ type: 'function', name: 'x', description: 'd'.repeat(chars) }] };
+    return sse(events);
+  };
+  const raws = [ending(90_000), ending(1_100_000)];
+  const { post, ends } = await started(t, { step: () => ({ raw: raws.shift() }) });
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.equal((await post(recorded('mainFirst'))).status, 200);
+  assert.equal(ends.length, 2);
+  assert.equal(ends[0].usd, price(MODEL, { input: 24147, output: 977, cacheRead: 1000 }));
+  assert.equal(ends[1].usd, null, 'one longer than Muse\'s window is an unknown cost, never read in part');
+});
+
 test('an answer whose only usage is a zero one echoed in its tools, or whose end reads no input, is booked at an unknown cost, never $0; one that reads its input books its counts', async (t) => {
   // Cut short before its end: its one `usage` is a zero one, in a tool's schema response.created echoes.
   const created = { type: 'response.created', response: { id: 'resp_z', object: 'response', status: 'in_progress', output: [], tools: [{ type: 'function', name: 'x', parameters: { type: 'object', properties: {}, usage: { input_tokens: 0, output_tokens: 0 } } }] } };
