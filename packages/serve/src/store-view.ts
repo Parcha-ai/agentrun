@@ -792,10 +792,13 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // only a message that may answer a person counts (a trigger's, answers: false, never does: it waits, untaken, for a turn of its own after the answer).
   // A run paused idle waits on no answer, so there a trigger's message counts too: it wakes the run (claimableIn).
   // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
-  // row, never input_required again until its runner takes it (and parks it anew if the raise falls short).
-  const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) =>
-    command.takenAt === null && command.refused === null &&
-    ((command.kind === "steer" && ((command.body as { answers?: unknown } | null)?.answers !== false || idlePaused(stored))) || (command.kind === "raise" && budget?.kind === "budget"));
+  // row, never input_required again until its runner takes it (and parks it anew if the raise falls short). A message
+  // counts for nothing there, nor at any park it was marked to wait out (`wakes: false`, as claimableIn reads it).
+  const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+    const body = command.body as { answers?: unknown; wakes?: unknown } | null;
+    return command.takenAt === null && command.refused === null &&
+    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || (body?.answers !== false && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
+  };
   const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command

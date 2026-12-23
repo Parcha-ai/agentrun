@@ -1885,6 +1885,7 @@ export function startRunner(options: RunnerOptions): Runner {
       await release(claim, {
         // Parked again with nothing written (LoopEnd `again`): the release parks the row, its words left as they stood.
         ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
+        ...(end.state === "parked" && end.messagesWait ? { messagesWait: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
         : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }

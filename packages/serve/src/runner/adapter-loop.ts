@@ -4603,7 +4603,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await drainParkAdmissions(modelPass);
     await keepAtPark(on, cause);
     theGate.seal(new Parked());
-    return { state: "parked" };
+    // No message resumes a run at its cap, nor one waiting on an approval whose harness takes none before its turn ends.
+    const messagesWait = cause === "cap" || cause === "refusal" || (cause === "approval" && !session?.steer);
+    return { state: "parked", ...(messagesWait ? { messagesWait: true as const } : {}) };
   }
 
   /** At a park for `cause`, before its seal: a pass whose spec keeps its computer (AdapterRunSpec.keptWords) has it kept
