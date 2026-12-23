@@ -26,8 +26,8 @@ claude-agent runs are unchanged.
 The frames are Claude's envelope with pi's own shapes inside; the hub's header says each one
 (`packages/serve/src/runner/adapters/pi-attach.ts`). Once, first: `{history, open, model?, truncated?, error?}`, the
 conversation's user, assistant and tool result messages from the journal. Then, live to every client, pi's events:
-`agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`. A turn
-from another terminal, the console, the API or a trigger looks the same as one's own. No streamed text: a message
+`agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`; and
+`background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger looks the same as one's own. No streamed text: a message
 reaches a client once its entry is committed.
 
 ## The door
@@ -46,7 +46,7 @@ reaches a client once its entry is committed.
 The run's front (`runner/codex-run-front.ts`) screens each pi client with the rules in `runner/pi-run-screen.ts`, read
 by the same code as Claude's (`runner/claude-run-screen.ts`, whose rules are unchanged).
 
-- **Out.** The hub's three frames alone, each built again from its own fields. Only the six events above, and only user,
+- **Out.** The hub's three frames alone, each built again from its own fields. Only the events above, and only user,
   assistant and tool result messages. Every message is redacted whole by the run's redactor, each one apart, and a
   history is checked whole once more: one a held value runs across goes as no history, with an error saying so. A
   message the redactor leaves no longer JSON, or a live frame past 4 MiB, goes in its shape with its words withheld,
@@ -63,11 +63,26 @@ by the same code as Claude's (`runner/claude-run-screen.ts`, whose rules are unc
 - An image, or any field beside the text: the run takes text alone from a terminal.
 - A turn past 20,000 characters, and one past 256 still waiting.
 
-## What is not built yet
+## Background commands
 
-Codex and Claude Code runs have these, and pi runs do not ([the checklist](adding-a-terminal.md) has a row for each).
+The run's loop looks after them as it does for a Codex or Claude Code run.
 
-- The agent is not told when a background command ends. It has to ask, with `bash_output` or `bash_list`.
-- A background command does not hold the run open. The run ends about 30 seconds after its last terminal leaves, and its
-  commands end with it.
-- An idle run with a terminal open does not pause. It keeps its runner until the terminal leaves.
+- **Its end is told once.** When a command the agent started ends, the run sends the agent a message: which command, how
+  it ended and its last output. It steers the turn in flight, or is the next turn. A `bash_output` or `bash_list` answer
+  that already said so is enough. The text goes in through pi's own steer and journal, since a pi run keeps its own
+  record.
+- **It holds the run.** A run with a command going stays open after its last terminal leaves, for up to an hour.
+- **The terminal counts them.** Every client is sent `{type: "background", tasks: [{task_id, description}]}` when the list
+  changes, and after its history when there are any. The footer shows how many. `bash_list` has the details.
+
+## Idle pause
+
+A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet left, gives up its runner and reads
+`idle_paused: true`. A command going keeps it from pausing.
+
+- `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation. Text
+  typed there is sent once the run is back.
+- A message from the console, the API or a trigger wakes it too.
+- A terminal that reconnects by itself does not wake it. Only a person's action does.
+- A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each later
+  claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
