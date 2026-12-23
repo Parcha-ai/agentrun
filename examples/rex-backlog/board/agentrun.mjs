@@ -18,7 +18,7 @@ export const isBusy = (run) =>
 export const questionOf = (run) => (run.pending?.kind === "question" ? run.pending : undefined);
 
 export class AgentRun {
-  /** `url` is a server's API, such as http://127.0.0.1:7340/v2. */
+  /** `url` is a server's API, up to and with its `/v2`. */
   constructor({ url, token }) {
     this.url = url;
     this.token = token;
