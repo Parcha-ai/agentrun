@@ -41,6 +41,10 @@ export function endedReason(state: FinalRunState): string {
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
+/** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
+ *  person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
+export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && refused === WITHDRAWN_BY_STOP);
+
 /** A runner's hold on a run: the epoch every write it makes for the run carries, until `until` (ms) unless renewed. `from`:
  *  the run's state before this claim (queued; parked: woken by a command or its wake_at; running: released, or its last
  *  claim lapsed). */

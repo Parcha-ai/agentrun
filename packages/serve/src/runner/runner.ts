@@ -14,7 +14,7 @@ import { hostname } from "node:os";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { type EntryId, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
-import { COMMAND_KINDS, type CommandSink, endedReason, sendCommand } from "./commands.js";
+import { COMMAND_KINDS, type CommandSink, refusedByEnd, sendCommand } from "./commands.js";
 import { COMPUTER_CALL } from "../computer-channel.js";
 import { COMPUTER_HAND_BACK, COMPUTER_TAKE_OVER } from "../computer-commands.js";
 import { HELD_COMMANDS } from "../computer-held.js";
@@ -1412,9 +1412,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  refused in that same write, which released the run (the store's rule for a write that makes a run final), said here
    *  from what the end refused. Nothing is taken after it (its claim is spent). */
   const releaseStopped = async (claim: Claim, stop: Command) => {
-    const reason = endedReason("stopped");
     for (const row of await store.commands(claim.runId, 0)) {
-      if (row.id !== stop.id && row.refused === reason) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason });
+      if (row.id !== stop.id && row.refused !== null && refusedByEnd(row.refused, "stopped")) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
     }
     await store.flush();
     await release(claim, {});
@@ -1812,9 +1811,8 @@ export function startRunner(options: RunnerOptions): Runner {
       if (isFinalRunState(end.state)) {
         // The write that made the run final refused its untaken rows itself, in that transaction (the store's rule), and
         // released the run: said here as the runner always said them. Nothing is taken after it (its claim is spent).
-        const reason = endedReason(end.state);
         for (const row of await store.commands(claim.runId, 0)) {
-          if (row.refused === reason) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason });
+          if (row.refused !== null && refusedByEnd(row.refused, end.state)) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
         }
         // The run's end (a normal completion among them) leaves no browser-released message behind for a follow-up (browser-wait-ended.ts).
         if (store.settings) await clearWaitEnded(store.settings, claim.runId, claim.epoch).catch(() => undefined);
