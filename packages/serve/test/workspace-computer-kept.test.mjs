@@ -2966,6 +2966,18 @@ test("a synced folder is copied while its computer stays in use, before the fina
   assert.equal(await a.finalSync.copy(), undefined);
 });
 
+test("a copy before the look-back that the disk never answers leaves the computer's calls answering: one that changes the folder fails at once, not queued behind the copy", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(4);
+  one.account.computer.plant.file("/workspace/answer.txt", "the job's\n");
+  let asked = false;
+  one.disk.putObject = () => ((asked = true), new Promise(() => {}));
+  void a.finalSync.copy();
+  const { until } = await import("./runner-support.mjs");
+  await until(() => asked, "the copy waits on the disk");
+  await assert.rejects(a.syncProject(), /could not be durably synchronized/);
+});
+
 test("a park after a final sync that landed, whose keep's own sync never answers, keeps nothing once the final sync's bound passes: the computer goes as at the run's end, the park never held", async (t) => {
   const { FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
   const one = await syncedServer();

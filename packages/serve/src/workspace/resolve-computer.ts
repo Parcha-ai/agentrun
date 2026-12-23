@@ -407,6 +407,9 @@ export type StartedComputer = {
    *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
    *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
   readonly final?: () => Promise<Result<void>>;
+  /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked before it answers fails at
+   *  once, as during `final`, which is still to come. */
+  readonly copy?: () => Promise<Result<void>>;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -848,8 +851,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         const synced = syncOf(held, mark, told.runId);
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
-      // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
-      // answered fails at once, never queued behind one its hook left at its deadline.
+      // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one, or the
+      // copy before a look-back, has not answered fails at once, never queued behind one its hook left at its deadline.
       const guarded = sync ? finalGuarded(sync) : undefined;
       sync = guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
@@ -893,6 +896,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         computer,
         sync: guarded.sync,
         final: guarded.final,
+        copy: guarded.copy,
         async release() {
           if (guarded.made()) return launched.release();
           const synced = await guarded.final();

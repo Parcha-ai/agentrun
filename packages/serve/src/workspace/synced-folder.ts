@@ -436,13 +436,17 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
  *  waiting behind it in the queue: its hook returns at its deadline, so a sync asked after that is asked behind one left
  *  there, and would wait as long as it does (a park's keep, a moved project's capture at the run's end: its settle's
  *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
- *  run. `made`: whether the final one was made, so the release after it makes none. */
-export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
+ *  run. `copy`: one made before the run's look-back, its hook bounded the same way, so a look-back's call that asks a
+ *  sync while it has not answered fails at once too; the final one still waits behind it, to its own deadline. `made`:
+ *  whether the final one was made, so the release after it makes none. */
+export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
   let made: Promise<Result<void>> | undefined;
-  let answered = false;
+  let unanswered = 0;
+  const bounded = () => (unanswered++, sync().finally(() => void unanswered--));
   return {
-    sync: async (asked) => (made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : sync(asked)),
-    final: () => (made ??= sync().finally(() => void (answered = true))),
+    sync: async (asked) => (unanswered > 0 ? fail("refused", "the last copy of the run's folder has not answered, so a sync after it would wait behind it") : sync(asked)),
+    copy: bounded,
+    final: () => (made ??= bounded()),
     made: () => made !== undefined,
   };
 }

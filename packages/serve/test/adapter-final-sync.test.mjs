@@ -14,6 +14,7 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
 const { FOLDER_SYNC_FAILED } = await import("../dist/timeline/index.js");
 const { viewOverStore } = await import("../dist/store-view.js");
+const { StoreDeadline } = await import("../dist/store/store.js");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);
@@ -124,6 +125,94 @@ test("a run with no look-back makes its final sync alone", async (t) => {
   const plain = await lookedBack(t, () => assert.fail("no copy before it"), false);
   assert.deepEqual(plain.order, [["sync", "working"]]);
   assert.ok(!("folder_sync_failed" in plain.after));
+});
+
+/** A run with a look-back whose folder's copy, asked for the `n`th time, answers `copy(n, server)`, `fails` picking the
+ *  one journal commit that runs past the store's deadline: its row once it is out of working and released, how often the
+ *  copy was asked, what the end-of-run step was asked for (a cut run's rows, or its look-back), how many commits
+ *  failed, and what a reader is served. */
+async function copiedUnder(t, copy, fails = () => false) {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const suite = suiteTools();
+  const spec = piAdapterSpec({ script: [{ say: "done" }], tools: suite.tools, hooks: quiet });
+  let copies = 0;
+  const steps = [];
+  let faults = 0;
+  const loop = createAdapterLoop(async (claim, run) => {
+    const life = hostLifecycle();
+    const finalSync = { provider: "daytona", copy: () => copy(++copies, opened.server), sync: async () => ({ ok: true, value: undefined }) };
+    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, deadlineMs: 5_000 });
+    return { ...(await spec(claim, run)), agentId: "agent-1", endOfRun: async ({ cut }) => void steps.push(cut ?? "look-back"), lifecycle: life };
+  }, { restartLimit: MAX_RESTARTS });
+  const journalOf = (journal) => new Proxy(journal, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      if (key !== "commit") return value.bind(target);
+      return (batches, ...rest) => (faults === 0 && fails(batches) ? (faults++, Promise.reject(new StoreDeadline(10_000))) : value.call(target, batches, ...rest));
+    },
+  });
+  const store = new Proxy(opened.runners[0], {
+    get(target, key) {
+      if (key === "journal") return (claim) => journalOf(target.journal(claim));
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING, interruptBackoffMs: 20 });
+  t.after(() => runner.close());
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
+  }, "the run ended and released", 20_000);
+  const read = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
+  return { row, read, copies, steps, faults };
+}
+
+test("a stop taken while the folder is copied before the look-back ends the run stopped, with no look-back", async (t) => {
+  const stopped = await copiedUnder(t, async (_n, server) => {
+    await server.command("run-1", { kind: "stop" });
+    // The copy answers well after the runner took the stop (its commands are read every 30 ms).
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return { ok: true, value: undefined };
+  });
+  assert.equal(stopped.row.state, "stopped", JSON.stringify(stopped.row));
+  assert.deepEqual(stopped.steps, ["stopped"], "the step asked only for what a stopped run keeps");
+});
+
+test("a failed copy's note the store could not take hands the run back before its end is read: the next claim copies again and says it", async (t) => {
+  const lost = { ok: false, error: { code: "unavailable", message: "the disk is away" } };
+  const said = await copiedUnder(t, async () => lost, (batches) => batches.flat().some((write) => JSON.stringify(write).includes(FOLDER_SYNC_FAILED)));
+  assert.equal(said.faults, 1, "the note's commit ran past its deadline once");
+  assert.equal(said.copies, 2, "copied again by the claim that resumed the run");
+  assert.equal(said.row.state, "ended", JSON.stringify(said.row));
+  assert.deepEqual(said.steps, ["look-back"]);
+  assert.equal(said.read.folder_sync_failed?.reason, "failed");
+});
+
+test("a copy before the look-back that never answers holds no call of the look-back: a sync asked after it fails at once, the final one waits its turn, and a copy that answered lets both run", async () => {
+  const { syncOf, finalGuarded } = await import("../dist/workspace/synced-folder.js");
+  let answer;
+  const guarded = finalGuarded(syncOf({ folder: { sync: () => new Promise((resolve) => (answer = () => resolve({ ok: true, value: { put: 0, mkdir: 0 } }))) } }));
+  const copied = guarded.copy();
+  assert.equal((await guarded.sync()).ok, false, "never queued behind it");
+  assert.equal(guarded.made(), false, "the final one is still to come");
+  let landed = false;
+  const last = guarded.final().then((synced) => ((landed = true), synced));
+  await until(() => answer, "the copy asked");
+  assert.equal(landed, false);
+  const first = answer;
+  first();
+  assert.equal((await copied).ok, true);
+  await until(() => answer !== first, "the final one asked once the copy answered");
+  answer();
+  assert.equal((await last).ok, true);
+  const after = guarded.sync();
+  const third = answer;
+  await until(() => answer !== third, "a sync after both runs");
+  answer();
+  assert.equal((await after).ok, true);
 });
 
 /** A run that captures a moved project at its end, its synced folder's syncs through the real queue (synced-folder.ts
