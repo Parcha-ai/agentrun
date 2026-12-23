@@ -2721,7 +2721,7 @@ export class HostedProvider implements ComputerProvider {
 			const found = await this.#own(ref);
 			if (!found.ok) return found;
 			// A machine on its way out (past its deadline or released, the vendor still deleting it) is gone, not merely stopped.
-			if (found.value.state === "gone") return stood(this.#fail("gone", `${ref.name} passed its deadline or was released: it is going`), standingOf(found.value));
+			if (found.value.state === "gone") return notRunning(this.#fail("gone", `${ref.name} passed its deadline or was released: it is going`), found.value);
 			if (found.value.state !== "running") return stood(this.#fail("refused", `${ref.name} is ${found.value.state}, not running: its daemon does not run`), standingOf(found.value));
 			const fresh = await this.#open(ref);
 			if (!fresh.ok) return fresh;
@@ -2821,7 +2821,7 @@ export class HostedProvider implements ComputerProvider {
 				return this.#fail("exists", endedWords(ref.name));
 			}
 			const woke = machine.state === "stopped" && machine.parked;
-			if (!woke && machine.state !== "running") return stood(this.#fail("gone", `${ref.name} is ${machine.state}: its processes are gone, so attach does not start it again`), standingOf(machine));
+			if (!woke && machine.state !== "running") return notRunning(this.#fail("gone", `${ref.name} is ${machine.state}: its processes are gone, so attach does not start it again`), machine);
 			const attached = await this.#checked(machine, signal, lease, !retry, onParking, daemonVersion);
 			if (attached.ok || !woke) return attached;
 			// A failed attach that woke it leaves it paused again, even on abort, while this attach still holds it.
@@ -3439,13 +3439,20 @@ export async function foundBy(host: MachineHost, what: string, labels: Record<st
 /** What a machine that does not run is, for ComputerError.standing; undefined for one that runs, or that is being
  *  deleted (gone with no why). */
 const standingOf = (machine: Machine): ComputerError["standing"] => {
-	if (machine.state === "gone") return machine.why === undefined ? undefined : "failed";
+	if (machine.state === "gone") return goingAway(machine) ? undefined : "failed";
 	if (machine.state === "stopped") return machine.parked ? "paused" : "stopped";
 	return machine.state === "starting" ? "starting" : undefined;
 };
 
 /** `failed`, saying what its machine is (ComputerError.standing), where that is known. */
 const stood = (failed: Result<never>, standing: ComputerError["standing"]): Result<never> => (failed.ok || standing === undefined ? failed : { ok: false, error: { ...failed.error, standing } });
+
+/** Whether the vendor is deleting `machine`, or has: it reads gone with no why (a failed machine is gone with its why). */
+const goingAway = (machine: Machine): boolean => machine.state === "gone" && machine.why === undefined;
+
+/** `failed` with code gone, saying what its `machine` is: one being deleted is a confirmed deletion, which no caller waits
+ *  for; any other by standingOf. */
+const notRunning = (failed: Result<never>, machine: Machine): Result<never> => (!failed.ok && goingAway(machine) ? { ok: false, error: { ...failed.error, goneReason: "provider_deleted" } } : stood(failed, standingOf(machine)));
 
 /**
  * The host's get of one machine, bounded by ms, a packed host's labels unpacked: a machine the vendor reports as not
@@ -3531,7 +3538,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 	const read = async (): Promise<ComputerError | undefined> => {
 		const got = await readMachine(host, ref.id, requestMs, closing.signal);
 		// Gone with no why is being deleted; a failed machine (gone with its why) keeps the client's own answer.
-		if (got.ok && (got.value === undefined || (got.value.state === "gone" && got.value.why === undefined)) && deleted === undefined && !closing.signal.aborted) {
+		if (got.ok && (got.value === undefined || goingAway(got.value)) && deleted === undefined && !closing.signal.aborted) {
 			const how = got.value === undefined ? `${label} no longer has it` : `${label} reads it going`;
 			deleted = { code: "gone", goneReason: "provider_deleted", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
 			// Every call still waiting on the transport settles now, with these words, as later ones do.

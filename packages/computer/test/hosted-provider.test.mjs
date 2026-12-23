@@ -2196,8 +2196,9 @@ test("a connect or an attach that fails says in a field what the machine is: fai
 		parked = false;
 	}
 	const ref = made(await create(maker));
-	fake.vanish(ref.id, "hang");
-	assert.equal((await provider.connect(ref)).error.standing, undefined, "one that is gone with no why is said by its code alone");
+	fake.machines.get(ref.id).state = "gone";
+	const going = (await provider.connect(ref)).error;
+	assert.deepEqual([going.code, going.goneReason, going.standing], ["gone", "provider_deleted", undefined], "one that is gone with no why is being deleted: no caller waits for it");
 });
 
 test("passing up a confirmed deletion in new words keeps its reason while the code is gone", () => {

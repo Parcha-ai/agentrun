@@ -250,6 +250,7 @@ for (const [name, at, answer_, deleted] of [
   ["its vendor says it failed", "connect", err("gone", { standing: "failed" }), true],
   ["its vendor stopped it", "connect", err("refused", { standing: "stopped" }), true],
   ["its vendor no longer has it", "attach", err("not_found"), true],
+  ["its vendor is still deleting it", "connect", err("gone", { goneReason: "provider_deleted" }), true],
   ["it is not this run's", "connect", err("not_found", { standing: "other" }), false],
   ["another claim holds it", "attach", err("refused", { standing: "other" }), false],
 ]) {
