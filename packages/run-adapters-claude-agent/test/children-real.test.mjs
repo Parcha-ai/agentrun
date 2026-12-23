@@ -182,22 +182,33 @@ for (const cut of ['after', 'during']) {
   });
 }
 
-test('a call of a sub-agent stopped while the gate looks at it is not run', { skip, timeout: 60_000 }, async (t) => {
-  let asking, answered;
-  const asked = new Promise((resolve) => (asking = resolve));
-  const w = await world(t, async (who, k) => {
-    if (who !== MAIN) return lookupBy('x');
-    if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
-    if (!w.stopping) return (w.stopping = true), await asked, { tool: { name: 'TaskStop', input: { task_id: w.children().get('a').id } } };
-    await until(() => answered);
-    return { text: 'stopped it' };
-  }, { gate: async () => (asking(), await until(() => w.children().get('a').state === 'idle'), setTimeout(() => (answered = true), 200), 'allow') });
-  const a = await w.open();
-  await a.send('go');
-  await completed(a);
-  assert.deepEqual([w.gated.length, w.ran, w.children().get('a').failed], [1, [], true]);
-  await a.close();
-});
+for (const more of [false, true]) {
+  test(`a call of a sub-agent stopped while the gate looks at it is not run${more ? ', also once it has new work' : ''}`, { skip, timeout: 60_000 }, async (t) => {
+    let asking, answered;
+    const asked = new Promise((resolve) => (asking = resolve));
+    const states = () => w.events.filter((e) => e.type === 'child').map((e) => e.state);
+    const w = await world(t, async (who, k) => {
+      const { id } = w.children().get('a') ?? {};
+      if (who !== MAIN) return k === 0 ? lookupBy('old') : k === 1 ? (await until(() => answered), lookupBy('new')) : { text: 'child done' };
+      if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+      if (!w.stopping) return (w.stopping = true), await asked, { tool: { name: 'TaskStop', input: { task_id: id } } };
+      if (more && !w.sent) return (w.sent = true), send(id);
+      await until(() => answered);
+      return { text: 'main done' };
+    }, { gate: async ({ args }) => {
+      if (args.q === 'new') return 'allow';
+      asking();
+      await until(() => states().includes('idle') && (!more || states().at(-1) === 'running'));
+      setTimeout(() => (answered = true), 200);
+      return 'allow';
+    } });
+    const a = await w.open();
+    await a.send('go');
+    await completed(a);
+    assert.deepEqual([w.ran, w.children().get('a').failed], more ? [['new'], false] : [[], true]);
+    await a.close();
+  });
+}
 
 test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (who, k) => {

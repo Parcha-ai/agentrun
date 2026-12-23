@@ -158,9 +158,10 @@ export class Children<T> {
     this.deps.ctx.live({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), ...(record.callId ? { callId: record.callId } : {}), ...(record.title ? { title: record.title } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), state, ...(failed === undefined ? {} : { failed }) });
   }
 
-  /** Whether a sub-agent works now. */
-  working(id: string): boolean {
-    return this.known.get(id)?.state === 'running';
+  /** The run of a sub-agent that works now (the CLI's id, a new one each time it is sent work). */
+  running(id: string): string | undefined {
+    const child = this.known.get(id);
+    return child?.state === 'running' ? child.record.run : undefined;
   }
 
   private keep(child: Child<T>, change: Partial<ChildRecord>): void {
