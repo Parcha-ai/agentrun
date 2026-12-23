@@ -6,6 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
+import { MEDIA_MAX_CALLS } from "../dist/runner/media-failure.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -15,7 +16,7 @@ import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs"
 // that names none, so the job is held at the operator's price and nothing leaves the test.
 mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
-async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal } = {}) {
+async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal, deadlineMs } = {}) {
   const launcher = join(await scratch(t), "launch");
   await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
   withEnv(t, {
@@ -40,7 +41,7 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
     model_key: "fake-run-key",
     max_cost_usd: max,
   }), 202);
-  const { pages, rows } = await follow(api, body.run_id, ["completed", "failed"]);
+  const { pages, rows } = await follow(api, body.run_id, ["completed", "failed"], { deadlineMs });
   assert.equal((await store.runs.launch(body.run_id)).body.learning, undefined);
   const { body: run } = await answered(api("GET", `/runs/${body.run_id}`), 200);
   assert.equal(run.status, status, JSON.stringify(run.error));
@@ -308,6 +309,57 @@ for (const { name, kind, usd, private: secret, code, fal, ends, cause = "refused
     assert.equal(end?.cause, cause, JSON.stringify(end));
     assert.ok(end?.mediaFailure?.kind, JSON.stringify(end));
     assert.equal(run.cost.usd, usd, `${name}: ${JSON.stringify(run.cost)} after ${asked.join(", ")}`);
+  });
+}
+
+// A program past the call limit ends as the caller's own, by the limit's name, with its count. What it made before stays:
+// the file it saved is served whole, and its one paid job is submitted and charged once. At the limit it completes.
+for (const over of [0, 1]) {
+  test(`a paid, saving program ${over ? "one call over the limit ends by the limit's name" : "at the call limit completes"}, its file kept and its job charged once`, async (t) => {
+    const original = globalThis.fetch;
+    const submits = [];
+    t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+      const { pathname } = new URL(url);
+      if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit", name: "Edit", category: "image-to-image" }], loading: false });
+      if (pathname === "/grep/fal/upload") {
+        return typeof init.body === "string" ? new Response(PNG, { headers: { "content-type": "image/png" } })
+          : Response.json({ url: "https://cdn.fal.media/example.png", content_type: "image/png", size_bytes: PNG.length });
+      }
+      if (pathname === "/fal-submit/demo/edit") {
+        submits.push(pathname);
+        return Response.json({ request_id: "request-" + submits.length }, { headers: { "x-litellm-response-cost": "0.125" } });
+      }
+      if (pathname.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+      if (pathname.startsWith("/fal-requests/demo/edit/requests/request-")) return Response.json({ text: "made" });
+      return new Response(null, { status: 404 });
+    });
+    const { run, end, rows, api, runId } = await start(t, `
+      const file = await media.upload({file_id:"example"});
+      const saved = await media.save({file, path:"media/kept.png"});
+      await media.run({model:"demo/edit",input:{prompt:"private"}});
+      for (let i = 3; i < ${MEDIA_MAX_CALLS + over}; i++) await media.list({});
+      return saved.path;
+    `, {}, { status: over ? "failed" : "completed", deadlineMs: 180_000 }); // the whole script allowance: a pass per call
+    if (over) {
+      assert.equal(run.error.code, "media_failed");
+      assert.equal(run.error.retryable, false);
+      assert.deepEqual(run.error.details, { reason: "refused" });
+      assert.ok(run.error.message.includes(`limit of ${MEDIA_MAX_CALLS} media calls: ${MEDIA_MAX_CALLS} finished`), run.error.message);
+      assert.doesNotMatch(run.error.message, /on our side|private/);
+      assert.equal(end.cause, "refused");
+      assert.deepEqual(end.mediaFailure, { kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: MEDIA_MAX_CALLS });
+    } else {
+      assert.equal(run.result.output, "media/kept.png");
+    }
+    assert.equal(submits.length, 1);
+    assert.equal(run.cost.usd, 0.125);
+    assert.deepEqual(rows.filter((row) => row.kind === "phase" && row.usage).map((row) => row.usage.usd), [0.125]);
+    const { body: listed } = await answered(api("GET", `/runs/${runId}/files`), 200);
+    assert.equal(listed.files.find((one) => one.path === "media/kept.png")?.size_bytes, PNG.length, JSON.stringify(listed));
+    await answered(api("GET", `/runs/${runId}/files/media/kept.png`), 200);
   });
 }
 

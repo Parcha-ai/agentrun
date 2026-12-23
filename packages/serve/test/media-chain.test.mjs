@@ -204,13 +204,41 @@ test("the VM budget survives a lost claim and a paid wait does not consume anoth
   const first = await f.claim(chain);
   const passes = () => f.history.filter(e => e.type === "script").length;
   assert.ok(passes() > 0);
-  f.history.push({ type: "script", remaining: 0 });
+  f.history.push({ type: "script", remaining: 0, allowance: f.history.findLast(e => e.type === "script").allowance });
   const consumed = passes();
   const waiting = await f.claim(chain, first.wakeAt - 1);
   assert.equal(waiting.state, "parked");
   assert.equal(passes(), consumed);
   await assert.rejects(f.claim(chain, first.wakeAt), /time exhausted/);
   assert.equal(f.submits.length, 1);
+});
+
+// A run started by a build that recorded no allowance, and allowed 32 calls in 90 s, resumes on this one: its answers
+// replay, its used time stays used, and it gets the rest of today's allowance once, however often it is claimed again.
+test("a program started under the smaller allowance resumes past its old limit and gains the difference once", async () => {
+  const f = fixture();
+  const code = `const file = await media.upload({file_id: "photo"})
+    await media.run({model: "demo/edit", input: {frame: file}})
+    for (let i = 2; i < 40; i++) await media.list({})
+    return "done"`;
+  const first = await f.claim(code);
+  assert.equal(first.state, "parked");
+  const allowance = f.history.findLast(e => e.type === "script").allowance;
+  const used = 89_000;
+  for (const entry of f.history) if (entry.type === "script") delete entry.allowance;
+  f.history.push({ type: "script", remaining: 90_000 - used });
+  const from = f.history.length;
+  assert.deepEqual(await f.claim(code, first.wakeAt), { state: "ended", output: "done" });
+  assert.equal(f.history.filter(e => e.type === "answer").length, 40);
+  assert.equal(f.submits.length, 1);
+  const spent = f.history.slice(from).filter(e => e.type === "script");
+  assert.ok(spent[0].remaining <= allowance - used && spent[0].remaining >= allowance - used - 10_000, JSON.stringify(spent[0]));
+  assert.ok(spent.every((e, i) => e.allowance === allowance && e.remaining <= allowance - used - Math.floor(i / 2)));
+  // Claimed again from its middle, and once more after an entry of the older build: nothing is granted twice.
+  const middle = f.history.slice(0, from + spent.length);
+  middle.push({ type: "script", remaining: 0 });
+  f.history.splice(0, f.history.length, ...middle.filter(e => e.type !== "answer" || e.record.index < 20));
+  await assert.rejects(f.claim(code, first.wakeAt), /time exhausted/);
 });
 
 

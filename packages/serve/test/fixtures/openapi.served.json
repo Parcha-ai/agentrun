@@ -68937,7 +68937,7 @@
                 "maxLength": 65536
               }
             },
-            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most 64 media calls, and each of the five counts as one. Selected files go to fal.",
             "x-agentrun-serve": "mediaprogram/1"
           },
           "revision": {
@@ -76428,7 +76428,7 @@
                 "maxLength": 65536
               }
             },
-            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most 64 media calls, and each of the five counts as one. Selected files go to fal.",
             "x-agentrun-serve": "mediaprogram/1"
           },
           "model_key": {
@@ -76706,7 +76706,7 @@
                 "maxLength": 65536
               }
             },
-            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+            "description": "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. One program makes at most 64 media calls, and each of the five counts as one. Selected files go to fal.",
             "x-agentrun-serve": "mediaprogram/1"
           },
           "limits": {

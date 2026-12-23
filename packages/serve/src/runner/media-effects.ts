@@ -14,7 +14,8 @@ import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, t
 
 export type MediaEntry =
   | { type: "start"; until: number; fingerprint: string }
-  | { type: "script"; remaining: number }
+  // `allowance`: the program's whole script time when the entry was written, absent before it was recorded (BASE_SCRIPT_MS).
+  | { type: "script"; remaining: number; allowance?: number }
   | { type: "overrun" }
   | { type: "pins"; pins: MediaPin[] }
   | { type: "save"; index: number; digest: string; path: string; ref: string }
@@ -40,6 +41,12 @@ export interface MediaHost {
 
 type Catalog = { models: Array<Record<string, JsonValue>>; loading: boolean; next_cursor?: string; note?: string };
 const INPUT_BYTES = 50 * 1024 * 1024;
+/** One program's whole script time, across every pass and claim. Each call replays the program once, so this follows
+ *  MEDIA_MAX_CALLS: about 2.8 s a call. */
+const SCRIPT_MS = 180_000;
+/** The allowance of a program whose history names none. It gets the difference when it resumes, so its later calls
+ *  have the same time as a new program's. */
+const BASE_SCRIPT_MS = 90_000;
 
 // A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
 // answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
@@ -187,18 +194,20 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
   const fingerprint = createHash("sha256").update(JSON.stringify([program.language ?? "javascript", program.code])).digest("hex");
   if (start && start.fingerprint !== fingerprint) throw new Error("Media program diverged.");
   if (!start) await host.persist({ type: "start", until, fingerprint });
-  let remaining = history.findLast((entry) => entry.type === "script")?.remaining ?? 90_000;
+  const spent = history.filter((entry) => entry.type === "script");
+  const allowed = spent.findLast((entry) => entry.allowance !== undefined)?.allowance ?? (spent.length ? BASE_SCRIPT_MS : SCRIPT_MS);
+  let remaining = (spent.at(-1)?.remaining ?? SCRIPT_MS) + Math.max(0, SCRIPT_MS - allowed);
   // Debit a whole pass before entering the VM. A lost claim cannot reset the allowance.
   // On a clean exit return the unused part. Network and queue time use the outer deadline.
   async function execute(): Promise<MediaStep> {
     const budget = Math.min(10_000, remaining, until - now());
     if (budget < 1) throw new Error("Media program time exhausted.");
-    await host.persist({ type: "script", remaining: remaining - budget });
+    await host.persist({ type: "script", remaining: remaining - budget, allowance: SCRIPT_MS });
     const before = performance.now();
     const next = await runMediaProgram(program, records, host.signal, budget);
     remaining -= Math.max(1, Math.ceil(performance.now() - before));
     if (remaining < 0 || now() >= until) throw new Error("Media program time exhausted.");
-    await host.persist({ type: "script", remaining });
+    await host.persist({ type: "script", remaining, allowance: SCRIPT_MS });
     return next;
   }
   const records: MediaRecord[] = [];

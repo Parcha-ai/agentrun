@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { MEDIA_MAX_CALLS, mediaDeclarations, runMediaProgram } from "../dist/runner/media-program.js";
+import { MEDIA_MAX_CALLS } from "../dist/runner/media-failure.js";
+import { mediaDeclarations, runMediaProgram } from "../dist/runner/media-program.js";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
 
 const signal = new AbortController().signal;
@@ -185,15 +186,31 @@ test("invalid controls, sources, file paths and payloads never produce an intent
 });
 
 test("the bounds apply to a replayed prefix, new calls and returned JSON", async () => {
-  const query = "await media.list({})";
-  const one = record(await pending({ code: query }), page);
-  const records = Array.from({ length: MEDIA_MAX_CALLS }, (_, i) => ({ ...one, index: i + 1 }));
-  const program = { code: `for (let i = 0; i <= ${MEDIA_MAX_CALLS}; i++) ${query}` };
-  await assert.rejects(runMediaProgram(program, records, signal), /call limit/);
   await assert.rejects(runMediaProgram({ code: 'return "a".repeat(300000)' }, [], signal), /byte limit/);
   await assert.rejects(runMediaProgram({ code: 'return await media.run({model:"demo",input:{foo:"a".repeat(300000)}})' }, [], signal), problem("arguments"));
   await assert.rejects(runMediaProgram({ code: 'let a = []; for(let i=0; i<40; i++) a = [a]; return a;' }, [], signal), /nesting limit/);
 });
+
+const listing = {
+  javascript: (calls) => `for (let i = 0; i < ${calls}; i++) { try { await media.list({}) } catch {} }\nreturn "done"`,
+  python: (calls) => `for i in range(${calls}):\n    try:\n        await media.list()\n    except Exception:\n        pass\nreturn "done"`,
+};
+for (const [language, code] of Object.entries(listing)) {
+  test(`${language}: a program at the call limit completes, and one more call ends it by the limit's name`, async () => {
+    const one = record(await pending({ language, code: code(1) }), page);
+    const answered = (count) => Array.from({ length: count }, (_, i) => ({ ...one, index: i + 1 }));
+    assert.equal((await pending({ language, code: code(MEDIA_MAX_CALLS) }, answered(MEDIA_MAX_CALLS - 1))).index, MEDIA_MAX_CALLS);
+    assert.deepEqual(await runMediaProgram({ language, code: code(MEDIA_MAX_CALLS) }, answered(MEDIA_MAX_CALLS), signal), { status: "complete", value: "done" });
+    // The program's own try/catch does not continue past it.
+    const over = { language, code: code(MEDIA_MAX_CALLS + 1) };
+    for (const count of [MEDIA_MAX_CALLS, MEDIA_MAX_CALLS + 1]) {
+      await assert.rejects(runMediaProgram(over, answered(count), signal), (error) => {
+        assert.deepEqual(error.reason, { kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: count });
+        return true;
+      });
+    }
+  });
+}
 
 test("a script host that disappears after admission has a specific error without the launcher path", async () => {
   const previous = process.env[SCRIPT_JAIL_PATH_ENV];

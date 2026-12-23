@@ -9,11 +9,10 @@ import { Compile } from "typebox/compile";
 import { canonicalArgs } from "../approval-card.js";
 import { runPython } from "./codemode-python.js";
 import { runScript } from "./meta-tools.js";
-import { MediaProblem } from "./media-failure.js";
+import { MEDIA_MAX_CALLS, MediaProblem } from "./media-failure.js";
 import { scriptJailOf, type ScriptLanguage } from "./script-jail.js";
 
 export const MEDIA_BINDING_VERSION = 1;
-export const MEDIA_MAX_CALLS = 32;
 const PASS_MS = 10_000;
 const CODE_BYTES = 64 * 1024;
 const VALUE_BYTES = 256 * 1024;
@@ -163,7 +162,8 @@ function bounded(value: unknown, argument = false): void {
 }
 
 function callOf(index: number, kind: MediaKind, args: unknown): MediaCall {
-  if (index > MEDIA_MAX_CALLS) throw new Error("Media program exceeds the call limit.");
+  // Every earlier call was answered: a call is asked for only once the ones before it are recorded.
+  if (index > MEDIA_MAX_CALLS) throw new MediaProblem({ kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: index - 1 });
   bounded(args, true);
   if (!checks.get(kind)?.args.Check(args)) throw new MediaProblem({ kind: "arguments" });
   if (kind === "upload" && typeof args === "string") {
@@ -197,7 +197,7 @@ export async function runMediaProgram(program: MediaProgram, records: readonly M
   if (typeof code !== "string" || !code.trim() || Buffer.byteLength(code) > CODE_BYTES) throw new Error("Expected a nonempty media program up to 64 KiB.");
   if (language !== "javascript" && language !== "python") throw new Error("Unsupported media program language.");
   if (!Number.isSafeInteger(ms) || ms < 1) throw new Error("Media program time exhausted.");
-  if (records.length > MEDIA_MAX_CALLS) throw new Error("Media program exceeds the call limit.");
+  if (records.length > MEDIA_MAX_CALLS) throw new MediaProblem({ kind: "call_limit", limit: MEDIA_MAX_CALLS, finished: records.length });
   if (scriptJailOf().mode !== "required") throw new MediaProblem({ kind: "jail" });
   const budget = Math.min(PASS_MS, ms);
   // The script's own error, told only when its code threw or failed to parse (ScriptErrorSink): a runner, jail or time
