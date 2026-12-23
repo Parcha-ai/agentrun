@@ -886,6 +886,33 @@ refuses every call and its process exits. Set the platform's grace period above 
 throughout. The switch is refused on SQLite. What is checked only once the new server holds the store (a seal key that
 is not the store's, a migration `AGENTRUN_MIGRATE=auto` applies) can still fail after the old server has gone.
 
+### Several servers on one store (Postgres)
+
+With `AGENTRUN_SHARED_STORE=1` on each of them, several servers serve one Postgres store at once behind one address. A
+request may reach any of them: what one takes the others read, and an `Idempotency-Key` sent to two of them starts one
+run. One that stops or dies leaves the others serving.
+
+- **What it needs.** `AGENTRUN_API_ONLY=1`, `--no-runner` with the runners started apart, `AGENTRUN_TOKEN` or
+  `AGENTRUN_TOKENS` and `AGENTRUN_SEAL_KEY` the same on each, the runs' folders on Archil, and `AGENTRUN_MIGRATE=off`
+  with the migrations applied before the start. A start that lacks one is refused, and says which.
+- **Scripts** (`POST /v2/scripts`). A script runs on the server that took it, and its id says which: another that gets
+  its answer or its stop passes the request on, over plain HTTP to that server's own address (the one it is bound to, or
+  its IPv4 address, one in `AGENTRUN_RUNNER_HOSTS` first). The servers must reach each other on their port, so one
+  that listens on loopback alone refuses a script, 501 `unsupported_here`: start it with `--listen 0.0.0.0`. The limits on
+  how many run at once are each server's. A server that stops takes its scripts with it, past its drain.
+- **Deploys.** Set `AGENTRUN_HANDOFF=1` too. A server sent SIGTERM drains as above, and leaves its callers to
+  another server once that one answers them, not while it still starts.
+- **Turning it on or off.** Each server holds the store's owner lock shared. One with the switch off, or a build from
+  before it, holds the lock alone: it waits for every sharing server to stop, and they wait for it, so the two kinds never
+  serve together. Turn it on with one server first, then add the second. To turn it off, or to go back to a build from
+  before it, go down to one server first: of two that each want the store alone, the second exits after its wait.
+- **A server that dies during a request** holds that request's `Idempotency-Key` for up to 30 s: a retry meanwhile is
+  answered 409 `idempotency_in_progress`, and after that does the work.
+- **Paired computers.** A server that reserves any (`AGENTRUN_EMBEDDED_GRANT`, `AGENTRUN_EMBEDDED_GRANTS`) cannot share its
+  store yet, and its start is refused: only the server a paired computer is connected to knows that it is.
+- **Connections.** Each server opens its own pools: count `AGENTRUN_STORE_POOL_SIZE` and a few more for each against the
+  database's limit.
+
 A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
 `AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
 `AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.
@@ -5791,8 +5818,9 @@ serves these routes alone:
   (`POST /scripts/{id}/answers`, `{n, ok, value}` or `{n, ok: false, message}`); this server answers none of the calls
   and holds nothing of the backend's. `DELETE /scripts/{id}`, or the stream's close, kills the script. 8 scripts run
   at once (computers_code's among them) and 2 of one workspace's (`429 too_many_scripts`); in a workspace a script is
-  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: a deployment of more
-  than one server routes a script's requests to the one that holds it. The server's own token alone, sent for no
+  its own, another's id the `404` a missing one gets. The scripts are held in the server's memory: of [several
+  servers on one store](#several-servers-on-one-store-postgres), any passes a script's requests on to the one that holds
+  it. The server's own token alone, sent for no
   person;
 - `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
