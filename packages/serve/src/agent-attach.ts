@@ -18,9 +18,9 @@ import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
-import type { AttachCli, Claim, Store } from "./store/store.js";
+import type { Claim, Store } from "./store/store.js";
 
-import { ATTACH_CLIS, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
+import { ATTACH_CLIS, type AttachCli, attachSlot, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
 import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
 
@@ -49,17 +49,19 @@ export async function putAgentAttach(store: AgentAttachStore, sealKey: Buffer, c
   if (!TOKEN.test(handover.token)) throw new Error("a hand-over's token is not a session's token");
   if (!(Number.isInteger(handover.port) && handover.port > 0 && handover.port < 65_536)) throw new Error("a hand-over's port is not a port");
   if (handover.host !== undefined && !isLiveHost(handover.host)) throw new Error("a hand-over's host is not a host");
-  const sealed = sealColumn(sealKey, sealedAt.agentAttach(claim.runId, handover.cli), handover.token);
-  return store.agentAttaches.put(claim, { cli: handover.cli, port: handover.port, sealed, ...(handover.host !== undefined ? { host: handover.host } : {}) });
+  const slot = attachSlot(handover.cli);
+  const sealed = sealColumn(sealKey, sealedAt.agentAttach(claim.runId, slot), handover.token);
+  return store.agentAttaches.put(claim, { cli: slot, port: handover.port, sealed, ...(handover.host !== undefined ? { host: handover.host } : {}) });
 }
 
 /** Run `runId`'s live session for `cli`, its token opened, or undefined (none, or a row that does not read: never a throw). */
 export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, runId: string, cli: AttachCli): Promise<AttachHandover | undefined> {
-  const row = (await store.agentAttaches.of(runId)).find((one) => one.cli === cli);
+  const slot = attachSlot(cli);
+  const row = (await store.agentAttaches.of(runId)).find((one) => one.cli === slot);
   if (!row || !(Number.isInteger(row.port) && row.port > 0 && row.port < 65_536) || (row.host !== undefined && !isLiveHost(row.host))) return undefined;
   let token: string;
   try {
-    token = unsealColumn(sealKey, sealedAt.agentAttach(runId, cli), row.sealed).toString("utf8");
+    token = unsealColumn(sealKey, sealedAt.agentAttach(runId, slot), row.sealed).toString("utf8");
   } catch {
     return undefined;
   }
