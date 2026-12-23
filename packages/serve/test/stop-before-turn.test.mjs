@@ -201,16 +201,18 @@ test("the stop's end that withdrew the message leaves the run claimable for noth
   assert.ok((await played.store.runs.claimable()).includes(RUN));
 });
 
-// Entries a claim writes with no turn begun (its fold's failure, a release's cut, a computer's mark, a fal delivery, a secret's
-// audit, a note, a browser's mark): the store reads past them, wider than the loop's own list (root-step.ts betweenTurnsKinds).
-const { betweenTurnsKinds, BROWSER_PREFIX } = await import("../dist/runner/root-step.js");
-const EXTRA = [...betweenTurnsKinds(), `${BROWSER_PREFIX}_charged`, `${BROWSER_PREFIX}s_unheld`, `${BROWSER_PREFIX}_session_ended`, `${BROWSER_PREFIX}_unheld_owed`];
-for (const kind of EXTRA) {
-  test(`a stop before the turn began withdraws the message though the root holds ${kind} after the last end`, async (t) => {
+// Any kind of entry the root holds after the last end but a turn's start is no turn: the message is withdrawn and said. A raise
+// before the turn and a cap pause among them. (Starts: turnStart, input, message, pi.user.)
+const STARTS = new Set([KINDS.turnStart, KINDS.input, KINDS.message, "pi.user"]);
+const OTHER = [...new Set([...Object.values(KINDS), "agentrun.folder_sync_failed", "agentrun.browser_charged", "agentrun.browsers_unheld", "agentrun.secret", "agentrun.computer_note", "agentrun.fal.delivery", "agentrun.tool_unmetered", "computer.off"])].filter((kind) => !STARTS.has(kind) && kind !== KINDS.end && kind !== KINDS.messageSending);
+for (const kind of OTHER) {
+  test(`a stop before a turn began withdraws the message though the root holds ${kind} after the last end`, async (t) => {
     const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [kind] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);
     assert.equal((await played.row()).state, "stopped");
     assert.equal(fate((await played.rows()).m1), "withdrawn");
   });
+}
+for (const kind of OTHER.slice(0, 5)) {
   test(`a turn that began and then wrote ${kind} still leaves a message waiting behind it to run next`, async (t) => {
     const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart] }, { message: "m1" }, { entries: [kind] }, { steer: "m2" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);
     assert.equal((await played.row()).state, "running");
@@ -218,3 +220,31 @@ for (const kind of EXTRA) {
     assert.deepEqual([fate(rows.m1), fate(rows.m2)], ["taken", "waiting"]);
   });
 }
+
+// A Stop an earlier end already used is no stop of this end: m2 reopened the run after it, and a later end with no stop row of its
+// own (a harness's own interrupt) withdraws nothing, whether the end is a journal's (d3) or runs.update's (d4).
+const WORKING = [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.turnStart] }, { message: "m1" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }, { reopen: "m2" }, { claim: true }];
+test("d3. a later end with no stop row of its own, before a turn: the message that reopened the run is not withdrawn (journal end)", async (t) => {
+  const played = await play(t, [...WORKING, { entries: [HOST_PHASE] }, { end: STOPPED }]);
+  assert.equal(fate((await played.rows()).m2), "waiting");
+  assert.equal((await played.row()).state, "running");
+});
+test("d4. the same through runs.update", async (t) => {
+  const played = await play(t, [...WORKING, { update: STOPPED }]);
+  assert.equal(fate((await played.rows()).m2), "waiting");
+  assert.equal((await played.row()).state, "running");
+});
+test("a raise written before the turn, then a Stop: the message is withdrawn", async (t) => {
+  const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { entries: [KINDS.raise, HOST_PHASE] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);
+  assert.equal(fate((await played.rows()).m1), "withdrawn");
+});
+
+// An answer to a question (reopens: false) whose send was marked and not taken: refused as possibly started (g3); an unmarked one is
+// refused as any such row is, at the end.
+test("g3. a marked answer, the runner lost, then a Stop: refused as possibly started; an unmarked one is left to the end's usual handling", async (t) => {
+  const played = await play(t, [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { steer: "a1", body: { reopens: false } }, { steer: "a2", body: { reopens: false } }, { sending: "a1" }, { claim: true }, { entries: [HOST_PHASE] }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }]);
+  const rows = await played.rows();
+  // m1 (a person's message, unmarked) runs next as behind any begun turn, and the unmarked answer joins the run it opens.
+  assert.deepEqual([fate(rows.a1), fate(rows.a2), fate(rows.m1)], ["sending", "waiting", "waiting"]);
+  assert.equal((await played.row()).state, "running");
+});

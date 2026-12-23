@@ -51,8 +51,17 @@ import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
-import { lastRootStep } from "./root-step.js";
-export { lastRootStep };
+
+/** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
+ *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
+ *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
+ *  run's root ends on its end (a fresh reopen). */
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
+
+/** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
+ *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
+ *  end is a fresh reopen. */
+export const lastRootStep = <T extends { readonly kind: string }>(entries: readonly T[]): T | undefined => entries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind));
 
 /** A learned workflow's handback is the server's message to the agent, never the person's. */
 const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back" };

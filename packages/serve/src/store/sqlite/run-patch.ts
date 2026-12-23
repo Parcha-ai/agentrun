@@ -13,7 +13,6 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
-import { BROWSER_PREFIX, betweenTurnsKinds, claimBookkeeping } from "../../runner/root-step.js";
 import { HOLD_TURN, KINDS } from "../../runner/journal-kinds.js";
 import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
@@ -317,7 +316,7 @@ export const reopenableWhere = (d: Dialect): string =>
  *  message waiting (the run read as going on from it, as a completed run a message opens again) is a cancel, waiting or
  *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. Returns `cancelled` when a
  *  cancel changed the staged end, so its journal commit can record that decision. */
-export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"], endEntry?: number): Promise<"cancelled" | void> {
+export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"], endEntry?: number, takes: readonly number[] = []): Promise<"cancelled" | void> {
   if (!isFinalRunState(state)) return;
   // A cancel the API accepted (202, not refused) promised a cancelled run, and the view reads cancelled from that 202 on.
   // A normal end that commits with it still waiting is the cancel's: the run is stopped with outcome 'cancelled' (stopEnd's
@@ -341,7 +340,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       return "cancelled";
     }
   }
-  if (state === "stopped") await withdrawBeforeTurn(tx, runId, now, dialect, endEntry);
+  if (state === "stopped") await withdrawBeforeTurn(tx, runId, now, dialect, endEntry, takes);
   // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused
   // with the rest, unless another message's row opens the run, which it then joins.
   if (state === "ended" || state === "stopped") {
@@ -376,16 +375,19 @@ async function eraseLaunchSecrets(tx: Pick<SqliteExecutor, "run">, runId: string
  *  'stopped', outcome 'stopped') that has a stop row, not refused: S, the newest by id, never by clock. A message is a
  *  person's own when its row names no origin and no feedback and does not say `reopens: false`. A message after S, and the
  *  rows of any other kind, are left to the end's usual handling. */
-async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect, endEntry: number | undefined): Promise<void> {
+async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect, endEntry: number | undefined, takes: readonly number[]): Promise<void> {
   const body = readableJson(dialect, "commands.body");
-  const stop = await tx.get<{ id: number | string | null }>("SELECT MAX(commands.id) AS id FROM commands, runs WHERE commands.run_id = ? AND runs.id = commands.run_id AND runs.state = 'stopped' AND runs.outcome = 'stopped' AND commands.kind = 'stop' AND commands.refused IS NULL", runId);
+  const stop = await tx.get<{ id: number | string | null }>("SELECT MAX(commands.id) AS id FROM commands, runs WHERE commands.run_id = ? AND runs.id = commands.run_id AND runs.state = 'stopped' AND runs.outcome = 'stopped' AND commands.kind = 'stop' AND commands.refused IS NULL AND (commands.taken_at IS NULL" + (takes.length ? ` OR commands.id IN (${takes.map(() => "?").join(", ")})` : "") + ")", runId, ...takes);
   if (stop?.id === null || stop?.id === undefined) return;
-  const waiting = `commands.run_id = ? AND commands.id < ? AND commands.taken_at IS NULL AND commands.refused IS NULL AND commands.kind = 'steer'
-    AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL AND ${dialect.jsonNotFalse(body, ["reopens"])}`;
-  if (!(await tx.get(`SELECT 1 AS one FROM commands WHERE ${waiting} LIMIT 1`, runId, stop.id))) return;
+  // A person's untaken message before the stop: a steer naming no origin and no feedback. An answer to a question (`reopens:
+  // false`) is one too, but only a marked send refuses it here; the others are the end's usual handling.
+  const person = `commands.run_id = ? AND commands.id < ? AND commands.taken_at IS NULL AND commands.refused IS NULL AND commands.kind = 'steer'
+    AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL`;
+  const waiting = `${person} AND ${dialect.jsonNotFalse(body, ["reopens"])}`;
+  const rows = await tx.all<{ id: number | string }>(`SELECT commands.id AS id FROM commands WHERE ${person}`, runId, stop.id);
+  if (rows.length === 0) return;
   // A message whose send was marked on the root (KINDS.messageSending, written and flushed before the send) and whose row is
   // still untaken may be in the tool already: refused, never run a second time. Such a mark means the message was handed over, so the turn began.
-  const rows = await tx.all<{ id: number | string }>(`SELECT commands.id AS id FROM commands WHERE ${waiting}`, runId, stop.id);
   const marked = await sendingMarks(tx, runId, dialect);
   const sending = rows.filter((row) => marked.has(Number(row.id))).map((row) => row.id);
   if (sending.length > 0) {
@@ -402,17 +404,18 @@ async function sendingMarks(tx: Pick<SqliteExecutor, "all">, runId: string, dial
   return new Set(ids);
 }
 
-/** Whether the run's root journal holds a step of a turn since its last end, read in the end's own transaction (nothing is
- *  kept of it elsewhere). The newest entry, past the end's own (`endEntry`, by its id) and the bookkeeping a claim writes
- *  (claimBookkeeping), is that step; it is an end, or the mark a turn's hold writes after its answer (HOLD_TURN: a run
- *  woken from an idle pause), or there is none (the run's first turn never started), and no turn began. Anything else
- *  began one. */
+/** Whether a turn began since the run's last end, read in the end's own transaction (nothing is kept of it elsewhere): the
+ *  newest root entry that starts a turn (a turn's start, a host's input, a message, pi's user entry) or marks that none is
+ *  under way (an end, past this end's own entry `endEntry`, by id; or the mark a turn's hold writes after its answer, HOLD_TURN,
+ *  for a run woken from an idle pause). No such entry, or an end or a hold first, is a turn not begun; any other kind of entry
+ *  is neither, so a kind this reads does not know withdraws the message and says so. */
 async function turnBegan(tx: Pick<SqliteExecutor, "get">, runId: string, dialect: Dialect, endEntry: number | undefined): Promise<boolean> {
   const kind = dialect.jsonText(readableJson(dialect, "record"), ["kind"]);
-  const skipped = [...claimBookkeeping(), ...betweenTurnsKinds()].filter((name) => name !== HOLD_TURN);
+  const starts = [KINDS.turnStart, KINDS.input, KINDS.message, "pi.user"];
+  const marks = [...starts, KINDS.end, HOLD_TURN];
   const last = await tx.get<{ kind: string }>(
-    `SELECT ${kind} AS kind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id <> ? AND ${kind} NOT IN (${skipped.map(() => "?").join(", ")}) AND ${kind} NOT LIKE ? ORDER BY id DESC LIMIT 1`,
-    runId, endEntry ?? -1, ...skipped, `${BROWSER_PREFIX}%`,
+    `SELECT ${kind} AS kind FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND id <> ? AND ${kind} IN (${marks.map(() => "?").join(", ")}) ORDER BY id DESC LIMIT 1`,
+    runId, endEntry ?? -1, ...marks,
   );
-  return last !== undefined && last.kind !== KINDS.end && last.kind !== HOLD_TURN;
+  return last !== undefined && starts.includes(last.kind);
 }

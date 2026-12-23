@@ -573,7 +573,7 @@ export class RunStorage implements Journal {
         if (patching && staged?.run) {
           const ending = staged.effect === undefined ? undefined : patching.find((write) => writeId(write) === staged.effect);
           const endEntry = ending?.type === "entry" && ending.value.kind === "agentrun.end" ? Number(ending.value.id) : undefined;
-          const won = await refuseLeftovers(tx, this.#runId, staged.run.state, now, this.#dialect, staged.run.keepsEnd === true, staged.run.census, endEntry);
+          const won = await refuseLeftovers(tx, this.#runId, staged.run.state, now, this.#dialect, staged.run.keepsEnd === true, staged.run.census, endEntry, taking);
           // Only here is the outcome settled: a cancel can win a normal end. A stopped turn can also be cancelled
           // in place later. Mark only the fresh AgentRun end that landed this patch, before the transaction commits.
           if (won === "cancelled" || staged.run.state === "stopped") {
