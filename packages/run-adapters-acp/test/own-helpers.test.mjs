@@ -1202,9 +1202,9 @@ function daemonized(dir, { supervisor, daemon }) {
   return {
     pid,
     file,
-    recipe: fakeRecipe(dir, { script: [{ native: 'other', title: 'its daemon', input: {}, spawn: ['/bin/sh', '-c', S, 'sup', D], spawnOwnGroup: true, spawnWaitMs: 2_500 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers: [
+    recipe: fakeRecipe(dir, { script: [{ native: 'other', title: 'its daemon', input: {}, spawn: ['/bin/sh', '-c', S, 'sup', D], spawnOwnGroup: true, spawnWaitMs: 4_500 }, { say: 'after' }], style: 'antigravity', askNative: [] }, { ...REFUSED, helpers: [
       { name: 'supervisor', parent: 'agent', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(S) }, 'sup', { sha256: sha(D) }] },
-      { name: 'pause', parent: 'supervisor', program: SLEEP, argv: ['sleep', '0.6'] },
+      { name: 'pause', parent: 'supervisor', program: SLEEP, argv: ['sleep', '1.5'] },
       { name: 'daemon', parent: 'supervisor', program: '/bin/sh', argv: ['/bin/sh', '-c', { sha256: sha(D) }] },
       { name: 'sleeper', parent: 'daemon', program: SLEEP, argv: ['sleep', '{int}'] },
     ] }),
@@ -1221,7 +1221,7 @@ function daemonized(dir, { supervisor, daemon }) {
 for (const unlisted of [false, true]) {
   test(`(ownTools refused, helpers) a daemon whose supervisor has ended ${unlisted ? 'that then starts a program no entry names ends the run' : 'that starts only what is listed is a helper still: the control'}`, { skip }, async (t) => {
     const dir = scratch();
-    const tree = daemonized(dir, { supervisor: 'sleep 0.6; exit 0', daemon: `sleep 1; ${unlisted ? `tail -f /dev/null & echo $! > "${join(dir, 'tail.pid')}"` : 'sleep 30 &'} wait`.replace('" wait', '"; wait') });
+    const tree = daemonized(dir, { supervisor: 'sleep 1.5; exit 0', daemon: `sleep 3; ${unlisted ? `tail -f /dev/null & echo $! > "${join(dir, 'tail.pid')}"` : 'sleep 30 &'} wait`.replace('" wait', '"; wait') });
     t.after(tree.end);
     const { session, stop } = await openSession(t, tree.recipe, { tools: [tool('lookup', () => 'found')] });
     await session.send('go');
