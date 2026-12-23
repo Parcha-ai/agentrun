@@ -13,6 +13,8 @@
 //   messages waiting for the turn. A message the console, the API or a trigger sent looks the same as a client's.
 // - A client's `prompt`, `steer` and `follow_up` are the run's next message through the door, its text alone; its `abort`
 //   is the door's stop of the run's turn. Every other command is refused in words, to that client alone.
+// - The run's background commands alive now (`background`) go to every client when the list changes, and to a new client
+//   after its history when there are any: a client counts none from its history until it is told.
 // The front redacts every frame the hub sends, and it alone holds the run's secrets: the hub sends what the journal holds,
 // cut only of pi's own price of a request and of a provider's opaque signatures.
 import { randomUUID } from "node:crypto";
@@ -34,9 +36,11 @@ export interface PiAttached {
   close(): void;
 }
 
-/** The hub of one session: `attach` joins a client; `close` ends the hub's watch with the session. */
+/** The hub of one session: `attach` joins a client; `background` takes the run's background commands alive now, each
+ *  list replacing the last; `close` ends the hub's watch with the session. */
 export interface PiAttachHub {
   attach(client: PiAttachClient, door: AttachDoor): PiAttached;
+  background(tasks: readonly { task_id: string; description: string }[]): void;
   close(): Promise<void>;
 }
 
@@ -122,6 +126,9 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   const watch = await root.watch(context, window);
   const members = new Set<Member>();
   let closed = false;
+  /** The run's background commands alive now. */
+  let tasks: readonly { task_id: string; description: string }[] = [];
+  const tasksFrame = (): Frame => ({ message: { type: "background", tasks } });
   // Where the hub stands: the newest entry it has handed on, whether a run is working, the queue it last sent, the
   // conversation's model, and the tool calls of the round (their arguments, and whether their start went).
   const first = watch.value;
@@ -233,6 +240,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
         if (waiting !== NO_QUEUE) deliver(member, { message: { type: "queue_update", ...JSON.parse(waiting) } });
       }
       for (const one of kept) deliver(member, one);
+      if (tasks.length) deliver(member, tasksFrame());
     });
   };
 
@@ -342,6 +350,13 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
           members.delete(member);
         },
       };
+    },
+    background(list) {
+      // The loop's first look says an empty list: no change from none.
+      if (!list.length && !tasks.length) return;
+      tasks = list.map(({ task_id, description }) => ({ task_id, description }));
+      // One still reading its history is sent the list after it (join).
+      for (const member of members) if (!member.kept) deliver(member, tasksFrame());
     },
     async close() {
       closed = true;

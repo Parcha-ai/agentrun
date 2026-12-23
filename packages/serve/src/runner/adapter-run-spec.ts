@@ -13,6 +13,7 @@ import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // run's revision's tool settings, read through runGate (approvals "never" among them), the adapter loop asking it.
 import { createPublicKey } from "node:crypto";
 import { dirname, join } from "node:path";
+import { backgroundWatched } from "@parcha/agentrun-kernel/kernel";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -89,8 +90,8 @@ import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";
 import { codexStandIn } from "../adapters.js";
 import { PI_CLI, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FIRST_MS, attachable, type RunFront } from "./codex-run-front.js";
-import { openRunFront } from "./run-front-open.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, type RunFront } from "./codex-run-front.js";
+import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { agentEntriesOf, type BoundTimer } from "./loop.js";
 import { routedSubagentTiers, SUBAGENT_TOOL, type SubagentTier, subagentTool } from "./subagent.js";
 import { type Claim, ClaimRefused, type Journal } from "./loop-contract.js";
@@ -1174,7 +1175,15 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // pi's alone: a harness a module adds runs here too, and takes none.
   const attachCli = runAttachCliOf(launch.harness ?? harnessOfBody(revisionRow.body as { harness?: string }), revisionRow.body, launch.place) === PI_CLI ? PI_CLI : undefined;
   let front: RunFront | undefined;
-  const attached = attachCli ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used() } : undefined;
+  // Its idle pause, as a CLI run's (idle-pause.ts). `pausedOnce` is the loop's, for pi: a turn a stop cut before the pause
+  // stays open in its session.
+  const { woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
+  let pausedIdle = false;
+  // The session the front is on, for the terminal's list of background commands.
+  let frontSession: AttachableSession | undefined;
+  const attached = attachCli
+    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, pausedOnce, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
+    : undefined;
   const made = await runner.adapter({
     run,
     model: route.model,
@@ -1219,13 +1228,15 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
           // wrote it, so a token the run prints is cut as the record is written.
           hold: (values) => cut.carry(claim.runId, values),
           endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
-          // A pi run never parks idle while its terminal is open.
-          pausedIdle: () => false,
+          pausedIdle: () => pausedIdle,
           options: {
             screen: "pi",
             ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
             ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
-            ...(bounds?.attachIdleMs ? { idleMs: bounds.attachIdleMs } : {}),
+            // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
+            alive: () => backgroundWatched(tools.hands),
+            ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
+            ...pauseBounds(bounds),
             // No `onClients`: a runner that closes hands a run held for its clients on at once, its turn cut, and pi's
             // next claim ends such a run failed. Not told of them, the runner drains the run: its turn finishes.
           },
@@ -1236,10 +1247,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         throw error;
       }
       front = opened.front;
+      frontSession = session;
       const close = session.close.bind(session);
       return Object.assign(session, {
         close: async () => {
           front = undefined;
+          frontSession = undefined;
           await opened.close();
           await close();
         },
@@ -1533,7 +1546,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     session,
     input,
     // The hold pi's terminal UI clients give the run between turns (its front's), on a run whose session takes them.
-    ...(attached ? { attached } : {}),
+    // And its hands, which the loop looks at the run's background commands through (adapter-loop.ts).
+    ...(attached ? { attached, hands: tools.hands } : {}),
     ...modelRetryOf([route, ...tierRoutes.values()]),
     // A trigger's first input is its origin's, the launch's own owner flag kept (run-launch.ts keepInputOrigin).
     ...(launch.inputOrigin ? { inputOrigin: launch.inputOrigin } : {}),

@@ -3,7 +3,7 @@
 // (adapters/pi-attach.ts) speaks Claude's envelope with pi's own shapes inside: pi-ai messages, pi's RPC events and
 // commands.
 //
-// Out, a history of user, assistant and tool result messages, and pi's six live events, each built again from the fields
+// Out, a history of user, assistant and tool result messages, pi's six live events and the run's background commands, each built again from the fields
 // its type has, never the hub's event as it is; the message in a message_end or a history goes with every field it has,
 // redacted whole on its own, and one the redactor leaves no longer JSON in its shape,
 // keeping only what places it. In, a turn (`prompt`, `steer`, `follow_up`, with an ack) of its
@@ -30,8 +30,8 @@ export const PI_TURN_MAX = 20_000;
 /** What a client is told of a turn past it, in the door's own words. */
 export const TOO_LONG = `agentrun: a message is at most ${PI_TURN_MAX} characters`;
 
-/** A live event as a client is sent it: one of pi's six, built again from the fields its type has (a message one of the
- *  roles shown); undefined for any other. */
+/** A live event as a client is sent it: one of pi's six, or the run's background commands, built again from the fields
+ *  its type has (a message one of the roles shown); undefined for any other. */
 function live(event: Frame): Frame | undefined {
   const call = typeof event.toolCallId === "string" && typeof event.toolName === "string" ? { toolCallId: event.toolCallId, toolName: event.toolName } : undefined;
   switch (event.type) {
@@ -49,6 +49,8 @@ function live(event: Frame): Frame | undefined {
       return { type: "queue_update", steering: strings(event.steering), followUp: strings(event.followUp) };
     case "agent_settled":
       return { type: "agent_settled", ...(event.aborted === true ? { aborted: true } : {}) };
+    case "background":
+      return { type: "background", tasks: Array.isArray(event.tasks) ? event.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), description: String(one.description) })) : [] };
     default:
       return undefined;
   }

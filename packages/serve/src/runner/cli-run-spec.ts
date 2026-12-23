@@ -30,9 +30,8 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
-import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
-import { openRunFront } from "./run-front-open.js";
+import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -989,21 +988,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   let front: RunFront | undefined;
   const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
   let frontSession: AttachableSession | undefined;
-  // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
-  // in it: such a run stays held (idle-pause.ts).
-  const pauses = body.checkout !== "pull_request";
-  const woken = runRow.summary === IDLE_PAUSED_WORDS;
-  // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
-  // entry of the pause: its front still waits as a woken run's does, and the run pauses, never ends for want of a client.
-  // Only a pause since the run's last end: one a message reopened ends with its answer, as any reopened run does.
-  const pauseEntry = (entry: { readonly kind: string; readonly data?: unknown }) => entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS;
-  // An earlier claim that died before it opened the run's conversation left none to read, and no pause.
-  const pausedSinceEnd = async () => {
-    const journal = deps.journal(claim);
-    if (!(await journal.conversation(ROOT_CONVERSATION_ID, context))) return false;
-    return (await entriesOf(journal, ROOT_CONVERSATION_ID, context)).findLast((entry) => entry.kind === KINDS.end || pauseEntry(entry))?.kind === HOST_PHASE;
-  };
-  const pausedOnce = woken || (attachCli !== undefined && pauses && claim.epoch > 1 && (await pausedSinceEnd()));
+  const { woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
   const attached = attachCli
     ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
@@ -1050,8 +1035,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
         alive: () => backgroundWatched(tools.hands),
         ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
-        ...(pauses ? { idleMs: bounds?.attachIdleMs ?? IDLE_PAUSE_MS } : {}),
-        ...(pausedOnce ? { woken: true, firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS } : {}),
+        ...pauseBounds(bounds),
         notice: computerLine.notice,
         ...(run.clientsAttached ? { onClients: run.clientsAttached } : {}),
       },
