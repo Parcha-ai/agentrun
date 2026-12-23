@@ -2,7 +2,7 @@
 
 One main agent and nine coding agents in [Rex](https://www.superlogical.com/rex), over your own AgentRun server. The backlog is nine real issues in a small shop, three each for Claude Code, Codex and Pi. You talk to the main agent, and it runs the rest. Give it a GitHub repository and the issues, pull requests, checks and merges are GitHub's own.
 
-There are three views of the same agents:
+There are three views of the same agents, and you can [make your own](#make-your-own-view):
 
 | View | Key | What it is |
 | --- | --- | --- |
@@ -57,6 +57,104 @@ What happens in between:
 The issue board and the pull request are Rex blocks written in Lua. The timeline is a program in one of Rex's ordinary terminal blocks, and draws images there.
 
 The blocks need Rex 1.1.0-preview.2. Rex's API for them is experimental and undocumented, so a later preview can break this example.
+
+## Make your own view
+
+A view only draws the board and sends back what you do. The agents, their runs and the git side stay in `board.mjs`, so a new view needs none of that. Give your coding agent this file and ask for what you want, for example:
+
+> Read examples/rex-backlog/README.md, "Make your own view". Build me a view with one column for each agent, its fix under it, and a key that merges. Put it on `alt+4`.
+
+**What a view reads.** The board serves HTTP on this machine. `.work/board.json` has its `url`, and `.work/header` the `Authorization` header every request needs.
+
+| Request | Answer |
+| --- | --- |
+| `GET /board` | `cards`, `posts` and `lead` (whether the main agent is `busy`, and what it `says`). Ask again once or twice a second; nothing is pushed |
+| `GET /pull/<ticket>` | A fix: its description, checks, comments and diff |
+
+A card has its `id`, `title` and `about`; its `agent` (`claude`, `codex` or `pi`), `who` works on it, and the `model`; its `run`; the last steps in `feed` (each a `text` and its `kind`: `say`, `run` or `out`); and one line of news in `says`. `column` is `backlog`, `working`, `blocked`, `review`, `done` or `cancelled`. A `question` waits for you. `change` and `pr` are there once there is a fix, and `usd` and `seconds` are what it has cost and taken.
+
+**What a view can do.** Each is a `POST` with a JSON body:
+
+| Request | Body | What it does |
+| --- | --- | --- |
+| `/message` | `ticket`, `text` | Answers that agent, or tells it something. With `"chat": true`, a fix in review stays in review |
+| `/approve` | `ticket` | Merges a fix in review, once its checks are through |
+| `/post` | `text`, and `reply_to` for a reply | Posts on the timeline as you |
+| `/vote` | `post`, `option` | Votes in a poll, which answers the agent that asked. Options count from 1 |
+| `/like` | `post` | Likes a post |
+
+A `/board` answer has the `id` of each post. Any program that can make these requests can be a view: `feed.mjs` is one in Node, in an ordinary terminal block.
+
+**A view as a Rex block.** This is a whole one, `queue.lua`: every ticket on a line, and a click opens its agent's terminal. `cards.lua` has the parts it uses: the requests, the colors, a row, a whole card (`cards.draw`), and opening an agent, a pull request or the main agent (`cards.open`, `cards.pull`, `cards.lead`).
+
+```lua
+-- Every ticket on a line of its own. Click one for its agent's terminal.
+local cards = require("cards")
+
+rex.block_type{
+  name = "dev.agentrun.queue",
+  title = "Queue",
+  options = { session = "string" },
+  create = function(b)
+    local c = b.cache
+    c.plan = cards.plan()
+    c.board = cards.http(c.plan, "/board") or { cards = {} }
+    b:every(0.5, function()
+      c.board = cards.http(c.plan, "/board") or c.board
+      b:redraw()
+    end)
+  end,
+  on = {
+    mouse = function(b, e)
+      local card = b.cache.board.cards[e.y]
+      if e.kind == "press" and e.button == "left" and card then
+        b.state.layers = b.state.layers or {}
+        cards.open(b.options.session, card, b.state.layers, b.cache.plan.node)
+      end
+    end,
+  },
+  draw = function(b, f)
+    f:fill(cards.ink(cards.INK))
+    for y, card in ipairs(b.cache.board.cards) do
+      if y > f.height then break end
+      cards.row(f, 1, y, f.width, cards.GROUND,
+        { { " " .. card.column .. "  ", cards.COLOR[card.column], true }, { "#" .. card.id .. " " .. card.title .. "  " }, { card.says or "", cards.DIM } },
+        { { cards.who(card) .. " " .. cards.money(card.usd) .. " ", cards.DIM } })
+    end
+  end,
+}
+```
+
+Load it in `board.lua`, under `require("pull")`:
+
+```lua
+require("queue")
+```
+
+Give it a name and a key in `init.lua`, beside the other views:
+
+```lua
+local function queue(ctx) show(ctx, "Queue", function() return rex.layout.block{ flavor = "dev.agentrun.queue", options = { session = ctx.session_id } } end) end
+rex.action{ name = "backlog_queue", title = "Agents: queue", run = queue }
+rex.bind("alt+4", "backlog_queue")
+```
+
+Restart the Rex server (step 3 below) to load it. The board can stay up, and so do the runs.
+
+**Check it without looking at it.** An agent can open the view, read what it draws and click in it. `$S` is the session from step 4, and `$B` the view's block, by its full ID; `block ls -q` prints them, the newest last:
+
+```sh
+rx() { rex -S unix:///tmp/backlog.sock "$@"; }
+rx do -s "$S" backlog_queue
+B=$(rx block ls -s "$S" -q | tail -1)
+rx block call -b "$B" resize '{"columns":120,"rows":30}'
+rx capture -b "$B" --trim
+rx api call block.event '{"session_id":"'"$S"'","block_id":"'"$B"'","event":{"type":"mouse","payload":{"kind":"press","button":"left","x":20,"y":2}}}'
+```
+
+The event counts cells from 0, and the block's `mouse` handler gets them from 1.
+
+**Build it without spending on models.** A view needs only an answer to `GET /board`. Save one from a board that is up, then serve that file on any port, from a folder with a `header` and a `board.json` like those in `.work/`, and start Rex with `BACKLOG_WORK` set to that folder.
 
 ## Run it
 
