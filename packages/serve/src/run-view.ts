@@ -70,9 +70,9 @@ export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | 
  *  so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
  *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; words?: unknown; at?: unknown } | null | undefined;
+  const data = entries.findLast((entry) => entry.kind === FOLDER_SYNC_FAILED)?.data as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | null | undefined;
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
 }
 
 /** The run's newest usage row, which carries its cost. */

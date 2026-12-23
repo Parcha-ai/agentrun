@@ -216,6 +216,8 @@ export class FolderSync {
 	#racy = new Map<string, number>();
 	/** The meta last written, as JSON; undefined before any. */
 	#meta: string | undefined;
+	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
+	#moved: (() => void) | undefined;
 
 	/** `budget`: what the bytes this sync holds are granted from, the process's syncBudget unless given. */
 	constructor(client: ComputerClient, sink: SyncSink, { root = WORKSPACE, now = Date.now, budget = syncBudget }: { root?: string; now?: () => number; budget?: ByteBudget } = {}) {
@@ -290,9 +292,13 @@ export class FolderSync {
 	 * sent again at the next sync, and the sync fails in words naming it. `listed`: told how many entries the computer's
 	 * listing gave, once it answered (a step mark's count). `taken`: told the bytes this sync has taken of its
 	 * budget (each body's size, at its header, before the body comes; given back for a retry), at each change.
+	 * `moved`: told each time the sync got further: a page of the listing came, bytes of a file came, or a write to the
+	 * sink landed. A sync that waits, or whose call failed, tells nothing, so a caller can tell one still working from one
+	 * that stands still.
 	 */
-	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void } = {}): Promise<Result<SyncCounts>> {
+	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void } = {}): Promise<Result<SyncCounts>> {
 		const { signal } = options;
+		this.#moved = options.moved;
 		const at = this.#now();
 		const listed = await this.#list(signal);
 		if (!listed.ok) return listed;
@@ -394,6 +400,7 @@ export class FolderSync {
 			const wrote = await this.#sink.put(path, body).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 			if (!wrote.ok) return void failed(wrote.error.code, `${path}: ${wrote.error.message}`);
 			counts.put++;
+			this.#moved?.();
 			landed(path, entry, sha256);
 		};
 		// A file in pieces, put as they come and hashed on the way. Where the pull failed part way, its failure is thrown
@@ -420,6 +427,7 @@ export class FolderSync {
 			if (!wrote.ok) return void failed(wrote.error.code, `${path}: ${wrote.error.message}`);
 			if (sent !== size) return void failed("refused", `${path}: the sink took ${sent} of its ${size} bytes`);
 			counts.put++;
+			this.#moved?.();
 			landed(path, entry, hash.digest("hex"));
 		};
 		const lastHash = (path: string, size: number): string | undefined => {
@@ -474,6 +482,7 @@ export class FolderSync {
 					continue;
 				}
 				counts.mkdir++;
+				this.#moved?.();
 				made = true;
 			}
 			if (isNew && (made || recorded.has(path))) {
@@ -526,6 +535,7 @@ export class FolderSync {
 			return;
 		}
 		counts.removed++;
+		this.#moved?.();
 		this.#manifest.delete(path);
 	}
 
@@ -544,6 +554,14 @@ export class FolderSync {
 			),
 		);
 		return dirs.filter((_, index) => !listed[index]);
+	}
+
+	/** `chunks` as they come, each one told as the sync getting further. */
+	async *#coming(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+		for await (const chunk of chunks) {
+			this.#moved?.();
+			yield chunk;
+		}
 	}
 
 	/** Whether nothing is at `at` now, never following a link: what a read answered not_found for went since the listing. */
@@ -593,6 +611,7 @@ export class FolderSync {
 			try {
 				const read = await this.#client.call("files.read", { path: at, offset: 0, length: MAX_CHUNK_BYTES }, signal ? { signal } : {});
 				if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, signal)) ? went(path) : void failed(read.error.code, `${path}: ${read.error.message}`);
+				this.#moved?.();
 				const body = Buffer.from(read.value.data, "base64");
 				// One that grew past a chunk since the listing is read as a tar, below.
 				if (read.value.eof || body.length === 0) return take(body.length) ? await put(path, body, entry) : void failed("limit", over);
@@ -614,7 +633,7 @@ export class FolderSync {
 		let kept = false;
 		const taking = (bytes: number) => take(bytes) || ((refused = true), false);
 		try {
-			for await (const one of untarPieces(pulled.chunks, { take: taking })) {
+			for await (const one of untarPieces(this.#coming(pulled.chunks), { take: taking })) {
 				if (one.type !== "file" || body !== undefined || streamed) continue;
 				const size = one.size ?? 0;
 				const whole = size <= SYNC_WINDOW_BYTES || pieces === undefined;
@@ -698,7 +717,7 @@ export class FolderSync {
 			return true;
 		};
 		try {
-			for await (const one of untarPieces(pulled.chunks, { take: taking })) {
+			for await (const one of untarPieces(this.#coming(pulled.chunks), { take: taking })) {
 				const name = one.name.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
 				if (one.type !== "file" || name === "") continue;
 				const path = `${dir}/${name}`;
@@ -811,6 +830,7 @@ export class FolderSync {
 				await drop();
 				return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
 			}
+			this.#moved?.();
 			entries.push(...page.value.entries);
 			if (entries.length > room) {
 				await drop();

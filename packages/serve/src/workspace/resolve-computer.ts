@@ -410,6 +410,10 @@ export type StartedComputer = {
   /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked while it runs waits for
    *  it, and fails once it is past that bound (finalGuarded). `final` is still to come. */
   readonly copy?: () => Promise<Result<void>>;
+  /** Its caller gave the last `copy` up: a `sync` asked before it answers fails from now (finalGuarded). */
+  readonly copyLeft?: () => void;
+  /** How often the folder's syncs got further so far (HeldFolder.moves), for a caller that waits on `copy` or `final`. */
+  readonly moves?: () => number;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -897,6 +901,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         sync: guarded.sync,
         final: guarded.final,
         copy: guarded.copy,
+        copyLeft: guarded.left,
+        moves: () => held.moves ?? 0,
         async release() {
           if (guarded.made()) return launched.release();
           const synced = await guarded.final();
