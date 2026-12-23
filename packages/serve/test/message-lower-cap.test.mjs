@@ -129,9 +129,59 @@ test("a run a person stopped takes a lower cap above what its cut request was bo
   const stopped = await at.settle(runId);
   assert.equal(stopped.pending?.kind, "stopped", JSON.stringify(stopped));
   const cap = stopped.cost.usd + 0.5;
-  const sent = await at.send(runId, { max_cost_usd: cap });
+  // The read may say stopped before the stop's end is written: the host sends the same message again, as for any 503.
+  let sent;
+  for (let tries = 0; tries < 600; tries++) {
+    sent = await at.send(runId, { max_cost_usd: cap }, { "idempotency-key": "lower-stopped" });
+    if (sent.status !== 503) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.equal((await at.read(runId)).cost.cap_usd, cap);
+});
+
+test("a lower cap sent before a stop's end is written is answered retry, and taken once it is", { timeout: 200_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let write;
+  const written = new Promise((resolve) => (write = resolve));
+  t.after(() => (release(), write()));
+  // The runner's commit that ends the run stopped, held: the cut is booked and the read says stopped, the row does not.
+  const watchRunnerStore = (store) => {
+    const journal = store.journal.bind(store);
+    store.journal = (...claim) => {
+      const own = journal(...claim);
+      return new Proxy(own, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (typeof value !== "function") return value;
+          if (prop !== "commit") return value.bind(target);
+          return async (...args) => {
+            if (JSON.stringify(args[0]).includes(`"${KINDS.end}"`)) await written;
+            return value.apply(target, args);
+          };
+        },
+      });
+    };
+  };
+  const at = await behindGateway(t, { server: { watchRunnerStore }, gateway: { wait: (request) => (request.method === "POST" && at.posts().length === 2 ? held : undefined) } });
+  const runId = await at.start();
+  for (let tries = 0; at.posts().length < 2 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok((await at.api("POST", `/runs/${runId}/stop`, {})).status < 300);
+  const stopped = await at.settle(runId);
+  assert.equal(stopped.pending?.kind, "stopped", JSON.stringify(stopped));
+  assert.notEqual((await at.store.runs.get(runId)).state, "stopped", "the end is not written yet");
+  const before = (await at.store.commands(runId, 0)).length;
+  const body = { max_cost_usd: stopped.cost.usd + 0.5 };
+  const headers = { "idempotency-key": "lower-unwritten" };
+  const early = await at.send(runId, body, headers);
+  assert.deepEqual([early.status, early.body.error?.code], [503, "unavailable"], JSON.stringify(early.body));
+  assert.equal((await at.store.commands(runId, 0)).length, before, "nothing written");
+  write();
+  for (let tries = 0; (await at.store.runs.get(runId)).state !== "stopped" && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  const sent = await at.send(runId, body, headers);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await at.read(runId)).cost.cap_usd, body.max_cost_usd);
 });
 
 test("a spend that is not final takes no lower cap", async () => {
@@ -144,13 +194,14 @@ test("a spend that is not final takes no lower cap", async () => {
     await assert.rejects(lowerCapOf(store(), row, view(cost), 6), { code: "input_invalid" }, JSON.stringify(cost));
   }
   await assert.rejects(lowerCapOf(store(true), row, view(), 6), { code: "input_invalid" });
-  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "not_continuable" });
+  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, view(), 6), { code: "unavailable" });
+  await assert.rejects(lowerCapOf(store(), { ...row, state: "running", endedAt: null }, { ...view(), status: "working", state: "working", pending: null }, 6), { code: "not_continuable" });
 });
 
 test("a paid tool call past the lower cap is refused, its provider never reached", { timeout: 200_000 }, async (t) => {
   const { FAUX, PARALLEL_KEYLESS } = await import("./support.mjs");
   const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-  withEnv(t, { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }), PARALLEL_API_KEY: "not-a-secret-parallel", AGENTRUN_SERVE_FAUX: FAUX, AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname }, [PARALLEL_KEYLESS]);
+  withEnv(t, { [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel" }), PARALLEL_API_KEY: "not-a-secret", AGENTRUN_SERVE_FAUX: FAUX, AGENTRUN_SERVE_FAUX_PARALLEL: new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname }, [PARALLEL_KEYLESS]);
   const at = await behindGateway(t, {
     price: "0,0",
     definition: { tools: ["web_search"] },

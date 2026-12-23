@@ -462,14 +462,16 @@ export type LowerCap = { readonly capUsd: number; readonly endedAt: number };
 
 /** Checks a message's `max_cost_usd` against the run as it stands, `row` read before `view`: only a run a stop or a spent
  *  key left waiting, only below its cap, and only over a spend that is final (no bound, nothing unpriced or still held),
- *  so no later booking leaves more room than the new cap was chosen for. */
+ *  so no later booking leaves more room than the new cap was chosen for. A read says stopped before the stop's end is
+ *  written; until it is there is no end to fence on, so that is a retryable 503, nothing written. */
 export async function lowerCapOf(store: Pick<Store, "runs" | "toolAdmissions">, row: { readonly id: string; readonly state: string; readonly endedAt: number | null }, view: Record<string, any>, capUsd: number): Promise<LowerCap> {
   const refuse = (message: string) => invalid([{ field: "max_cost_usd", reason: "not_allowed", message }]);
   const launch = (await store.runs.launch(row.id)).body as { limits?: unknown; mediaProgram?: unknown; features?: { turn_budget_v1?: boolean } } | null;
   if (launch?.limits !== undefined) throw refuse("This run was started with budgets (limits): a message cannot lower them.");
   if (launch?.features?.turn_budget_v1 || launch?.mediaProgram) throw refuse("This run's cap cannot be lowered with a message.");
   const waits = view.status === "input_required" && view.state === "idle" && (view.pending?.kind === "stopped" || view.pending?.kind === "model_key_spent");
-  if (!waits || row.state !== "stopped" || row.endedAt === null) throw new ApiError("not_continuable", "A cap is lowered only with a message to a run that is stopped or waiting on a spent key.");
+  if (!waits) throw new ApiError("not_continuable", "A cap is lowered only with a message to a run that is stopped or waiting on a spent key.");
+  if (row.state !== "stopped" || row.endedAt === null) throw new ApiError("unavailable", "The run's stop is still being written. Send the message again with its Idempotency-Key.");
   const { cap_usd: cap, usd, upper_bound, unknown, unpriced, repair } = view.cost ?? {};
   if (typeof cap !== "number") throw refuse("This run has no cap to lower.");
   if (typeof usd !== "number" || upper_bound || unknown || unpriced || repair || await store.toolAdmissions.hasUnsettledTools(row.id)) {
