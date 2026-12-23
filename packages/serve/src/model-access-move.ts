@@ -74,7 +74,9 @@ export async function keyMoveOf(
     .find((one) => modelKeyMisfit(env, one) === undefined);
   if (!target) throw refuse(modelKeyMisfit(env, { kind: revision.kind, model: own }) ?? "no route here takes a key for it.");
   const asRun = runRevision(revision, launch);
-  await deps.runnable(asRun, launch.place, { capped: launch.maxCostUsd !== undefined, carried: keys, agent: entry.agent.id });
+  // Its computer is checked in the region of the disk the run is on, whatever disk its agent has by now.
+  const disk = launch.archilDisk;
+  await deps.runnable(asRun, launch.place, { capped: launch.maxCostUsd !== undefined, carried: keys, agent: entry.agent.id, ...(disk ? { namedDisk: disk.diskId } : {}), ...(disk?.region ? { diskRegion: disk.region } : {}) });
   const sentAs = providerFor("anthropic-messages", withRunModelKey(env, { origin: runModelOrigin(env)!, key: () => key }), target.model, "claude-agent").modelId;
   const lacks = await gatewayRefusesKey(env, key, sentAs);
   if (lacks !== undefined) throw refuse(`${lacks}.`);

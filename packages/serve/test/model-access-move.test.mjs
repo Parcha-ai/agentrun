@@ -10,6 +10,7 @@ import { agent, asOwner, serve, withEnv } from "./support.mjs";
 import { evidence } from "./turn-evidence.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { usageJournalSample } = await import("../dist/run-usage.js");
 const LIMIT_END = { state: "stopped", outcome: "stopped", summary: "model_login_plan_limit: made up" };
 const DONE = { state: "ended", outcome: "completed", summary: "Done." };
 const MOVE = { content: "Go on.", model_access: { kind: "model_key" }, model_key: "not-a-secret-key" };
@@ -27,12 +28,12 @@ async function gateway(t, lists) {
 }
 
 /** A server whose host supplies model logins, with an agent; `run(end)` is a run of it on its host's login that ended so. */
-async function hosted(t, { lists = { "not-a-secret-key": ["claude-sonnet-5-5"] }, model = "anthropic/claude-sonnet-5-5", env = {}, ...options } = {}) {
+async function hosted(t, { lists = { "not-a-secret-key": ["claude-sonnet-5-5"] }, model = "anthropic/claude-sonnet-5-5", env = {}, computer, ...options } = {}) {
   const url = await gateway(t, lists);
   withEnv(t, { AGENT_MODEL_BASE_URL: url, ANTHROPIC_BASE_URL: url, PARALLEL_API_KEY: "not-a-secret", ...env }, ["AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY"]);
   const server = await serve(t, { runner: false, runnerApart: true, faux: undefined, harnesses: false, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() }, ...options });
   const { api, store } = server;
-  const made = await api("POST", "/agents", agent("coder", { harness: "claude-agent", model, tools: ["web_search"] }));
+  const made = await api("POST", "/agents", agent("coder", { harness: "claude-agent", model, tools: ["web_search"], ...(computer ? { computer } : {}) }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = async (end, body = { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-1", generation: 5 } }) => {
     const started = await api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, max_cost_usd: 5, ...body });
@@ -55,12 +56,14 @@ async function hosted(t, { lists = { "not-a-secret-key": ["claude-sonnet-5-5"] }
   };
   return { ...server, server, run, launch, send, refused };
 }
-async function finish(store, id, end) {
+/** Ends run `id` as `end` says, its journal with `records` of the runner's. */
+async function finish(store, id, end, records = []) {
   const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
   // The first message, which a run that waits for another reads by.
   const journal = store.journal(claim);
   const user = { id: await journal.mintId(), conversationId: 1, kind: "pi.user", model: [{ role: "user", content: "Do the task.", timestamp: Date.now() }] };
   if ((await store.runs.get(id)).epoch === 1) await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: user }], BACKGROUND_CONTEXT);
+  for (const record of records) await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: 1, model: [], ...record } }], BACKGROUND_CONTEXT);
   await store.runs.update(claim, { costUsd: 0, ...end });
 }
 
@@ -175,6 +178,45 @@ test("a run on the gateway's Claude model moves to that model, the one its login
   const sent = await send(id, MOVE);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.deepEqual((await launch(id)).model, { provider: "agent-model", modelId: "claude-sonnet-5-5" });
+});
+
+test("a move leaves the usage lines of the login's turns as they were: their provider and their id, which a host settles by", { timeout: 120_000 }, async (t) => {
+  // An agent on the gateway's Claude model: the move puts the launch's model back on the gateway, whose provider no line names.
+  const { api, store, run, launch, send } = await hosted(t, { model: "agent-model/claude-sonnet-5-5" });
+  const first = await run();
+  const { agentId, revisionId } = await store.runs.get(first);
+  const id = "run-1";
+  await store.runs.create({ id, agentId, revisionId }, { body: { ...(await launch(first)), host_scope: { source: "example", kind: "session", id: "scope-42", version: "1" }, turn_id: "one", turn_rates: { "*": 1 }, features: { turn_budget_v1: true } } });
+  await finish(store, id, LIMIT_END, [
+    { kind: "runner.request", data: { turn: 1, model: "claude-sonnet-5-5", plan: true } },
+    { kind: "runner.turn", data: { turn: 1, usd: 0, billing: "plan", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 } } },
+  ]);
+  const lines = async () => {
+    const read = (await api("GET", `/runs/${id}/usage`)).body.lines.filter((line) => line.billing === "plan");
+    const kept = (await usageJournalSample(store, id)).lines.filter((line) => line.billing === "plan");
+    return [read.map((line) => line.provider), kept.map((line) => [line.provider, line.sourceLineId])];
+  };
+  const before = await lines();
+  assert.deepEqual([before[0], before[1].map(([provider]) => provider)], [["anthropic"], ["anthropic"]], "positive control");
+  await evidence(store, id, 23);
+  const { epoch, endedAt } = await store.runs.get(id);
+  const sent = await send(id, { ...MOVE, expect_mode: "follow_up", follow_up_after: `${epoch}.${endedAt}`, expected_turn_id: "one" }, { "idempotency-key": "next" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal((await launch(id)).model.provider, "agent-model");
+  await finish(store, id, { state: "failed", outcome: null, summary: "made up" }); // An end that leaves its message unread is final.
+  assert.deepEqual(await lines(), before);
+});
+
+test("a move checks the run's computer in the region of the disk the run is on, not of the one its agent has now", { timeout: 120_000 }, async (t) => {
+  // The server's own region has no sandboxes, so the check passes in the disk's region alone.
+  const { api, store, run, launch, send } = await hosted(t, { env: { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY_AWS_US_EAST_1: "not-a-secret-east" }, computer: { kind: "sandbox", provider: "archil" } });
+  const disk = { diskId: "dsk-00000000000000ab", region: "aws-us-east-1" };
+  await store.settings.put("archil.agent.coder", disk);
+  const id = await run(LIMIT_END);
+  assert.deepEqual((await launch(id)).archil_disk, { disk_id: disk.diskId, kind: "agent", region: disk.region }, "positive control");
+  await store.settings.put("archil.agent.coder", { diskId: "dsk-00000000000000ac" });
+  const sent = await send(id, MOVE);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
 });
 
 test("a run that is on no login has nothing to move, and a runner of an earlier build holds a move back", { timeout: 120_000 }, async (t) => {

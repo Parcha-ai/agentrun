@@ -23,6 +23,7 @@ import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
+import { raw } from "./store-target.mjs";
 import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
@@ -652,12 +653,9 @@ async function keyGateway(t, reply = () => ({ text: "done on the key" })) {
 
 /** Every runner there says a build that knows a host's login: this checkout's version is the last release's, one before it. */
 async function asReleased(run) {
-  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
-  try {
-    db.prepare("UPDATE runners SET version = ?").run(MODEL_LOGIN_FLOOR);
-  } finally {
-    db.close();
-  }
+  const db = await raw(join(run.data, "store.sqlite"));
+  await db.run("UPDATE runners SET version = ?", MODEL_LOGIN_FLOOR);
+  await db.close();
 }
 
 test("a run its plan's limit stopped goes on on a model key when its host asks: the same run and conversation, no login asked again, and only the key's turn is paid", { timeout: 300_000, skip: noPinnedCli }, async (t) => {

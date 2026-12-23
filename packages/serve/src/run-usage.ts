@@ -63,6 +63,7 @@ import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
+import { hostLoginModel } from "./model-access.js";
 import { routedGeminiId } from "./provider.js";
 import { modelChargedBy, servedProviderOfHost } from "./model-charger.js";
 import { absorbedProviders, ownMcpChargers, platformAbsorbed } from "./absorbed.js";
@@ -455,6 +456,12 @@ function upstreamOf(model: string | null, launch: Pick<RunLaunch, "model"> | und
   return model === pinned.modelId || model === `${pinned.provider}/${pinned.modelId}` || model === routedGeminiId(pinned) ? pinned.provider : null;
 }
 
+/** The provider a request on `model` went to where a plan paid for it: as upstreamOf, over the model the run's login ran.
+ *  A run that moved to a model key (model-access-move.ts) has the key's route in its launch, so the login's is read back:
+ *  the lines of the login's turns, and the ids a host settles them by, stay as they were. */
+const planUpstreamOf = (model: string | null, launch: Pick<RunLaunch, "model" | "modelAccessMoved"> | undefined): string | null =>
+  upstreamOf(model, launch?.modelAccessMoved ? { model: hostLoginModel(launch.model, MODEL_PROVIDER) } : launch);
+
 /** Whose money a run's own model request on `model` drew (model-charger.ts modelChargedBy): the deployment its gateway
  *  said served it (`servedHost`, kept on its booking), else the provider this server sent it to (`upstream`, on a direct
  *  route), else the model's primary provider, a fallback; behind the run's gateway its id is the gateway's. None for a
@@ -471,7 +478,7 @@ function chargedByOf(model: string | null, upstream: string | null, servedHost: 
  *  provider (`browser_time`); and their join, `total`. A meter with nothing booked has no line. `launch` names the
  *  run's own model's provider; `receipts`, a workflow's decisions by id, the model and provider each was answered on
  *  (its booking names the decision alone), which this server called itself. */
-export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
+export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLaunch, "model" | "features" | "modelAccessMoved">, receipts: ReadonlyMap<string, DecisionReceiptLike> = new Map(), computers: { readonly rows: readonly ComputerIntervalRow[]; readonly at: number; readonly bookedOnly?: boolean } = { rows: [], at: 0 }, attempts: readonly RunAttemptRow[] = [], all: readonly EntryLike[] = entries, options: { readonly ended?: boolean; readonly uncheckedReceipts?: boolean; readonly pendingRedirects?: ReceiptReports["pendingRedirects"]; readonly boundaries?: readonly UsageTurnBoundary[]; ledgerCharges?: LedgerCharge[]; prefixes?: JournalPrefixes; unknowns?: Map<RunUsageLine, string[]>; overlap?: OperatorOverlap; absorbedTurns?: Set<string>; operator?: Awaited<ReturnType<typeof operatorDecisions>> } = {}): { lines: RunUsageLine[]; total: CostWords } {
   // A recovered zero amendment on a keyed cut releases its hold. Count
   // neither a charge nor an extra tool invocation for that unused turn.
   entries = entries.map(e => {
@@ -571,7 +578,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   const modelGroup = (e: EntryLike, name: string | null, provider: string | null): Group => {
     const group = { meter: "tokens" as const, name, provider };
     if (planByTurn.get(turnOf(e)) ?? billedToPlan(e.data)) {
-      return { ...group, billing: "plan", at: { ...at(e), billable: false } };
+      return { ...group, provider: planUpstreamOf(name, launch), billing: "plan", at: { ...at(e), billable: false } };
     }
     // A request admitted against a provider this server absorbs is the server's to pay whatever deployment served it: its
     // line keeps that provider, as the run's cap does.
