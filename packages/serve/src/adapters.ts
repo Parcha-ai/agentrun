@@ -541,10 +541,11 @@ export async function claudeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load
     // The skills only when there are some: with none, the adapter keeps its Skill tool off.
     // On Claude Code's login on this machine: the login's directories in place of a provider, billed to the plan, never
     // priced here.
+    // No sub-agents on it: only the host's model route books each one's requests.
     const source = provider?.login ? { login: provider.login, price: () => null } : { provider: endpoint, price: priceOf(priced) };
     // Clients on the run's own session (docs/claude-attach.md): every claude-agent session takes the Claude Code TUI through
     // its front (runner/codex-run-front.ts, claude-run-screen.ts), as every Codex session takes Codex's.
-    adapter = claude.claudeAgentAdapter({ model: { default: provider?.modelId ?? native.model.modelId }, attach: true, ...source, log: harnessLog(claudeFacts.id, env, writeHarnessLine, needs.redact), sdk: sdk.sdk, sdkVersion: sdk.sdkVersion, cliPath: sdk.cliPath, mcp: sdk.mcp, ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(needs.skillArgs ? { skillArgs: true } : {}), ...(needs.subagents ? { subagents: needs.subagents } : {}), ...(needs.now ? { now: needs.now } : {}), ...(needs.zone ? { zone: needs.zone } : {}), ...loweredCeiling(needs), ...(provider?.fetch ? forward : nativeOptions(claudeFacts, env)) });
+    adapter = claude.claudeAgentAdapter({ model: { default: provider?.modelId ?? native.model.modelId }, attach: true, ...source, log: harnessLog(claudeFacts.id, env, writeHarnessLine, needs.redact), sdk: sdk.sdk, sdkVersion: sdk.sdkVersion, cliPath: sdk.cliPath, mcp: sdk.mcp, ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(needs.skillArgs ? { skillArgs: true } : {}), ...(needs.subagents && !provider?.login ? { subagents: needs.subagents } : {}), ...(needs.now ? { now: needs.now } : {}), ...(needs.zone ? { zone: needs.zone } : {}), ...loweredCeiling(needs), ...(provider?.fetch ? forward : nativeOptions(claudeFacts, env)) });
   } catch (error) {
     // The adapter's own install line is a project's; here Claude Code is installed into the data's harnesses directory.
     const message = (error as Error).message.split(claude.CLAUDE_AGENT_SDK_INSTALL).join(line);

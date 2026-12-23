@@ -79,6 +79,8 @@ export interface CliRecord {
    *  a call that only nests calls (its start marked `nests`: Codex's `exec`) after the rows of the calls it made. None on
    *  a record whose harness says each call's end itself (`endsItsCalls`). */
   openCalls(): string[];
+  /** The sub-agents still working on the record, as a run's end closes them: what each last did is not known. */
+  cutChildren(): ChildData[];
   /** An end written elsewhere in a commit of the loop's own (the stop's withdrawal, in its end's commit): kept as this
    *  record's. */
   noteEnd(callId: string, status: CallStatus, output?: string): void;
@@ -335,6 +337,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       return chain;
     },
     conversationOf: on,
+    cutChildren: () => [...children.values()].filter(({ state }) => state === "running").map((facts) => ({ ...facts, state: "unknown", at: now() })),
     flushSaid: (child) => (child !== undefined ? flushChild(child) : answer === undefined && text.trim() !== "" ? flushText(undefined, true) : Promise.resolve()),
     refusedRequest: (stop) => {
       // What was said is taken now (flushText reads it at once), so the harness's words after this are never in it.

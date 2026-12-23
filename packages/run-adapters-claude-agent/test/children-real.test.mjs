@@ -33,7 +33,7 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
   t.after(() => provider.close());
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
   w.open = async (signal = new AbortController().signal, as = gate) => {
-    const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents } : {}) });
+    const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents } : {}), attach: true });
     const writer = await w.store.open('s1');
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
       // Its log takes a while: what a request waits for is there when it leaves, however slow.
@@ -220,6 +220,10 @@ test('a message that comes while the main conversation rests reaches it, and the
   await a.send('go');
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
   await new Promise((r) => setTimeout(r, 300));
+  const frames = [];
+  a.attach({ send: (frame) => void frames.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
+  await until(() => frames.length > 0);
+  assert.equal(frames[0].open, true, 'a terminal that joins now joins a running turn');
   await a.steer('hurry');
   await completed(a);
   assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);

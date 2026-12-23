@@ -1221,6 +1221,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (goesOn) {
                 transcript.goOn(undefined);
                 ctx.live({ type: 'text_end' });
+                // A client that joins now joins a running turn, though the CLI gave the main conversation's result.
+                options.attach?.turnStarted();
               } else {
                 transcript.endTurn(end);
                 // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.

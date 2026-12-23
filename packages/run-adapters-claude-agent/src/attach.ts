@@ -46,6 +46,8 @@ export interface AttachTap {
   /** A message of the drive's CLI, or a user message the drive sent it (`submission`: the id of the first submission it
    *  carries; `carried`: the ids of all of them). */
   message(message: Frame, submission?: string, carried?: readonly string[]): void;
+  /** The turn goes on past a result of the CLI's: its sub-agents still work. */
+  turnStarted(): void;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
 }
