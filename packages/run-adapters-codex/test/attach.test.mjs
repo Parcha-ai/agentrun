@@ -934,6 +934,20 @@ test("a client's turn that comes while an attach's app-server starts, after a st
   assert.deepEqual(Object.values(after.outputs), [['found']]);
 });
 
+test('a list of sub-agents holds those under the thread a client names, at any depth', async () => {
+  const parents = { a: 'run-thread', b: 'run-thread', 'a-1': 'a', 'a-1-1': 'a-1' };
+  const hub = new CodexAttachHub({ log: () => {} });
+  hub.link({ init: {}, threadId: 'run-thread', children: () => new Map(Object.keys(parents).map((id) => [id, false])), request: async (_method, { threadId }) => ({ thread: { id: threadId, parentThreadId: parents[threadId] } }) });
+  const answers = new Map();
+  const tui = hub.join({ send: (m) => answers.get(m.id)?.(m) }, { submit: async () => {}, interrupt: async () => {} });
+  const list = async (params, id = answers.size + 1) => (await new Promise((resolve) => (answers.set(id, resolve), tui.receive({ id, method: 'thread/list', params })))).result.data.map((one) => one.id);
+  assert.deepEqual(await list({ ancestorThreadId: 'run-thread' }), ['a', 'b', 'a-1', 'a-1-1']);
+  assert.deepEqual(await list({ ancestorThreadId: 'a' }), ['a-1', 'a-1-1']);
+  assert.deepEqual(await list({ ancestorThreadId: 'b' }), []);
+  assert.deepEqual(await list({ parentThreadId: 'a' }), ['a-1']);
+  tui.close();
+});
+
 test('a sub-agent is sent no turn while no app-server is linked', async () => {
   const hub = new CodexAttachHub({ log: () => {} });
   const link = { init: {}, threadId: 'run-thread', children: () => new Map([['child-thread', false]]), request: async () => ({}) };

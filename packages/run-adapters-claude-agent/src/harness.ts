@@ -665,11 +665,15 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const talkOf = (id?: string) => {
           const own: DriveContext = id === undefined ? ctx : Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
           const gated = gate
-            ? async (call: GateCall) => {
+            ? async (call: GateCall): Promise<GateAnswer> => {
                 await logged(call.callId);
                 // A sub-agent's call can come once the turn was stopped, while the CLI ends: nobody is asked about it.
                 if (id !== undefined) ctx.signal.throwIfAborted();
-                return gate(id === undefined ? call : { ...call, conversation: id });
+                if (id === undefined) return gate(call);
+                const worked: boolean | undefined = children?.working(id);
+                const answer = await gate({ ...call, conversation: id });
+                // Stopped while the gate looked at it.
+                return answer === 'allow' && worked && !children?.working(id) ? { deny: 'Not run: the sub-agent that made this call was stopped before it could run. Nothing happened.' } : answer;
               }
             : undefined;
           // What a sub-agent reads is its own context's: no part of the main turn's budget.

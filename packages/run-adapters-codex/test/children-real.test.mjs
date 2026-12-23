@@ -104,7 +104,7 @@ for (const model of [CODE, CLASSIC]) {
     const kids = w.children();
     assert.deepEqual([...kids.keys()].toSorted(), ['child_a', 'child_b']);
     for (const [title, last] of kids) {
-      assert.equal(last.state, 'idle', title);
+      assert.deepEqual([last.state, last.failed], ['idle', false], title);
       assert.ok(last.callId, 'the call that started it');
       assert.equal(last.parent, undefined);
       const own = w.events.filter((e) => e.conversation === last.id);
@@ -424,6 +424,20 @@ for (const model of [CODE, CLASSIC]) {
     await a.close();
   });
 }
+
+test('a call of a sub-agent interrupted while the gate looks at it is not run', { skip, timeout: 60_000 }, async (t) => {
+  let asking, answered;
+  const asked = new Promise((resolve) => (asking = resolve));
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (who !== ROOT) return [lookupBy(CLASSIC, 'x')];
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await asked, [agent('interrupt_agent', { target: '/root/child_a' })]) : (await until(() => answered), [words('stopped it')]);
+  }, { gate: async () => (asking(), await until(() => w.children().get('child_a')?.state === 'idle'), setTimeout(() => (answered = true), 200), 'allow') });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual([w.gated.length, w.ran, w.children().get('child_a').failed], [1, [], true]);
+  await a.close();
+});
 
 test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
   // The rollouts are not read by themselves (every 2 s): what the log holds at the crash is what the interrupt put there.

@@ -262,7 +262,7 @@ export const LAGGING_RESULT = "Not run: the session's log had not caught up with
  *  endedScript): nothing reads it, as Codex has answered the script already. */
 export const SCRIPT_ENDED_TEXT = "Not run: the script that made this call had ended before the call's turn to run came. Nothing happened.";
 /** The outcome of a sub-agent's call that still waited to run when the sub-agent was interrupted. */
-const CUT_CALL_TEXT = "Not run: the sub-agent that made this call was interrupted before the call's turn to run came. Nothing happened.";
+export const CUT_CALL_TEXT = "Not run: the sub-agent that made this call was interrupted before the call's turn to run came. Nothing happened.";
 /** How many of a code-mode script's replay-safe calls run at once. One at a time, a script's 300 workspace reads took
  *  minutes (each about 0.45 s), and the model ended the script before they were done. */
 export const NESTED_SLOTS = 8;

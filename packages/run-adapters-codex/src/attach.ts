@@ -496,8 +496,10 @@ export class CodexAttachHub implements AttachPoint {
         const ids = children ? [...(link.children?.().keys() ?? [])] : [link.threadId];
         // One Codex can't read (it started just now) is left out, not the whole list.
         const read = await Promise.all(ids.map((id) => link.request('thread/read', { threadId: id }).catch((error: unknown) => (children ? undefined : Promise.reject(error)))));
-        const threads = read.flatMap((one) => (one as { thread?: { parentThreadId?: unknown } } | undefined)?.thread ?? []);
-        return { data: threads.filter((one) => typeof params.parentThreadId !== 'string' || one.parentThreadId === params.parentThreadId), readStates: {}, nextCursor: null, backwardsCursor: null };
+        const threads = read.flatMap((one) => (one as { thread?: { id?: unknown; parentThreadId?: unknown } } | undefined)?.thread ?? []);
+        const parents = new Map(threads.map((one) => [one.id, one.parentThreadId]));
+        const under = (id: unknown): boolean => parents.has(id) && (parents.get(id) === params.ancestorThreadId || under(parents.get(id)));
+        return { data: threads.filter((one) => (typeof params.parentThreadId !== 'string' || one.parentThreadId === params.parentThreadId) && (typeof params.ancestorThreadId !== 'string' || under(one.id))), readStates: {}, nextCursor: null, backwardsCursor: null };
       }
       case 'thread/turns/list':
       case 'thread/items/list':

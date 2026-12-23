@@ -153,9 +153,14 @@ export class Children<T> {
     return to !== undefined && (this.known.has(to) || this.names.has(to)) ? undefined : `Not run: ${JSON.stringify((to ?? '').slice(0, 80))} is not a sub-agent of this session.`;
   }
 
-  private say(id: string): void {
+  private say(id: string, failed?: boolean): void {
     const { record, state, model, effort } = this.known.get(id)!;
-    this.deps.ctx.live({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), ...(record.callId ? { callId: record.callId } : {}), ...(record.title ? { title: record.title } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), state });
+    this.deps.ctx.live({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), ...(record.callId ? { callId: record.callId } : {}), ...(record.title ? { title: record.title } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), state, ...(failed === undefined ? {} : { failed }) });
+  }
+
+  /** Whether a sub-agent works now. */
+  working(id: string): boolean {
+    return this.known.get(id)?.state === 'running';
   }
 
   private keep(child: Child<T>, change: Partial<ChildRecord>): void {
@@ -212,7 +217,7 @@ export class Children<T> {
     child.state = 'idle';
     // A stopped one has no answer.
     this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { unread: true as const } : {}) });
-    this.say(id);
+    this.say(id, status !== 'completed');
   }
 
   /**

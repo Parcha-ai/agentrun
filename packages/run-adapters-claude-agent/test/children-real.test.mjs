@@ -77,7 +77,7 @@ for (const background of [true, false]) {
     const kids = w.children();
     assert.deepEqual([...kids.keys()].toSorted(), ['a', 'b', 'c']);
     for (const [title, last] of kids) {
-      assert.equal(last.state, 'idle', title);
+      assert.deepEqual([last.state, last.failed], ['idle', false], title);
       assert.ok(last.callId, 'the call that started it');
       assert.equal(last.parent, undefined);
       assert.equal(last.model, MODEL);
@@ -181,6 +181,23 @@ for (const cut of ['after', 'during']) {
     await b.close();
   });
 }
+
+test('a call of a sub-agent stopped while the gate looks at it is not run', { skip, timeout: 60_000 }, async (t) => {
+  let asking, answered;
+  const asked = new Promise((resolve) => (asking = resolve));
+  const w = await world(t, async (who, k) => {
+    if (who !== MAIN) return lookupBy('x');
+    if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+    if (!w.stopping) return (w.stopping = true), await asked, { tool: { name: 'TaskStop', input: { task_id: w.children().get('a').id } } };
+    await until(() => answered);
+    return { text: 'stopped it' };
+  }, { gate: async () => (asking(), await until(() => w.children().get('a').state === 'idle'), setTimeout(() => (answered = true), 200), 'allow') });
+  const a = await w.open();
+  await a.send('go');
+  await completed(a);
+  assert.deepEqual([w.gated.length, w.ran, w.children().get('a').failed], [1, [], true]);
+  await a.close();
+});
 
 test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, timeout: 60_000 }, async (t) => {
   const w = await world(t, async (who, k) => {

@@ -94,14 +94,14 @@ export function childrenOf(entries: readonly EntryLike[]): Map<string, Child> {
 }
 
 /** A sub-agent's record as pi's own `subagent` call is kept, on the conversation of the one that started it: a call under
- *  the sub-agent's id, whose result is its last words once it rests, or that it was cut off. */
+ *  the sub-agent's id, whose result is its last words once it rests (an error when its work failed), or that it was cut off. */
 function childShaped(entry: EntryLike, { first, last, facts, said }: Child, children: ReadonlyMap<string, Child>): EntryLike[] {
-  const { id, title, model, effort, state, conversation } = facts;
+  const { id, title, model, effort, state, failed, conversation } = facts;
   const on = { ...entry, conversationId: (facts.parent && children.get(facts.parent)?.facts.conversation) || entry.conversationId! };
   const at = (entry.data as ChildData).at;
   const timestamp = at === undefined ? {} : { timestamp: at };
   const call = { ...on, kind: "pi.assistant", recordedCall: true as const, spawns: conversation, model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id, name: "subagent", arguments: { task: title ?? id, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } }], ...timestamp }] };
-  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : { isError: true }), ...timestamp }] };
+  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : {}), ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
   return [...(entry === first ? [call] : []), ...(entry === last && state !== "running" ? [result] : [])];
 }
 

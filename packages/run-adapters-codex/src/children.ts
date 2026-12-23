@@ -12,7 +12,7 @@ import type { GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
 import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
 import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
-import { repairOutput } from './harness.js';
+import { CUT_CALL_TEXT, repairOutput } from './harness.js';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, type NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, toolBridges } from './host/process.js';
 import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout } from './rollout.js';
@@ -171,7 +171,12 @@ export class Children {
     const { turn: _turn, ...budget } = deps.budget ?? {};
     const bridge = toolBridges(ctx, deps.tools, {
       beforeNever: () => deps.journal.flush(),
-      ...(deps.gate ? { gate: (call: GateCall) => deps.gate!({ ...call, conversation: id }) } : {}),
+      ...(deps.gate ? { gate: async (call: GateCall) => {
+        const turn = this.turns.get(id);
+        const answer = await deps.gate!({ ...call, conversation: id });
+        // Interrupted while the gate looked at it.
+        return answer === 'allow' && this.cut(turn) ? { deny: CUT_CALL_TEXT } : answer;
+      } } : {}),
       ...(deps.budget ? { budget: budget as ResultBudget } : {}),
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
@@ -322,8 +327,8 @@ export class Children {
     return this.after(id, (child) => this.deps.ctx.live(event(child)));
   }
 
-  private sayState(id: string, state: 'running' | 'idle' | 'unknown'): void {
-    void this.say(id, ({ record }) => ({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), title: titleOf(record.agentPath), ...this.facts.get(id), state }));
+  private sayState(id: string, state: 'running' | 'idle' | 'unknown', failed?: boolean): void {
+    void this.say(id, ({ record }) => ({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), title: titleOf(record.agentPath), ...this.facts.get(id), state, ...(failed === undefined ? {} : { failed }) }));
   }
 
   /** Everything said of the sub-agents so far is on the live events. */
@@ -356,7 +361,7 @@ export class Children {
         // stopped the drive already (synced).
         void this.saved().then(() => this.deps.journal.flush()).catch(() => {});
       } else this.unread.add(id);
-      this.sayState(id, 'idle');
+      this.sayState(id, 'idle', p.turn?.status !== 'completed');
       this.deps.changed();
     } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));
     else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') void this.say(id, () => ({ type: 'text_end', conversation: id }));
