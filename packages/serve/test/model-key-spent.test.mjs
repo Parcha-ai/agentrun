@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { StoreBusy } from "../dist/store/store.js";
+import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
@@ -93,12 +94,17 @@ test("a learning agent's spent-key wait asks nothing more and learns nothing of 
   assert.deepEqual([waiting.status, waiting.pending?.kind], ["input_required", "model_key_spent"], JSON.stringify(waiting));
   assert.equal(at.posts().length, 1, "no end-of-run turn is asked with the spent key");
   assert.equal(waiting.learning?.state, "seeded", "nothing is learned of a job not finished");
+  const endings = async () => (await entriesOf(at, runId, ["agentrun.end-of-run.job", "agentrun.end-of-run.turn"])).map((entry) => entry.kind);
+  assert.deepEqual(await endings(), [], "no job end is kept and no end-of-run turn is asked");
 
   at.state.refusal = undefined;
   const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
   assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  const atEnd = await endings();
+  assert.equal(atEnd.filter((kind) => kind === "agentrun.end-of-run.job").length, 1, "the job's one end is its real one");
+  assert.equal(done.learning?.state, "merged", `the run learns at its real end: ${JSON.stringify(done.learning)}`);
 });
 
 test("a finished step is kept and not run again, on a new computer, and the second part is booked beside the first", { timeout: 200_000 }, async (t) => {
