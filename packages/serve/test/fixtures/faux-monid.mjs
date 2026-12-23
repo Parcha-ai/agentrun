@@ -5,7 +5,7 @@
 // and keeps each call in `calls` for a test that calls it in its own process. It lists LISTING (GET /v1/endpoints, paged)
 // and inspects only what it lists (404 otherwise). Its endpoints, by path: /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
-// 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
+// 404; /image names a file it made on monid's storage; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
 // is $1 a call; /limited and /limited-header are the provider's 429 naming a wait (unlisted: sent as priced by usage, at
 // an estimate of $0); /gateway answers a gateway's 504 page; /stuck and /stuck-gone answer 202 and every read of them a 504
 // page (/stuck-hang: every read never answered), a stop of any of them 409, and a read of /stuck or /stuck-hang after its
@@ -46,7 +46,7 @@ const done = (runId, endpoint, output) => ({ runId, provider: "faux", endpoint, 
  *  at PRICE, and apollo's, /people/match at $0.026 a call, /organizations/enrich at $0.01 and /news_articles/search
  *  priced per result (by usage). */
 export const LISTING = [
-  ...["/person/enrich", "/tweets", "/slow", "/wallet", "/budget", "/broken", "/late", "/missing", "/huge", "/used", "/unstoppable", "/winds-down"].map((endpoint) => ({ provider: "faux", endpoint, price: PRICE })),
+  ...["/person/enrich", "/tweets", "/slow", "/wallet", "/budget", "/broken", "/late", "/missing", "/huge", "/used", "/unstoppable", "/winds-down", "/image"].map((endpoint) => ({ provider: "faux", endpoint, price: PRICE })),
   { provider: "apollo", endpoint: "/people/match", price: { type: "PER_CALL", amount: { value: 0.026, currency: "USD" } } },
   { provider: "apollo", endpoint: "/organizations/enrich", price: { type: "PER_CALL", amount: { value: 0.01, currency: "USD" } } },
   { provider: "apollo", endpoint: "/news_articles/search", price: { type: "PER_RESULT", amount: { value: 0.001, currency: "USD" } } },
@@ -194,6 +194,7 @@ export default async function fakeMonid(url, init = {}) {
     case "/budget": return json(200, { runId, status: "BLOCKED", reason: "The workspace's monthly budget is spent.", controls: [{ type: "BUDGET" }] });
     case "/late": return json(408, { runId, status: "TIMED_OUT" });
     case "/missing": return json(404, { runId, status: "COMPLETED", output: null, providerResponse: { httpStatus: 404, error: { status: 404, message: "No match found for the given query" } }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+    case "/image": return json(200, done(runId, body.endpoint, { image: { download_link: "https://sfs.monid.ai/files/made?sig=x", content_type: "image/png" } }));
     case "/huge": return json(200, done(runId, body.endpoint, "y".repeat(Number(process.env.AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS) || 100_000)));
     case "/people/match": return json(200, { ...done(runId, body.endpoint, { person: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 26000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/search": return json(200, { ...done(runId, body.endpoint, [{ full_name: body.input?.body?.name ?? null }]), billing: { reportedCost: { value: 1_420_000, unit: "MICRO_DOLLAR", currency: "USD" } } });

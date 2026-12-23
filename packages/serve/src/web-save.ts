@@ -139,6 +139,23 @@ const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2egr
 /** Whether `bytes` are an ISO media file (an ftyp box first) of a brand that is not MP4 or M4A. */
 const notMp4 = (bytes: Uint8Array): boolean => ascii(bytes, 4, "ftyp") && NOT_MP4_BRAND.test(String.fromCharCode(...bytes.subarray(8, 12)));
 
+/** The extensions a provider's output is saved under (fal's, monid's): images, audio, video and binary glTF 3D models alone, whose bytes web_save
+ *  checks against their type. Any other output (a JSON file) is answered unsaved with its URL. */
+export const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "flac", "aac", "mp4", "m4a", "webm", "glb"]);
+
+/** The extension an output is saved under: its declared type's (under any name web_save knows it by, audio/x-flac as
+ *  audio/flac), else its URL's or its file name's; one no output is saved under, of a type that has a usual extension,
+ *  as that extension (.opus as .ogg). */
+export function extensionFor(file: { url: string; content_type?: string; file_name?: string }): string {
+  const declared = file.content_type ? extensionOf(bare(file.content_type)) : undefined;
+  if (declared) return declared;
+  // A URL that does not parse names no extension: web_save then refuses it in its own words, and the rest still save.
+  const named = [URL.canParse(file.url) ? new URL(file.url).pathname : "", file.file_name ?? ""].map((name) => extname(name).slice(1).toLowerCase()).find((ext) => /^[a-z0-9]{1,5}$/.test(ext));
+  if (named === undefined) return "bin";
+  const type = SAVED_EXTENSIONS.has(named) ? undefined : typeOf(`x.${named}`);
+  return (type === undefined ? undefined : extensionOf(type)) ?? named;
+}
+
 /** The media type `bytes` are by their signature, and its extension, when that extension is one of `allowed`; else
  *  undefined (bytes of no media type, or of one outside `allowed`). A signature some types share (an ISO media file is
  *  video/mp4 or audio/mp4) is the first of `preferred` it allows, else its own first type; `types`, every type it allows. */

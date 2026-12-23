@@ -41,6 +41,7 @@ import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
+import { type MonidSave, withMonidFiles } from "./monid-files.js";
 import { permissionKeys } from "../tool-gate.js";
 import { withUnshapedInput } from "./unshaped-input.js";
 
@@ -92,10 +93,11 @@ export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly 
  *  answer too long for the model filed in `work()`; undefined when the pin holds none. `runId` names the run in the log;
  *  `capped`, whether the run has a spend cap now (its launch's, read at each call). `fake`: a template eval case's monid
  *  fake (AdapterSpecDeps.evalFakes), `unavailable`: each call goes as it does with monid unreachable, its price read
- *  first and failing, so it is never sent, and nothing is held or booked. */
-export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake, check?: MonidCheck): ClaimMonid | undefined {
+ *  first and failing, so it is never sent, and nothing is held or booked. `save`: the files an answer names are saved
+ *  into `work()` (monid-files.ts); without it, only their links are answered. */
+export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake, check?: MonidCheck, save?: MonidSave): ClaimMonid | undefined {
   const call = monidCaller(pin, env, runId, capped, fake, check);
-  return call && monidTools(pin, work, false, call);
+  return call && monidTools(pin, work, false, call, save);
 }
 
 /** One call of a pinned endpoint, by its catalog name, with the tool's input, inside the tool call `context` names (its
@@ -110,9 +112,9 @@ export type MonidCall = (name: string, input: unknown, context: { readonly signa
 /** The claim's monid tools in the run's own process (run-child.ts): each call made by its runner, which holds the monid
  *  key and its own read of the pin (held.ts monidCall), and its answer filed here, in the run's own files, as
  *  monidForClaim files it. With a seal key (a runner, a test's in-process runner) or no runner seam, monidForClaim. */
-export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake; readonly check?: MonidCheck }): ClaimMonid | undefined {
+export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake; readonly check?: MonidCheck; readonly save?: MonidSave }): ClaimMonid | undefined {
   const seam = options.sealKey ? undefined : held();
-  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake, options.check);
+  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake, options.check, options.save);
   // Its shapeless fields go to the runner as the model wrote them, read back there after its approval check.
   return monidTools(pin, work, true, async (name, input, context) => {
     const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
@@ -121,7 +123,7 @@ export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.Proces
     let text = "";
     for (let index = 0; index < given.parts; index++) text += await given.part(index);
     return JSON.parse(text) as MonidAnswer;
-  });
+  }, options.save);
 }
 
 /** The tool results of withheld answers: nothing is added to them, since advice to call again would be to pay again. */
@@ -131,7 +133,7 @@ const ARGUMENTS_VIEW = 4_000;
 
 /** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
  *  too long for the model filed in `work()`); undefined when the pin holds none. */
-function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: boolean, call: MonidCall): ClaimMonid | undefined {
+function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: boolean, call: MonidCall, save?: MonidSave): ClaimMonid | undefined {
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
   const catalog = new Map<string, string>();
@@ -156,7 +158,9 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: 
         // The mark of a withheld answer (checkedAnswers), which crosses to a run's own process with it.
         const { result_withheld: mark, ...unmarked } = got;
         const withheld = mark === true && got.error !== undefined;
-        const answer: MonidAnswer = withheld ? unmarked : got;
+        const said: MonidAnswer = withheld ? unmarked : got;
+        // The files a checked, paid answer names, kept before their links expire.
+        const answer = save && said.error === undefined ? await withMonidFiles(said, work, save, context.signal) : said;
         const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;
         if (until > Date.now()) off.set(name, until);
         // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
