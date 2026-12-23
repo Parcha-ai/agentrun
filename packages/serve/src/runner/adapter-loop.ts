@@ -4931,12 +4931,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // (neverWaits): the ask its park wrote is withdrawn with it.
     const byPerson = data.state === "stopped" || loopStop.snapshot.reason?.kind === "command" || specNow?.neverWaits !== undefined;
     // A cancel's calls read cancelled with their run; a stop's, withdrawn.
-    const withdrawn = byPerson ? withdrawnAnswers(await entriesOf(theGate.journal, conversation.id, context), isoNow(), loopStop.snapshot.reason?.kind === "command" && loopStop.snapshot.reason.cancel ? "canceled" : "withdrawn") : [];
+    const unfinished = byPerson ? withdrawnAnswers(await entriesOf(theGate.journal, conversation.id, context), isoNow(), loopStop.snapshot.reason?.kind === "command" && loopStop.snapshot.reason.cancel ? "canceled" : "withdrawn") : [];
     // A CLI's call on the record from its gate and never sent (parked, or its runner gone before its send): its record ends
     // with the run's, in the same commit, saying it was not run (never interrupted: it never left). pi's nested calls
     // (nestedGate) are on a record of their own, read here from the journal: a stop can end a parked run before this claim
     // opened a session.
     const ends = cliRecord ?? (await openCliRecord(on, theGate.journal, context, now, undefined, true));
+    // A sub-agent's call that finished has its end on that sub-agent's conversation: it keeps its allow too.
+    const withdrawn = unfinished.filter(({ callId, superseded }) => !superseded || (ends.endOf(callId)?.status ?? "interrupted") === "interrupted");
     const recordEnds = ends.unsentParked();
     const notRun = data.state === "stopped" ? STOPPED_WHILE_WAITING : ENDED_WHILE_WAITING;
     // A CLI's call still open when the run ends: nothing will end it now (a stop that cut it while it ran, a stop while its

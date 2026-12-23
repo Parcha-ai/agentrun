@@ -317,6 +317,22 @@ test("a stop while a child works leaves none working on the record", async (t) =
   assert.ok(![...children.values()].some(({ state }) => state === "running"));
 });
 
+test("a stop after a child's approved call finished keeps its allow", async (t) => {
+  const { ran, records, of } = await runOf(t, {
+    late: "child-c",
+    state: "stopped",
+    gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"),
+    during: (server) => sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-child-b" } }),
+    working: async (server, q, signal) => {
+      if (q !== "child-c") return;
+      await sendCommand(server, "run-1", { kind: "stop" });
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  assert.ok(ran.includes("child-b") && of("child-b").includes("done call-child-b"));
+  assert.deepEqual(records.entries.filter((entry) => entry.kind === KINDS.answer).map(({ data }) => [data.callId, data.approved]), [["call-child-b", true]]);
+});
+
 test("a child cut off as its call ran reads unknown until its harness says, and the call never runs twice", async (t) => {
   let faults = 0;
   const { ran, records, children, of } = await runOf(t, {
