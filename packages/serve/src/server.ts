@@ -5563,9 +5563,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // the last step that can fail the start.
   const settled = async () => {
     await saveServerOwn(store, mcpServers.own);
+    const shell = await runnerShellNow();
     if (options.sharedStore) await store.handoff?.markServing();
+    return shell;
   };
-  await settled().catch(async (error: unknown) => {
+  const runnerShell = await settled().catch(async (error: unknown) => {
     server.closeAllConnections();
     await new Promise<void>((done) => server.close(() => done()));
     throw error;
@@ -5700,7 +5702,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     tokenMade: stored?.made ?? false,
     ...(setupUrl ? { setupUrl, setupOpen: openSetup } : {}),
     ...(consoleSessions ? { launchCode: consoleSessions.code } : {}),
-    boxesLine: boxesLine(boxOffers, enabledBoxes(env), boxAllow, boxesByDefault(env), await runnerShellNow()),
+    boxesLine: boxesLine(boxOffers, enabledBoxes(env), boxAllow, boxesByDefault(env), runnerShell),
     attachHub,
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
