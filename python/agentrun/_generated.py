@@ -1416,6 +1416,7 @@ __all__ = [
     "RunToolSettingsValue",
     "RunTrigger",
     "RunWaiting",
+    "RunWebRanking",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -7921,6 +7922,7 @@ class Run(_RunRequired, total=False):
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
+    web_ranking: RunWebRanking
     github: Literal["operator"]
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
@@ -8142,6 +8144,12 @@ class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
 
 class RunToolSettingsValue(TypedDict):
     permission: Literal["deny"]
+
+
+class RunWebRanking(TypedDict):
+    enabled: Literal[False]
+    reason: Literal["host_login"]
+    message: str
 
 
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})

@@ -934,6 +934,11 @@ export type Run = {
   tool_settings?: Record<string, {
     permission: "deny";
   }>;
+  web_ranking?: {
+    enabled: false;
+    reason: "host_login";
+    message: string;
+  };
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
