@@ -45,8 +45,7 @@ function toolWithChildren(seen, late, searches, asks, own) {
         if (done.has(callId)) return;
         io.onEvent({ type: "child", id: conversation, callId: "spawn", title: `Task of ${conversation}`, model: "m-1", state: "running" });
         io.onEvent({ type: "text", delta: `${conversation} looks.`, conversation });
-        if (conversation === late && !again) await new Promise((resolve) => setTimeout(resolve, 300));
-        if (closing.signal.aborted) return;
+        if (conversation === late && !again) return new Promise((resolve) => closing.signal.addEventListener("abort", resolve, { once: true }));
         if (searches === "script") {
           await io.ownCalls.opened(`script-${conversation}`, "exec", { script: "lookup" }, conversation);
           io.ownCalls.nestedIn(callId, `script-${conversation}`);

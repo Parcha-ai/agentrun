@@ -40,7 +40,7 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
     const writer = await w.store.open('s1');
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
       // Its log takes a while: what a request waits for is there when it leaves, however slow.
-      writer: { ...writer, append: async (records) => { await new Promise((r) => setTimeout(r, w.slow ?? 0)); return writer.append(records); } }, signal,
+      writer: { ...writer, append: async (records) => { await new Promise((r) => setTimeout(r, w.slow ?? 0)); await w.held?.(); return writer.append(records); } }, signal,
       models: { beforeRequest: async ({ conversation: id }) => { w.asked.push(id); if (id && !JSON.stringify(await w.store.read('s1')).includes(`"id":"${id}","run":`)) w.early = id; return { turn: 0 }; }, afterRequest: async () => {} },
       onEvent: (event) => w.events.push(event),
       ownCalls: { opened: async (id, name, input, conversation) => void w.own.push(['opened', id, name, input.query, conversation]), ended: async (id, _text, failed) => void w.own.push(['ended', id, failed]) },
@@ -236,7 +236,8 @@ for (const replay of ['never', 'safe']) {
 for (const search of [true, false]) {
   test(`a sub-agent's ${search ? 'web search' : 'call, with no gate of the host\'s,'} is not made once it is stopped as it is written down`, { skip, timeout: 60_000 }, async (t) => {
     const asked = Promise.withResolvers();
-    const slow = () => ((w.slow = 1_500), asked.resolve(), 'allow');
+    // Its log takes nothing more until the stop is told: what the call waits for is written once it is stopped.
+    const slow = () => ((w.held = () => until(() => w.children().get('a').state !== 'running')), asked.resolve(), 'allow');
     let searches = 0;
     const w = await world(t, async (who, k) => {
       if (who !== MAIN) return search ? { tool: { name: 'WebSearch', input: { query: 'otters' } } } : (slow(), lookupBy('x'));
