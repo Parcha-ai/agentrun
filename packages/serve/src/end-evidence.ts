@@ -5,7 +5,7 @@ import { providerStatus } from "./key-refusal.js";
 import { LEARNING_LABEL } from "./learning.js";
 import type { errorOfRow } from "./run-failure.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
-import { MODEL_LOGIN_FAILURES } from "./model-access.js";
+import { MODEL_LOGIN_FAILURES, modelLoginStop } from "./model-access.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
 import type { FailureCause } from "./runner/failure-cause.js";
@@ -132,10 +132,15 @@ export const planLimitBody = ({ limit, status, usedPercent, resetsAt }: PlanLimi
   ...(resetsAt === undefined ? {} : { resets_at: new Date(resetsAt).toISOString() }),
 });
 
-/** Beside the end of a run whose host's login reached a limit of its plan (its code first): that limit, as its last turn's
- *  end kept it. */
-const planLimitEnd = (run: FailedRun, said: string | null) =>
-  said?.startsWith(`${MODEL_LOGIN_FAILURES.planLimit}: `) && run.planLimit?.status === "rejected" ? { plan_limit: planLimitBody(run.planLimit) } : {};
+/** Beside `pending` kind stopped, where the run's model login stopped the turn and no person did (its end's summary starts
+ *  with the login's code, modelLoginStop): the code, its words (`message`, undefined on a withheld run) and the plan's
+ *  limit it reached. Empty for a person's stop. */
+export function loginStopOf(run: FailedRun, summary: string | null, message: string | undefined): { reason?: string; message?: string; plan_limit?: ReturnType<typeof planLimitBody> } {
+  const reason = run.launch?.modelAccess ? modelLoginStop(summary) : undefined;
+  if (reason === undefined) return {};
+  const limit = reason === MODEL_LOGIN_FAILURES.planLimit && run.planLimit?.status === "rejected" ? { plan_limit: planLimitBody(run.planLimit) } : {};
+  return { reason, ...(message === undefined ? {} : { message }), ...limit };
+}
 
 /** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
  *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
@@ -165,5 +170,5 @@ export function withFailureReason(
   if (rowError.code !== "run_failed" || rowError.details !== undefined) return rowError;
   if (workflow && errorRow === undefined) return { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } };
   if (!run.failureCause) return rowError;
-  return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason), ...planLimitEnd(run, failedReason) } };
+  return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } };
 }

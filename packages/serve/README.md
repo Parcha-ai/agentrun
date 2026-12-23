@@ -4868,9 +4868,10 @@ message is built (a rename after it is not sent again), or its id when it has no
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:
 pull_request opened"), never from its input; a workflow run's from its agent's name and its input; any other run's
 from its input. `pending.kind` is `question` (an `ask_person`),
-`approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn), `budget` (a run paused at its
-cap) or `browser` (the agent asked for the owner in its browser). An agent's ask for the owner on its desktop or phone
-(the run's `pending.kind` `computer`) is told as `question`.
+`approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn; `pending.reason` says why when
+the run's model login stopped it and no person did), `budget` (a run paused at its cap) or `browser` (the agent asked
+for the owner in its browser). An agent's ask for the owner on its desktop or phone (the run's `pending.kind`
+`computer`) is told as `question`.
 
 Messages are signed by the [Standard Webhooks](https://www.standardwebhooks.com) spec, so a receiver verifies them
 with any of its libraries: `webhook-id` (the same on every try of a message, so it is the receiver's idempotency key),
@@ -6776,24 +6777,32 @@ The server, the store's relay and the runner carry ciphertext alone.
    `packages/serve/test/fixtures/model-login-envelope.json` holds a vector to check an implementation with: fixed keys and
    nonce, the binding's text, the shared secret, the derived key, the envelope they make, and bindings and a key it must
    not open under.
-5. **Fail closed.** The turn fails, before its CLI starts or mid-turn, with cause `harness_signin` and a typed code as
-   the first words of the run's error, when: the server has no launch hook (`model_login_no_host`); the host does not
-   know the kind (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in
-   10 s, another status, an answer not in its shape, or one the server did not seal for this ask on its way through the
-   store (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
+5. **Fail closed.** The turn ends, before its CLI starts or mid-turn, on a typed code. The code is the first words of
+   the run's error, with cause `harness_signin`, or `pending.reason` where it stops the turn alone (below). It ends
+   when: the server has no launch hook (`model_login_no_host`); the host does not know the kind
+   (`model_login_host_unsupported`); it refused (`model_login_refused`, with its code); it gave no answer in 10 s,
+   another status, an answer not in its shape, or one the server did not seal for this ask on its way through the store
+   (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
    minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
    answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
    Three more say that Anthropic refused the request and not the token. The host is asked for no new token:
-   - `model_login_plan_limit`: a limit of the plan is reached. `error.details.plan_limit` says which (`limit`) and when it
+   - `model_login_plan_limit`: a limit of the plan is reached. `pending.plan_limit` says which (`limit`) and when it
      resets (`resets_at`), each when Anthropic said it. The turn ends at the first refusal: nothing is tried again and
      nothing waits for the reset. An ordinary 429, which names no plan limit, is tried again as before.
    - `model_login_forbidden`: HTTP 403. The login may not make the request, or its plan does not include the model. The
      answer does not say which, so the code does not guess.
    - `model_login_model_unavailable`: HTTP 404 for the model. There is no such model, or this login has no access to it.
 
-   Each of them fails the run, and a failed run takes no message (`409 not_continuable`): start a new run once the limit
-   has reset. The failed run's record keeps its conversation and its CLI session, up to the refused request.
+   **Two of these stop the turn and not the run**: `model_login_plan_limit` and `model_login_token_refused`. Waiting, or
+   signing in again on the same connection at the same `generation` (the run keeps asking for the one it started with),
+   mends them. The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
+   go. It has no `error`: `pending` is `{"kind": "stopped", "reason": "<the code>", "message": "..."}`, with
+   `plan_limit` for a reached limit. A person's stop has no `reason`. The `run.needs_input` webhook carries
+   `pending.kind` and `pending.reason`. A message starts the next turn on the kept conversation, and a tool call that
+   ended is not run again. A message sent while the limit still holds stops the same way. The stopped turn's usage is
+   final while the run waits, and `completed_turn` names the turn for `follow_up_after`. Every other code fails the run,
+   and a failed run takes no message.
 
    `GET /runs/{id}` says where the plan stands under `plan_limit`, whether or not the run failed: `limit`, `status`
    (`allowed`, `allowed_warning` or `rejected`), `used_percent` (0 to 100) and `resets_at`. Only `status` is always

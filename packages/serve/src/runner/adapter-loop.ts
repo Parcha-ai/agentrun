@@ -97,7 +97,7 @@ import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redac
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
-import { endedOnModelLogin } from "../model-access.js";
+import { endedOnModelLogin, modelLoginStop } from "../model-access.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
@@ -3935,6 +3935,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // with no answer (the status reader's contract: an interrupted newest turn is input_required, turns.ts). So
             // does an attached pi run's turn its session's stop cut with no client left to hold for, as a Codex run's does.
             data = { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" };
+          } else if (outcome.status !== "completed" && spec.record === "loop" && modelLoginStop(outcome.error?.trim())) {
+            // Its host's model login reached a limit of its plan, or needs its person to sign in again: the turn is over, the
+            // run is not. It stands as at a person's stop, its summary the code that says why, and a message goes on with it.
+            // The error row says the same in the timeline.
+            const said = outcome.error!.trim();
+            turnFailedLine(spec.adapter.id, said, "the run waits for a message");
+            data = { state: "stopped", outcome: "stopped", summary: cutWhole(said, TURN_ERROR_MAX) };
+            failedWith = deps.redact(said);
           } else if (outcome.status !== "completed") {
             // A turn that ended on its harness's own error (a CLI's: a codex run whose MCP door could not be reached) fails
             // the run in those words, bounded; serve redacts a run's summary as it serves it, as every summary. With none,

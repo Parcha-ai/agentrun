@@ -178,7 +178,9 @@ export class Waits {
     // Its kind is the read's own `pending.kind` (a stop's is stoppedTurn's), so the notice and GET never disagree; a wait
     // whose card is withheld is a question. A run idle on nothing named (its harness ended its turn on its own) names no kind.
     const kind = typeof card === "string" && WAIT_KINDS.has(card) ? card : view.state === "waiting" ? "question" : undefined;
-    const wait = kind === undefined ? undefined : ({ kind } as NonNullable<RunNotice["pending"]>);
+    // A turn the run's model login stopped says why, as the read does (end-evidence.ts loginStopOf).
+    const reason = kind === "stopped" ? (view.pending as { reason?: string }).reason : undefined;
+    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }) } as NonNullable<RunNotice["pending"]>);
     const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
     if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
     this.read.set(row.id, seen);

@@ -39720,7 +39720,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -69770,40 +69770,6 @@
                 "type": "string",
                 "description": "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
               },
-              "plan_limit": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "status"
-                ],
-                "properties": {
-                  "limit": {
-                    "type": "string",
-                    "description": "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes."
-                  },
-                  "status": {
-                    "type": "string",
-                    "enum": [
-                      "allowed",
-                      "allowed_warning",
-                      "rejected"
-                    ],
-                    "description": "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it."
-                  },
-                  "used_percent": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 100,
-                    "description": "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0."
-                  },
-                  "resets_at": {
-                    "type": "string",
-                    "format": "date-time",
-                    "description": "When the limit resets."
-                  }
-                },
-                "description": "With `harness_signin` and a message that starts with `model_login_plan_limit`: the limit of the login's plan that ended the run, and when it resets. Absent on any other failure."
-              },
               "spec": {
                 "const": true,
                 "description": "With `start_refused`: the computer's provider refused its spec itself, before any call to its vendor (an image, a network form, labels that don't fit what the vendor keeps), so no machine was made. Starting the run again gets the same answer until the agent's computer settings change. Absent on any other refusal."
@@ -70389,7 +70355,7 @@
           },
           "completed_turn": {
             "type": "string",
-            "description": "Opaque identity of this completed turn for follow_up_after.",
+            "description": "Opaque identity of this completed turn for follow_up_after. Sent too for a turn the run's model login stopped (`pending.reason`), which a follow-up goes on from.",
             "x-agentrun-serve": "durablefollowup/1"
           },
           "existing": {
@@ -72147,9 +72113,51 @@
                 "properties": {
                   "kind": {
                     "const": "stopped"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "Why the turn stopped, when no person stopped it: the run's model login (RunCreate `model_access`) could not go on, and the code says how (`model_login_plan_limit`, `model_login_token_refused`). An open set. Absent when a person stopped it."
+                  },
+                  "message": {
+                    "type": "string",
+                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                  },
+                  "plan_limit": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "status"
+                    ],
+                    "properties": {
+                      "limit": {
+                        "type": "string",
+                        "description": "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes."
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "allowed",
+                          "allowed_warning",
+                          "rejected"
+                        ],
+                        "description": "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it."
+                      },
+                      "used_percent": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0."
+                      },
+                      "resets_at": {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "When the limit resets."
+                      }
+                    },
+                    "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
                   }
                 },
-                "description": "A person stopped the run's turn (POST /runs/{run_id}/stop; status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
                 "x-agentrun-serve": "stoppedpending/1"
               },
               {
@@ -74692,9 +74700,51 @@
                 "properties": {
                   "kind": {
                     "const": "stopped"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "Why the turn stopped, when no person stopped it: the run's model login (RunCreate `model_access`) could not go on, and the code says how (`model_login_plan_limit`, `model_login_token_refused`). An open set. Absent when a person stopped it."
+                  },
+                  "message": {
+                    "type": "string",
+                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                  },
+                  "plan_limit": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "status"
+                    ],
+                    "properties": {
+                      "limit": {
+                        "type": "string",
+                        "description": "The limit, by the provider's name for it (`five_hour`, `seven_day`, `seven_day_opus`). An open set: take a new name as it comes."
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "allowed",
+                          "allowed_warning",
+                          "rejected"
+                        ],
+                        "description": "`allowed_warning`: near the limit. `rejected`: the limit is reached, and a request was refused on it."
+                      },
+                      "used_percent": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say, which it mostly does only near a limit: absent is unknown, never 0."
+                      },
+                      "resets_at": {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "When the limit resets."
+                      }
+                    },
+                    "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
                   }
                 },
-                "description": "A person stopped the run's turn (POST /runs/{run_id}/stop; status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
                 "x-agentrun-serve": "stoppedpending/1"
               },
               {

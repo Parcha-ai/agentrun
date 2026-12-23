@@ -1307,7 +1307,6 @@ __all__ = [
     "RunError",
     "RunErrorCode",
     "RunErrorDetails",
-    "RunErrorDetailsPlanLimit",
     "RunFactory",
     "RunFactoryChildrenItem",
     "RunFactoryControls",
@@ -1362,6 +1361,7 @@ __all__ = [
     "RunPending4",
     "RunPending5",
     "RunPending6",
+    "RunPending6PlanLimit",
     "RunPlace1",
     "RunPlace2",
     "RunPlanLimit",
@@ -1406,6 +1406,7 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending6PlanLimit",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -4293,20 +4294,9 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
-    plan_limit: RunErrorDetailsPlanLimit
     spec: Literal[True]
     provider: str
     status: int
-
-
-class _RunErrorDetailsPlanLimitRequired(TypedDict):
-    status: Literal["allowed", "allowed_warning", "rejected"]
-
-
-class RunErrorDetailsPlanLimit(_RunErrorDetailsPlanLimitRequired, total=False):
-    limit: str
-    used_percent: float
-    resets_at: str
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -4402,8 +4392,24 @@ class RunSummaryPending5(TypedDict):
     expires_at: str
 
 
-class RunSummaryPending6(TypedDict):
+class _RunSummaryPending6Required(TypedDict):
     kind: Literal["stopped"]
+
+
+class RunSummaryPending6(_RunSummaryPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: RunSummaryPending6PlanLimit
+
+
+class _RunSummaryPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunSummaryPending6PlanLimit(_RunSummaryPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
 
 
 class RunSummaryImportedFrom(TypedDict):
@@ -8348,8 +8354,24 @@ class RunPending5(TypedDict):
     expires_at: str
 
 
-class RunPending6(TypedDict):
+class _RunPending6Required(TypedDict):
     kind: Literal["stopped"]
+
+
+class RunPending6(_RunPending6Required, total=False):
+    reason: str
+    message: str
+    plan_limit: RunPending6PlanLimit
+
+
+class _RunPending6PlanLimitRequired(TypedDict):
+    status: Literal["allowed", "allowed_warning", "rejected"]
+
+
+class RunPending6PlanLimit(_RunPending6PlanLimitRequired, total=False):
+    limit: str
+    used_percent: float
+    resets_at: str
 
 
 class RunImportedFrom(TypedDict):
