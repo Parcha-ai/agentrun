@@ -21,6 +21,7 @@ import { TOOLS } from "../dist/tools.js";
 import { dispatchTool, observation } from "../dist/direct-tools.js";
 import { keyedClient } from "../../web/dist/providers/keyed.js";
 import { PARALLEL_EXTRACT_URL, PARALLEL_SEARCH_URL, parallelExtract } from "../../web/dist/providers/parallel.js";
+import { deepseekClient } from "../../web/dist/providers/deepseek.js";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 
 const key = { run_id: call.run_id, turn_id: call.turn_id, host_scope: call.host_scope, claim_epoch: 3 };
@@ -193,6 +194,19 @@ test("priced web holds and local charge fallbacks cannot stand in for a provider
   const { lines, total } = await recovered.usage();
   assert.equal(total.usd, null);
   assert.equal(lines.some(line => line.billable), false);
+});
+
+test("a DeepSeek answer settles its hold: the price where it found something, $0 where it did not; an error's stays open", async t => {
+  const { direct, paid, events } = await fixture(t);
+  const web = {};
+  bindDirectWeb(web, direct);
+  const answers = [["search", { results: [{ url: "https://example.org/#1" }] }], ["search", { results: [] }], ["fetch", { title: "", content: "Text." }], ["fetch", { title: "", content: "" }], ["search", { error: "down" }, 500]];
+  for (const [i, [tool, body, status = 200]] of answers.entries()) {
+    const client = deepseekClient("example", async () => Response.json(body, { status }), webPay(web, false));
+    await bookedIn({ call: `deepseek-${i}`, paid }, () => client.post(`/v1/tools/${tool}`, {}));
+  }
+  assert.deepEqual(events.map(e => e.actual_provider_micros), [750, 0, 750, 0, undefined]);
+  assert.deepEqual(events.map(e => e.outcome === "uncertain"), [false, false, false, false, true]);
 });
 
 test("web uses provider costs before the local multiple and hold clamp", async t => {

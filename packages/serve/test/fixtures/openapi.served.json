@@ -1110,7 +1110,7 @@
                               },
                               "resolved": {
                                 "type": "string",
-                                "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$"
+                                "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|deepseek|parallel|browserbase|unavailable: .+)$"
                               },
                               "ceiling": {
                                 "type": "string",
@@ -19995,6 +19995,7 @@
                           "id": {
                             "enum": [
                               "firecrawl",
+                              "deepseek-search",
                               "parallel",
                               "monid",
                               "browserbase",
@@ -32106,6 +32107,7 @@
                             "auto",
                             "firecrawl",
                             "firecrawl-keyless",
+                            "deepseek",
                             "parallel",
                             "exa-keyless",
                             "native",
@@ -32134,6 +32136,7 @@
                             "auto",
                             "firecrawl",
                             "firecrawl-keyless",
+                            "deepseek",
                             "parallel",
                             "kernel"
                           ],
@@ -32418,6 +32421,7 @@
                           "auto",
                           "firecrawl",
                           "firecrawl-keyless",
+                          "deepseek",
                           "parallel",
                           "kernel"
                         ],
@@ -32442,6 +32446,7 @@
                           "auto",
                           "firecrawl",
                           "firecrawl-keyless",
+                          "deepseek",
                           "parallel",
                           "exa-keyless",
                           "native",
@@ -32870,6 +32875,7 @@
                             "auto",
                             "firecrawl",
                             "firecrawl-keyless",
+                            "deepseek",
                             "parallel",
                             "exa-keyless",
                             "native",
@@ -32898,6 +32904,7 @@
                             "auto",
                             "firecrawl",
                             "firecrawl-keyless",
+                            "deepseek",
                             "parallel",
                             "kernel"
                           ],
@@ -64907,22 +64914,22 @@
                   "properties": {
                     "pi": {
                       "type": "string",
-                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$"
+                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|deepseek|parallel|browserbase|unavailable: .+)$"
                     },
                     "claude-agent": {
                       "type": "string",
-                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$"
+                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|deepseek|parallel|browserbase|unavailable: .+)$"
                     },
                     "codex": {
                       "type": "string",
-                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$"
+                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|deepseek|parallel|browserbase|unavailable: .+)$"
                     },
                     "opencode": {
                       "type": "string",
-                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$"
+                      "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|deepseek|parallel|browserbase|unavailable: .+)$"
                     }
                   },
-                  "description": "What the tool resolves to on each harness: native (the harness's own tool, or on pi one request to the model provider's hosted search), kernel (the guarded direct fetch; on browser, Kernel's hosted browser), firecrawl (Firecrawl's search and scrape on the server's Firecrawl key, which bills it; for web_fetch with the guarded direct fetch behind it, sent each URL read), firecrawl-keyless (Firecrawl's keyless MCP endpoint: for web_search with keyless Exa behind it, for web_fetch with the guarded direct fetch behind it, sent each URL read), exa-keyless (Exa's keyless MCP search), parallel, browserbase (Browserbase's hosted browser), or unavailable: <reason>.",
+                  "description": "What the tool resolves to on each harness: native (the harness's own tool, or on pi one request to the model provider's hosted search), kernel (the guarded direct fetch; on browser, Kernel's hosted browser), firecrawl (Firecrawl's search and scrape on the server's Firecrawl key, which bills it; for web_fetch with the guarded direct fetch behind it, sent each URL read), firecrawl-keyless (Firecrawl's keyless MCP endpoint: for web_search with keyless Exa behind it, for web_fetch with the guarded direct fetch behind it, sent each URL read), exa-keyless (Exa's keyless MCP search), deepseek (DeepSeek's search and fetch on the server's DeepSeek search key; for web_fetch with the guarded direct fetch behind it, sent each URL read), parallel, browserbase (Browserbase's hosted browser), or unavailable: <reason>.",
                   "x-agentrun-serve": "providers/1"
                 },
                 "why": {
@@ -65033,6 +65040,7 @@
                 "key": {
                   "enum": [
                     "firecrawl",
+                    "deepseek-search",
                     "parallel",
                     "monid",
                     "browserbase",
@@ -67119,6 +67127,7 @@
                       "auto",
                       "firecrawl",
                       "firecrawl-keyless",
+                      "deepseek",
                       "parallel",
                       "kernel"
                     ],
@@ -67148,6 +67157,7 @@
                       "auto",
                       "firecrawl",
                       "firecrawl-keyless",
+                      "deepseek",
                       "parallel",
                       "exa-keyless",
                       "native",
@@ -68300,7 +68310,7 @@
                 },
                 "resolved": {
                   "type": "string",
-                  "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$"
+                  "pattern": "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|deepseek|parallel|browserbase|unavailable: .+)$"
                 },
                 "ceiling": {
                   "type": "string",
@@ -69171,6 +69181,7 @@
             "propertyNames": {
               "enum": [
                 "FIRECRAWL_API_KEY",
+                "DEEPSEEK_SEARCH_API_KEY",
                 "PARALLEL_API_KEY",
                 "MONID_API_KEY",
                 "BROWSERBASE_API_KEY",
@@ -75874,6 +75885,7 @@
             "propertyNames": {
               "enum": [
                 "FIRECRAWL_API_KEY",
+                "DEEPSEEK_SEARCH_API_KEY",
                 "PARALLEL_API_KEY",
                 "MONID_API_KEY",
                 "BROWSERBASE_API_KEY",
@@ -77173,6 +77185,7 @@
             "propertyNames": {
               "enum": [
                 "FIRECRAWL_API_KEY",
+                "DEEPSEEK_SEARCH_API_KEY",
                 "PARALLEL_API_KEY",
                 "MONID_API_KEY",
                 "BROWSERBASE_API_KEY",

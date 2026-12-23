@@ -1,6 +1,7 @@
 // Every provider, once. The id unions and the settings a Web takes are read from here, so a provider is added in its
 // own file and here alone.
 import type { SettingsSpec, WebProvider } from "../provider.js";
+import { deepseek } from "./deepseek.js";
 import { direct } from "./direct.js";
 import { exa } from "./exa.js";
 import { exaKeyless } from "./exa-keyless.js";
@@ -9,7 +10,7 @@ import { firecrawlKeyless } from "./firecrawl-keyless.js";
 import { native } from "./native.js";
 import { parallel } from "./parallel.js";
 
-export const PROVIDERS = Object.freeze([parallel, exa, firecrawl, firecrawlKeyless, exaKeyless, native, direct] as const);
+export const PROVIDERS = Object.freeze([parallel, exa, firecrawl, firecrawlKeyless, exaKeyless, deepseek, native, direct] as const);
 type Registered = (typeof PROVIDERS)[number];
 
 export type ProviderId = Registered["id"];

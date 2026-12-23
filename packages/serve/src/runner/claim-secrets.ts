@@ -14,11 +14,12 @@ import { BROWSER_FIELDS, keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "..
 import { BUILTIN_OWN_KEYS } from "../harness-table.js";
 import { pageGuardFrom } from "../env-switch.js";
 import { checkOn } from "../web-run.js";
+import { DEEPSEEK_SEARCH_KEY_ENV } from "../key-words.js";
 import { DECISION_KEYS, withoutSecrets } from "../secrets.js";
 import { getSealedKey, getSealedKeys } from "../server-keys.js";
 import { handingBack, PLAN_PROVIDER, planOf, type PlanReader, planReaderOf, withPlan } from "../chatgpt-plan.js";
 import type { SealedKeys } from "../store/store.js";
-import { handsJevWeb, handsParallel } from "../tool-plane.js";
+import { handsDeepSeek, handsJevWeb, handsParallel } from "../tool-plane.js";
 import type { Revision } from "../agent-rows.js";
 import { held, held as runnerSeam } from "./held.js";
 import { claimRunToken } from "../onepassword/lease.js";
@@ -119,7 +120,9 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  // DeepSeek's search key goes, as Parallel's does, only to a run whose web tools run on it.
+  const withheld = handsDeepSeek(launch.plane ?? {}) ? undefined : DEEPSEEK_SEARCH_KEY_ENV;
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && name !== withheld && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const browserComputer = revision.kind === "agentic" && revision.body.computer?.kind === "browser";
