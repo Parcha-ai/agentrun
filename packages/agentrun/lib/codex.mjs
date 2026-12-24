@@ -27,7 +27,7 @@ import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, END_READ_MS, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
@@ -274,9 +274,6 @@ export function startingSignals(undo) {
 
 /** A command's exit status when a signal passed on to its TUI ended it: 128 and the signal's number, as a shell's. */
 export const signalled = (signal) => 128 + (osConstants.signals[signal] ?? 0);
-
-/** How long the CLI reads a run the server closed the session of for its end, for its status's words alone. */
-const END_READ_MS = 2_000;
 
 /** The server's close of a session for its run's end, a person's stop or cancel (serve's codex-front.ts RUN_ENDED): the
  *  TUI has nothing to attach to again, though the run may read ended only once its runner has let its sandbox go. */
@@ -580,6 +577,10 @@ export const CODEX = {
     mkdirSync(work, { mode: 0o700 });
     const readRun = (signal) => call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, signal ? { signal } : {}).catch(() => undefined);
     let room, terminal, signals, code, signal, paused;
+    // What the run did not take, said in the TUI once it can draw a line, else as this command ends.
+    const refused = refusedMessages();
+    let unsaid = [];
+    const sayLeft = (answer) => [...unsaid, ...refused(answer)].forEach((line) => io.stderr.write(`${line}\n`));
     // The signal that ended a paused run's wait (Ctrl-C among them).
     let left;
     for (let again = false; ; again = true) {
@@ -611,13 +612,19 @@ export const CODEX = {
       // Each watching read has WATCH_MS, and any still out when Codex exits is dropped: a server gone quiet never holds
       // the shell.
       const reads = new AbortController();
-      const watch = setInterval(async () => {
+      const look = async (first) => {
         const read = await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]));
+        unsaid.push(...refused(read?.answer));
         const over = endOf(read?.answer);
+        // At its end the TUI goes with the run: said after.
+        if (!over) unsaid = unsaid.filter((line) => !gaps.say(line));
         if (over) end(over);
         // Paused while this terminal was not connected to hear it (a laptop asleep): as at the server's close for it.
-        else if (read?.answer?.idle_paused === true) pause();
-      }, WATCH_MS);
+        else if (first !== true && read?.answer?.idle_paused === true) pause();
+      };
+      // The first read, at once, is what later ones are compared with. A run just woken may still read as paused in it.
+      void look(true);
+      const watch = setInterval(() => void look(), WATCH_MS);
       ({ code, signal } = await new Promise((resolve) => {
         codex.once("error", (error) => (io.stderr.write(`agentrun codex: ${error.code === "ENOENT" ? "no codex to run (--codex PATH, or CODEX_BIN)" : error.message}\n`), resolve({ code: 1 })));
         codex.once("exit", (exit, by) => resolve({ code: exit ?? 1, signal: by }));
@@ -666,11 +673,13 @@ export const CODEX = {
     }
     if (signal && !paused) terminal?.restore();
     if (left) {
+      if (left !== "SIGHUP") sayLeft();
       if (left !== "SIGHUP") io.stderr.write(`agentrun codex: run ${runId} stays paused; a message wakes it. To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
       return signalled(left);
     }
     if (refusedWith !== undefined) {
       if (refusedUnattached) await ownRun?.();
+      sayLeft();
       if (capLine) io.stderr.write(`${capLine}\n`);
       io.stderr.write(`agentrun codex: ${printable(refusedWith).slice(0, 300) || "Attaching a terminal to this run was refused."}\n`);
       return 1;
@@ -678,8 +687,9 @@ export const CODEX = {
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
-      const read = ended.status ? undefined : (ended.run ?? (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
+      const read = ended.status ? undefined : (ended.run ?? (await endRead(async (signal) => (await readRun(signal))?.answer, true)));
       const status = ended.status ?? endOf(read);
+      sayLeft(read);
       if (capLine) io.stderr.write(`${capLine}\n`);
       // Stopped at its cap, it waits there: its session is closed as at a run's end.
       const waits = atCap(read, runId, targetFlags(values));
@@ -693,6 +703,7 @@ export const CODEX = {
     // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with
     // this CLI; this line replaces it. Anything else (an error, a run that ended) leaves what Codex said.
     if (code === 0) room?.wipe();
+    sayLeft();
     // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
     if (capLine) io.stderr.write(`${capLine}\n`);
     const back = againCommand("agentrun codex", values, runId, agent);

@@ -9,12 +9,10 @@ import { join } from "node:path";
 import { attachOf, closedWords, refusal } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, REFUSED, refusedMessages, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError } from "./pin.mjs";
 import { inert } from "./run-line.mjs";
 
-/** How long the CLI reads a run whose socket closed, for its status's words alone. */
-const END_READ_MS = 2_000;
 /** How long the TUI has to connect to its helper, and to exit once its connection has ended: past either it is a TUI with
  *  no run behind it, and is ended. */
 const REGISTER_MS = 20_000;
@@ -151,12 +149,19 @@ export async function runTui(tui, { values, env, io, cli }) {
   helper.attached.then(() => clearTimeout(unregistered));
   helper.gone.then(() => setTimeout(() => !why() && close(), LEAVE_MS).unref());
   const reads = new AbortController();
-  const watch = setInterval(async () => {
+  const refused = refusedMessages();
+  // What the run did not take, read as it ended: the TUI goes with it, so it is said after.
+  const unsaid = [];
+  const look = async () => {
     const answer = await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)]));
     const status = endOf(answer);
     if (!status && helper.line.paused && wokenOf(answer)) helper.line.woken();
+    if (!why()) for (const line of refused(answer)) status ? unsaid.push(line) : helper.line.note(line);
     if (status && !why()) (ended = { status }), close();
-  }, WATCH_MS);
+  };
+  // The first read, at once, is what later ones are compared with.
+  void look();
+  const watch = setInterval(look, WATCH_MS);
   // Its lifeline is read to its end before how it exited is.
   const { code, signal } = await new Promise((resolve) => {
     guard.once("error", (error) => guard.pid === undefined && ((out = { code: 1, error: error.code ?? "failed" }), resolve({ code: 1 })));
@@ -193,11 +198,13 @@ export async function runTui(tui, { values, env, io, cli }) {
   const back = againCommand(say, values, runId, agent);
   // A session closed for good: a run that waits at its cap when its read says so, else the run's end, by its read or
   // that close.
-  const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)));
+  const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
+  const read = closed && (await endRead(readRun, runEnded));
+  for (const line of [...unsaid, ...refused(read)]) io.stderr.write(`${line}\n`);
   const waits = atCap(read, runId, flags);
   if (closed && !waits) {
     const status = endOf(read);
-    if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };
+    if (status || runEnded) ended = { status };
   }
   if (ended) {
     io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, runId, flags)}\n`);

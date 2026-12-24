@@ -15,13 +15,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, refusedMessages, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
 export const PI_MODEL = "agent-model/particle-1";
-/** How long the CLI reads a run whose socket closed, for its status's words alone. */
-const END_READ_MS = 2_000;
 /** How long between two dials of a run that has no session now. */
 const AWAY_MS = 2_000;
 
@@ -106,16 +104,22 @@ export const PI = {
     // The same reads tell the TUI of a pause it did not hear, and of a paused run woken from elsewhere.
     let pausing;
     let watch;
-    const look = async () => {
+    const refused = refusedMessages();
+    // What the run did not take, read as it ended: the TUI goes with it, so it is said after.
+    const unsaid = [];
+    const look = async (first) => {
       const saw = pausing?.looking();
       const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
       if (reads.signal.aborted) return;
       const status = endOf(answer);
+      for (const line of refused(answer)) status ? unsaid.push(line) : pausing?.told(line);
       if (status) end(status);
-      else saw?.(answer);
+      // A run just woken may still read as paused in the first.
+      else if (first !== true || answer?.idle_paused !== true) saw?.(answer);
       watch = setTimeout(look, pausing?.asleep() ? PAUSED_POLL_MS : WATCH_MS);
     };
-    watch = setTimeout(look, WATCH_MS);
+    // The first read, at once, is what later ones are compared with.
+    watch = setTimeout(look, 0, true);
     // Whether the run has sent the TUI anything, on any of its connections: until it has, the person never saw the run.
     let heard = false;
     // Each dial is claude.mjs attachOf's: this CLI's token in the handshake's header, and a refusal thrown in the server's
@@ -145,7 +149,7 @@ export const PI = {
         const waits = atCap(read?.answer, runId, targetFlags(values));
         if (waits) throw new Error(`run ${runId} ${waits}.`);
         const status = endOf(read?.answer);
-        if (status) end(status);
+        if (status) unsaid.push(...refused(read.answer)), end(status);
         else link((waiting = waitingOn(read?.answer?.pending, shown)) ?? "reconnecting");
         await sleep(AWAY_MS, undefined, { signal }).catch(() => {});
       }
@@ -163,9 +167,13 @@ export const PI = {
     // or the server's close said it.
     let finished = how.ended !== undefined ? { status: how.ended } : undefined;
     if (how.closed?.code === 1000) {
-      const status = endOf((await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
-      if (status || how.closed.reason === "the run ended") finished = { status };
+      const runEnded = how.closed.reason === "the run ended";
+      const answer = await endRead(async (signal) => (await readRun(signal))?.answer, runEnded);
+      unsaid.push(...refused(answer));
+      const status = endOf(answer);
+      if (status || runEnded) finished = { status };
     }
+    for (const line of unsaid) io.stderr.write(`${line}\n`);
     if (how.unsent) io.stderr.write(`${say}: your last message was not sent: the run was not ready.\n`);
     if (finished) {
       io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${goOn(finished.status, runId, targetFlags(values))}\n`);

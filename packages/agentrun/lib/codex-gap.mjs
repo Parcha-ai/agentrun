@@ -140,12 +140,14 @@ function pass(to, from, bytes) {
 
 /** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), or `"over"`
  *  (the run ended or the attach is refused; the caller closes the TUI). `over(code, reason)`: whether a close the server
- *  sent is one the TUI is to be given (the run's end, a refusal). `link(local, remote)` joins the TUI's socket to the
+ *  sent is one the TUI is to be given (the run's end, a refusal). `say(message)`: a plain line in the conversation on
+ *  screen, false when there is none to write it to now. `link(local, remote)` joins the TUI's socket to the
  *  server's, past the handshake the caller sent: `dropped()` once the server's side has closed, `gone()` once the TUI's
  *  has. */
 export function codexGaps({ dialSession, over, random }) {
   // A gap is said once, and its end once, however many connections it takes.
   let away = false;
+  const sayers = new Set();
   const link = (local, remote) => {
     const asked = new Map();
     const stop = new AbortController();
@@ -160,7 +162,15 @@ export function codexGaps({ dialSession, over, random }) {
     // Codex 0.172 draws these two as plain lines of the conversation on screen; a `warning` or a `deprecationNotice` it
     // only counts in its footer.
     let threadId;
+    let openedAt;
     const note = (step, message) => tell({ method: `modelProvider/authRecovery${step}`, params: { threadId, turnId: "agentrun", provider: "agentrun", message } });
+    // Codex draws "Completed" with a check mark, so a line that is no good news goes as "Started", a plain one.
+    const say = (message) => {
+      if (!threadId || Date.now() - openedAt < BACK_MS || held || final || fragment || local.destroyed || fromServer.opaque() || fromServer.partial()) return false;
+      note("Started", message);
+      return true;
+    };
+    sayers.add(say);
     const refuse = (id, code, message) => tell({ id, error: { code, message } });
     const redial = async () => {
       for (let n = 0; ; n++) {
@@ -191,6 +201,7 @@ export function codexGaps({ dialSession, over, random }) {
       asked.delete(JSON.stringify(message.id));
       if (!request || !OPENS.has(request.method) || !("result" in message)) return;
       opened = true;
+      openedAt = Date.now();
       // Codex also starts ephemeral threads of its own (to title a conversation); a line sent to one is never drawn.
       const thread = message.result?.thread;
       if (thread && !thread.ephemeral) threadId = thread.id;
@@ -254,6 +265,7 @@ export function codexGaps({ dialSession, over, random }) {
         hold();
       },
       gone() {
+        sayers.delete(say);
         stop.abort();
         clearTimeout(back);
         remote.destroy();
@@ -262,5 +274,6 @@ export function codexGaps({ dialSession, over, random }) {
   };
   /** For a TUI started anew: nothing is said of a gap another one was in. */
   const fresh = () => void (away = false);
-  return { link, fresh };
+  const say = (message) => [...sayers].some((one) => one(message));
+  return { link, fresh, say };
 }
