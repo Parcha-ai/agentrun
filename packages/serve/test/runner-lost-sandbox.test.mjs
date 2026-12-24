@@ -295,7 +295,7 @@ test("the final loss found by the owner's computer channel, outside any tool cal
   assert.deepEqual(run.docker.made, ["c1"]);
 });
 
-test("a call answered gone while the provider's read of the machine fails (a 5xx): not lost, nothing new made, the next call goes to the same sandbox", { timeout: 120_000 }, async (t) => {
+test("a call answered gone while the provider's read of the machine fails (a 5xx): not lost, nothing new made, the next call waits and goes to the same sandbox", { timeout: 120_000 }, async (t) => {
   const run = await opened(t);
   let cut = false;
   // The first read's connection drops once; the sandbox itself is still there.
@@ -303,11 +303,12 @@ test("a call answered gone while the provider's read of the machine fails (a 5xx
     if (cut || method !== "files.read") return false;
     cut = true;
     run.docker.attachAnswer = { ok: false, error: { code: "vendor", message: "Docker answered 503" } };
-    // Lost to this call alone: the next one finds it alive and held again.
+    // Lost to this call alone: the machine runs on, and the provider answers again a moment later.
     queueMicrotask(() => {
       one.alive = true;
       run.docker.held.set(one.ref.id, one);
     });
+    setTimeout(() => (run.docker.attachAnswer = undefined), 300);
     return true;
   };
   const requests = [];

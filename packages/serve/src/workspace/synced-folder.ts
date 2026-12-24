@@ -419,7 +419,12 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
         let listed = 0;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const synced = await held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
+          const once = () => held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
+          // One whose connection died under it is made again, once: its calls wait for the connection first
+          // (computer-for-claim.ts lostAware's ownOf), and fail at once where the computer was lost.
+          const folder = held.folder;
+          let synced = await once();
+          if (!synced.ok && synced.error.code === "gone" && held.folder === folder) synced = await once();
           mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
           return synced;
         } catch (error) {

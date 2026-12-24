@@ -2168,6 +2168,39 @@ test("a computer deleted while its connection is idle answers confirmed gone und
 	}
 });
 
+test("a connect or an attach that fails says in a field what the machine is: failed, stopped, paused, starting, or not this computer's", async () => {
+	const { provider: maker, fake } = setup();
+	// Another instance than the one that made it, which may still hold the connection its create opened.
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const { get } = fake.host;
+	let parked = false;
+	fake.host.get = async (...asked) => {
+		const read = await get(...asked);
+		return read && parked ? { ...read, parked: true } : read;
+	};
+	for (const [standing, change] of [
+		["failed", (m) => (m.why = "the vendor's words")],
+		["stopped", (m) => (m.state = "stopped")],
+		["paused", (m) => { m.state = "stopped"; parked = true; }],
+		["starting", (m) => { m.state = "starting"; m.startingReads = 100; }],
+		["other", (m) => (m.labels = {})],
+	]) {
+		const ref = made(await create(maker));
+		change(fake.machines.get(ref.id));
+		const connected = await provider.connect(ref);
+		assert.equal(connected.error?.standing, standing, `connect: ${JSON.stringify(connected)}`);
+		if (standing === "other") {
+			const attached = await provider.attach({ id: ref.id });
+			assert.equal(attached.error?.standing, standing, `attach: ${JSON.stringify(attached)}`);
+		}
+		parked = false;
+	}
+	const ref = made(await create(maker));
+	fake.machines.get(ref.id).state = "gone";
+	const going = (await provider.connect(ref)).error;
+	assert.deepEqual([going.code, going.goneReason, going.standing], ["gone", "provider_deleted", undefined], "one that is gone with no why is being deleted: no caller waits for it");
+});
+
 test("passing up a confirmed deletion in new words keeps its reason while the code is gone", () => {
 	const gone = { code: "gone", goneReason: "provider_deleted", message: "original" };
 	assert.deepEqual(failAs(gone, "reworded").error, { ...gone, message: "reworded" });
@@ -2253,7 +2286,7 @@ test("a computer the vendor reads failed once its stream ended (gone with a why)
 	await turns();
 	const after = await connected.client.call("exec.run", { argv: ["true"], timeoutMs: 1_000 });
 	assert.equal(after.error?.code, "gone", JSON.stringify(after));
-	assert.equal(after.error.goneReason, undefined);
+	assert.equal(after.error.goneReason, "not_connected", "the stream had ended, so this call was never sent");
 	assert.match(after.error.message, /the daemon's stream (ended|closed)/);
 	await connected.close();
 });

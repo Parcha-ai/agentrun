@@ -107,7 +107,10 @@ export function fakeComputer(root, options = {}) {
       if (extracted.status !== 0) throw new Error(`the fake computer's tar refused the push: ${extracted.stderr}`);
       return { entries: untar(tar).length };
     },
+    ping: () => ({}),
     "exec.run": (params) => {
+      // The claim's own question after a dead connection: when the machine's first program and one now started, in ticks.
+      if (params.argv?.[2]?.includes("/proc/1/stat")) return { exitCode: 0, stdout: b64(Buffer.from(`100 ${100 + Math.round(computer.upMs / 10)}\n`)), stderr: "", timedOut: false, truncated: false };
       const ran = options.exec?.(params) ?? { exitCode: 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0), timedOut: false, truncated: false };
       return { ...ran, stdout: b64(ran.stdout), stderr: b64(ran.stderr) };
     },
@@ -134,6 +137,8 @@ export function fakeComputer(root, options = {}) {
       },
       close() {},
     },
+    /** How long the machine has been up, in ms: a test sets a small one for a machine that started again. */
+    upMs: 86_400_000,
     /** A test's answers in place of a method's: overrides[method] = (params) => value, or { result } to answer as is. */
     overrides: {},
     async readBack() {

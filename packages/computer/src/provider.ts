@@ -619,6 +619,13 @@ export interface ComputerConnection {
 	 * result, a report or an error.
 	 */
 	cdp?: { url: string };
+	/**
+	 * From here the connection stays on the one socket it was made on: once the machine dials in on another, every call is
+	 * refused as never sent (goneReason not_connected), not the first alone, so nothing reaches the machine before its
+	 * holder has connected again and checked it. Only on a connection over a socket the machine dialed, whose calls go
+	 * over the next one otherwise; every other connection ends with its stream.
+	 */
+	stay?(): void;
 }
 
 export interface AvailabilityContext {

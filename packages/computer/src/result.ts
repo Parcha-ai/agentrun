@@ -37,8 +37,20 @@ export interface ComputerError {
 	vendor?: string;
 	/** The computer is still being paused, so it was left as it is: it can be resumed or deleted once the pause ends. */
 	readonly parking?: true;
-	/** With code gone, the provider confirmed the machine was deleted or is being deleted. */
-	readonly goneReason?: "provider_deleted";
+	/**
+	 * With code gone. provider_deleted: the provider confirmed the machine was deleted or is being deleted. not_connected:
+	 * there was no connection to the computer when the call was made, so the call was never sent. The machine may be there
+	 * all the same, and a new connection (or the machine's own next dial) may reach it.
+	 */
+	readonly goneReason?: "provider_deleted" | "not_connected";
+	/**
+	 * What a connect or an attach that failed read of the machine, for a caller that decides whether to wait for it, give
+	 * it up, or leave it alone (never read from the words). failed: its vendor says it failed. stopped: it is there and
+	 * does not run, and nothing here starts it again. paused: it is there with its memory, and an attach runs it again.
+	 * starting: it does not run yet. other: the id is not this computer's now, or its labels, its owner, its daemon or its
+	 * folder do not match, or another claim holds it: never this caller's to delete.
+	 */
+	readonly standing?: "failed" | "stopped" | "paused" | "starting" | "other";
 	/**
 	 * With code refused: the provider's machines dial in to this server, and it can't take their dial, so no machine was
 	 * made or billed. `relay`: the runner runs in a process of its own and relays no machine's socket; `public_url`: the
@@ -100,6 +112,7 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		// A machine left running stays said whatever the words or code over it: no caller may start another beside it.
 		...(error.left === true ? { left: true as const } : {}),
 		...(error.parking === true ? { parking: true as const } : {}),
+		...(error.standing !== undefined ? { standing: error.standing } : {}),
 	},
 });
 

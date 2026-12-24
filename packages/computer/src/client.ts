@@ -81,7 +81,8 @@ function fromReply(error: ReplyError): ComputerError {
  * Calls a daemon's methods. Each call gets its own id; replies may come in any order. An aborted call sends
  * $/cancelRequest and returns `aborted` at once; the daemon still ends what the call started. A call whose params carry
  * a timeoutMs and that has no answer ANSWER_SLACK_MS past it sends the same cancel and returns `timeout`. When the
- * stream ends, every pending and later call fails with `gone`. A line that is not a reply to a pending call is dropped.
+ * stream ends, every pending and later call fails with `gone`; a later one says it was never sent (goneReason
+ * not_connected). A line that is not a reply to a pending call is dropped.
  */
 export class DaemonClient implements ComputerClient {
 	readonly #writable: Writable;
@@ -108,7 +109,7 @@ export class DaemonClient implements ComputerClient {
 		options: CallOptions = {},
 	): Promise<Result<DaemonMethods[M]["result"]>> {
 		const { signal } = options;
-		if (this.#gone) return { ok: false, error: this.#gone };
+		if (this.#gone) return { ok: false, error: { ...this.#gone, goneReason: "not_connected" } };
 		if (signal?.aborted) return fail("aborted", `${method} was aborted before it was sent`);
 		const id = this.#nextId++;
 		const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
