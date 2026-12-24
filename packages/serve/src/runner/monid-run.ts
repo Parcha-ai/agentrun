@@ -41,7 +41,7 @@ import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
-import { type MonidFile, type MonidSave, shownFiles, withMonidFiles } from "./monid-files.js";
+import { type MonidFile, type MonidSave, withMonidFiles } from "./monid-files.js";
 import { answersCutOf, cutDeep, type Redact } from "./redact.js";
 import { permissionKeys } from "../tool-gate.js";
 import { withUnshapedInput } from "./unshaped-input.js";
@@ -165,7 +165,7 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: 
         const handed = held && named !== undefined ? (named as unknown as readonly MonidFile[]) : undefined;
         const said: MonidAnswer = withheld ? unmarked : handed ? plain : got;
         // The files a checked, paid answer names, kept before their links expire.
-        const kept = save && said.error === undefined ? await withMonidFiles(said, work, save, context.signal, undefined, handed ?? shownFiles(said, redact)) : said;
+        const kept = save && said.error === undefined ? await withMonidFiles(said, work, save, context.signal, undefined, handed) : said;
         // An answer too long for the model is filed, and its head cut, here: no value the runner holds goes in either.
         const answer = redact && JSON.stringify(kept).length > CLIP ? cutDeep(kept, answersCutOf(redact)) : kept;
         const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;

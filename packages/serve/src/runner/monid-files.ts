@@ -4,7 +4,6 @@
 // redirect, its size cap, its slots, and the file's type read from its bytes.
 import { randomUUID } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
-import { clip } from "@parcha/agentrun-web/server";
 import type { MonidAnswer } from "../monid.js";
 import { extensionFor, MEDIA_DIR, SAVED_EXTENSIONS, type SaveSlots, webSave } from "../web-save.js";
 import { FAUX_ENV } from "../model.js";
@@ -28,9 +27,8 @@ export const MONID_SAVE_MS = 120_000;
 /** How deep in an answer's output, and at how many of its values, a file is looked for. */
 const DEPTH_MAX = 6;
 const VALUES_MAX = 10_000;
-const URL_SHOWN_MAX = 1_000;
-const WORDS_SHOWN_MAX = 500;
-const TYPE_SHOWN_MAX = 100;
+/** The reasons webSave gives that hold nothing a host or a link said but a number. */
+const PLAIN_REASON = /^(?:the host answered \d{3}|the download did not finish in [\d.]+ s(?:: it waited all that time for a free download slot \(at most \d+ at once\))?|refused: the file is over \d+ (?:MiB|bytes))$/;
 /** monid's run ids as a file's name may carry one: nothing that could turn a path. */
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 
@@ -41,8 +39,8 @@ function monidLink(value: unknown): string | undefined {
   return protocol === "https:" && port === "" && !username && !password && (hostname === "monid.ai" || hostname.endsWith(".monid.ai")) ? value : undefined;
 }
 
-/** A file an answer names: its link, and the link as it is shown where the two differ. */
-export type MonidFile = { readonly url: string; readonly shown?: string; readonly content_type?: string };
+/** A file an answer names. */
+export type MonidFile = { readonly url: string; readonly content_type?: string };
 
 /** The files `output` names, each link once, in order: an object's own `download_link` on monid's storage, with the
  *  `content_type` beside it. A link inside a text, under another name or on another host is no file of monid's. */
@@ -67,52 +65,56 @@ export function monidFilesOf(output: unknown): MonidFile[] {
 
 /** `answer` as the runner hands it to the run's own process, which saves its files (held.ts monidCall): cut by `cut`, with
  *  the files it names beside it in `files_to_save`. `cut` takes a link's signature with it, and the download needs it, so
- *  each link there is whole unless it shows a value `cut` holds (answersCutOf), and `shown` is the link as cut. The field
- *  is the runner's alone: one in monid's answer is dropped. */
+ *  each link there is whole unless it shows a value `cut` holds (answersCutOf). The field is the runner's alone: one in
+ *  monid's answer is dropped. */
 export function handedMonid(answer: unknown, cut: Redact): unknown {
   const { files_to_save: _, ...given } = cutDeep((answer ?? {}) as MonidAnswer, cut);
   const { error, output } = (answer ?? {}) as MonidAnswer;
   const files = error === undefined ? monidFilesOf(output) : [];
   if (!files.length) return given;
   const held = answersCutOf(cut);
-  const files_to_save = files.map(({ url, content_type }): MonidFile => {
-    const shown = cut(url);
-    return { url: held(url) === url ? url : shown, shown, ...(content_type === undefined ? {} : { content_type: cut(content_type) }) };
-  });
+  const files_to_save = files.map(({ url, content_type }): MonidFile => ({ url: held(url) === url ? url : cut(url), ...(content_type === undefined ? {} : { content_type: cut(content_type) }) }));
   return { ...given, files_to_save };
 }
 
-/** The files `answer` names, each link shown as `redact` cuts it, whole: a link clipped first could show part of a value. */
-export const shownFiles = (answer: MonidAnswer, redact?: Redact): MonidFile[] =>
-  monidFilesOf(answer.output).map((file) => (redact ? { ...file, shown: redact(file.url) } : file));
+/** Why webSave saved nothing, as the model is told it: its own words where they are PLAIN_REASON's, else fixed ones, since
+ *  the others may quote a redirect's host or the type a host names, which no check of the answer has read. */
+function reasonOf(got: { refused: string } | { error: string }): { refused: string } | { error: string } {
+  const words = "refused" in got ? got.refused : got.error;
+  if (PLAIN_REASON.test(words)) return got;
+  return "refused" in got ? { refused: "refused: the link or the file behind it did not pass the checks a saved file must" } : { error: "not saved: the file could not be downloaded or written" };
+}
 
 /** `answer` with the files it names saved under media/ in `work`: `saved_files` and, for one that was not, `unsaved_files`
- *  with its link and why, both ahead of the answer's own fields so a cut keeps them. The same `answer` when it names
- *  none. `files`: the ones the runner named (handedMonid), or the answer's own as they are shown (shownFiles). Never throws, and sends monid nothing: the call is paid and answered, whatever becomes of its files. */
+ *  with why, both ahead of the answer's own fields so a cut keeps them. Each says which file by its place among the
+ *  answer's download links (`file`, from 1), never by its link: a long answer is checked only in part (result-guard.ts
+ *  RESULT_CHARS), and its links stay where they were in it. The same `answer` when it names none. `files`: the ones the
+ *  runner named (handedMonid), else the answer's own. Never throws, and sends monid nothing: the call is paid and
+ *  answered, whatever becomes of its files. */
 export async function withMonidFiles(answer: MonidAnswer, work: () => Workspace, save: MonidSave, signal?: AbortSignal, ms = MONID_SAVE_MS, files: readonly MonidFile[] = monidFilesOf(answer.output)): Promise<MonidAnswer> {
   if (!files.length) return answer;
-  const saved: { path: string; bytes: number; content_type: string; url: string }[] = [];
-  const unsaved: { url: string; refused?: string; error?: string }[] = [];
+  const saved: { file: number; path: string; bytes: number; content_type: string }[] = [];
+  const unsaved: { file: number; refused?: string; error?: string }[] = [];
   const stem = `monid-${typeof answer.runId === "string" && RUN_ID.test(answer.runId) ? answer.runId : randomUUID()}`;
   const until = Date.now() + ms;
   for (const [n, file] of files.entries()) {
-    const url = clip(file.shown ?? file.url, URL_SHOWN_MAX);
+    const at = { file: n + 1 };
     try {
       const extension = extensionFor(file);
-      if (n >= MONID_FILES_MAX) unsaved.push({ url, refused: `not saved: one answer saves ${MONID_FILES_MAX} files at most` });
-      else if (!SAVED_EXTENSIONS.has(extension)) unsaved.push({ url, refused: "not saved: only images, audio, video and .glb 3D models are saved" });
-      else if (signal?.aborted) unsaved.push({ url, error: "not saved: the call was stopped" });
-      else if (Date.now() >= until) unsaved.push({ url, error: `not saved: this answer's files took longer than ${ms / 1000} s` });
+      if (n >= MONID_FILES_MAX) unsaved.push({ ...at, refused: `not saved: one answer saves ${MONID_FILES_MAX} files at most` });
+      else if (!SAVED_EXTENSIONS.has(extension)) unsaved.push({ ...at, refused: "not saved: only images, audio, video and .glb 3D models are saved" });
+      else if (signal?.aborted) unsaved.push({ ...at, error: "not saved: the call was stopped" });
+      else if (Date.now() >= until) unsaved.push({ ...at, error: `not saved: this answer's files took longer than ${ms / 1000} s` });
       else {
         const got = await webSave({ url: file.url, path: `${MEDIA_DIR}/${stem}-${n + 1}.${extension}` }, work(), {
           ...(await save.guard()), httpsOnly: true, timeoutMs: until - Date.now(), bySignature: SAVED_EXTENSIONS,
           ...(signal ? { signal } : {}), ...(save.slots ? { slots: save.slots } : {}),
         });
-        if (got.ok) saved.push({ path: got.path, bytes: got.bytes, content_type: clip(got.content_type, TYPE_SHOWN_MAX), url });
-        else unsaved.push({ url, ...("refused" in got ? { refused: clip(got.refused, WORDS_SHOWN_MAX) } : { error: clip(got.error, WORDS_SHOWN_MAX) }) });
+        if (got.ok) saved.push({ ...at, path: got.path, bytes: got.bytes, content_type: got.content_type });
+        else unsaved.push({ ...at, ...reasonOf("refused" in got ? { refused: got.refused } : { error: got.error }) });
       }
     } catch (error) {
-      unsaved.push({ url, error: clip(`not saved: ${String((error as Error)?.message ?? error)}`, WORDS_SHOWN_MAX) });
+      unsaved.push({ ...at, ...reasonOf({ error: String((error as Error)?.message ?? error) }) });
     }
   }
   return { ...(saved.length ? { saved_files: saved } : {}), ...(unsaved.length ? { unsaved_files: unsaved } : {}), ...answer };

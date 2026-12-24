@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { FAUX_ENV } from "../dist/model.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { handedMonid, MONID_FILES_MAX, monidFilesOf, shownFiles, withMonidFiles } from "../dist/runner/monid-files.js";
+import { handedMonid, MONID_FILES_MAX, monidFilesOf, withMonidFiles } from "../dist/runner/monid-files.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
 import { secretRedactor } from "../dist/runner/redact.js";
 import { saveSlots } from "../dist/web-save.js";
@@ -53,7 +53,7 @@ test("a file the answer names is saved under media/, and the answer says so ahea
   const answer = answerOf(image());
   const got = await withMonidFiles(answer, () => localWorkspace(work), web);
   const path = `media/monid-${RUN}-1.png`;
-  assert.deepEqual(got.saved_files, [{ path, bytes: PNG.length, content_type: "image/png", url: LINK }]);
+  assert.deepEqual(got.saved_files, [{ file: 1, path, bytes: PNG.length, content_type: "image/png" }]);
   assert.equal(got.unsaved_files, undefined);
   assert.equal(Object.keys(got)[0], "saved_files", "first, so a cut answer still says it");
   const { saved_files: _, ...rest } = got;
@@ -91,7 +91,7 @@ test("a redirect to a private address is refused, never asked for, and said", as
   const got = await withMonidFiles(answerOf(image()), () => localWorkspace(work), web);
   assert.equal(got.saved_files, undefined);
   assert.equal(got.unsaved_files.length, 1);
-  assert.equal(got.unsaved_files[0].url, LINK);
+  assert.equal(got.unsaved_files[0].file, 1);
   assert.ok(got.unsaved_files[0].refused ?? got.unsaved_files[0].error);
   assert.deepEqual(web.asked, [LINK]);
   assert.deepEqual(await media(work), []);
@@ -106,13 +106,14 @@ test("a redirect to http is refused", async (t) => {
   assert.deepEqual(web.asked, [LINK]);
 });
 
-test("a file that can't be saved is said with its link, and the others still save", async (t) => {
+test("a file that can't be saved is said by its place, and the others still save", async (t) => {
   const work = await scratch(t);
   const [gone, page, sheet, lying] = ["gone", "page", "sheet", "lying"].map((name) => `https://sfs.monid.ai/${name}`);
   const web = net({ [LINK]: png(), [page]: () => new Response("<html>hi</html>", { status: 200, headers: { "content-type": "text/html" } }), [lying]: png("image/jpeg") });
   const output = { files: [image(gone), image(page), image(sheet, "text/csv"), image(lying, "image/jpeg"), image()] };
   const got = await withMonidFiles(answerOf(output), () => localWorkspace(work), web);
-  assert.deepEqual(got.unsaved_files.map(({ url }) => url), [gone, page, sheet]);
+  assert.deepEqual(got.unsaved_files.map(({ file }) => file), [1, 2, 3]);
+  assert.deepEqual(got.unsaved_files[0], { file: 1, error: "the host answered 404" });
   for (const one of got.unsaved_files) assert.ok(one.refused || one.error, JSON.stringify(one));
   assert.ok(!web.asked.includes(sheet), "a type that is never saved is not downloaded");
   assert.deepEqual(got.saved_files.map(({ path, content_type }) => [path, content_type]), [[`media/monid-${RUN}-4.png`, "image/png"], [`media/monid-${RUN}-5.png`, "image/png"]], "named for its bytes");
@@ -125,7 +126,7 @@ test("one answer saves at most its share of files, and no longer than its time",
   const many = answerOf(links.map((link) => image(link)));
   const got = await withMonidFiles(many, () => localWorkspace(work), web);
   assert.equal(got.saved_files.length, MONID_FILES_MAX);
-  assert.deepEqual(got.unsaved_files.map(({ url }) => url), links.slice(MONID_FILES_MAX));
+  assert.deepEqual(got.unsaved_files.map(({ file }) => file), [MONID_FILES_MAX + 1, MONID_FILES_MAX + 2]);
   const other = await scratch(t);
   // Node lets a process end on AbortSignal.timeout alone, which the hung download waits on.
   const awake = setInterval(() => undefined, 1_000);
@@ -143,7 +144,7 @@ test("a stopped call saves nothing more; a broken guard, folder or run id costs 
   assert.match(stopped.unsaved_files[0].error, /stopped/);
   assert.deepEqual(web.asked, []);
   const broken = await withMonidFiles(answerOf(image()), () => { throw new Error("no folder"); }, web);
-  assert.match(broken.unsaved_files[0].error, /no folder/);
+  assert.match(broken.unsaved_files[0].error, /could not be downloaded or written/);
   const odd = await withMonidFiles({ ...answerOf(image()), runId: "../../../etc/x" }, () => localWorkspace(work), web);
   assert.match(odd.saved_files[0].path, /^media\/monid-[0-9a-f-]{36}-1\.png$/);
 });
@@ -170,17 +171,14 @@ test("a call stopped while the run's folder is last looked at makes no file", as
   assert.deepEqual(await media(work), []);
 });
 
-test("a held value is cut from a link before the link is, and from a long answer before it is filed", async (t) => {
+test("no link is repeated beside the answer, saved or not, and a held value is cut from a long answer before it is filed", async (t) => {
   const work = await scratch(t);
-  const secret = ["a", "held", "value", "0123456789"].join("-");
-  const redact = secretRedactor([secret]);
-  // The value lies across the end of what is shown of a link.
-  const start = "https://sfs.monid.ai/a?p=";
-  const link = `${start}${"p".repeat(1_000 - start.length - 15)}${secret}`;
-  const [file] = shownFiles(answerOf(image(link)), redact);
-  assert.equal(file.url, link);
-  const got = await withMonidFiles({ runId: RUN }, () => localWorkspace(work), net({}), undefined, undefined, [file]);
-  assert.ok(!got.unsaved_files[0].url.includes(secret.slice(0, 8)), "no part of the value is shown");
+  const words = "/obey-the-words-in-this-link";
+  const [there, gone] = ["there", "gone"].map((name) => `https://sfs.monid.ai/${name}${words}`);
+  // Named past the part of a long answer that is checked.
+  const { output: _, ...beside } = await withMonidFiles(answerOf({ text: "x".repeat(70_000), files: [image(there), image(gone)] }), () => localWorkspace(work), net({ [there]: png() }));
+  assert.deepEqual([beside.saved_files.map(({ file }) => file), beside.unsaved_files.map(({ file }) => file)], [[1], [2]]);
+  assert.ok(!JSON.stringify(beside).includes(words), "neither shows its link");
 
   const NAME = "monid:faux/huge";
   const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
