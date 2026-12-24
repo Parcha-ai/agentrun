@@ -20,6 +20,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import { RUN_PAUSED, wokenOf } from "./pane.mjs";
+import { inert } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
 export const CWD = "/workspace";
@@ -48,21 +49,7 @@ const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
 const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
 
-/** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
- *  invisible ones that change how a line reads: bidi marks (U+061C, U+200E-200F), embeddings, overrides and isolates
- *  (U+202A-202E, U+2066-2069), zero-width spaces and joiners (U+200B-200D) and the byte-order mark (U+FEFF). */
-// eslint-disable-next-line no-control-regex, no-misleading-character-class
-const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
-
-/** `value` with every string in it (a key or a value, at any depth) cut of its control characters, newline and tab kept.
- *  pi's components write a message's text to the terminal as it is, so a model's `ESC [2J` would clear the person's
- *  screen and an OSC would set its title; cut, each is drawn as the plain characters left. */
-export function inert(value) {
-  if (typeof value === "string") return value.replace(CONTROLS, "");
-  if (Array.isArray(value)) return value.map(inert);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [inert(key), inert(item)]));
-  return value;
-}
+export { inert };
 
 /** The keys of pi's interactive mode this TUI has, on pi's default keys. */
 const APP_KEYS = {

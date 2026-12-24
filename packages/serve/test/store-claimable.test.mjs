@@ -46,6 +46,27 @@ test("a run parked on a person is not woken by a row that cannot answer it (answ
   assert.deepEqual((await store.commands("run-1", 0)).filter((row) => row.takenAt === null).map((row) => row.id), [followUp.id, approve.id], "both rows wait for its loop, the follow-up untaken");
 });
 
+test("a message left untaken by a run parked at its cap does not wake it: it waits for the raise, and both rows are there for its loop", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  const message = await store.command("run-1", { kind: "steer", body: { text: "said as it parked", message_id: "m1" } });
+  await store.release(claim, { state: "parked", messagesWait: true });
+  assert.deepEqual(await store.runs.claimable(), [], "the message leaves it parked");
+  assert.equal(await store.claim("run-1", "runner-b", { leaseMs: 30_000 }), null, "and unclaimed");
+  const raise = await store.command("run-1", { kind: "raise", body: { capUsd: 5 } });
+  assert.deepEqual(await store.runs.claimable(), ["run-1"], "the raise wakes it");
+  const rows = await store.commands("run-1", 0);
+  assert.deepEqual(rows.map(({ id, takenAt }) => [id, takenAt]), [[message.id, null], [raise.id, null]]);
+  assert.equal(rows[0].body.text, "said as it parked");
+  // The mark was for that park alone: at the next one, a question say, a message still untaken wakes the run as any does.
+  const raised = await store.claim("run-1", "runner-b", { leaseMs: 30_000 });
+  assert.deepEqual((await store.commands("run-1", 0))[0].body, { text: "said as it parked", message_id: "m1" });
+  await store.take(raised, raise.id);
+  await store.release(raised, { state: "parked" });
+  assert.deepEqual(await store.runs.claimable(), ["run-1"], "it wakes the run from a park a message answers");
+});
+
 test("a running run released with a backoff is not claimable until the backoff passes", async (t) => {
   const { store, clock } = await storeOn(t);
   await queued(store);

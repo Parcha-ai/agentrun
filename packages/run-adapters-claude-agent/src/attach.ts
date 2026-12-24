@@ -46,6 +46,8 @@ export interface AttachTap {
   /** A message of the drive's CLI, or a user message the drive sent it (`submission`: the id of the first submission it
    *  carries; `carried`: the ids of all of them). */
   message(message: Frame, submission?: string, carried?: readonly string[]): void;
+  /** The turn goes on past a result of the CLI's: its sub-agents still work. */
+  turnStarted(): void;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
 }
@@ -200,8 +202,13 @@ export class ClaudeAttachHub implements AttachTap {
   private last: 'none' | 'turn' | 'result' = 'none';
   /** The session id of the last message sent live. */
   private sessionId: unknown;
-  /** The background commands alive now, as the terminal's /bashes list is filled (always sent, an empty list too). */
-  private tasks: Frame = { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
+  /** The background commands and the sub-agents at work now, as the terminal's list of tasks is filled (always sent, an
+   *  empty list too). */
+  private commands: Frame[] = [];
+  private readonly agents = new Map<string, Frame>();
+  private get tasks(): Frame {
+    return { type: 'system', subtype: 'background_tasks_changed', tasks: [...this.commands, ...this.agents.values()] };
+  }
 
   constructor(private readonly source: AttachSource) {}
 
@@ -237,7 +244,18 @@ export class ClaudeAttachHub implements AttachTap {
 
   /** The run's background commands now: each list replaces the last, for every client and for each that joins later. */
   background(tasks: readonly { task_id: string; description: string }[]): void {
-    this.tasks = { type: 'system', subtype: 'background_tasks_changed', tasks: tasks.map((one) => ({ task_id: one.task_id, task_type: 'local_bash', description: one.description })) };
+    this.commands = tasks.map((one) => ({ task_id: one.task_id, task_type: 'local_bash', description: one.description }));
+    this.told();
+  }
+
+  /** A sub-agent started, rests or changed (the kernel's ChildEvent): the terminal lists each while it works. */
+  child(event: { id: string; title?: string; state: string }): void {
+    if (event.state === 'running') this.agents.set(event.id, { task_id: event.id, task_type: 'local_agent', description: event.title ?? event.id });
+    else this.agents.delete(event.id);
+    this.told();
+  }
+
+  private told(): void {
     for (const client of this.live) this.deliver(client, { message: this.tasks });
   }
 
@@ -250,6 +268,11 @@ export class ClaudeAttachHub implements AttachTap {
    *  failed before its first message) get one of their own, as the CLI ends a turn: a TUI waits for one. It carries no
    *  error text of the host's. */
   turnEnded(): void {
+    // None works past the session's turn: one a stop cut never said its end.
+    if (this.agents.size > 0) {
+      this.agents.clear();
+      this.told();
+    }
     if (this.last !== 'turn') return;
     this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
   }

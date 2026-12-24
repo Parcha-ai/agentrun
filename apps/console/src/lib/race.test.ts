@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { defaultPlaceOf, toolOffers } from "./agentForm";
 import type { Places } from "./place";
-import { LANE_WAIT_MS, laneKit, laneStart, lanesOf, laneStats, MAX_LANES, newRaceLabel, RACE_PAGES, raceFilter, readRace } from "./race";
+import { LANE_WAIT_MS, laneKit, laneStart, lanesOf, laneStats, MAX_LANES, newRaceLabel, RACE_RUNS, raceFilter, readRace } from "./race";
 import type { ComputerKindView, Run, TimelineRow } from "./v2";
 
 const run = (id: string, labels: Record<string, string>, created_at = "2026-11-23T10:00:00Z"): Run => ({
@@ -63,12 +63,24 @@ describe("a race: the runs one race:<label> label groups", () => {
     expect(read.more).toBe(52 - 4);
   });
 
-  it("stops after RACE_PAGES pages, and then says there may be more than it counted", async () => {
+  it("reads on past pages the server cut short or left empty, however many they are", async () => {
+    // Six lanes, one or none a page: more pages than a full read of RACE_RUNS takes.
+    const lanes = ["6", "", "5", "4", "3", "2", "1"];
+    const v2 = { listRuns: async (_limit: number, cursor: string | null) => {
+      const at = Number(cursor ?? 0);
+      return { runs: lanes[at] ? [run(`r${lanes[at]}`, { race: "x", lane: lanes[at]! })] : [], next_cursor: at + 1 < lanes.length ? String(at + 1) : null };
+    } };
+    const read = await readRace(v2 as never, "x");
+    expect(read.lanes.map((r) => r.run_id)).toEqual(["r1", "r2", "r3", "r4"]);
+    expect([read.more, read.atLeast]).toEqual([2, false]);
+  });
+
+  it("stops at RACE_RUNS runs, and then says there may be more than it counted", async () => {
     let reads = 0;
     const v2 = { listRuns: async () => { reads++; return { runs: Array.from({ length: 50 }, (_, i) => run(`p${reads}-${i}`, { race: "x", lane: String(i + 1) })), next_cursor: "more" }; } };
     const read = await readRace(v2 as never, "x");
-    expect(reads).toBe(RACE_PAGES);
-    expect(read.more).toBe(RACE_PAGES * 50 - 4);
+    expect(reads).toBe(RACE_RUNS / 50);
+    expect(read.more).toBe(RACE_RUNS - 4);
     expect(read.atLeast).toBe(true);
   });
 

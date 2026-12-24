@@ -597,6 +597,37 @@ test("syncingClient: a caller whose signal fires stops waiting for the sync, in 
 	assert.ok(calls.includes("mount.sync"));
 });
 
+test("syncingClient: once the run is stopping, a call that ends a program or sees it ended answers without the sync, one already waiting too; the sync goes on, and a write still waits for it", async () => {
+	let finish;
+	const held = new Promise((resolve) => {
+		finish = resolve;
+	});
+	let syncs = 0;
+	const client = {
+		async call(method) {
+			if (method !== "mount.sync") return ok(method === "process.read" ? { exited: true } : {});
+			syncs += 1;
+			return held;
+		},
+		close() {},
+	};
+	const stopping = new AbortController();
+	const syncing = syncingClient(client, archilSync(client), stopping.signal);
+	const answered = [];
+	const asked = (name, method) => syncing.call(method, { id: "p1", path: "/workspace/a", data: "" }).then((result) => (answered.push(name), result));
+	const before = ["process.signal", "process.wait", "process.read"].map((method) => asked(`${method} before`, method));
+	const write = asked("files.write", "files.write");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(answered, [], "each waits for the sync while the run works");
+	stopping.abort();
+	assert.ok((await Promise.all(before)).every((result) => result.ok), "each answers its own answer");
+	for (const method of ["process.signal", "process.wait", "process.read"]) assert.equal((await asked(method, method)).ok, true);
+	assert.ok(!answered.includes("files.write"));
+	assert.equal(syncs, 1, "the sync is still the one under way");
+	finish(ok({ exitCode: 0 }));
+	assert.equal((await write).ok, true);
+});
+
 test("archilReadBack: fuse.archil at /workspace with the asked source, under the epoch, exclusive once serve answers; anything else is in words", () => {
 	const line = `${MOUNT.disk}:/${MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
 	const proc = "proc /proc proc rw,hidepid=invisible 0 0";

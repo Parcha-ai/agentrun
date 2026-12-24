@@ -589,6 +589,10 @@ test("the moment of a run parked at its cap reads paused with the pause words, s
   // The write half's raiseCap reads moment.paused to resume the run, as it does for a cap-paused run on main, and names the
   // follow-up the runner sends for this pause: its budget entry's id (moment.pause).
   assert.equal(moment.pause, String(budget.id));
+  // A message left untaken as it parked resumes nothing: the run still says what it waits for.
+  await store.command("run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
+  const waiting = await viewOverStore(store, "run-1", deps);
+  assert.deepEqual([waiting.status, waiting.pending?.kind], ["input_required", "budget"]);
   const result = await raiseCap(store, moment, 11);
   assert.deepEqual(result, { resumed: true, messageId: `agentrun:raise:${budget.id}` });
   // Right after the raise, before its runner takes it, the run reads as going on: never input_required on the cap it

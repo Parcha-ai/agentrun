@@ -4,8 +4,13 @@ This page is the checklist for giving a harness a terminal: `agentrun <tool>` op
 machine, while its loop and its tools run in AgentRun. [HARNESS.md](../HARNESS.md) covers the loop. Start here once your
 harness passes there and runs on a sandbox.
 
-Codex, Claude Code and pi were built this way. Their design notes are [codex-attach.md](codex-attach.md),
-[claude-attach.md](claude-attach.md) and [pi-attach.md](pi-attach.md).
+Codex, Claude Code, pi and Grok Build were built this way. Their design notes are [codex-attach.md](codex-attach.md),
+[claude-attach.md](claude-attach.md), [pi-attach.md](pi-attach.md) and [grok-attach.md](grok-attach.md).
+
+Two parts are shared, so a new terminal needs less of its own. A harness whose record the loop keeps needs no hub
+(step 1): `packages/serve/src/runner/adapters/record-attach.ts` reads that record as pi's messages. A tool whose screen talks to
+a local program needs only that program and a launch: `packages/agentrun/lib/run-line.mjs` is the line to the run, and
+`run-tui.mjs` is the whole command around it.
 
 ## The rules every terminal keeps
 
@@ -172,6 +177,13 @@ another copy (`--codex PATH`, `CODEX_BIN`) or their platform has no pinned one. 
    the older one can't read before you ship.
 5. To go back, change the version and checksums to the last ones and release. Conversations need no repair, because step
    4 proved it.
+
+## When the tool can start its own agent
+
+A tool that is a client of a local program may start an agent of its own when that program is gone. Find out: kill the
+command with SIGKILL while the tool starts, once it is connected, and in the middle of a turn. No agent may run on the
+person's machine in any of them. Grok Build needs a guard for this (`packages/agentrun/lib/grok-guard.mjs`), and a test
+that kills the command at each moment.
 
 ## Send it
 

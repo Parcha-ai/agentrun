@@ -8,11 +8,11 @@
 //  - A restart answers the calls each thread was cut in, from the log, before Codex starts. Codex starts none of them
 //    again: the main thread is told once which were cut and that it may go on with them.
 //  - A forked thread's file begins with its parent's history. The calls in it are the parent's: never answered or run here.
-import type { GateAnswer, GateCall } from '@parcha/agentrun-kernel';
+import type { GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
 import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
 import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
-import { repairOutput } from './harness.js';
+import { CUT_CALL_TEXT, repairOutput } from './harness.js';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, type NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, toolBridges } from './host/process.js';
 import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout } from './rollout.js';
@@ -26,7 +26,7 @@ const TURN_STREAM = 'codex.child-turn';
 /** How long a sub-agent's turn may take to end once interrupted. */
 const STOP_MS = 10_000;
 
-interface ChildRecord {
+export interface ChildRecord {
   /** The session's thread it belongs to: a thread started in place of that one has none of it. */
   root: string;
   threadId: string;
@@ -73,8 +73,11 @@ export interface ChildrenDeps {
   changed(): void;
   /** The code-mode host did not run a sub-agent's script: the session's turn fails, as for one of the main thread's. */
   hostFailed(text: string): void;
-  /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item). */
-  searched(item: Record<string, any>, conversation: string): Promise<void>;
+  /** The host's record of a script, as the sub-agent's own. */
+  ownCalls?: OwnCalls;
+  /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item): kept at once, and its call
+   *  and row written by what this returns. */
+  searched(item: Record<string, any>, conversation: string): () => Promise<void>;
   log(message: string, fields?: Record<string, unknown>): void;
 }
 
@@ -109,6 +112,8 @@ export class Children {
   private readonly known = new Map<string, Child>();
   /** Each thread's turn that runs now. */
   private readonly turns = new Map<string, string>();
+  /** The turns that were interrupted: a call of one still waiting to run is not run. */
+  private readonly interrupted = new Set<string>();
   /** What Codex says a thread was started by, and on: said in the thread's events. */
   private readonly facts = new Map<string, { callId?: string; model?: string; effort?: string }>();
   /** Each thread's events, in order, once the thread is known. */
@@ -124,6 +129,11 @@ export class Children {
   /** Whether a sub-agent's turn runs now. */
   get running(): boolean {
     return this.turns.size > 0;
+  }
+
+  /** Every sub-agent's thread, and whether its turn runs now. */
+  threads(): Map<string, boolean> {
+    return new Map([...this.known.keys(), ...this.facts.keys(), ...this.turns.keys()].map((id) => [id, this.turns.has(id)]));
   }
 
   /** Whether a sub-agent's answer still waits for its parent to read it, or the turn that reads it has not ended. */
@@ -161,11 +171,19 @@ export class Children {
     const { turn: _turn, ...budget } = deps.budget ?? {};
     const bridge = toolBridges(ctx, deps.tools, {
       beforeNever: () => deps.journal.flush(),
-      ...(deps.gate ? { gate: (call: GateCall) => deps.gate!({ ...call, conversation: id }) } : {}),
+      ...(deps.gate ? { gate: async (call: GateCall) => {
+        const turn = this.turns.get(id);
+        const answer = await deps.gate!({ ...call, conversation: id });
+        // Interrupted while the gate looked at it.
+        return answer === 'allow' && this.cut(turn) ? { deny: CUT_CALL_TEXT } : answer;
+      } } : {}),
       ...(deps.budget ? { budget: budget as ResultBudget } : {}),
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
+    // A script in the history it was started with is its parent's: its row and its end are the parent's to say.
+    const inherited = (exec: string) => (record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged)?.has(exec) ?? false;
+    const own = deps.ownCalls;
     const child: Child = {
       record,
       lines,
@@ -190,11 +208,15 @@ export class Children {
         declined: deps.declined,
         ...(deps.budget ? { budget: budget as ResultBudget } : {}),
         deadline: deps.deadline,
-        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. A script in the
-        // history it was started with is its parent's, answered there (a restart's answer to one has no status either).
+        ...(own ? { ownCalls: {
+          opened: async (exec, name, input) => (inherited(exec) ? undefined : own.opened(exec, name, input, id)),
+          nestedIn: (callId, exec) => own.nestedIn(callId, exec),
+          ended: async (exec, output, failed) => (inherited(exec) ? undefined : own.ended(exec, output, failed)),
+        } } : {}),
+        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. An inherited one
+        // was answered by its parent (a restart's answer to one has no status either).
         hostFailed: (text, exec) => {
-          const before = record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged;
-          if (!text.includes(': aborted by user') && !before?.has(exec!)) deps.hostFailed(text);
+          if (!text.includes(': aborted by user') && !inherited(exec!)) deps.hostFailed(text);
         },
         // Its rollout may open with a script of its parent's, whose end it never holds: Codex's own bound on a quiet host serves.
         timed: false,
@@ -305,8 +327,8 @@ export class Children {
     return this.after(id, (child) => this.deps.ctx.live(event(child)));
   }
 
-  private sayState(id: string, state: 'running' | 'idle' | 'unknown'): void {
-    void this.say(id, ({ record }) => ({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), title: titleOf(record.agentPath), ...this.facts.get(id), state }));
+  private sayState(id: string, state: 'running' | 'idle' | 'unknown', failed?: boolean): void {
+    void this.say(id, ({ record }) => ({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), title: titleOf(record.agentPath), ...this.facts.get(id), state, ...(failed === undefined ? {} : { failed }) }));
   }
 
   /** Everything said of the sub-agents so far is on the live events. */
@@ -333,13 +355,23 @@ export class Children {
     } else if (n.method === 'turn/completed') {
       this.turns.delete(id);
       // An interrupted one has no answer, and wakes nothing.
-      if (p.turn?.status !== 'interrupted') this.unread.add(id);
-      this.sayState(id, 'idle');
+      if (p.turn?.status === 'interrupted') {
+        this.interrupted.add(String(p.turn.id));
+        // Its calls end in the log now (Codex wrote them as aborted): a restart runs none of them. A read that fails has
+        // stopped the drive already (synced).
+        void this.saved().then(() => this.deps.journal.flush()).catch(() => {});
+      } else this.unread.add(id);
+      this.sayState(id, 'idle', p.turn?.status !== 'completed');
       this.deps.changed();
     } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));
     else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') void this.say(id, () => ({ type: 'text_end', conversation: id }));
-    else if (n.method === 'item/completed' && p.item?.type === 'webSearch' && p.item.id) void this.after(id, () => this.deps.searched(p.item, id));
+    else if (n.method === 'item/completed' && p.item?.type === 'webSearch' && p.item.id) void this.after(id, this.deps.searched(p.item, id));
     this.started(n);
+  }
+
+  /** Whether a sub-agent's turn was interrupted. */
+  cut(turn: unknown): boolean {
+    return this.interrupted.has(String(turn));
   }
 
   /** The thread's calls wait here until it is known and what it said before them is out. */

@@ -2699,8 +2699,10 @@ export interface Store {
    *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
    *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
    *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
-   *  which the next claim of the turn counts as such (Claim.selfCloses). */
-  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+   *  which the next claim of the turn counts as such (Claim.selfCloses). `messagesWait`: the run waits for what no
+   *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
+   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off. */
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

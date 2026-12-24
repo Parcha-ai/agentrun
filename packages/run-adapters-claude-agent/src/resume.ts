@@ -30,7 +30,10 @@ const toolUses = (line: TranscriptLine): ToolUseBlock[] => {
 };
 
 /** A user line that is a prompt (the user's words, a recovery's), not a tool result the CLI wrote. */
-const isPrompt = (line: TranscriptLine) => line.type === 'user' && line.isSidechain !== true && toolResultIds(line).length === 0;
+const isPrompt = (line: TranscriptLine) => line.type === 'user' && toolResultIds(line).length === 0;
+
+/** The lines of one conversation: the main one's, or in a sub-agent's own transcript, the sub-agent's. */
+const linesOf = (lines: readonly TranscriptLine[], child?: string) => lines.filter((line) => (line.isSidechain === true) === (child !== undefined));
 
 /**
  * The host-tool calls the transcript's last turn left without a result, in the order the model made them: the
@@ -38,14 +41,24 @@ const isPrompt = (line: TranscriptLine) => line.type === 'user' && line.isSidech
  * have answered when it resumed then; it is never taken up here, turns later. Built-ins (no `mcp__hands__` prefix)
  * are the CLI's own.
  */
-export function danglingCalls(lines: readonly TranscriptLine[]): DanglingCall[] {
-  return danglingOf(lines, (name) => (name.startsWith(BRIDGED) ? name.slice(BRIDGED.length) : undefined));
+export function danglingCalls(lines: readonly TranscriptLine[], child?: string): DanglingCall[] {
+  return danglingOf(lines, (name) => (name.startsWith(BRIDGED) ? name.slice(BRIDGED.length) : undefined), child);
 }
 
 /** The CLI's own WebSearch calls the transcript's last turn left without a result, as `danglingCalls` finds host-tool
  *  ones (tool: `WebSearch`). */
-export function danglingSearches(lines: readonly TranscriptLine[]): DanglingCall[] {
-  return danglingOf(lines, (name) => (name === WEB_SEARCH ? name : undefined));
+export function danglingSearches(lines: readonly TranscriptLine[], child?: string): DanglingCall[] {
+  return danglingOf(lines, (name) => (name === WEB_SEARCH ? name : undefined), child);
+}
+
+/** Before the CLI resumes: each `Agent` call that waited for a sub-agent the lost process cut is answered with which one it
+ *  was (`words`, Children.interruptedBy), so the model goes on with it. The CLI's own repair does not name it. */
+export async function answerCutAgents(store: JournalSessionStore, words: (callId: string) => string | undefined, child?: string): Promise<void> {
+  for (const call of danglingOf(store.lines(child), (name) => (name === 'Agent' ? name : undefined), child)) {
+    const text = words(call.callId);
+    if (text) store.extend(resultLine(store.lines(child), call, { text, isError: true }, child), child);
+  }
+  await store.flush();
 }
 
 /** The CLI's name for its own web search. */
@@ -63,11 +76,11 @@ export const SEARCH_RELEASED = 'Not searched yet: this search was held before it
  * person's answer covers, so it asks no second card. A gate that parks again rejects out of here; what it wrote is the
  * same lines again on the next resume.
  */
-export async function resumeDanglingSearches(ctx: DriveContext, store: JournalSessionStore, gate: (call: GateCall) => Promise<GateAnswer>): Promise<void> {
-  const held = unstartedCalls(ctx, danglingSearches(store.lines()));
+export async function resumeDanglingSearches(ctx: DriveContext, store: JournalSessionStore, gate: (call: GateCall) => Promise<GateAnswer>, child?: string): Promise<void> {
+  const held = unstartedCalls(ctx, danglingSearches(store.lines(child), child));
   for (const call of held) {
     const refused = await askGate(gate, { callId: call.callId, tool: call.tool, args: (call.args ?? {}) as Record<string, unknown> }, ctx.signal);
-    store.extend(resultLine(store.lines(), call, refused ? { text: refused.deny, isError: true } : { text: SEARCH_RELEASED, isError: true }));
+    store.extend(resultLine(store.lines(child), call, refused ? { text: refused.deny, isError: true } : { text: SEARCH_RELEASED, isError: true }, child), child);
   }
   if (held.length) await store.flush();
 }
@@ -80,11 +93,10 @@ export const searchKey = (input: unknown): string => JSON.stringify(input ?? {})
  * yet, oldest first: each `{ callId, key }`, so the model's next search with that input is put to the gate under the held
  * call's id. Read from the transcript, so a release survives a restart between its answer and the model's search.
  */
-export function releasedSearches(lines: readonly TranscriptLine[]): { callId: string; key: string }[] {
+export function releasedSearches(lines: readonly TranscriptLine[], child?: string): { callId: string; key: string }[] {
   const inputs = new Map<string, string>();
   const pending: { callId: string; key: string }[] = [];
-  for (const line of lines) {
-    if (line.isSidechain === true) continue;
+  for (const line of linesOf(lines, child)) {
     for (const block of toolUses(line)) {
       if (block.name !== WEB_SEARCH) continue;
       const key = searchKey(block.input);
@@ -106,15 +118,9 @@ function resultText(line: TranscriptLine, id: string): string | undefined {
 }
 
 /** The tool uses after the last prompt that no result answers, each named by `named` (undefined: not one of these). */
-function danglingOf(lines: readonly TranscriptLine[], named: (name: string) => string | undefined): DanglingCall[] {
-  let from = 0;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (isPrompt(lines[i]!)) {
-      from = i + 1;
-      break;
-    }
-  }
-  const tail = lines.slice(from).filter((line) => line.isSidechain !== true);
+function danglingOf(all: readonly TranscriptLine[], named: (name: string) => string | undefined, child?: string): DanglingCall[] {
+  const lines = linesOf(all, child);
+  const tail = lines.slice(lines.findLastIndex(isPrompt) + 1);
   const answered = new Set(tail.flatMap((line) => toolResultIds(line)));
   return tail.flatMap(toolUses).flatMap((block) => {
     const tool = answered.has(block.id) ? undefined : named(block.name);
@@ -127,14 +133,15 @@ function danglingOf(lines: readonly TranscriptLine[], named: (name: string) => s
  * transcript's last line, with the session fields of the assistant line that made the call. Its `uuid` is the call's,
  * so writing it again (a crash before the CLI started) is the same line.
  */
-export function resultLine(lines: readonly TranscriptLine[], call: DanglingCall, outcome: CallOutcome): TranscriptLine {
+export function resultLine(lines: readonly TranscriptLine[], call: DanglingCall, outcome: CallOutcome, child?: string): TranscriptLine {
   const asked = lines.findLast((line) => toolUses(line).some((block) => block.id === call.callId));
   const parent = lines.findLast((line) => typeof line.uuid === 'string');
   const session: Record<string, unknown> = {};
   for (const field of ['sessionId', 'cwd', 'version', 'userType', 'gitBranch'] as const) if (asked?.[field] !== undefined) session[field] = asked[field];
   return {
     parentUuid: parent?.uuid ?? null,
-    isSidechain: false,
+    isSidechain: child !== undefined,
+    ...(child === undefined ? {} : { agentId: child }),
     ...session,
     type: 'user',
     message: { role: 'user', content: [{ tool_use_id: call.callId, type: 'tool_result', content: [{ type: 'text', text: outcome.text }], ...(outcome.isError ? { is_error: true } : {}) }] },
@@ -148,13 +155,14 @@ export function resultLine(lines: readonly TranscriptLine[], call: DanglingCall,
  * Before the CLI resumes the transcript: each dangling host-tool call that never started runs through `bridge`, and each
  * one that ended before the CLI wrote its result is read back through it (the journal's result: nothing runs again);
  * either result is written into the transcript and committed, so the CLI starts again past it. A gate that parks rejects
- * out of here with nothing written, and the call keeps the id the model gave it.
+ * out of here with nothing written, and the call keeps the id the model gave it. `child`: the sub-agent whose own
+ * transcript and bridge these are (children.ts), as in every function here; without it, the main conversation's.
  */
-export async function resumeDanglingCalls(ctx: DriveContext, bridge: ToolBridge, store: JournalSessionStore): Promise<void> {
-  const dangling = danglingCalls(store.lines());
+export async function resumeDanglingCalls(ctx: DriveContext, bridge: ToolBridge, store: JournalSessionStore, child?: string): Promise<void> {
+  const dangling = danglingCalls(store.lines(child), child);
   if (dangling.length === 0) return;
   await resumeUnstartedCalls(ctx, bridge, dangling, async (call, outcome) => {
-    store.extend(resultLine(store.lines(), call, outcome));
+    store.extend(resultLine(store.lines(child), call, outcome, child), child);
   });
   await store.flush();
 }
