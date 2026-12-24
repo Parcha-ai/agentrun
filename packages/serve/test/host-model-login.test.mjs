@@ -25,11 +25,13 @@ import { childLoops } from "../dist/runner/run-child-host.js";
 import { writeHeapSnapshot } from "node:v8";
 import { raw } from "./store-target.mjs";
 import { agent, client, follow, linkHarnesses, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
-const { modelAccessOf, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
+const { modelAccessOf, modelLoginStop, MODEL_LOGIN_FAILURES: F } = await import("../dist/model-access.js");
 const { HOST_LOGIN_MARGIN_MS, HostModelLoginRefused, hostModelLogin, runnerModelLogin } = await import("../dist/runner/host-model-login.js");
 const { keepPresence, MODEL_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
+const { SECRETS_LEN_ENV } = await import("../dist/secrets.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -146,7 +148,7 @@ async function relayed(t, { hook = true } = {}) {
   const data = join(dir, "server");
   const runnerData = join(dir, "runner");
   mkdirSync(runnerData);
-  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...(host ? { launchHook: { url: host.url, secret } } : {}) });
+  const server = await startServe({ data, port: 0, runnerApart: true, drainTimeout: "5s", ...PRIVATE_OK, ...(host ? { launchHook: { url: host.url, secret } } : {}) });
   const store = await openSqliteStore({ dataDir: data, role: "runner" });
   const rows = [];
   const poll = setInterval(() => void store.settings.all({ prefix: LEARNING_ASK_PREFIX }).then((all) => rows.push(...all.map((row) => JSON.stringify(row.value))), () => {}), 5);
@@ -230,6 +232,59 @@ test("the worker opens only what is bound to its own claim and connection: an en
     const login = hostModelLogin({ claim, access, hold: () => {}, ask: async ({ workerPublicKey }) => ({ eventId: "e", login: { envelope: envelope.sealModelLogin(token2, { eventId: "e", runId: claim.runId, epoch: claim.epoch, turn: claim.turn, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt: expires }), expires_at: expires } }) });
     await assert.rejects(login.token(), (error) => error.code === code, what);
   }
+});
+
+/** A claim's login over a host that gives its asks these `answers` in order, each a token and when it ends, or a promise of
+ *  one. `asks`: the refused token each ask named. `pass(ms)` moves the clock the login reads. */
+function answering(answers) {
+  const claim = { runId: "run_worker3", epoch: 1, turn: 0 };
+  const access = accessOf("conn-ok");
+  const asks = [];
+  let clock = Date.now();
+  const login = hostModelLogin({
+    claim, access, hold: () => {}, now: () => clock,
+    ask: async ({ workerPublicKey, refusedFingerprint }) => {
+      const at = asks.push(refusedFingerprint);
+      const { token, endsIn = 3_600_000 } = await answers[at - 1];
+      const [eventId, expiresAt] = [`evt-${at}`, new Date(clock + endsIn).toISOString()];
+      return { eventId, login: { envelope: envelope.sealModelLogin(token, { eventId, ...claim, provider: "claude", connectionId: access.connectionId, generation: access.generation, workerPublicKey, expiresAt }), expires_at: expiresAt } };
+    },
+  });
+  return { login, asks, pass: (ms) => void (clock += ms) };
+}
+
+test("a token refused while the ask for its near end is out: the same token given again, its end moved later, is one ask more that names it, and every request goes on with what that brings", async () => {
+  const [one, two] = [marker("one"), marker("two")];
+  const renewed = Promise.withResolvers();
+  const { login, asks, pass } = answering([{ token: one }, renewed.promise, { token: two }]);
+  assert.equal(await login.token(), one);
+  pass(3_600_000 - HOST_LOGIN_MARGIN_MS);
+  // One request asks as the token nears its end. Another, sent on it before that, is refused while the ask is out.
+  const waiting = login.token();
+  await login.refused(one);
+  const again = login.token();
+  renewed.resolve({ token: one, endsIn: 7_200_000 });
+  assert.deepEqual(await Promise.all([waiting, again]), [two, two]);
+  assert.deepEqual(asks, [undefined, undefined, envelope.tokenFingerprint(one)]);
+  assert.equal(await login.token(), two);
+});
+
+test("a token refused while the ask for its near end is out: a new token answers every request with no ask more, and the refused one given again to the ask that names it stops the turn", async () => {
+  const [one, two] = [marker("one"), marker("two")];
+  const near = async (...answers) => {
+    const { login, asks, pass } = answering([{ token: one }, ...answers, { token: marker("never") }]);
+    await login.token();
+    pass(3_600_000 - HOST_LOGIN_MARGIN_MS);
+    const settled = await Promise.allSettled([login.token(), login.refused(one).then(() => login.token())]);
+    return { settled, asks };
+  };
+  const fresh = await near({ token: two });
+  assert.deepEqual(fresh.settled.map((one) => one.value), [two, two]);
+  assert.deepEqual(fresh.asks, [undefined, undefined]);
+  const same = await near({ token: one, endsIn: 7_200_000 }, { token: one, endsIn: 7_200_000 });
+  // The turn's error, as the run's loop reads it: a stop, so the run waits for a message.
+  for (const { reason } of same.settled) assert.deepEqual([reason?.code, modelLoginStop(reason?.message)], [F.tokenRefused, F.tokenRefused], String(reason));
+  assert.deepEqual(same.asks, [undefined, undefined, envelope.tokenFingerprint(one)]);
 });
 
 test("over the relay with a host in its own process: the worker's token comes sealed to its key with the run, epoch, turn, connection and generation; a refused token is one new ask carrying its fingerprint alone; the relay rows, the runner's log and the store hold only ciphertext", { timeout: 120_000 }, async (t) => {
@@ -480,9 +535,11 @@ test("a runner that runs its runs as one user, there only after the start was ta
 });
 
 /** A run on `connection` through the pinned CLI, its model behind a gate that answers `status` (401) to the tokens `refuses` names
- *  ("a", "b"), as it stands when a request comes. `reached`: the tokens the model requests came with, in order. */
-async function refusedRun(t, connection, refuses, { status = 401, type = "authentication_error", headers = {}, tools, start, reply = () => ({ text: "done" }) } = {}) {
+ *  ("a", "b"), as it stands when a request comes. `reached`: the tokens the model requests came with, in order. `before`: run
+ *  before the first runner starts, on the helper that starts its runs' processes. */
+async function refusedRun(t, connection, refuses, { status = 401, type = "authentication_error", headers = {}, tools, start, reply = () => ({ text: "done" }), before = async () => {} } = {}) {
   const run = await loginRun(t, connection, tools, start);
+  const helper = (await before(run)) ?? standInHelper(run.dir);
   const fake = await fakeAnthropic({ reply });
   t.after(() => fake.close());
   const reached = [];
@@ -502,7 +559,7 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
   for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
   const startRunner = async () => {
     const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
-      isolation: { kind: "uid", helper: standInHelper(run.dir), first: 0, slots: 1 },
+      isolation: { kind: "uid", helper, first: 0, slots: 1 },
       testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
     } });
     t.after(() => close());
@@ -612,6 +669,30 @@ test("a plan limit on a run's first request stops its turn: a follow-up while it
   absent(storeText(run.data), "the store", [run.markers.a]);
 });
 
+for (const [code, what, options] of [
+  ["model_login_plan_limit", "its plan's limit", LIMITED],
+  ["model_login_token_refused", "its refused token", {}],
+]) {
+  test(`a run stopped by ${what}, whose follow-up its host then refuses before the turn starts, reads failed for that refusal, not for the stop before it`, { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+    const hook = await receiver(t);
+    const run = await refusedRun(t, "conn-lost", ["a"], options);
+    await stoppedByLogin(run, run.view, code);
+    assert.equal((await run.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+    const view = await run.send("Go on.");
+    assert.equal(run.host.asks.at(-1).answered, "revoked", "positive control");
+    assert.equal(view.status, "failed");
+    assert.match(view.error.message, /^model_login_refused: .*connection_revoked/);
+    assert.deepEqual(view.error.details, { reason: "harness_signin" });
+    assert.equal(view.refused_messages.length, 1, "the message its turn never took");
+    // The timeline keeps the stopped turn's error, where it happened, and has none of its own for a turn that never began.
+    const { rows } = (await run.api("GET", `/runs/${run.runId}/timeline`)).body;
+    assert.deepEqual(rows.filter((row) => row.kind === "error").map((row) => row.text.split(":")[0]), [code]);
+    // The webhook says that it failed, never why.
+    const [told] = ofType(await hook.when((got) => ofType(got, "run.ended").length > 0), "run.ended");
+    assert.deepEqual([JSON.parse(told.body).data.status, /model_login_/.test(told.body)], ["failed", false]);
+  });
+}
+
 test("a plan limit after a finished tool call: the follow-up after the reset has the call's result and does not make the call again", { timeout: 240_000, skip: noPinnedCli }, async (t) => {
   const refuses = [];
   let calls = 0;
@@ -631,8 +712,18 @@ test("a plan limit after a finished tool call: the follow-up after the reset has
   assert.deepEqual(["tool_use", "tool_result"].map((type) => blocks.filter((block) => block.type === type).length), [1, 1], "the call and its result are in the conversation, once");
 });
 
-/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with. */
-async function keyGateway(t, reply = () => ({ text: "done on the key" })) {
+/** standInHelper, keeping what the runner wrote to each run's process on its secrets pipe before it hands that on.
+ *  `handed()`: every key handed so far. */
+function keepingHelper(dir) {
+  const keys = join(dir, "handed-keys");
+  const helper = join(dir, "keeps-handed-keys");
+  writeFileSync(helper, `#!/bin/sh\nif [ "$1" = run ]; then\n  head -c "$${SECRETS_LEN_ENV}" <&3 > ${JSON.stringify(`${keys}.one`)}\n  cat ${JSON.stringify(`${keys}.one`)} >> ${JSON.stringify(keys)}\n  exec 3< ${JSON.stringify(`${keys}.one`)}\nfi\nexec ${JSON.stringify(standInHelper(dir))} "$@"\n`, { mode: 0o755 });
+  return { helper, handed: () => readFileSync(keys, "utf8") };
+}
+
+/** The host's model gateway: it lists the pinned model and answers on made-up keys, `keys` those its model requests came with.
+ *  `saved`: a gateway for the test to save in Settings, which the environment names for Claude's requests alone. */
+async function keyGateway(t, reply = () => ({ text: "done on the key" }), { saved = false } = {}) {
   const fake = await fakeAnthropic({ reply });
   t.after(() => fake.close());
   const keys = [];
@@ -647,8 +738,8 @@ async function keyGateway(t, reply = () => ({ text: "done on the key" })) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = `http://127.0.0.1:${server.address().port}`;
-  withEnv(t, { AGENT_MODEL_BASE_URL: url, ANTHROPIC_BASE_URL: url }, ["AGENT_MODEL_API_KEY"]);
-  return { keys, fake };
+  withEnv(t, { ...(saved ? {} : { AGENT_MODEL_BASE_URL: url }), ANTHROPIC_BASE_URL: url }, ["AGENT_MODEL_API_KEY", ...(saved ? ["AGENT_MODEL_BASE_URL"] : [])]);
+  return { keys, fake, url };
 }
 
 /** Every runner there says a build that knows a host's login: this checkout's version is the last release's, one before it. */
@@ -787,6 +878,34 @@ test("a run's cap holds the key it moved to: the turn its login ran took none of
   const view = await run.settled();
   assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, JSON.stringify(view));
   assert.deepEqual(gateway.keys, [], "nothing was spent past the cap");
+});
+
+test("beside a server's Anthropic key and a gateway saved in Settings, a run's process is handed neither key on its host's login, and a move gives it its model key from the next turn on", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const [server, saved, key] = [marker("server-key"), marker("gateway-key"), marker("run-key")];
+  const gateway = await keyGateway(t, undefined, { saved: true });
+  let handed;
+  const run = await refusedRun(t, "conn-ok", ["a"], { ...LIMITED, before: async ({ api, dir }) => {
+    withEnv(t, { ANTHROPIC_API_KEY: server });
+    const put = await api("PUT", "/settings/model-gateway", { base_url: `${gateway.url}/v1`, api_key: saved, models: { default: "claude-haiku-5-5" } });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    const kept = keepingHelper(dir);
+    handed = kept.handed;
+    return kept.helper;
+  } });
+  await limitedBy(run, run.view);
+  absent(handed(), "what the login's turn was handed", [server, saved]);
+  assert.deepEqual(gateway.keys, []);
+  await asReleased(run);
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: key });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const moved = await run.settled();
+  assert.equal(moved.status, "completed", JSON.stringify(moved.error));
+  assert.deepEqual([...new Set(gateway.keys)], [key], "the moved turn's requests came with the run's key");
+  absent(handed(), "what the moved turn was handed", [server, saved]);
+  // A later message that brings no key is any run's on a server that holds one: its turn is handed that key.
+  assert.equal((await run.send("One more.")).status, "completed");
+  assert.deepEqual([...new Set(gateway.keys)], [key, server]);
+  assert.ok(handed().includes(server), "positive control: what the helper keeps is what a run is handed");
 });
 
 for (const connection of ["conn-ok", "conn-revoked"]) {

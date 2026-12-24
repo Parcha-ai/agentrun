@@ -690,7 +690,7 @@ test("a failed run serves the provider's refusal text from its journal, cut of s
 });
 
 /** A failed run's served error: its journal's `entries` ([kind, message]), then its end with `summary`. An entry marked
- *  `sub` is a subagent's, whose conversation the tool call before it (`called`) opened. */
+ *  `sub` is a subagent's, whose conversation the tool call before it (`called`) opened; one of `ended` is an end's. */
 async function failedError(t, { harness = "pi", entries, summary }) {
   const { store } = await storeOn(t);
   await agent(store);
@@ -708,12 +708,12 @@ async function failedError(t, { harness = "pi", entries, summary }) {
       writes.push({ type: "conversation", value: { id: conversationId, owner: { conversationId: ROOT, taskId } } });
     }
     const id = await journal.mintId();
-    writes.push({ type: "entry", value: { id, conversationId, kind, model: [{ timestamp: T0, ...message }] } });
+    writes.push({ type: "entry", value: kind === "agentrun.end" ? { id, conversationId, kind, model: [], data: message } : { id, conversationId, kind, model: [{ timestamp: T0, ...message }] } });
     if (message.stopReason === "toolUse") call = { assistant: id, callId: message.content[0].id };
   }
   await commitWrites(journal, writes, context);
   await store.runs.update(claim, { state: "failed", summary, endedAt: T0 + 2_000 });
-  return (await viewOverStore(store, "run-1", deps)).error;
+  const { error, pending } = await viewOverStore(store, "run-1", deps); assert.ok(!pending, "a failed run waits for nothing, its key neither"); return error;
 }
 const asked = (content) => ["pi.user", { role: "user", content }];
 const modelError = (errorMessage, sub = false) => ["pi.assistant", { role: "assistant", stopReason: "error", errorMessage, content: [] }, sub];
@@ -740,6 +740,18 @@ test("a failed run whose end says only that it gave no answer serves the model e
   assert.equal(await message([asked("go"), modelError(SOCKET), asked("try again"), modelError("529 Overloaded")]), "529 Overloaded");
   assert.equal(await message([asked("go"), modelError(SOCKET), asked("try again"), called("c1")]), NO_ANSWER);
   assert.equal(await message([asked("go"), called("c1"), modelError(SOCKET, true)]), NO_ANSWER, "a subagent's");
+});
+
+test("a run that went on from an end and then failed before its next turn serves that failure's words, never the error the turn before it ended on", async (t) => {
+  const ended = (state, summary, more) => ["agentrun.end", { state, summary, ...more }];
+  const stopped = [asked("go"), modelError(SOCKET), ended("stopped", SOCKET)];
+  for (const harness of ["claude-agent", "codex"]) {
+    for (const [what, entries] of [["its end in the journal", [...stopped, ended("failed", NO_SANDBOX)]], ["failed by the store, no end of its own", stopped], ["it had waited on its spent key", [...stopped.slice(0, 2), ended("stopped", SOCKET, { modelKeySpent: { said: SOCKET, at: new Date(T0).toISOString() } }), ended("failed", NO_SANDBOX)]]]) {
+      assert.equal((await failedError(t, { harness, entries, summary: NO_SANDBOX })).message, NO_SANDBOX, `${harness}: ${what}`);
+    }
+    const again = [...stopped, asked("go on"), modelError("529 Overloaded"), ended("failed", "529")];
+    assert.equal((await failedError(t, { harness, entries: again, summary: "529" })).message, "529 Overloaded", `${harness}: the error of the turn it failed in`);
+  }
 });
 
 test("a CLI run that ended on its turn's error serves that error whole, as its error row keeps it, not its summary's cut of it", async (t) => {

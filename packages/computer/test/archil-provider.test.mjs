@@ -504,6 +504,19 @@ test("Archil pauses an agent's computer at its backstop and deletes a run's, wit
 	made(await provider.release(own, "delete"));
 });
 
+test("attach to an agent's computer the vendor is still deleting answers a confirmed deletion; one that failed does not", async () => {
+	const { provider } = await setup({}, QUIET);
+	const ref = made(await create(provider, OWNED));
+	const get = provider.host.get.bind(provider.host);
+	for (const [why, goneReason, standing] of [[undefined, "provider_deleted", undefined], ["the vendor's words", undefined, "failed"]]) {
+		provider.host.get = async (...asked) => ({ ...(await get(...asked)), state: "gone", ...(why ? { why } : {}) });
+		const { error } = await provider.attach({ id: ref.id }, { claim: { run: "next", epoch: 2 } });
+		assert.deepEqual([error?.code, error?.goneReason, error?.standing], ["gone", goneReason, standing]);
+	}
+	provider.host.get = get;
+	made(await provider.release(ref, "delete"));
+});
+
 test("detach pauses once and a later claim resumes the same sandbox past its old backstop, with time to run again", async (t) => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const ref = made(await create(provider, OWNED));

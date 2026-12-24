@@ -3,6 +3,7 @@
 // message's write leaves in the run's launch, on either store. The turn itself, through the pinned CLI, is
 // host-model-login.test.mjs. The gateway is a stand-in; every key is made up.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -12,6 +13,8 @@ import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs"
 import { evidence } from "./turn-evidence.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { readLaunchBody } = await import("../dist/run-launch.js");
+const { claimSecrets, openRunModelKey } = await import("../dist/runner/claim-secrets.js");
 const { usageJournalSample } = await import("../dist/run-usage.js");
 const { signInMoveOf } = await import("../dist/model-access-move.js");
 const { modelAccessOf } = await import("../dist/model-access.js");
@@ -201,6 +204,19 @@ test("a run on the gateway's Claude model moves to that model, the one its login
   const sent = await send(id, MOVE);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.deepEqual((await launch(id)).model, { provider: "agent-model", modelId: "claude-sonnet-5-5" });
+});
+
+test("a run is laid no model key of the server's before its move, and from the move on is one on a key: it holds its own", { timeout: 120_000 }, async (t) => {
+  const sealKey = randomBytes(32);
+  const { store, run, launch, send } = await hosted(t, { env: { AGENTRUN_SEAL_KEY: sealKey.toString("base64") } });
+  const id = await run(LIMIT_END);
+  const revision = await store.agents.revision((await store.runs.get(id)).revisionId);
+  const laid = async () => (await claimSecrets({ store, sealKey, env: { ANTHROPIC_API_KEY: "not-a-secret" }, redact: { carry() {} } }, revision, readLaunchBody(await launch(id)), id)).ANTHROPIC_API_KEY;
+  assert.equal(await laid(), undefined);
+  assert.equal(await openRunModelKey({ store, sealKey }, id), undefined);
+  assert.equal((await send(id, MOVE)).status, 202);
+  assert.equal(await laid(), "not-a-secret", "as any run on a key: its runner drops it for the run's own");
+  assert.equal((await openRunModelKey({ store, sealKey }, id))?.key, MOVE.model_key);
 });
 
 test("a move leaves the usage lines of the login's turns as they were: their provider and their id, which a host settles by", { timeout: 120_000 }, async (t) => {

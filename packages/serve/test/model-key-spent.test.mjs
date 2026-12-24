@@ -21,7 +21,6 @@ import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 import { sandboxForClaim } from "./workspace-fake-processes.mjs";
-
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 const KEY_ONE = `not-a-secret-${"spent-key-one"}-5c1e`;
@@ -32,7 +31,6 @@ const BLOCKED = { status: 401, type: "auth_error", message: "Authentication Erro
 const OWN_KEY = { env: { AGENT_MODEL_API_KEY: "not-a-secret" } };
 const onOwnKey = (post) => [post.headers.authorization, post.headers["x-api-key"]].some((sent) => sent === OWN_KEY.env.AGENT_MODEL_API_KEY || sent === `Bearer ${OWN_KEY.env.AGENT_MODEL_API_KEY}`);
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
-
 /** A stand-in Docker (fixtures/fake-docker.mjs) on PATH, so an agent may name a sandbox computer. */
 async function fakeDocker(t) {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "spent-key-docker-"));
@@ -84,7 +82,6 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
     assert.equal(waiting.cost?.usd ?? 0, 0, "the refused request cost nothing");
     const asked = at.posts().length;
     assert.equal(asked, 1, "the refused request is not asked again");
-
     at.state.refusal = undefined;
     const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
     assert.equal(sent.status, 202, JSON.stringify(sent.body));

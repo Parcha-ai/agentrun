@@ -1853,6 +1853,26 @@ or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mis
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
 
+**A sandbox whose connection was cut.** A dead connection is not a lost sandbox: a restart of the server closes the
+connection of every machine that dials it, and a network can drop one, while the machine runs on. So the run connects to
+the same sandbox again, for up to 90 s from when it found the connection dead, and goes on there with its files and
+programs. The tool call that was running answers with code `gone` that the connection was cut while it ran and that it
+was not run again; it is never sent twice. A call made meanwhile waits, runs once the sandbox is back, and keeps its
+whole time limit. All of the run's calls share the one wait, and a stop ends it. The run's timeline says that it waits,
+and how that ended. The same sandbox is used again only when its provider still reads it as this run's, its folder reads
+back as before and the machine has not started again meanwhile. It is lost at once when its provider no longer has it or says it
+failed or stopped, and after the 90 s otherwise: it is deleted, and the next tool call starts a new one as above. One
+that is no longer this run's, or that another run holds, is left alone and never deleted. A sandbox that holds a copy of
+the run's folder may lose what was written since the last copy, and the words of the loss say so. While the sandbox does not answer, its time is not charged: it
+is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
+against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
+files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`). This holds while
+the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
+A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
+was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
+sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
+and no new one starts: each later call of it says so, and the run goes on.
+
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
 While the server's ledger has a live or pending session, `computers_providers` skips that provider and
 `computers_start` explains that the phone is in use. Leave the setting unset for larger plans. The provider
@@ -6873,11 +6893,16 @@ The server, the store's relay and the runner carry ciphertext alone.
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
    is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
    never renews a token itself. The token goes when the claim is let go, with the worker's process.
+   - **No model key beside it.** The worker is handed none of this server's model keys: not one from the environment or
+     saved in Settings, nor a saved gateway's key, nor this server's own ChatGPT sign-in. It has its tools' keys, as any
+     run does. The key of the page check stays with the runner, which makes the check.
    - **Between turns.** Each turn starts a new CLI, and the worker asks for a new token first when the one it holds has
      under a minute left.
    - **During a turn.** When Anthropic answers a request with HTTP 401, the worker ends that CLI, asks the host once with
      the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
      hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
+     If the 401 comes while the worker already asks for a new token (the old one near its end), the host was not told of
+     it. If it then answers with the refused token again, the worker asks once more, with the fingerprint.
      A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
      or 529 ends the turn (item 5 has the codes) or is tried again on the same token.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
