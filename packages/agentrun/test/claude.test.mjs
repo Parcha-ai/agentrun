@@ -51,6 +51,8 @@ setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 if (process.env.FAKE_LEAVES) ask("POST", "/client/presence", '{"client_id":"c","clear":true}');
 // FAKE_READS: the session's events read as the TUI reads them, again and again, the last answer kept in that file.
 if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && writeFileSync(process.env.FAKE_READS, text)), 500);
+// FAKE_SENDS: a message typed, under the id typed-1, once the TUI is up; the file it names is written then.
+if (process.env.FAKE_SENDS) setTimeout(() => (ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: "typed-1", message: { role: "user", content: "fix the tests" } } }] })), setTimeout(() => writeFileSync(process.env.FAKE_SENDS, "x"), 500)), 500);
 function ask(method, path, body, answered = () => {}) {
   const proxy = new URL(process.env.HTTPS_PROXY);
   const socket = connect(Number(proxy.port), "127.0.0.1", () => socket.write("CONNECT api.anthropic.com:443 HTTP/1.1\\r\\nProxy-Authorization: Basic " + Buffer.from(proxy.username + ":" + proxy.password).toString("base64") + "\\r\\n\\r\\n"));
@@ -382,6 +384,38 @@ test("a paused run woken straight to its cap: the TUI stays and is told the cap 
   assert.equal(job.exitCode, null, "the TUI stays");
   job.kill("SIGTERM");
   await closed;
+});
+
+test("a message typed here that a stop withdrew: said in the TUI, once, while the run goes on; after the TUI when the run ended with it; another's is never named", { timeout: 60_000 }, async (t) => {
+  const reason = "the run was stopped before this message was taken, so it did not run: send it again";
+  const refused_messages = ["typed-1", "typed-elsewhere"].map((message_id) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" }));
+  const goesOn = async () => {
+    const { dir, claude, env } = setUp("claude-withdrawn");
+    const { base, seen } = await standIn(t, { first: { status: "running", refused_messages } });
+    const reads = join(dir, "reads.txt");
+    const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "40000" }, stdio: "ignore" });
+    const closed = once(job, "close");
+    t.after(() => job.kill("SIGKILL"));
+    const said = () => (existsSync(reads) ? readFileSync(reads, "utf8") : "").split("agentrun: your message").length - 1;
+    await until(() => said() > 0);
+    const before = seen.requests.length;
+    await until(() => seen.requests.length > before + 1);
+    await sleep(1_000);
+    assert.equal(said(), 1);
+    assert.ok(readFileSync(reads, "utf8").includes(JSON.stringify(`agentrun: your message "fix the tests": ${reason}`)));
+    job.kill("SIGTERM");
+    await closed;
+  };
+  const endsWithIt = async () => {
+    const { dir, claude, env } = setUp("claude-withdrawn-end");
+    const sent = join(dir, "sent");
+    const { base } = await standIn(t, { first: "running", closeWith: { code: 1000, reason: "the run ended", afterMs: 300, once: sent }, endsWith: { status: "input_required", pending: { kind: "stopped" }, refused_messages } });
+    const out = await cli({ ...env, FAKE_SENDS: sent, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.equal(out.err.split("your message").length, 2, out.err);
+    assert.ok(out.err.includes(`agentrun claude: your message "fix the tests": ${reason}\nagentrun claude: run run-7 ended (stopped)`), out.err);
+  };
+  await Promise.all([goesOn(), endsWithIt()]);
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {

@@ -239,7 +239,10 @@ export const CLAUDE = {
       const status = endOf(answer);
       // A paused run a message woke: the shim dials it again, and the TUI shows it.
       if (!status && shim.paused && wokenOf(answer)) shim.woken();
-      if (status && !exited && !closed && !ended) (ended = { status }), close();
+      if (!answer || exited || closed || ended) return;
+      // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
+      if (status) (ended = { status, refused: answer.refused_messages }), close();
+      else for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.
     const { code, signal, unstarted } = await new Promise((resolve) => {
@@ -269,6 +272,7 @@ export const CLAUDE = {
     // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
     const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
     const waits = atCap(read, runId, targetFlags(values));
+    for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
     if (closed && !waits) {
       const status = endOf(read);
       if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };

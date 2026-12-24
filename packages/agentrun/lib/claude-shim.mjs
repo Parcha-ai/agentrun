@@ -16,6 +16,7 @@ import { createServer as createHttps } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
+import { printable } from "./follow.mjs";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
 
 /** The domains the TUI calls (api.anthropic.com, platform.claude.com, claude.ai and the like): the CA may sign for them
@@ -153,6 +154,11 @@ export function leafFor(ca, host) {
 
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const textOf = (content) => (typeof content === "string" ? content : Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text).join("\n") : "");
+/** The first words of a typed message, on one line: enough for the person who typed it to know which one is meant. */
+const firstWords = (content) => {
+  const words = [...printable(textOf(content))];
+  return words.length > 60 ? `${words.slice(0, 60).join("").trimEnd()}...` : words.join("");
+};
 const toolOutput = (message) => Array.isArray(message.message?.content) && message.message.content.some((block) => block?.type === "tool_result");
 
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
@@ -225,6 +231,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // The session's events, as the TUI reads them: sequence numbers are this process's own.
   const events = [];
   const uuids = new Set();
+  // The turns typed in this terminal: each one's first words by its uuid, the id the run keeps it under. `told`: those the
+  // person was told the run refused (`refusedHere`).
+  const typed = new Map();
+  const told = new Set();
   const tools = new Map();
   const streams = new Set();
   const acks = new Map();
@@ -445,6 +455,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // A turn handed to the run: undefined once its door took it, else why not.
   const hand = async (payload) => {
     const ack = ACK_ID();
+    // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
+    if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
@@ -454,6 +466,20 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);
     return undefined;
+  };
+
+  // What to say of the messages the run refused after it had them (`refused`: the run read's `refused_messages`): a line for
+  // each one typed here, once, in the run's own words, since only those say whether it may have started. An id not typed
+  // here is another client's message, or one an older server names otherwise: nothing is said. Words alone: nothing is sent.
+  const refusedHere = (refused) => {
+    const lines = [];
+    for (const one of Array.isArray(refused) ? refused : []) {
+      const reason = typeof one?.reason === "string" ? printable(one.reason) : "";
+      if (!reason || !typed.has(one.message_id) || told.has(one.message_id)) continue;
+      told.add(one.message_id);
+      lines.push(`your message "${typed.get(one.message_id)}": ${reason}`);
+    }
+    return lines;
   };
 
   const json = (res, code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -607,7 +633,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false) };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused; }, woken: () => wake?.(false), refusedHere, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS
