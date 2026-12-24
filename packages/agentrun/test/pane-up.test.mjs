@@ -270,6 +270,7 @@ for (const [what, reads, body, expected] of [
   ["a pi run on no sandbox, which takes no terminal", agentOn("pi", runWith({})), "", PLAIN],
   ["a run whose agent was changed after it started", agentOn("claude-agent", RUN, "rev-2"), "", PLAIN],
   ["a Codex pane of a Claude Code agent", agentOn("claude-agent", runWith({ pane: "codex" })), "", PLAIN],
+  ["a saved pi pane, which no command opens", agentOn("pi", runWith({ pane: "pi", computer: { kind: "sandbox" } })), "", PLAIN],
   ["a harness with no terminal", agentOn("constructor"), "", PLAIN],
   ["a run the key may not read", {}, "", PLAIN],
   ["an agent the key may not read", RUN, "", PLAIN],
