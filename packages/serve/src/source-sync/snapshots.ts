@@ -6,6 +6,7 @@ import { removeOwnedCaptureHooks } from "../native/source-capture-hooks.js";
 import { sourceMcpSelection } from "../native/source-mcp-selection.js";
 import { sourceAccountMetadataValid } from "../native/source-account.js";
 import { SOURCE_NATIVE_CAPABILITIES, sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
+import { foldedName } from "../workspace/folded.js";
 import { relativeSegments } from "../workspace/paths.js";
 import { type Workspace } from "../workspace/workspace.js";
 
@@ -31,6 +32,7 @@ function limits(given: Partial<SnapshotLimits> = {}): SnapshotLimits {
   return result;
 }
 function digest(value: unknown): asserts value is string { if (typeof value !== "string" || !digestPattern.test(value)) fail("A snapshot digest must be a SHA-256 hex value."); }
+const gitControlPath = (path: string): boolean => path.split("/").some(part => foldedName(part) === ".git");
 function path(value: unknown): asserts value is string {
   if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || /[\x00-\x1f\x7f]/.test(value)) fail("A snapshot path is invalid.");
   try { if (relativeSegments(value).length === 0) fail("A snapshot entry must name a path below its root."); }
@@ -83,7 +85,7 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
     const prefix = entry.role === "instruction" ? "instructions" : entry.role === "skill" ? "skills" : "project";
     if (entry.path !== prefix && !entry.path.startsWith(`${prefix}/`)) fail("A snapshot entry is outside its declared namespace.");
     if (entry.path === prefix && entry.type !== "directory") fail("A snapshot namespace root must be a directory.");
-    if (entry.role === "project" && entry.path.split("/").includes(".git")) fail("Project entries cannot carry Git control files.");
+    if (entry.role === "project" && gitControlPath(entry.path)) fail("Project entries cannot carry Git control files.");
     if (entries.has(entry.path)) fail("Snapshot entry paths must be unique.");
     entries.set(entry.path, entry as SourceSnapshotEntry);
     if (entry.type === "file") reference(entry.sha256, entry.bytes, cap.fileBytes);
@@ -127,7 +129,7 @@ function validateManifest(value: unknown, cap: SnapshotLimits): Manifest {
   if (git !== null) {
     if (!record(git) || !(git.head === null || typeof git.head === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(git.head)) || !(git.branch === null || typeof git.branch === "string") || typeof git.dirty !== "boolean" || !strings(git.deleted) || !["complete", "unavailable"].includes(git.history)) fail("Git project metadata is invalid.");
     if (value.complete && (git.history !== "complete" || !git.head || !record(git.bundle))) fail("A complete Git project needs restorable history.");
-    for (const deleted of git.deleted) { path(deleted); if (deleted.split("/").includes(".git") || entries.has(`project/${deleted}`)) fail("A Git deletion cannot name control files or captured content."); }
+    for (const deleted of git.deleted) { path(deleted); if (gitControlPath(deleted) || entries.has(`project/${deleted}`)) fail("A Git deletion cannot name control files or captured content."); }
     if (git.bundle !== undefined) { if (!record(git.bundle)) fail("A Git bundle is invalid."); reference(git.bundle.sha256, git.bundle.bytes, cap.gitBytes); }
   }
   if (value.transforms !== undefined && (!Array.isArray(value.transforms) || value.transforms.length > value.entries.length)) fail("Snapshot transforms are invalid.");
@@ -259,7 +261,7 @@ export function seedEntries(snapshot: SourceSnapshot): SeedEntry[] {
     }
     if (target === undefined) continue; // Instruction layers are managed configuration, not another ambient file copy.
     if (target !== "") path(target);
-    if (target.split("/").includes(".git")) fail("Project entries cannot write Git control paths.");
+    if (gitControlPath(target)) fail("Project entries cannot write Git control paths.");
     const transform = snapshot.transforms?.find(item => item.path === source.path);
     const entry = { ...source, path: target, ...(transform ? { sha256: transform.destination_sha256, bytes: transform.destination_bytes } : {}) }, previous = entries.get(target);
     if (previous && (previous.type !== entry.type || previous.mode !== entry.mode || previous.bytes !== entry.bytes || previous.sha256 !== entry.sha256)) throw new SnapshotError("conflict", "Project files and authored skills disagree at the same destination path.");
@@ -293,7 +295,8 @@ export async function seedSourceSnapshot(options: {
   if (options.beforeDispatch !== true || options.exclusiveInitialization !== true) throw new SnapshotError("unsafe_resume", "An unfinished seed requires exclusive initialization before the first task starts.");
   if (!preparation?.applyModes || snapshot.project.git && !preparation.restoreGit) throw new SnapshotError("prerequisite", "The destination must support verified file modes and any required Git restoration before seeding.");
   const gitControl = await destination.stat(".git");
-  if (gitControl && (!marker || !snapshot.project.git || gitControl.kind !== "dir")) throw new SnapshotError("conflict", "Seeding would replace existing Git metadata.");
+  // A partial seed receipt cannot vouch for a repository's current config, hooks or worktree pointers.
+  if (gitControl) throw new SnapshotError("conflict", "Seeding would replace existing Git metadata.");
   for (const deleted of snapshot.project.git?.deleted ?? []) if (await destination.stat(deleted)) throw new SnapshotError("conflict", "A path deleted in the source already exists in the destination; it was preserved.");
   // Inspect every destination and parent before writing. Never follow a planted link or replace unrelated input.
   for (const entry of entries) {

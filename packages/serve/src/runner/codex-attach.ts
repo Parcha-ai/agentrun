@@ -39,7 +39,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, GRANT_MS, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { checkPaneFiles, requiresPaneJail, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneGithub } from "./pane-bridge.js";
@@ -125,9 +125,6 @@ export type CodexAttachOptions = {
    *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
    *  how work leaves it. */
   readonly instructions?: string;
-  /** The run's computer has open egress (its launch's `egress`, or one this server does not read): the session reads no
-   *  instructions or settings from the box's folder (sessionConfig `openEgress`). */
-  readonly openEgress?: boolean;
   /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
    *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
   readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), each its own `[mcp_servers.<name>]`, behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string }[] };
@@ -245,14 +242,23 @@ export function codexOnRunner(script: string, timeoutMs = 300_000): Promise<stri
   });
 }
 
-async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>, signal: AbortSignal): Promise<string> {
-  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 }, { signal });
+/** The box may be attached again with a writable account home. Give the installer and exec-server
+ *  a new home and temporary directory outside the mounted project on every acquisition. The image's
+ *  baked binary is still reusable. Never run login scripts or reuse a user-writable install cache. */
+export async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>, signal: AbortSignal): Promise<Held> {
+  const home = `/tmp/agentrun-codex-${randomBytes(16).toString("hex")}`;
+  const env = { HOME: home, CODEX_HOME: `${home}/.codex`, XDG_CONFIG_HOME: `${home}/.config`, TMPDIR: `${home}/tmp`, BASH_ENV: "/dev/null", ENV: "/dev/null" };
+  const script = `set -eu
+mkdir -m 700 "$HOME" "$TMPDIR"
+cd "$HOME"
+${boxCodexScript(version, integrity)}`;
+  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-c", script], cwd: "/", env, timeoutMs: 300_000 }, { signal });
   if (r.exitCode !== 0) throw new Error(`Codex ${version} in the box: ${r.timedOut ? "timed out" : unb64(r.stderr).trim().slice(-400)}`);
-  return unb64(r.stdout).trim();
+  return { client, codex: unb64(r.stdout).trim(), env };
 }
 
 /** A sandbox the session holds now, with its Codex. */
-type Held = { readonly client: ComputerClient; readonly codex: string };
+type Held = { readonly client: ComputerClient; readonly codex: string; readonly env?: Record<string, string> };
 
 /** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
  *  has worked on the session's clock for `idleMs`: never while a command or a model turn runs. Each user names what it does when the
@@ -422,7 +428,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
         imageNames = await boxImageNames(made.client, stopped.signal, log);
       });
       await guarded(async () => {
-        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true });
+        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, ...(made.env ? { env: made.env } : {}), stdin: true });
         if (stopped.signal.aborted) {
           await call(made.client, "process.signal", { id: proc.id, signal: "KILL" }).catch(() => undefined);
           return;
@@ -607,8 +613,9 @@ export function paneShellExclude(names: readonly string[]): string[] {
  *  that model's defaults as they were, so a session that sets no effort sends no effort and no verbosity, and has
  *  summaries of the thinking. Undefined for any other model, which runs on Codex's own catalog, and when the binary gives
  *  none, which is logged. */
-export async function paneCatalog(binary: string, model: string, path: string, log?: (line: string) => void): Promise<string | undefined> {
-  if (!RAN_UNLISTED.has(bareModel(model))) return undefined;
+export async function paneCatalog(binary: string, model: string, path: string, log?: (line: string) => void, confined = false): Promise<string | undefined> {
+  // This optional lookup executes the binary directly. Confined panes use the jailed CLI’s own defaults.
+  if (confined || !RAN_UNLISTED.has(bareModel(model))) return undefined;
   const dir = await mkdtemp(join(tmpdir(), "agentrun-codex-catalog-"));
   try {
     const bundled = await new Promise<string>((resolve, reject) => {
@@ -625,13 +632,9 @@ export async function paneCatalog(binary: string, model: string, path: string, l
   }
 }
 
-/** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
- *  `keyEnv`), and the box as its sandbox and trusted folder. `openEgress`: the run's computer has open egress, so nothing
- *  in the box's folder, which callers who may not drive the pane can write (the workspace disk's file routes), is read
- *  as instructions or settings: no project doc (AGENTS.md, AGENTS.override.md, a nested one, a fallback name) and the
- *  folder untrusted, so no project config (.codex/config.toml) loads either, as Claude Code's, pi's and agy's panes read
- *  none. `catalogFile`: the session's own model catalog (paneCatalog), when it has one. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly catalogFile?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly openEgress?: boolean; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
+/** The runner supplies the session's instructions and MCP servers. Every computer workspace is
+ *  writable by sandbox commands, independent of its network policy. */
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly catalogFile?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly subagents?: SubagentPolicy; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -644,7 +647,8 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     'sandbox_mode = "danger-full-access"',
     'web_search = "disabled"',
     "check_for_update_on_startup = false",
-    ...(opts.openEgress ? ["project_doc_max_bytes = 0", "project_doc_fallback_filenames = []"] : []),
+    "project_doc_max_bytes = 0",
+    "project_doc_fallback_filenames = []",
     // app-server runs on the runner: nothing of it may run a program there. No notify command (the front refuses a
     // TUI's), and no feature that runs or installs one where it runs: hooks, plugins, apps, a browser or the computer, a
     // daemon, dependency installs.
@@ -692,9 +696,8 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     "supports_websockets = false",
     "",
     `[projects.${toml(BOX_CWD)}]`,
-    // A trusted folder's .codex/config.toml loads over this file (its project_doc_max_bytes among its keys): an open
-    // pane's folder is untrusted, which loads none, and leaves the approval and sandbox set above as they are.
-    `trust_level = ${opts.openEgress ? '"untrusted"' : '"trusted"'}`,
+    // A trusted folder's .codex/config.toml could override the session's own settings.
+    'trust_level = "untrusted"',
     "",
     // Streamable HTTP, its bearer token read from the environment app-server is started with (bearer_token_env_var).
     // The agent's own servers the pane serves, each under its name, on the same token.
@@ -804,7 +807,7 @@ function depthChecked(policy: ProviderPolicy, depth: ReturnType<typeof subagentD
 /** What a session's options make of its Codex: the policy maker its proxy admits each request's tools by (the caller's,
  *  else codexPanePolicy), and its config.toml once the proxy is up (sessionConfig). The session's sub-agents setting
  *  reaches both here. */
-export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "openEgress" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string, catalogFile?: string): string } {
+export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort" | "instructions" | "mcp" | "subagents" | "policy">, codexPolicy: typeof CodexPolicy): { readonly policy: (tools: readonly string[]) => ProviderPolicy; config(proxyUrl: string, keyEnv: string, catalogFile?: string): string } {
   // With sub-agents on, one tree for the session: every request's thread is checked against the setting's depth.
   const depth = opts.subagents?.enabled ? subagentDepthGuard(opts.subagents.maxDepth) : undefined;
   // Each root thread's effort as it last sent it, by the root's thread id: the TUI may run two roots at two efforts.
@@ -812,7 +815,7 @@ export function codexPaneSetup(opts: Pick<CodexAttachOptions, "model" | "effort"
   const own = codexPanePolicy(codexPolicy, opts.model, opts.subagents);
   return {
     policy: opts.policy ?? (depth ? (tools) => depthChecked(own(tools), depth, opts.effort, rootEfforts) : own),
-    config: (proxyUrl, keyEnv, catalogFile) => sessionConfig({ model: opts.model.model, ...(catalogFile ? { catalogFile } : {}), ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.openEgress ? { openEgress: true } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
+    config: (proxyUrl, keyEnv, catalogFile) => sessionConfig({ model: opts.model.model, ...(catalogFile ? { catalogFile } : {}), ...(opts.effort ? { effort: opts.effort } : {}), proxyUrl, keyEnv, ...(opts.instructions ? { instructions: opts.instructions } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}), ...(opts.subagents ? { subagents: opts.subagents } : {}) }),
   };
 }
 
@@ -913,10 +916,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       }), (unused) => unused.release());
       try {
         if (lost || endingBridge.aborted) throw new Error("the sandbox is no longer held");
-        const found = opts.boxBinary ?? (await longCall((signal) => boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY, signal)));
+        const found = opts.boxBinary ? { client: made.client, codex: opts.boxBinary } : await longCall((signal) => boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY, signal));
         if (lost || endingBridge.aborted) throw new Error("the sandbox is no longer held");
-        log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
-        self = { client: made.client, codex: found, release: () => made.release() };
+        log?.(`codex-attach: Codex ${version} in the sandbox at ${found.codex}`);
+        self = { ...found, release: () => made.release() };
         return self;
       } catch (error) {
         await made.release().catch(() => undefined);
@@ -987,7 +990,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = PANE_MODEL_KEY_ENV;
-    const catalog = await paneCatalog(binary, opts.model.model, opts.path ?? "/usr/bin:/bin", log);
+    const catalog = await paneCatalog(binary, opts.model.model, opts.path ?? "/usr/bin:/bin", log, await requiresPaneJail(opts.serverFacts));
     const catalogFile = catalog === undefined ? undefined : join(home, "model-catalog.json");
     if (catalog !== undefined && catalogFile) await writeFile(catalogFile, catalog, { mode: 0o600 });
     await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv, catalogFile), { mode: 0o600 });
@@ -1012,14 +1015,15 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
     const account = await opts.paneSlot?.prepare();
-    const probe = { ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const probe = { requireLoopback: await requiresPaneJail(opts.serverFacts), ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
     const files = await paneIsolation(jail, probe);
     await checkPaneFiles(files, opts.serverFacts);
     const isolation = await holdNetwork(files, jail, probe);
     // The network probe can take time. Check again before starting app-server.
-    await checkPaneFiles(isolation, opts.serverFacts);
+    const requireLoopback = await checkPaneFiles(isolation, opts.serverFacts);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
+      requireLoopback,
       ...(account ? { account } : {}),
       program: binary,
       args: ["app-server", "--listen", "stdio://"],
@@ -1113,13 +1117,13 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       // A command that uses `agentrun-secret` is granted or refused, a command not refused gets the run's operator GitHub
       // token in its environment, and both streams are cut of the pane's keys and every token handed.
       run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
-        const { client } = await box.get(() => undefined);
+        const { client, env: boxEnv } = await box.get(() => undefined);
         let dispatched = false;
         try {
           const r = await longCall((held) => {
             dispatched = true;
             return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
-              client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
+              client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(boxEnv || env ? { env: { ...env, ...boxEnv } } : {}), ...(maxOutput ? { maxOutput } : {}) },
               { signal: signal ? AbortSignal.any([held, signal]) : held },
             );
           });

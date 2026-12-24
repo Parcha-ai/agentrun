@@ -96,6 +96,7 @@ export interface HeldComputerAsk {
   readonly onImageWait?: (making: boolean, image: string) => void;
   readonly onStarting?: (said: string) => void;
   readonly onConnected?: (said: string) => void;
+  readonly onSandbox?: import("../sandbox-policy.js").SandboxReport;
   readonly onComputerNote?: (words: string) => void;
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;
@@ -155,7 +156,7 @@ export interface Held {
   githubAppAccess(): Promise<GithubAppAccessAt | undefined>;
   /** The claim's GitHub token from its operator's launch hook (operator-github.ts), for a run started with
    *  `github: "operator"`: the runner's own claim's tokens, asked, held in its redactor and revoked at its release by the
-   *  runner. None for any other run, or when the operator gave none. */
+   *  runner. None when command grants are disabled, the launch omits GitHub or the operator gave none. */
   githubToken(): Promise<OperatorToken | undefined>;
   /** The saved model keys of the models of the claim's subagent tiers (claim-secrets.ts subagentTierKeys asks): an agentic
    *  run granted the subagent tool gets its routed tiers' keys; a replay's or an audit's grader, its fast tier's key alone
@@ -171,7 +172,7 @@ export interface Held {
    *  key (ClaimModelKey.fresh). */
   runModelKey(): Promise<RunModelKey | undefined>;
   /** The run's own 1Password service account token, opened from the claim's run's launch (claim-secrets.ts
-   *  openRunOnePassword) and held in the runner's redactor for the run: none where it holds none; throws, in words, where
+   *  openRunOnePassword) and held in the runner's redactor for the run. Withheld when command grants are disabled. Throws where
    *  the launch does not open under the runner's seal key. */
   runOnePassword(): Promise<string | undefined>;
   /** Whether the server has a gateway and holds no key for it (claim-secrets.ts serverKeyless): a boolean, never a key. */

@@ -30,6 +30,7 @@ import type { HostVerdict } from "../learning-judge.js";
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
 export interface ChildInit {
+  readonly childIsolation?: "uid" | "process";
   readonly testModelLoginBaseUrl?: string;
   readonly claim: Claim;
   readonly data: string;
@@ -39,6 +40,8 @@ export interface ChildInit {
   readonly where?: unknown;
   readonly mcpLoopback?: true;
   readonly resultCheck?: true;
+  /** The runner decides whether commands may receive service tokens before starting the child. */
+  readonly commandGrants: boolean;
   readonly jev?: Omit<HostedJev, "guard">;
   readonly mcpOwn?: readonly string[];
   readonly githubApi?: string;
@@ -226,6 +229,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onImageWait === "function" ? { onImageWait: given.onImageWait as HeldComputerAsk["onImageWait"] } : {}),
       ...(typeof given.onStarting === "function" ? { onStarting: given.onStarting as HeldComputerAsk["onStarting"] } : {}),
       ...(typeof given.onConnected === "function" ? { onConnected: given.onConnected as HeldComputerAsk["onConnected"] } : {}),
+      ...(typeof given.onSandbox === "function" ? { onSandbox: given.onSandbox as HeldComputerAsk["onSandbox"] } : {}),
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
@@ -236,6 +240,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
   // by no log. tryPost: a line past the channel's frame is not logged, never a throw into the writer.
   harnessLogTo((line) => void channel.tryPost("runner", "log", [said(line)]));
   return {
+    ...(init.childIsolation ? { childIsolation: init.childIsolation } : {}),
     env: childJev(runEnv(process.env), init.jev && { ...init.jev, relayed: true,
       async guard(_url, _status, text, { signal }) {
         const verdict = await channel.call("runner", "jevPage", [text.slice(0, GUARD_CHARS), signal]) as Pick<PageAnswers, "wall" | "injection" | "disclosure">;
@@ -243,6 +248,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       },
     }),
     data: init.data,
+    commandGrants: init.commandGrants === true,
     journal: () => journal,
     store: store as AdapterSpecDeps["store"],
     sealKey: undefined,

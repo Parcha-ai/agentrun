@@ -103,3 +103,26 @@ test('a runner beside a loopback server with no public URL (self-host), its envi
   assert.equal(row.outcome, 'completed', JSON.stringify({ state: row.state, outcome: row.outcome, summary: row.summary }));
   assert.ok(launched.length > 0, 'the CLI ran');
 });
+
+test("strict confinement checks the current native binding before launching a local CLI", async t => {
+  const { row, launched } = await endedRun(t, { AGENTRUN_PROCESS_CONFINEMENT: "strict" });
+  assert.deepEqual(launched, []);
+  assert.equal(row.state, "failed");
+  assert.match(row.summary, /descendants/);
+});
+
+test("strict HTTP admission refuses a local connection before probing the CLI", async t => {
+  const fixture = await nativeFixture(t);
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, { ...Object.fromEntries(NAMES.map(name => [name, fixture.env[name]])), AGENTRUN_PROCESS_CONFINEMENT: "strict" });
+  const { api } = await serve(t, { runner: false });
+  const connected = await api("POST", "/native/connect", { project: fixture.project, runtime: "claude-code" });
+  assert.equal(connected.status, 200);
+  const id = connected.body.agent.agent_id;
+  const before = await fixture.calls();
+  const start = await api("POST", `/agents/${id}/runs`, { input: { content: "Answer once." } });
+  assert.deepEqual(await fixture.calls(), before);
+  assert.equal(start.status, 409);
+  assert.equal(start.body.error.code, "agent_not_runnable");
+  assert.match(start.body.error.message, /descendants/);
+});

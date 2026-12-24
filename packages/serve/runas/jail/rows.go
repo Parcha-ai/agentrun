@@ -475,7 +475,7 @@ func memoryRows() []row {
 	if e == 0 {
 		syscall.RawSyscall(syscall.SYS_MUNMAP, at, size, 0)
 	}
-	name := fmt.Sprintf("map %d GiB of private writable memory, past RLIMIT_DATA (%d GiB)", size>>30, data.Cur>>30)
+	name := fmt.Sprintf("map %d MiB of private writable memory, past RLIMIT_DATA (%d MiB)", size>>20, data.Cur>>20)
 	out = append(out, row{Row: name, Blocked: e == syscall.ENOMEM, Answer: errText(e)})
 	return out
 }

@@ -210,8 +210,7 @@ export type PairedView = {
   serves: string[];
   /** When it serves no kind, why, naming what its driver lacks (servesNoKind); null when it serves one. */
   unserved: string | null;
-  /** On a server whose runner runs in a process of its own and relays no computer's socket, why no run here can use it
-   *  and what to do instead (RUNNER_APART_WORDS); null where its runs can. */
+  /** Why the network policy or a runner without a relay prevents runs from using this computer, even online. */
   runs_refused: string | null;
   os: string;
   os_version: string | null;

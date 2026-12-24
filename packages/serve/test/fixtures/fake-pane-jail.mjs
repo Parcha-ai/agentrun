@@ -21,6 +21,11 @@ if (mode !== "pane") refuse(`no mode ${mode}`);
 const given = { parent: 0, read: [], write: [], connect: [], keepEnv: [], networkOnly: false, listens: 0 };
 let at = 0;
 for (; at < rest.length && rest[at] !== "--"; at += 2) {
+  if (rest[at] === "--require-loopback") {
+    given.requireLoopback = true;
+    at -= 1;
+    continue;
+  }
   if (rest[at] === "--network-only") {
     given.networkOnly = true;
     at -= 1;
@@ -52,7 +57,7 @@ for (const arg of rest) if (/^[A-Z_][A-Z0-9_]*=/.test(arg)) refuse(`an environme
 // Its tier, as the real one says it once its gate holds (runner/pane-jail.ts paneIsolation reads it), or that it holds
 // the network alone (pane-jail.ts paneNetwork reads that).
 const tier = given.uid ? `tier A: a uid of its own (${given.uid})` : "tier B: a stand-in's";
-process.stderr.write(given.networkOnly ? "agentrun-jail: pane: network only: a stand-in's\n" : `agentrun-jail: gate: ${tier}\n`);
+process.stderr.write(given.networkOnly ? "agentrun-jail: pane: network only: a stand-in's\n" : `agentrun-jail: gate: ${tier}${given.requireLoopback ? "; network: TCP held to loopback" : ""}\n`);
 const env = Object.fromEntries(given.keepEnv.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 writeFileSync(join(process.cwd(), "jail-args.json"), JSON.stringify({ ...given, program, args, envNames: Object.keys(process.env) }));
 const child = spawn(program, args, { env, stdio: "inherit" });

@@ -409,7 +409,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // lands while the test runs (a dead process writes nothing more), and fails when the runner's handle is closed.
   let dead = false;
   const frozen = [];
-  // A journal-commit fault (`failJournalCommit(n)`, a test's): the n-th commit of any journal of this runner's, counting
+  // A journal-commit fault (`failJournalCommit(n, batches)`, a test's): the n-th commit of any journal of this runner's, counting
   // from 1, rejects with the error it returns, writing nothing; undefined lets the commit through.
   let commits = 0;
   const journalOf = (journal) => new Proxy(journal, {
@@ -418,7 +418,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
       return (...args) => {
         if (dead) return new Promise((_, reject) => frozen.push(reject));
-        const fault = failJournalCommit?.(++commits);
+        const fault = failJournalCommit?.(++commits, args[0]);
         return fault === undefined ? value.apply(target, args) : Promise.reject(fault);
       };
     },

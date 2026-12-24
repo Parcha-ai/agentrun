@@ -14,9 +14,9 @@ import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { attachMessage } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { StoreBusy } from "../dist/store/store.js";
-import { entriesOf } from "./learn-support.mjs";
+import { ended, entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
@@ -51,7 +51,10 @@ async function behindGateway(t, harness, { gateway = {}, definition = {}, server
   const state = { refusal: undefined };
   const gw = await startFauxGateway({ text: "Answered.", refuse: () => state.refusal, ...gateway });
   t.after(() => gw.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2", ...env }, NAMES);
+  // A shared server requires an immutable installation for code mode. The test's temporary
+  // Codex is user-owned, so test key rotation through its classic protocol on Postgres.
+  const model = harness === "claude-agent" ? "claude-sonnet-5-5" : onPostgres && harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra";
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: model, AGENT_MODEL_PRICE: "1,2", ...env }, NAMES);
   const server = await serve(t, { faux: undefined, ...options });
   const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: 5, ...definition }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -67,6 +70,15 @@ async function behindGateway(t, harness, { gateway = {}, definition = {}, server
   };
   return { ...server, gw, state, posts, start, settle };
 }
+
+if (onPostgres) test("a shared runner refuses a code-mode model on a user-owned Codex before sending the model key", { skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "codex", { env: { AGENT_MODEL: "gpt-6.1-terra" } });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const run = await at.settle(runId);
+  assert.equal(run.status, "failed");
+  assert.match(run.error?.message, /the run user could change Codex/);
+  assert.equal(at.posts().length, 0);
+});
 
 for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
   test(`${harness}: a spent key leaves the run waiting, asked once and costing nothing, and the next message's key completes the same run`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
@@ -145,6 +157,10 @@ for (const wait of [true, false]) {
     if (!wait) {
       assert.equal(graded.body.feedback, "correction", JSON.stringify(graded.body));
       assert.equal((await at.store.commands(runId, 0)).length, before + 1);
+      // The command is durable before the feedback round runs. Keep the gateway alive
+      // until the runner has finished using it, including the learning step.
+      await ended(at.api, runId);
+      assert.equal((await at.api("GET", `/runs/${runId}/learning`)).body.graded.feedback_status, "ended");
       return;
     }
     assert.equal(graded.body.feedback, null, JSON.stringify(graded.body));

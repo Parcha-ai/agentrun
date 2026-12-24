@@ -11,6 +11,7 @@ import { mintSecret, verify } from "../dist/standard-webhooks.js";
 import { fakeClock, firings, hookServer, until } from "./trigger-support.mjs";
 import { lab, other as neighbor, board, second, sensor, thermometer } from "./device-support.mjs";
 import { agent, client, follow, printed, scratch, serve, withEnv } from "./support.mjs";
+import { scriptJailPath } from "./script-jail-support.mjs";
 
 const workspace = "studio:one";
 const computer = "cmp-abcdefghijkmnpqr";
@@ -284,7 +285,7 @@ test("a reserved K151 pairs, reconnects to a separate runner and answers its Was
   const { server, issue, pair, status, api, revoke } = await fixture(t, grant, { runnerApart: true, faux: model });
   const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
   const runner = spawn(process.execPath, [cli, "runner", "--data", server.data, "--faux", model], {
-    env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url, AGENTRUN_EMBEDDED_GRANT: JSON.stringify(grant) },
+    env: { ...process.env, AGENTRUN_SCRIPT_JAIL_PATH: await scriptJailPath(t), AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url, AGENTRUN_EMBEDDED_GRANT: JSON.stringify(grant) },
     stdio: ["ignore", "pipe", "pipe"],
   });
   ownRunner(runner);
@@ -566,7 +567,7 @@ test("a signed temperature crossing can operate a separately authorized Board th
     runnerApart: true, faux: model, launchHook: { url: hook.url, secret: key },
   });
   const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", server.data, "--faux", model], {
-    env: { ...process.env, AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url }, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, AGENTRUN_SCRIPT_JAIL_PATH: await scriptJailPath(t), AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: server.url }, stdio: ["ignore", "pipe", "pipe"],
   });
   ownRunner(runner);
   await printed(runner, /^Runner .* ready: /m);

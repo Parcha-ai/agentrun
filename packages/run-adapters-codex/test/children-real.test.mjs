@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { AppServer } from '../dist/app-server.js';
 import { findCodex } from '../dist/binary.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 
@@ -397,10 +400,12 @@ test("a sub-agent's script the host did not run fails the turn, naming the host"
 test("a sub-agent the main thread interrupts in a script fails nothing", { skip, timeout: 60_000 }, async (t) => {
   let calling;
   const called = new Promise((resolve) => (calling = resolve));
+  // The call is answered only after the interrupt, however slow the machine: answered before it, the script would end and
+  // the interrupt could come between two scripts, with none to stop.
   const w = world(t, CODE, async (who, k) => {
     if (who !== ROOT) return [lookupBy(CODE, 'x')];
     return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
-  }, { replay: 'safe', call: () => (calling(), new Promise((resolve) => setTimeout(resolve, 2_000, 'late'))) });
+  }, { replay: 'safe', call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
   const a = await w.open_();
   await a.send('go');
   const end = await a.turnEnd();
@@ -414,9 +419,25 @@ for (const model of [CODE, CLASSIC]) {
   test(`${model}: a call of a sub-agent still waiting to run when it is interrupted is not run`, { skip, timeout: 60_000 }, async (t) => {
     let calling;
     const called = new Promise((resolve) => (calling = resolve));
+    // The interrupt comes once Codex has asked for both calls, however slow the machine: before that, Codex drops the second
+    // one itself, and there is no call waiting.
+    const asked = t.mock.method(AppServer.prototype, 'answer').mock;
+    const both = () => asked.calls.filter((one) => one.arguments[0].method === 'item/tool/call').length === 2;
+    // Both calls are on record too: a script's second one can have reached us and not yet be in the log.
+    const inLog = async () => {
+      await until(async () => {
+        const records = journalRecords(foldSession('s1', await w.store.read('s1')));
+        const made = records.flatMap(({ stream, data }) => {
+          if (model === CODE) return stream.startsWith('codex.nested:') && data.tool === 'lookup' ? [data.args.q] : [];
+          const item = stream.startsWith('rollout:') ? JSON.parse(data).payload : undefined;
+          return item?.type === 'function_call' && item.name === 'lookup' ? [JSON.parse(item.arguments).q] : [];
+        });
+        return made.includes('x') && made.includes('y');
+      });
+    };
     const w = world(t, model, async (who, k) => {
       if (who !== ROOT) return model === CODE ? [{ type: 'custom_tool_call', name: 'exec', input: 'await Promise.all([tools.lookup({ q: "x" }), tools.lookup({ q: "y" })])' }] : [lookupBy(model, 'x'), lookupBy(model, 'y')];
-      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, await until(both), await inLog(), [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
     }, { call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
     const a = await w.open_();
     await a.send('go');

@@ -38,10 +38,12 @@ test('the wrapper is its pin, byte for byte, and passes the jail the flags its G
   assert.ok(goFlags, 'host_test.go names hostFlags');
   assert.deepEqual(JSON.parse(`[${goFlags}]`), [...HOST_JAIL_FLAGS]);
   // The memory the host needs, as measured on the pinned build: V8's 1.35 TiB reservation under the address space,
-  // its writable 0.51 GiB under RLIMIT_DATA.
+  // its writable 0.51 GiB under RLIMIT_DATA, with room for a script that reads a million records (72 MB of JSON) and
+  // not for one that grows without end.
   const flag = (name) => Number(HOST_JAIL_FLAGS[HOST_JAIL_FLAGS.indexOf(name) + 1]);
   assert.ok(flag('--memory') > 1452344928 * 1024, 'the address space holds the host\'s VmPeak');
-  assert.ok(flag('--data') > 539448 * 1024 * 4, 'RLIMIT_DATA leaves the host\'s VmData room');
+  assert.ok(flag('--data') > 927 * 1024 ** 2 * 1.5, 'RLIMIT_DATA leaves a big script room over the host\'s own VmData');
+  assert.ok(flag('--data') < 2 * 1024 ** 3, 'RLIMIT_DATA ends a script that grows without end');
 });
 
 test('the setting is serve\'s script jail\'s: off when unset or "off", required with its jail, else misset', () => {

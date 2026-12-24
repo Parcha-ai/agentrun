@@ -166,7 +166,7 @@ func TestListenerGateNamesWhyTheHostCantHold(t *testing.T) {
 	}
 }
 
-// listeningHelper is TestHelper's `listening JAIL MARKER [network-only]`: on this thread, no_new_privs and a filter with
+// listeningHelper is TestHelper's `listening JAIL MARKER [network-only|require-loopback]`: on this thread, no_new_privs and a filter with
 // a listener held open, then the jail's pane, this process its caller, running this test binary (static: it reads
 // nothing but itself, which the jail adds to its read set; a pane never reads /) to write MARKER; it exits as the jail
 // does. With network-only, a network-only pane.
@@ -187,6 +187,9 @@ func listeningHelper(args []string) int {
 	}
 	// Started from this locked thread, the jail has the filter too.
 	pane := []string{"pane", "--parent", strconv.Itoa(os.Getpid()), "--write", filepath.Dir(args[1])}
+	if len(args) > 2 && args[2] == "require-loopback" {
+		pane = append(pane, "--require-loopback")
+	}
 	if len(args) > 2 && args[2] == "network-only" {
 		pane = []string{"pane", "--network-only", "--parent", strconv.Itoa(os.Getpid())}
 	}
@@ -227,6 +230,28 @@ func TestAHostWithoutTheHoldRunsThePaneByThePortRule(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Errorf("the program didn't run: %v", err)
+	}
+}
+
+// The same host must refuse a shared launch before the program runs.
+func TestRequiredLoopbackRefusesPortOnly(t *testing.T) {
+	if abi := abiHere(t); abi < 6 {
+		t.Skipf("Landlock ABI %d: the signal gate refuses an unprivileged pane here", abi)
+	}
+	notAsRoot(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "listening", jailBinary(t), marker, "require-loopback")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(string(out), "pane requires loopback confinement") {
+		t.Fatalf("expected refusal before exec, got %v: %s", err, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("expected no marker: %v", err)
 	}
 }
 

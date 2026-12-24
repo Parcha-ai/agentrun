@@ -310,6 +310,13 @@ func TestChildFilesKeepsStdioAndTheKeptAtTheirNumbers(t *testing.T) {
 	}
 }
 
+func TestPaneRequiresLoopback(t *testing.T) {
+	p, program, code := parsePane([]string{"--parent", "7", "--require-loopback", "--connect", "4000", "--", "/bin/cli", "", "two words", "λ"}, io.Discard)
+	if code != 0 || !p.requireLoopback || p.networkOnly || len(program) != 4 || program[1] != "" || program[2] != "two words" || program[3] != "λ" {
+		t.Fatalf("required loopback: %+v, %q, exit %d", p, program, code)
+	}
+}
+
 func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 	for _, c := range []struct {
 		args []string

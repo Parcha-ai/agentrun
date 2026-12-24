@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { mock, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
@@ -10,21 +8,20 @@ import { MEDIA_MAX_CALLS } from "../dist/runner/media-failure.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, answered, follow, serve, withEnv } from "./support.mjs";
+import { scriptJailPath } from "./script-jail-support.mjs";
 
 // fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
 // that names none, so the job is held at the operator's price and nothing leaves the test.
 mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
-async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal, deadlineMs } = {}) {
-  const launcher = join(await scratch(t), "launch");
-  await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
+async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices, fal, deadlineMs, harness } = {}) {
   withEnv(t, {
     AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
     AGENT_MODEL: "demo",
     AGENT_MODEL_PRICE: "1,2,1",
     AGENT_FAL_PRICES: prices ?? JSON.stringify({ "demo/edit": price }),
-    [SCRIPT_JAIL_PATH_ENV]: process.env[SCRIPT_JAIL_PATH_ENV] || launcher,
+    [SCRIPT_JAIL_PATH_ENV]: await scriptJailPath(t),
     [SCRIPT_JAIL_ENV]: "required",
   });
   t.after(() => keepWarmChild(false));
@@ -34,7 +31,7 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
     assert.ok(Date.now() < deadline, "the runner reports a ready script host");
     await wait(100);
   }
-  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true, ...(fal ? { tool_settings: { fal } } : {}) })), 201);
+  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true, ...(harness ? { harness } : {}), ...(fal ? { tool_settings: { fal } } : {}) })), 201);
   const { body } = await answered(api("POST", "/agents/frames/runs", {
     input: { content: "Count frames." },
     media_program: { version: 1, language: "javascript", code },
@@ -68,6 +65,12 @@ test("a capped media program returns its result through the run API without a mo
   assert.deepEqual(jobsOf(rows), []);
   assert.equal(run.cost.usd, 0);
   assert.equal(run.cost.tokens?.requests ?? 0, 0);
+  assert.deepEqual(run.result.output, { frames: 72 });
+});
+
+test("strict confinement runs a Codex agent's media program without starting the CLI", async t => {
+  withEnv(t, { AGENTRUN_PROCESS_CONFINEMENT: "strict" });
+  const { run } = await start(t, "return { frames: 24 * 3 }", { childRuns: {} }, { harness: "codex" });
   assert.deepEqual(run.result.output, { frames: 72 });
 });
 
@@ -125,7 +128,8 @@ for (const [path, status] of [["private/result.png", "failed"], ["media/clips/re
   });
 }
 
-test("the runner wakes for each receipt after the HTTP start returns", async (t) => {
+for (const harness of ["pi", "codex"]) test(`${harness}: the runner wakes for each receipt after the HTTP start returns`, async (t) => {
+  if (harness === "codex") withEnv(t, { AGENTRUN_PROCESS_CONFINEMENT: "strict" });
   const steps = [];
   const inputs = [];
   const original = globalThis.fetch;
@@ -148,7 +152,7 @@ test("the runner wakes for each receipt after the HTTP start returns", async (t)
     const one = await media.run({model:"demo/edit",input:{prompt:"first"}});
     const two = await media.run({model:"demo/edit",input:{prompt:one.data.text}});
     return two.data.text;
-  `);
+  `, {}, { harness });
   assert.ok(pages.some(page => page.status === "working"), JSON.stringify(pages.map(page => page.status)));
   assert.deepEqual(inputs, ["first", "result-1"]);
   assert.equal(new Set(steps).size, 2);

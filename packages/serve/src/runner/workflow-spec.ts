@@ -31,6 +31,7 @@ import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyU
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
+import { scriptJailOf } from "./script-jail.js";
 import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
@@ -184,6 +185,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 
 /** What the claim-time builder reads and wires. */
 export interface WorkflowSpecDeps extends DirectDeps, WorkflowMcpDeps {
+  readonly shared?: boolean;
   readonly webResult?: import("../web-result.js").WebResult;
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
@@ -574,7 +576,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // Code nodes run each in an engine of its own (code-wasm.ts), on every server alike: its randomness seeded from the
           // run, its run and what it cost on the node log as a `code` effect, and one that did not run to an outcome ends
           // the run in its words (code_node_failed).
-          runCode: codeRunner({ seed: claim.runId, log: async (line) => { await nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]); }, failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
+          runCode: codeRunner({ jail: scriptJailOf(deps.env, deps.shared), seed: claim.runId, log: async (line) => { await nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]); }, failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the

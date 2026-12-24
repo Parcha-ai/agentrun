@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
 import { until } from "./runner-support.mjs";
 
+const { codeRunner } = await import("../dist/runner/code-wasm.js");
 const { metaTools } = await import("../dist/runner/meta-tools.js");
 const { runPython } = await import("../dist/runner/codemode-python.js");
 const { JailedCodemodeSandbox, keepWarmChild, scriptChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
@@ -383,4 +384,38 @@ test("a script's jailed child scores for the OOM kill as the run's process that 
   const answer = await js('await tools.read_file({});\nreturn "done";', nested);
   assert.equal(answer.structured, "done", answer.text);
   assert.deepEqual(seen, [raised], `the jailed child's score: ${JSON.stringify(seen)}`);
+});
+
+function executor(jail, options = {}) {
+  const lines = [];
+  const run = codeRunner({ seed: "deterministic", jail, log: line => lines.push(line), ...options });
+  return { lines, evaluate: (code, signal) => run({ node: "code", code, label: "sample" }, { n: 3 }, { label: "sample", executionPath: "root", signal }) };
+}
+
+test("a missing workflow jail refuses even after a local worker ran", async () => {
+  assert.equal(await executor({ mode: "off" }).evaluate("s => s.n"), 3);
+  const failed = executor({ mode: "required", binary: join(dir, "missing-jail") });
+  await assert.rejects(failed.evaluate("s => s.n"), { name: "CodeNodeFailed" });
+  assert.equal(failed.lines.at(-1).status, "failed");
+});
+
+test("the real workflow jail preserves results, receipts, size limits, interrupts and cancellation", { skip: realOnly }, async () => {
+  const jail = { mode: "required", binary: REAL };
+  const code = "s => [s.n, Math.random(), typeof Date, typeof process, typeof fetch]";
+  const local = executor({ mode: "off" });
+  const isolated = executor(jail);
+  assert.deepEqual(await isolated.evaluate(code), await local.evaluate(code));
+  const receipt = ({ lines }) => {
+    const { vm_ms, run_ms, ...counts } = lines.at(-1).output;
+    assert.ok(vm_ms >= 0 && run_ms >= 0);
+    return counts;
+  };
+  assert.deepEqual(receipt(isolated), receipt(local));
+  await assert.rejects(executor(jail, { maxBytes: 128 }).evaluate("() => 'x'.repeat(256)"), /returned .* bytes/);
+  await assert.rejects(executor(jail, { timeoutMs: 20 }).evaluate("() => { while (true) {} }"), /past 20 ms/);
+  const stop = new AbortController();
+  const pending = isolated.evaluate("() => { while (true) {} }", stop.signal);
+  setTimeout(() => stop.abort(new Error("cancelled")), 150);
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(isolated.lines.at(-1).status, "stopped");
 });

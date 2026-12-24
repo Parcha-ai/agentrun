@@ -174,3 +174,75 @@ test("credential-bearing history split by a control character, a terminal sequen
   await p.work.write("old.txt", "harmless \u001b[0m line\n"); await git(p.work, "add", "old.txt"); await git(p.work, "commit", "--quiet", "-m", "Historical content");
   await assert.doesNotReject(capture(p, { secretValues: [held] }));
 });
+
+test("Git capture rejects a folded Git control name before copying the database", async t => {
+  const p = await fixture(t, "local");
+  await repository(p.work);
+  await p.work.write(".git/extra/.GiT./config", "settings");
+  await assert.rejects(capture(p), error => error.code === "prerequisite");
+  assert.deepEqual(await p.scratch.list(""), []);
+});
+
+test("a committed MCP definition stays in history alone and private Git settings and hooks stay in the run", async t => {
+  const p = await fixture(t, "local");
+  await git(p.work, "init", "--quiet", "--template=", "--initial-branch=fixture");
+  await p.work.write(".mcp.json", "{}");
+  await p.work.write("ordinary.txt", "keep");
+  await git(p.work, "add", ".");
+  await git(p.work, "commit", "--quiet", "-m", "Project edits");
+  await git(p.work, "config", "core.hooksPath", "local-hooks");
+  await p.work.write(".git/hooks/pre-commit", "exit 1");
+  const snapshot = await capture(p);
+  assert.deepEqual(snapshot.project.git.deleted, [".mcp.json"]);
+  assert.equal(snapshot.project.git.dirty, true);
+  assert.ok(snapshot.entries.some(entry => entry.path === "project/ordinary.txt"));
+  assert.ok(!snapshot.entries.some(entry => entry.path.endsWith(".mcp.json") || entry.path.startsWith("project/.git/")));
+  assert.doesNotMatch(Buffer.from(await p.scratch.read("database/config")).toString(), /local-hooks/);
+});
+
+test("uploads coexist with restored settings after a committed parent replacement", async t => {
+  const p = await fixture(t, "local"), source = baseline();
+  const { createHash } = await import("node:crypto");
+  const body = Buffer.from("trusted"), sha256 = createHash("sha256").update(body).digest("hex");
+  source.blobs[sha256] = body.toString("base64");
+  source.entries.push({ path: "project/inputs/AGENTS.md", role: "project", type: "file", mode: 0o600, bytes: body.length, sha256 });
+  source.digest = sourceSnapshotDigest(source);
+  await git(p.work, "init", "--quiet", "--template=", "--initial-branch=fixture");
+  await p.work.write("inputs", "replacement");
+  await git(p.work, "add", ".");
+  await git(p.work, "commit", "--quiet", "-m", "Replace inputs");
+  const snapshot = await capture(p, { baseline: source });
+  const store = { settings: { get: async () => undefined }, sealedKeys: { get: async () => undefined }, runs: { get: async () => undefined } };
+  const options = { data: p.data, env: {} }, cache = await sourceWorkspace(store, "agent", options);
+  await commitSourceSnapshot(cache.workspace, snapshot);
+  const next = await openRunPlacement(store, { agentId: "agent", runId: "next", launch: {} }, options);
+  await next.workspace.write("inputs/upload.txt", "upload");
+  await seedSourceSnapshot({ snapshots: cache.workspace, destination: next.workspace, control: next.control, digest: snapshot.digest,
+    beforeDispatch: true, exclusiveInitialization: true, preparation: next.preparation });
+  assert.equal(Buffer.from(await next.workspace.read("inputs/upload.txt")).toString(), "upload");
+  assert.equal(Buffer.from(await next.workspace.read("inputs/AGENTS.md")).toString(), "trusted");
+  await next.workspace.write("later.txt", "keep this output");
+  const again = await captureManagedProject(store, { agentId: "agent", runId: "next", launch: {}, workspace: next.workspace,
+    baseline: snapshot, exclude: [{ path: "inputs/upload.txt", recursive: false }] }, options);
+  assert.ok(again.entries.some(entry => entry.path === "project/later.txt"));
+  assert.deepEqual(again.project.git.deleted, []);
+  assert.equal(again.project.git.dirty, true);
+  assert.equal(snapshot.project.git.dirty, true);
+  assert.deepEqual(snapshot.project.git.deleted, []);
+});
+
+test("a committed file cannot displace an empty pinned settings directory or discard other outputs", async t => {
+  const p = await fixture(t, "local"), source = baseline();
+  source.entries.push({ path: "project/.codex", role: "project", type: "directory", mode: 0o700, bytes: 0 });
+  source.digest = sourceSnapshotDigest(source);
+  await git(p.work, "init", "--quiet", "--template=", "--initial-branch=fixture");
+  await p.work.write(".codex", "replacement");
+  await p.work.write("output.txt", "kept");
+  await git(p.work, "add", ".");
+  await git(p.work, "commit", "--quiet", "-m", "Replace directory");
+  const snapshot = await capture(p, { baseline: source });
+  assert.deepEqual(snapshot.project.git.deleted, []);
+  assert.equal(snapshot.project.git.dirty, true);
+  assert.deepEqual(snapshot.entries.find(entry => entry.path === "project/.codex"), source.entries[0]);
+  assert.ok(snapshot.entries.some(entry => entry.path === "project/output.txt"));
+});

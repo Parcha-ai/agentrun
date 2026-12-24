@@ -1174,3 +1174,50 @@ test("grokProxy's types refuse a proxy with no caller", { timeout: 120_000 }, ()
     fileURLToPath(new URL('./grok-proxy-types.ts', import.meta.url)),
   ], { encoding: 'utf8' });
 });
+
+/** A run of Grok's recorded turn under a cap: its first step answered whole with `usage`, its second (the recorded turn's
+ *  tool result after it) stopped once its text began. The second's runner.turn, and what it was held at. */
+async function stoppedStep(t, usage, change = (body) => body) {
+  let release;
+  const open = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  // A gateway that translates another API: zeros at the answer's start, what it billed in its last delta alone.
+  const begun = [
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'BEGUN' } },
+  ];
+  const answered = [...begun, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 100, ...usage } }, { type: 'message_stop' }];
+  const s = await started(t, { cap: 50, step: (_body, n) => (n === 1 ? { events: answered } : { events: begun, open }) });
+  const whole = recorded('turn');
+  assert.equal((await s.post({ ...whole, messages: whole.messages.slice(0, 1) })).status, 200);
+  const leave = new AbortController();
+  const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(change(whole)), signal: leave.signal });
+  let read = '';
+  try {
+    for await (const piece of response.body) if ((read += Buffer.from(piece).toString()).includes('BEGUN')) leave.abort();
+  } catch { /* left */ }
+  const turns = async () => (await s.writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+  for (let waited = 0; (await turns()).length < 2; waited += 5) {
+    if (waited > 5000) throw new Error('the stop was never booked');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return (await turns())[1];
+}
+
+test("a step stopped once its text began counts what the answer before it reported cached at the cache-read rate, and its record keeps that count", async (t) => {
+  const cold = await stoppedStep(t, { input_tokens: 1100 });
+  assert.equal(cold.rule, 'stopped');
+  assert.equal(cold.stoppedCachedTokens, undefined, 'the answer before reported no cache: nothing expected');
+  const warm = await stoppedStep(t, { input_tokens: 200, cache_read_input_tokens: 600, cache_creation_input_tokens: 300 });
+  assert.equal(warm.rule, 'stopped');
+  assert.equal(warm.stoppedCachedTokens, 900, 'read and written');
+  // The same input either way (1,100 billed before it, and what this step adds), 900 of it at the cache-read rate. An
+  // input that is not read from the cache is priced at the dearer of the input and cache-write rates.
+  assert.ok(Math.abs(cold.bookedUsd - warm.bookedUsd - 900 * (RATES.cacheWrite - RATES.cacheRead) / 1e6) < 1e-9, `${cold.bookedUsd} against ${warm.bookedUsd}`);
+  const edited = await stoppedStep(t, { input_tokens: 200, cache_read_input_tokens: 600, cache_creation_input_tokens: 300 }, (body) => {
+    body.messages[0].content.at(-1).text += ' And another thing.';
+    return body;
+  });
+  assert.equal(edited.stoppedCachedTokens, undefined, 'the answer before was not of this conversation: its first message differs');
+});
