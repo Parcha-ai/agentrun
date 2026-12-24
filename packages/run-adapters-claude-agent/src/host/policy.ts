@@ -84,6 +84,8 @@ export interface AnthropicPolicyOptions {
   tools: readonly string[];
   /** The CLI's own tools the session has, offered by their own names beside its tools (`Skill`, when it has skills). */
   builtins?: readonly string[];
+  /** The CLI runs its own sub-agents: a request of one's says whose it is. Default off. */
+  subagents?: boolean;
   /** The most output tokens one request may ask for. Default 128 000, what the pinned CLI asks for on current models. */
   maxOutputTokens?: number;
   /** Admit Anthropic's web search server tool (`CLAUDE_WEB_SEARCH_TOOL`), exactly as the pinned CLI asks for it; every
@@ -606,6 +608,8 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
       return value;
     },
     apply: (body, route, context) => applyAnthropic(body, route, options, context),
+    // The pinned CLI names the sub-agent a request is asked by in a header; the main conversation's has none.
+    ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => context.headers?.["x-claude-code-agent-id"] as string | undefined } : {}),
     // `apply` let through only the session's model or its small one.
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
     serverInputOverhead: options.webSearchAllowance === undefined ? anthropicServerInputOverhead : (body) => anthropicServerInputOverhead(body, options.webSearchAllowance),

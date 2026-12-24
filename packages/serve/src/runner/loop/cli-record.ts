@@ -20,6 +20,9 @@ export interface CliRecord {
   /** The same, only when there is text to show (a whitespace-only gap between two requests stays with what follows).
    *  `child`: the sub-agent whose request leaves, whose own words are written, never what the main one is saying. */
   flushSaid(child?: string): Promise<void>;
+  /** What each sub-agent said and did, written, with what they add while it is, for `withinMs`: a park for one keeps the
+   *  others' words, and one that never stops talking holds no park. */
+  flushChildren(withinMs?: number): Promise<void>;
   /** The call `callId` is the sub-agent `child`'s (its gate's `conversation`): said before anything of it is written, so
    *  its start, its end and the calls it nests go on that child's conversation. */
   inChild(callId: string, child: string): void;
@@ -80,6 +83,8 @@ export interface CliRecord {
    *  a call that only nests calls (its start marked `nests`: Codex's `exec`) after the rows of the calls it made. None on
    *  a record whose harness says each call's end itself (`endsItsCalls`). */
   openCalls(): string[];
+  /** The sub-agents still working on the record, as a run's end closes them: what each last did is not known. */
+  cutChildren(): ChildData[];
   /** An end written elsewhere in a commit of the loop's own (the stop's withdrawal, in its end's commit): kept as this
    *  record's. */
   noteEnd(callId: string, status: CallStatus, output?: string): void;
@@ -332,6 +337,17 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       }
     },
     flushText,
+    async flushChildren(withinMs = 2_000) {
+      const until = performance.now() + withinMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const limit = new Promise<void>((done) => (timer = setTimeout(done, withinMs)));
+      let last: typeof chain;
+      do {
+        for (const child of [...childText.keys()]) void flushChild(child).catch(() => undefined);
+        await Promise.race([(last = chain).catch(() => undefined), limit]);
+      } while ((last !== chain || childText.size > 0) && performance.now() < until);
+      clearTimeout(timer);
+    },
     inChild: (callId, child) => void callChild.set(callId, child),
     within: (callId) => {
       const chain: string[] = [];
@@ -339,6 +355,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       return chain;
     },
     conversationOf: on,
+    cutChildren: () => [...children.values()].filter(({ state }) => state === "running").map((facts) => ({ ...facts, state: "unknown", at: now() })),
     flushSaid: (child) => (child !== undefined ? flushChild(child) : answer === undefined && text.trim() !== "" ? flushText(undefined, true) : Promise.resolve()),
     refusedRequest: (stop) => {
       // What was said is taken now (flushText reads it at once), so the harness's words after this are never in it.

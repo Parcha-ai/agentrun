@@ -816,7 +816,7 @@ const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], 
  *  keeps it). A window, not the whole stream: once the unsent text passes STREAM_WINDOW, what was sent is dropped up to a
  *  cut two tails back, at a blank only, and only where redacting the two sides apart gives what redacting them together
  *  does, so no held value ever spans the cut. A stream with no such cut runs to STREAM_MAX, then sends no more pieces. What is held back goes, redacted whole, before the
- *  item's end (`item/completed`) or the turn's (`turn/completed`). */
+ *  item's end (`item/completed`) or its own thread's turn's (`turn/completed`): a sub-agent's turn runs beside the main one's. */
 export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
   type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean; fresh: number };
   const streams = new Map<string, Stream>();
@@ -857,10 +857,11 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     if (!whole) slide(stream, hold);
     return sending ? [piece(stream, sending)] : [];
   };
-  const flush = (itemId?: unknown): RpcMessage[] => {
+  const flush = (itemId?: unknown, threadId?: unknown): RpcMessage[] => {
     const out: RpcMessage[] = [];
     for (const [key, stream] of streams) {
       if (itemId !== undefined && stream.itemId !== itemId) continue;
+      if (threadId !== undefined && (stream.message.params as { threadId?: unknown }).threadId !== threadId) continue;
       out.push(...next(stream, true));
       streams.delete(key);
     }
@@ -871,7 +872,7 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     const params = (message.params ?? {}) as Record<string, unknown>;
     const field = typeof method === "string" ? STREAMED.find(([pattern]) => pattern.test(method))?.[1] : undefined;
     if (field !== undefined && typeof params[field] === "string") {
-      const key = JSON.stringify([method, params.itemId, params.contentIndex, params.summaryIndex]);
+      const key = JSON.stringify([method, params.threadId, params.itemId, params.contentIndex, params.summaryIndex]);
       let stream = streams.get(key);
       if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false, fresh: 0 }));
       stream.message = message;
@@ -881,8 +882,8 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
       if (stream.fresh < STREAM_GATHER) return [];
       return next(stream, false);
     }
-    if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id), message];
-    if (method === "turn/completed") return [...flush(), message];
+    if (method === "item/completed") return [...flush((params.item as { id?: unknown } | undefined)?.id, params.threadId), message];
+    if (method === "turn/completed") return [...flush(undefined, params.threadId), message];
     return [message];
   };
 }
@@ -893,18 +894,21 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
  *  first word of it, so no piece of a held value split before then reaches it. */
 export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage) => RpcMessage[]) & { sent(message: RpcMessage): void } {
   const screen = streamScreen(redact, held);
-  const started = new Set<unknown>();
+  /** Each item's thread, by thread and item id: two threads' items may have one id. */
+  const started = new Map<string, unknown>();
+  const keyOf = (threadId: unknown, itemId: unknown): string => JSON.stringify([threadId, itemId]);
   const sent = (message: RpcMessage): void => {
-    if (message.method === "item/started") started.add(((message.params as { item?: { id?: unknown } } | undefined)?.item)?.id);
+    const params = message.params as { item?: { id?: unknown }; threadId?: unknown } | undefined;
+    if (message.method === "item/started") started.set(keyOf(params?.threadId, params?.item?.id), params?.threadId);
   };
   return Object.assign((message: RpcMessage) => {
     const { method } = message;
     const params = (message.params ?? {}) as Record<string, unknown>;
     const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
-    if (streamed && !started.has(params.itemId)) return [];
+    if (streamed && !started.has(keyOf(params.threadId, params.itemId))) return [];
     const out = screen(message);
-    if (method === "item/completed") started.delete((params.item as { id?: unknown } | undefined)?.id);
-    if (method === "turn/completed") started.clear();
+    if (method === "item/completed") started.delete(keyOf(params.threadId, (params.item as { id?: unknown } | undefined)?.id));
+    if (method === "turn/completed") for (const [key, thread] of started) if (thread === params.threadId) started.delete(key);
     return out;
   }, { sent });
 }

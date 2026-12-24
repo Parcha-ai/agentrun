@@ -15,15 +15,22 @@ const { agentEntriesOf } = await import("../dist/runner/loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { asksOf } = await import("../dist/run-view.js");
-const { STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
+const { childrenOf, inLogOrder, piShaped } = await import("../dist/store-reads/journal.js");
+const { groupTimeline, timelineOf } = await import("../dist/timeline/index.js");
+const { traceSpans } = await import("../dist/run-trace.js");
+const { CHILD_ASKS_NOBODY, STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
+const { ASK_TOOL } = await import("../dist/tools.js");
+const { momentOverStore } = await import("../dist/store-view.js");
 
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const CHILDREN = ["child-a", "child-b", "child-c"];
 
 /** A harness whose one turn starts three children at once, each making one call, and answers once all are done. Its own
  *  log keeps which calls it was handed a result for; a session opened again issues the others again under their ids.
- *  `late`: the child whose first call comes after the others'. `searches`: each searches the web itself first. */
-function toolWithChildren(seen, late, searches) {
+ *  `late`: the child whose first call comes after the others'. `asks`: called once a child's call is held for the
+ *  person. `own`: what its turn does in place of the children. `searches`: each searches the web itself first, or (`script`)
+ *  makes its call from a script of its own, or (`fails`) fails, child-a until it is sent more work. */
+function toolWithChildren(seen, late, searches, asks, own) {
   return {
     id: "made-up",
     check: () => [],
@@ -38,25 +45,32 @@ function toolWithChildren(seen, late, searches) {
         if (done.has(callId)) return;
         io.onEvent({ type: "child", id: conversation, callId: "spawn", title: `Task of ${conversation}`, model: "m-1", state: "running" });
         io.onEvent({ type: "text", delta: `${conversation} looks.`, conversation });
-        if (conversation === late && !again) await new Promise((resolve) => setTimeout(resolve, 300));
-        if (closing.signal.aborted) return;
-        if (searches) {
+        if (conversation === late && !again) return new Promise((resolve) => closing.signal.addEventListener("abort", resolve, { once: true }));
+        if (searches === "script") {
+          await io.ownCalls.opened(`script-${conversation}`, "exec", { script: "lookup" }, conversation);
+          io.ownCalls.nestedIn(callId, `script-${conversation}`);
+        } else if (searches === true) {
           await io.ownCalls.opened(`search-${conversation}`, "web_search", { query: conversation }, conversation);
           await io.ownCalls.ended(`search-${conversation}`, "searched", false);
         }
         const answer = await io.gate({ callId, tool: "lookup", args: { q: conversation }, conversation });
-        if (answer !== "allow" && !("deny" in answer)) return new Promise((resolve) => closing.signal.addEventListener("abort", resolve, { once: true }));
+        if (answer !== "allow" && !("deny" in answer)) return asks?.(io), new Promise((resolve) => closing.signal.addEventListener("abort", resolve, { once: true }));
         const result = answer === "allow" ? await spec.tools[0].call({ q: conversation }, { callId, signal: io.signal }) : { text: answer.deny };
-        await io.writer.append([{ kind: "made-up.result", data: callId }]);
+        if (io.signal.aborted) return;
+        if (searches === "script") await io.ownCalls.ended(`script-${conversation}`, "ran", false);
         seen.push([conversation, result.text]);
         io.onEvent({ type: "text", delta: `${conversation} ends.`, conversation });
-        io.onEvent({ type: "child", id: conversation, state: "idle" });
+        io.onEvent({ type: "child", id: conversation, state: "idle", ...(searches === "fails" ? { failed: true } : {}) });
+        if (searches === "fails" && conversation === "child-a") for (const more of [{ state: "running" }, { state: "idle", failed: false }]) io.onEvent({ type: "child", id: conversation, ...more });
+        // Said first: a run that parks while its log is written hears none of it after, and a session opened again says none of it.
+        await io.writer.append([{ kind: "made-up.result", data: callId }]);
       };
       const run = async () => {
+        if (own) await own(io, spec);
         io.onEvent({ type: "text", delta: "Main " });
         // A session opened again settles the cut calls one after another, as the CLIs' adapters do.
         if (again) for (const id of CHILDREN) await child(id);
-        else await Promise.all(CHILDREN.map(child));
+        else if (!own) await Promise.all(CHILDREN.map(child));
         if (closing.signal.aborted) return { status: "interrupted" };
         io.onEvent({ type: "text", delta: "answers." });
         io.onEvent({ type: "turn_end", status: "completed" });
@@ -80,14 +94,14 @@ function toolWithChildren(seen, late, searches) {
 }
 
 /** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record. */
-async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, late, searches, options } = {}) {
+async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, asks, turn, options } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const [ran, seen] = [[], []];
-  const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }) => (ran.push(q), { text: `found ${q}` }) };
+  const lookup = { name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }, { signal }) => (ran.push(q), await working?.(opened.server, q, signal), { text: `found ${q}` }) };
   const createLoop = createAdapterLoop(() => ({
-    adapter: toolWithChildren(seen, late, searches),
-    session: { key: "root", label: "root", system: [], tools: [lookup], context: "fresh" },
+    adapter: toolWithChildren(seen, late, searches, asks, turn),
+    session: { key: "root", label: "root", system: [], tools: turn ? [lookup, { ...lookup, name: ASK_TOOL }] : [lookup], context: "fresh" },
     input: "Find them.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
     record: "loop",
@@ -109,7 +123,7 @@ async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", dur
     /** What conversation `id` said and did, in order; none: the run's own. */
     const of = (id) => records.entries.filter((entry) => Number(entry.conversationId) === (id ? children.get(id).conversation : 1)).flatMap((entry) =>
       entry.kind === KINDS.message ? [entry.data.text] : entry.kind === KINDS.callStart ? [`start ${entry.data.callId}`] : entry.kind === KINDS.callEnd ? [`${entry.data.status} ${entry.data.callId}`] : []);
-    return { records, children, of, counted: await agentEntriesOf(journal, BACKGROUND_CONTEXT) };
+    return { records, children, of, moment: await momentOverStore(opened.server, "run-1"), counted: await agentEntriesOf(journal, BACKGROUND_CONTEXT) };
   };
   if (during) await during(opened.server, await read("parked"));
   return { ran, seen, ...(await read(state)) };
@@ -131,6 +145,60 @@ test("a child's own call, one its harness ran itself, is on that child's convers
   const { of } = await runOf(t, { searches: true });
   assert.deepEqual(of(), ["Find them.", "Main answers."]);
   for (const id of CHILDREN) assert.deepEqual(of(id), [`${id} looks.`, `start search-${id}`, `done search-${id}`, `start call-${id}`, `done call-${id}`, `${id} ends.`]);
+});
+
+test("a call a child's own script makes is under that script, and the script under its child", async (t) => {
+  const { records, of } = await runOf(t, { searches: "script" });
+  assert.deepEqual(of(), ["Find them.", "Main answers."]);
+  const rows = timelineOf(piShaped(inLogOrder(records.entries)), { settled: true });
+  for (const id of CHILDREN) {
+    assert.deepEqual(of(id), [`${id} looks.`, `start script-${id}`, `start call-${id}`, `done call-${id}`, `done script-${id}`, `${id} ends.`]);
+    const under = (callId) => rows.filter((row) => row.tool_use_id === callId).map((row) => row.parent_tool_use_id);
+    assert.deepEqual([under(`script-${id}`), under(`call-${id}`)], [[id, id], [`script-${id}`, `script-${id}`]]);
+  }
+});
+
+test("a child whose work failed reads as failed on the Timeline, until later work of its ends well", async (t) => {
+  const { records } = await runOf(t, { searches: "fails" });
+  const rows = timelineOf(piShaped(inLogOrder(records.entries)), { settled: true });
+  const status = (id) => rows.find((row) => row.kind === "tool_result" && row.tool_use_id === id).tool_status;
+  assert.deepEqual(CHILDREN.map(status), CHILDREN.map((id) => (id === "child-a" ? "success" : "failed")));
+});
+
+test("a child's result says what it said in its newest work, never in work before it", () => {
+  const at = (id, state, more) => ({ kind: KINDS.child, id, conversationId: 1, data: { id: "a", conversation: 2, state, ...more } });
+  const said = (id, text) => ({ kind: KINDS.message, id, conversationId: 2, data: { role: "model", text } });
+  const resultOf = (entries) => timelineOf(piShaped(entries), { settled: true }).find((row) => row.kind === "tool_result" && row.tool_use_id === "a").tool_result_preview;
+  const first = [at(1, "running"), said(2, "First answer."), at(3, "idle", { failed: false })];
+  assert.match(resultOf(first), /First answer/);
+  assert.match(resultOf([...first, at(4, "running"), at(5, "running", { model: "m-1" }), at(6, "idle", { failed: true })]), /ended before it answered/);
+  assert.match(resultOf([...first, at(4, "running"), said(5, "Second answer."), at(6, "running", { model: "m-1" }), at(7, "idle")]), /Second answer/);
+});
+
+test("the Timeline nests each child's rows under a call of its own, says it as pi's are said, and answers in the run's words alone", async (t) => {
+  let running;
+  const { records } = await runOf(t, { gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"), during: async (server, view) => {
+    running = view.records.entries;
+    await sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-child-b" } });
+  } });
+  const rowsOf = (entries) => timelineOf(piShaped(inLogOrder(entries)), { settled: false });
+  const rows = rowsOf(records.entries);
+  for (const id of CHILDREN) {
+    const conv = childrenOf(records.entries).get(id).facts.conversation;
+    const own = rows.filter((row) => row.conversation_id === conv);
+    assert.ok(own.length >= 4 && own.every((row) => row.parent_tool_use_id === id), JSON.stringify(own));
+    const call = groupTimeline(rows).flatMap((group) => (group.type === "calls" ? group.calls : [])).find((one) => one.use.tool_use_id === id);
+    assert.equal(call.use.tool_name, "subagent");
+    assert.equal(call.result.tool_status, "success");
+    assert.match(call.result.text ?? call.result.tool_result_preview, new RegExp(`${id} ends`));
+    assert.ok(call.inner.length > 0);
+  }
+  const waiting = rowsOf(running);
+  assert.ok(!waiting.some((row) => row.kind === "tool_result" && row.tool_use_id === "child-b"), "one still at work has no result");
+  assert.equal(rows.findLast((row) => row.kind === "final_answer" && !row.parent_tool_use_id).text, "Main answers.");
+  const asked = (turn, conversation) => [{ kind: "runner.request", conversationId: 9, id: 900 + turn, data: { turn, model: "m-1", at: "2026-01-01T00:00:00.000Z", ...(conversation ? { conversation } : {}) } }, { kind: "runner.turn", conversationId: 9, id: 950 + turn, data: { turn, usd: 0.5, at: "2026-01-01T00:00:01.000Z" } }];
+  const { spans } = traceSpans(rows, [...inLogOrder(records.entries), ...asked(1), ...asked(2, "child-a")]);
+  assert.deepEqual(spans.filter((span) => span.kind === "model").map((span) => [span.parent_id, span.usd]), [[null, 0.5], ["t:1:child-a", 0.5]], "a child's requests are under its call");
 });
 
 test("the permission check is asked about every child's call; a deny refuses that child's alone", async (t) => {
@@ -160,6 +228,53 @@ test("an approval names the child that asks, and once allowed its call runs once
   assert.equal(children.get("child-b").state, "idle");
 });
 
+test("what a child says while the run parks on another's call is kept", async (t) => {
+  const lines = Array.from({ length: 20 }, (_, n) => `line ${n}`);
+  const { of, children } = await runOf(t, {
+    late: "child-c",
+    state: "parked",
+    gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"),
+    asks: (io) => {
+      for (const delta of lines) for (const type of ["text", "text_end"]) io.onEvent({ type, conversation: "child-c", ...(type === "text" ? { delta } : {}) });
+      io.onEvent({ type: "text", delta: "last words", conversation: "child-c" });
+    },
+  });
+  assert.equal(of("child-c").filter((line) => !line.endsWith("call-child-c")).join(""), ["child-c looks.", ...lines, "last words"].join(""));
+  assert.ok(children.has("child-b"));
+});
+
+for (const by of [undefined, "child-a"]) {
+  test(`${by ? "a child's question is refused, and ends no turn of the main conversation's" : "the run waits for the answer to its own question, whatever a child does since"}`, async (t) => {
+    let went = false;
+    const turn = async (io, spec) => {
+      const call = async (tool, callId, conversation) => {
+        const whose = conversation ? { conversation } : {};
+        const answer = await io.gate({ callId, tool, args: { q: callId }, ...whose });
+        if (conversation && tool === ASK_TOOL) return assert.deepEqual(answer, { deny: CHILD_ASKS_NOBODY });
+        assert.equal(answer, "allow");
+        await spec.tools.find(({ name }) => name === tool).call({ q: callId, question: "Which?" }, { callId, signal: io.signal });
+      };
+      io.onEvent({ type: "child", id: "child-a", callId: "spawn", state: "running" });
+      await call(ASK_TOOL, "ask", by);
+      if (!by) await call("lookup", "look", "child-a");
+      const request = async (whose) => io.models.afterRequest({ input: 1, output: 1, usd: 0 }, await io.models.beforeRequest({ model: "m-1", ...whose }));
+      await request({ conversation: "child-a" });
+      io.onEvent({ type: "text", delta: "Child on.", conversation: "child-a" });
+      io.onEvent({ type: "child", id: "child-a", state: "idle" });
+      await request();
+      went = true;
+    };
+    const { of, moment, records } = await runOf(t, { turn, state: by ? "ended" : "parked" });
+    assert.equal(went, by !== undefined);
+    assert.deepEqual(of(), ["Find them.", ...(by ? ["Main answers."] : ["start ask", "done ask"])]);
+    assert.deepEqual(of("child-a"), [...(by ? ["start ask", "refused ask"] : ["start look", "done look"]), "Child on."]);
+    assert.equal(moment.awaitingAnswer, !by, "the run reads as waiting on the person");
+    const kept = inLogOrder(records.entries);
+    const entries = [...kept, { ...kept.findLast((entry) => entry.kind === KINDS.child), id: 9_998 }, { kind: KINDS.message, id: 9_999, conversationId: 1, data: { role: "person", text: "This one." } }];
+    assert.equal(timelineOf(piShaped(entries)).findLast((row) => row.kind === "user_message").summary, "You: This one.", "a new turn, never a steer");
+  });
+}
+
 test("an answer to one child's call is kept while the run waits on another's, asked before it on the resume; each runs once", async (t) => {
   const { ran, records } = await runOf(t, {
     late: "child-a",
@@ -181,10 +296,40 @@ test("an answer to one child's call is kept while the run waits on another's, as
 });
 
 test("a stop while a child waits withdraws its call on its own conversation; nothing of it runs", async (t) => {
-  const { ran, records, of } = await runOf(t, { gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"), state: "stopped", during: (server) => sendCommand(server, "run-1", { kind: "stop" }) });
+  const { ran, records, children, of } = await runOf(t, { gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"), state: "stopped", during: (server, { children }) => {
+    assert.equal(children.get("child-b").state, "running", "its row stays open while it waits");
+    return sendCommand(server, "run-1", { kind: "stop" });
+  } });
+  assert.equal(children.get("child-b").state, "unknown");
   assert.ok(!ran.includes("child-b"));
   assert.deepEqual(of("child-b"), ["child-b looks.", "start call-child-b", "refused call-child-b"]);
   assert.equal(records.entries.find((entry) => entry.kind === KINDS.callEnd && entry.data.callId === "call-child-b").data.output, STOPPED_WHILE_WAITING);
+});
+
+test("a stop while a child works leaves none working on the record", async (t) => {
+  const { children } = await runOf(t, { state: "stopped", working: async (server, q, signal) => {
+    if (q !== "child-b") return;
+    await sendCommand(server, "run-1", { kind: "stop" });
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } });
+  assert.equal(children.get("child-b").state, "unknown");
+  assert.ok(![...children.values()].some(({ state }) => state === "running"));
+});
+
+test("a stop after a child's approved call finished keeps its allow", async (t) => {
+  const { ran, records, of } = await runOf(t, {
+    late: "child-c",
+    state: "stopped",
+    gate: ({ args }) => (args.q === "child-b" ? "ask" : "allow"),
+    during: (server) => sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-child-b" } }),
+    working: async (server, q, signal) => {
+      if (q !== "child-c") return;
+      await sendCommand(server, "run-1", { kind: "stop" });
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  assert.ok(ran.includes("child-b") && of("child-b").includes("done call-child-b"));
+  assert.deepEqual(records.entries.filter((entry) => entry.kind === KINDS.answer).map(({ data }) => [data.callId, data.approved]), [["call-child-b", true]]);
 });
 
 test("a child cut off as its call ran reads unknown until its harness says, and the call never runs twice", async (t) => {

@@ -45,6 +45,8 @@ export interface TurnEnd {
    * or `undefined` from a CLI that does not report them.
    */
   consumed?: string[];
+  /** A turn the CLI started itself, for a sub-agent's end or cut, that took none of what was sent. */
+  unasked?: true;
   sessionId?: string;
   /** The turn's final answer was cut at the model's output limit (`stop_reason` max_tokens on its result): the CLI's
    *  own recovery of it was spent. With the turn's output tokens, as its result reports them. */
@@ -200,7 +202,7 @@ export class TranscriptBuilder {
         ...(error ? { error } : {}),
         ...cut,
         queued: typeof m.queued_turn_count === 'number' ? m.queued_turn_count : 0,
-        ...(consumed ? { consumed } : {}),
+        ...(consumed ? { consumed } : (m.origin as { kind?: unknown } | undefined)?.kind === 'task-notification' ? { unasked: true as const } : {}),
         ...(typeof m.session_id === 'string' ? { sessionId: m.session_id } : {}),
       };
     }
