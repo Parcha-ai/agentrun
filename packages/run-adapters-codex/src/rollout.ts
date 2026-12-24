@@ -52,6 +52,8 @@ export interface RolloutCall {
   /** `function_call` (a model tool, or a host tool) or `custom_tool_call` (code mode's `exec`, Codex's `apply_patch`). */
   type: string;
   arguments: string;
+  /** The namespace of Codex's own the tool is in (`collaboration`: its sub-agent tools), when it names one. */
+  namespace?: string;
   /** Whether a `function_call_output` for it follows. */
   answered: boolean;
   /** Line index of the `function_call`. */
@@ -114,7 +116,7 @@ export function summarizeRollout(lines: readonly string[]): RolloutSummary {
       if (typeof id === 'string') threadId = id;
     } else if (line.type === 'response_item') {
       if ((p.type === 'function_call' || p.type === 'custom_tool_call') && typeof p.call_id === 'string') {
-        calls.push({ callId: p.call_id, name: String(p.name ?? ''), type: p.type, arguments: String(p.arguments ?? p.input ?? ''), answered: false, line: i });
+        calls.push({ callId: p.call_id, name: String(p.name ?? ''), type: p.type, arguments: String(p.arguments ?? p.input ?? ''), ...(typeof p.namespace === 'string' ? { namespace: p.namespace } : {}), answered: false, line: i });
       } else if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && typeof p.call_id === 'string') {
         outputs.add(p.call_id);
       }

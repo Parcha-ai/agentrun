@@ -136,10 +136,11 @@ export interface ProviderPolicy {
    *  saw of an answer, the client has not yet acted on: the one thing the proxy can say causally about what a client does
    *  next. `end` is called when the answer is over, however it ended. It only reads; one that throws is reported, `failed` is
    *  called (the answer was not watched to its end) and the answer goes on. A `watch` must not throw after it has told its
-   *  sink the answer started (its sink counts open answers, and only `end` closes one): do that last. */
-  watch?(): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
+   *  sink the answer started (its sink counts open answers, and only `end` closes one): do that last. `conversation`: the
+   *  sub-agent's the answer is given in (`conversationFrom`); absent for the main one's. */
+  watch?(conversation?: string): { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
   /** Called when `watch` threw: this answer is not watched, so nothing the policy knew of an earlier one may stand for it. */
-  unwatched?(): void;
+  unwatched?(conversation?: string): void;
   /** The model the body `apply` returned asks for, once `apply` checked it is one this session may use (its own, or a
    *  smaller one for a client's background calls). The runner is asked about, and the price taken for, that model.
    *  Absent, or undefined for a body: the session's model. */
@@ -185,6 +186,11 @@ export interface ProviderPolicy {
    *  its title and its tool rater, each with its own system prompt and tools): the earlier billed request `inputAfter` and
    *  `cachedAfter` read is the last of the same model and conversation. Undefined, or absent: the last of the same model. */
   conversationOf?(body: Record<string, unknown>): string | undefined;
+  /** The sub-agent's conversation a request of the harness's is asked in (InConversation), read from what its CLI sends
+   *  with it, where no CONVERSATION_HEADER names one; undefined for the main conversation's. A throw refuses the request,
+   *  as `apply`'s does: one whose conversation cannot be told is never taken for the main one's. A child's request is no
+   *  answer of the turn, whatever `answers` says. */
+  conversationFrom?(body: Record<string, unknown>, context: ProxyRequestContext): string | undefined;
   /** Numbers about what the body `apply` returned adds after `earlier`, where `inputAfter` set its input bound: reported
    *  beside that bound on its log line, numbers only (agy: the bytes of thought text and thought signatures it adds). */
   inputAfterParts?(earlier: BilledRequest, body: Record<string, unknown>): Readonly<Record<string, number>> | undefined;
@@ -2381,7 +2387,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const refuseChecked = async (status: number, message: string) =>
       admitted !== undefined && !(await admitted) ? refuse(res, 403, NOT_THE_SESSION, req) : refuse(res, status, message, req);
     // The conversation its client names for it, told to the host with its admission; no header sent on carries it.
-    const conversation = conversationLabel(req.headers[CONVERSATION_HEADER]);
+    let conversation = conversationLabel(req.headers[CONVERSATION_HEADER]);
+    let ofChild = false;
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
@@ -2395,7 +2402,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const headers: Record<string, string> = { "content-type": "application/json" };
     try {
       sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-      body = await policy.apply(sentBody, route, { ...(host === undefined ? {} : { host }), headers: req.headers });
+      const context: ProxyRequestContext = { ...(host === undefined ? {} : { host }), headers: req.headers };
+      body = await policy.apply(sentBody, route, context);
+      if (host === undefined && conversation === undefined) {
+        const child = policy.conversationFrom?.(body, context);
+        conversation = conversationLabel(child);
+        ofChild = child !== undefined;
+        if (ofChild && conversation === undefined) throw new ProxyRefusal(400, "the request names its conversation by no id");
+      }
       // The listed headers, as the policy keeps them (or refuses them), before the runner is asked.
       for (const name of route.headers ?? []) {
         const value = req.headers[name.toLowerCase()];
@@ -2514,7 +2528,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
      *  a side call is never refused for the turn's. */
     let answering = host === undefined;
     try {
-      if (host === undefined) answering = policy.answers ? policy.answers(body) : true;
+      if (host === undefined) answering = ofChild ? false : policy.answers ? policy.answers(body) : true;
     } catch (error) {
       say(`model proxy (${policy.id}): whether the request is the turn's could not be read; taken as the turn's`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     }
@@ -2943,11 +2957,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.
-        watcher = host === undefined ? policy.watch?.() : undefined;
+        watcher = host === undefined ? policy.watch?.(ofChild ? conversation : undefined) : undefined;
         watchEnd = watcher?.end?.bind(watcher);
       } catch (error) {
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-        try { policy.unwatched?.(); } catch {}
+        try { policy.unwatched?.(ofChild ? conversation : undefined); } catch {}
       }
       downstream.startKeepAlive(eventStream);
       if (upstream.body) {

@@ -1326,6 +1326,7 @@ export interface components {
       args_preview: string;
       summary?: string;
       asks_because?: string;
+      child?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
@@ -1989,6 +1990,7 @@ export interface components {
       args_preview: string;
       summary?: string;
       asks_because?: string;
+      child?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
