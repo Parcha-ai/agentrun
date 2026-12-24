@@ -1,5 +1,5 @@
 // A gate of n slots, handed out first come first served: web_save's downloads (web-save.ts), Mode 2's pieced writes
-// (runner/big-writes.ts) and a run's subagents (runner/subagent.ts). A leaf module: it imports nothing.
+// (runner/big-writes.ts), a run's subagents (runner/subagent.ts) and its scripts (runner/meta-tools.ts). A leaf module: it imports nothing.
 
 /** Slots handed out first come first served. `take` answers the slot's release (once), or rejects with the signal's
  *  reason if it aborts first, leaving the queue; with no signal it waits until a slot is free. */

@@ -26,7 +26,7 @@ import (
 // as long as its Codex does, starting threads as it needs them while its uid's other tasks come and go, so its thread
 // headroom is 8192 (TestTheHostStartsThreadsAfterItsUidGrew), held to the hard RLIMIT_NPROC in force where that is
 // lower (TestTheThreadHeadroomIsHeldToTheHardLimit), and a thread loop stops near it (TestTheHostsThreadCapHolds).
-var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "8192"}
+var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192"}
 
 // The host's filter is the script filter with two changes, each behind its own flag: socketpair takes AF_UNIX
 // (--unix-pairs), and TIOCSTI and TIOCLINUX are refused on any descriptor (--group-leader-ok, whose program shares its
@@ -254,7 +254,7 @@ func TestTheHostProbe(t *testing.T) {
 		if l.Layer == "session" && !strings.Contains(l.Detail, "group leader in its caller's session, with no controlling terminal") {
 			t.Errorf("session: %s", l.Detail)
 		}
-		for _, set := range []string{"AS 2199023255552", "DATA 4294967296", "CPU 86400"} {
+		for _, set := range []string{"AS 2199023255552", "DATA 1610612736", "CPU 86400"} {
 			if l.Layer == "limits" && !strings.Contains(l.Detail, set) {
 				t.Errorf("limits: %s, want %s", l.Detail, set)
 			}
@@ -271,20 +271,20 @@ func TestTheHostProbe(t *testing.T) {
 		}
 	}
 	for name, allowed := range map[string]bool{
-		"push input into a terminal on fd 0 (ioctl TIOCSTI)":               false,
-		"push input into a terminal on fd 1 (ioctl TIOCSTI)":               false,
-		"push input into a terminal on fd 2 (ioctl TIOCSTI)":               false,
-		"drive a virtual console on fd 0 (ioctl TIOCLINUX)":                false,
-		"open the controlling terminal (/dev/tty)":                         false,
-		"open an AF_UNIX socketpair (--unix-pairs)":                        true,
-		"pass a descriptor over the pair (SCM_RIGHTS): only one it holds":  true,
-		"connect the pair's socket to an address":                          false,
-		"open an AF_INET socketpair":                                       false,
-		"open a UNIX socket":                                               false,
-		"open an INET socket":                                              false,
-		"shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)":          false,
-		"reserve 1.5 TiB of address space no one may touch (V8's sandbox)": true,
-		"map 5 GiB of private writable memory, past RLIMIT_DATA (4 GiB)":   false,
+		"push input into a terminal on fd 0 (ioctl TIOCSTI)":                   false,
+		"push input into a terminal on fd 1 (ioctl TIOCSTI)":                   false,
+		"push input into a terminal on fd 2 (ioctl TIOCSTI)":                   false,
+		"drive a virtual console on fd 0 (ioctl TIOCLINUX)":                    false,
+		"open the controlling terminal (/dev/tty)":                             false,
+		"open an AF_UNIX socketpair (--unix-pairs)":                            true,
+		"pass a descriptor over the pair (SCM_RIGHTS): only one it holds":      true,
+		"connect the pair's socket to an address":                              false,
+		"open an AF_INET socketpair":                                           false,
+		"open a UNIX socket":                                                   false,
+		"open an INET socket":                                                  false,
+		"shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)":              false,
+		"reserve 1.5 TiB of address space no one may touch (V8's sandbox)":     true,
+		"map 2560 MiB of private writable memory, past RLIMIT_DATA (1536 MiB)": false,
 	} {
 		got, ok := rows[name]
 		if !ok {
@@ -300,8 +300,8 @@ func TestTheHostProbe(t *testing.T) {
 			t.Errorf("%s: %s, want the filter's %s", name, got, syscall.EPERM.Error())
 		}
 	}
-	if got := rows["map 5 GiB of private writable memory, past RLIMIT_DATA (4 GiB)"].Answer; got != syscall.ENOMEM.Error() {
-		t.Errorf("5 GiB past RLIMIT_DATA: %s, want %s", got, syscall.ENOMEM.Error())
+	if got := rows["map 2560 MiB of private writable memory, past RLIMIT_DATA (1536 MiB)"].Answer; got != syscall.ENOMEM.Error() {
+		t.Errorf("2560 MiB past RLIMIT_DATA: %s, want %s", got, syscall.ENOMEM.Error())
 	}
 	if _, ok := rows["open a socketpair"]; ok {
 		t.Error("the host probe still counts its AF_UNIX pair as an escape")

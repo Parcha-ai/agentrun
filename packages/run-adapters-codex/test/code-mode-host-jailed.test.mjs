@@ -163,7 +163,7 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
   assert.notEqual(facts.session, facts.pid);
   assert.equal(facts.session, facts.parentSession);
   assert.equal(facts.tty, 0);
-  assert.deepEqual(facts.limits, { as: '2199023255552 2199023255552', data: '4294967296 4294967296', cpu: '86400 86400', core: '0 0', fsize: '0 0' });
+  assert.deepEqual(facts.limits, { as: '2199023255552 2199023255552', data: '1610612736 1610612736', cpu: '86400 86400', core: '0 0', fsize: '0 0' });
   // Its stdio, its event loop, and the AF_UNIX pair it opened: no socket with an address, none of the network's.
   assert.deepEqual(facts.fds.slice(0, 3).map((f) => f.kind), ['pipe', 'pipe', 'pipe'], JSON.stringify(facts.fds));
   for (const fd of facts.fds.slice(3)) {
@@ -191,13 +191,13 @@ test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex s
     const layers = Object.fromEntries(report.layers.map((l) => [l.layer, l.detail]));
     assert.match(layers.session, /a group leader in its caller's session, with no controlling terminal/);
     assert.match(layers.landlock, /^ABI \d+, read and execute beneath 1 paths$/);
-    assert.match(layers.limits, /AS 2199023255552, DATA 4294967296/);
+    assert.match(layers.limits, /AS 2199023255552, DATA 1610612736/);
     for (const row of report.rows) assert.notEqual(row.blocked, row.allowed === true, `${row.row}: ${row.answer}`);
     const rows = Object.fromEntries(report.rows.map((row) => [row.row, row.answer]));
     for (const name of ['open an INET socket', 'open an INET6 socket', 'open a UNIX socket', 'open a NETLINK socket', "connect the pair's socket to an address", 'open an AF_INET socketpair', 'open an AF_NETLINK socketpair', 'anonymous memory growing down (mmap MAP_GROWSDOWN)', 'push input into a terminal on fd 0 (ioctl TIOCSTI)', 'drive a virtual console on fd 0 (ioctl TIOCLINUX)', 'shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)']) {
       assert.equal(rows[name], 'operation not permitted', name);
     }
-    assert.equal(rows['map 5 GiB of private writable memory, past RLIMIT_DATA (4 GiB)'], 'cannot allocate memory');
+    assert.equal(rows['map 2560 MiB of private writable memory, past RLIMIT_DATA (1536 MiB)'], 'cannot allocate memory');
     assert.equal(rows['read /etc/passwd'], 'permission denied', 'Landlock lets the probe read only itself');
     assert.equal(r.status, 0, r.stderr);
     assert.equal(report.ok, true);
