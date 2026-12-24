@@ -27,7 +27,7 @@ import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { PinError, cacheOf } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, cancelUnattached, dial, endOf, endRead, goOn, ID, paneUp, PAUSED_WORDS, pausedWait, probe, REFUSED, refusedMessages, RUN_PAUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
 
 /** `text` with no terminal control in it: escape sequences (CSI, OSC, DCS and the rest) and every C0 and C1 control but a
  *  line break and a tab, so a run's answer printed to a terminal can't move its cursor, retitle it, or write its clipboard;
@@ -690,7 +690,7 @@ export const CODEX = {
     if (ended) {
       // Ended at the server's close: its status once the run reads ended, else the end alone. That read is for the words
       // only, given END_READ_MS: a server slow to answer (one restarting) never holds the shell.
-      const read = ended.status ? undefined : (ended.run ?? (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer);
+      const read = ended.status ? undefined : (ended.run ?? (await endRead(async () => (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer, true)));
       const status = ended.status ?? endOf(read);
       sayLeft(read);
       if (capLine) io.stderr.write(`${capLine}\n`);

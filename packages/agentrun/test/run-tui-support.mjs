@@ -74,7 +74,7 @@ export async function standIn(t, harness) {
     if (req.method === "GET" && req.url === `/v2/agents/${harness}`) return json(200, { agent_id: harness, definition: { harness, model: "agent-model/m-1" }, home_etag: '"r"' });
     if (req.method === "GET" && req.url === "/v2/agents/coder") return json(200, { agent_id: "coder", definition: { harness: "codex" }, home_etag: '"r"' });
     if (req.method === "POST" && req.url === `/v2/agents/${harness}/runs`) return seen.creates.push(JSON.parse(body)), json(201, { run_id: "run-7", status: "queued" });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return (seen.reads += 1), json(200, { run_id: "run-7", status: seen.status, refused_messages: seen.refused });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return (seen.reads += 1), json(200, seen.old > 0 ? (seen.old--, { run_id: "run-7", status: "running" }) : { run_id: "run-7", status: seen.status, refused_messages: seen.refused });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
     res.writeHead(404).end();
   });
@@ -89,6 +89,8 @@ export async function standIn(t, harness) {
       for (const message of [{ type: "agent_start" }, { type: "message_end", message: user(event.message) }, { type: "message_end", message: said("hi") }, { type: "agent_settled" }]) ws.send(JSON.stringify({ message }));
     });
   });
+  // The run ends as the server ends one: its session is closed first, and the run's next `old` reads still say it goes on.
+  seen.end = (old) => ((seen.old = old), sockets.clients.forEach((ws) => ws.close(1000, "the run ended")));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => (sockets.clients.forEach((ws) => ws.terminate()), server.closeAllConnections(), server.close()));
@@ -114,6 +116,19 @@ export async function saysRefused({ seen, start, drawn }) {
   assert.match(out.err, /^agentrun: message m-2 to this run: The run was stopped, so m-2 did not run\.$/m);
   assert.doesNotMatch(drawn() + out.err, /message before/);
   assert.deepEqual(seen.messages, [], "nothing sent again");
+}
+
+/** A run whose session is closed before its end is written: the message it did not take is said, with how it ended. */
+export async function saysRefusedAtClose({ seen, start, up }) {
+  const running = start();
+  await until(() => seen.reads > 0 && up(), "the first read, and the TUI on its run");
+  [seen.refused, seen.status] = [[{ message_id: "m-3", reason: "The run was cancelled, so it did not run.", refused_at: "2026-12-24T05:00:00Z" }], "cancelled"];
+  seen.end(3);
+  const out = await running;
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.old, 0, "read past the reads that came too early");
+  assert.match(out.err, /^agentrun: message m-3 to this run: The run was cancelled, so it did not run\.$/m);
+  assert.match(out.err, /run run-7 ended \(cancelled\)/);
 }
 
 export const gone = (pid) => {

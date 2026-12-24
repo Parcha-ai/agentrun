@@ -120,11 +120,11 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
 
 /** A server whose session is up, goes away `dropAfterMs` after the TUI's thread/resume (`drop`: how), is away (404) for
  *  `awayMs`, then is up again. `then`: what an upgrade gets while it is away, in place of the 404 ({ status, message }).
- *  `readAway`: the run's read while it is away. `silent`: methods it never answers. `ask`: a question it asks the TUI.
+ *  `readAway`: the run's read while it is away, or that of the nth such read. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
  *  wake it. `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
 async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused } = {}) {
-  const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], reads: 0 };
+  const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], reads: 0, readsAway: 0 };
   let woken = false;
   const parked = () => paused && droppedAt !== undefined && !woken;
   let droppedAt;
@@ -132,7 +132,7 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
   const server = createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     if (req.method === "GET" && req.url === "/v2/runs/run-7") {
-      const read = (away() && readAway) || { status: 200, body: { run_id: "run-7", status: "working", ...(parked() ? { state: "idle", idle_paused: true } : {}), ...(refused ? { refused_messages: refused(++seen.reads, droppedAt !== undefined) } : {}) } };
+      const read = (away() && (typeof readAway === "function" ? readAway(++seen.readsAway) : readAway)) || { status: 200, body: { run_id: "run-7", status: "working", ...(parked() ? { state: "idle", idle_paused: true } : {}), ...(refused ? { refused_messages: refused(++seen.reads, droppedAt !== undefined) } : {}) } };
       return res.writeHead(read.status, { "content-type": "application/json" }).end(JSON.stringify(read.body));
     }
     res.writeHead(404).end();
@@ -303,6 +303,16 @@ test("a message the run did not take is said in Codex once, by its id, and one r
   assert.match(out.err, /^agentrun: message m-2 to this run: The run was stopped, so m-2 did not run\.$/m);
   assert.doesNotMatch(out.err, /m-1|before/);
   assert.ok(!seen.requests.includes("turn/start"));
+});
+
+test("a run whose session closes before its end is written is read until it is: its end and the message it did not take are said after Codex", { timeout: 60_000 }, async (t) => {
+  const of = (status, refused_messages) => ({ status: 200, body: { run_id: "run-7", status, refused_messages } });
+  const readAway = (n) => (n <= 3 ? of("working") : of("cancelled", [{ message_id: "m-3", reason: "The run was cancelled, so it did not run.", refused_at: "2026-12-24T05:00:00Z" }]));
+  const { out, seen } = await attach(t, "gap-end-late", { drop: ENDED, awayMs: 60_000, dropAfterMs: 1_500, readAway });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.readsAway, 4);
+  assert.match(out.err, /^agentrun: message m-3 to this run: The run was cancelled, so it did not run\.$/m);
+  assert.match(out.err, /agentrun codex: run run-7 ended \(cancelled\)/);
 });
 
 const AT_CAP = /agentrun codex: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun codex --run run-7/;

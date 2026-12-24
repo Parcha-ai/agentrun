@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { attachOf, closedWords, refusal } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, refusedMessages, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, endRead, goOn, ID, paneUp, REFUSED, refusedMessages, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError } from "./pin.mjs";
 import { inert } from "./run-line.mjs";
 
@@ -200,12 +200,13 @@ export async function runTui(tui, { values, env, io, cli }) {
   const back = againCommand(say, values, runId, agent);
   // A session closed for good: a run that waits at its cap when its read says so, else the run's end, by its read or
   // that close.
-  const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)));
+  const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
+  const read = closed && (await endRead(() => readRun(AbortSignal.timeout(END_READ_MS)), runEnded));
   for (const line of [...unsaid, ...refused(read)]) io.stderr.write(`${line}\n`);
   const waits = atCap(read, runId, flags);
   if (closed && !waits) {
     const status = endOf(read);
-    if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };
+    if (status || runEnded) ended = { status };
   }
   if (ended) {
     io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, runId, flags)}\n`);

@@ -49,13 +49,29 @@ export const wokenOf = (answer) => answer?.status !== undefined && answer.idle_p
 export function refusedMessages() {
   let told;
   return (answer) => {
-    if (!Array.isArray(answer?.refused_messages)) return [];
-    const listed = answer.refused_messages.filter((one) => typeof one?.message_id === "string" && typeof one.reason === "string");
+    if (!answer) return [];
+    // A run that refused none lists none: such a first read counts as one.
+    const listed = (Array.isArray(answer.refused_messages) ? answer.refused_messages : []).filter((one) => typeof one?.message_id === "string" && typeof one.reason === "string");
     const fresh = told ? listed.filter(({ message_id: id }) => !told.has(id)) : [];
     told ??= new Set();
     for (const { message_id: id } of listed) told.add(id);
     return fresh.map(({ message_id: id, reason }) => `agentrun: message ${spoken(id, 100)} to this run: ${spoken(reason, 500)}`);
   };
+}
+/** How long a run whose session the server closed as ended is read for that end, and how often. */
+const END_WRITTEN_MS = 5_000;
+const END_AGAIN_MS = 250;
+/** The answer of `read()` (GET /runs/{id}) for a run whose session has closed. The server closes the session first and
+ *  writes the end, with the messages the run did not take, after: closed as ended (`over`), the run is read again until
+ *  it says its end or waits at its cap. One that says neither within END_WRITTEN_MS is taken as it is, and a server that does
+ *  not answer the first read is not asked again. */
+export async function endRead(read, over) {
+  let answer = await read();
+  for (const until = Date.now() + END_WRITTEN_MS; over && answer && !endOf(answer) && answer.pending?.kind !== "budget" && Date.now() < until; ) {
+    await sleep(END_AGAIN_MS);
+    answer = (await read()) ?? answer;
+  }
+  return answer;
 }
 /** How often a paused run is read while its terminal waits for a person. */
 export const PAUSED_POLL_MS = 10_000;

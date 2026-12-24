@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { MUSE_PROGRAMS, MUSE_VERSION, pinnedMuse } from "../lib/muse.mjs";
 import { MUSE_SPEAKS, NEW_RUN, NO_SHELL, startMuseHost, TEXT_ONLY } from "../lib/muse-host.mjs";
-import { BIN, dialed, gone, quiet, said, saysRefused, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
+import { BIN, dialed, gone, quiet, said, saysRefused, saysRefusedAtClose, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const OWN = "the person's";
@@ -272,4 +272,10 @@ test("a message the run did not take is said in Muse once, by its id, and one re
   const { dir, env, saw } = setUp("stay");
   const drawn = () => (saw() ? (existsSync(join(dir, "drawn")) ? readFileSync(join(dir, "drawn"), "utf8") : "") : undefined);
   await saysRefused({ seen, drawn, start: () => cli(env, ["muse", "--agent", "muse", "--base-url", base], { cwd: dir }) });
+});
+
+test("a run whose session closes before its end is written is read until it is: its end and the message it did not take are said after Muse", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "muse");
+  const { dir, env, saw } = setUp("stay");
+  await saysRefusedAtClose({ seen, up: saw, start: () => cli(env, ["muse", "--agent", "muse", "--base-url", base], { cwd: dir }) });
 });
