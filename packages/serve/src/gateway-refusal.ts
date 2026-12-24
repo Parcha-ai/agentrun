@@ -93,13 +93,17 @@ export async function keepsRefusalOf(settings: Store["settings"], runId: string)
   }
 }
 
+/** The time of the run's end or wait as it stands: a read takes it before it builds the body its facts go on. */
+export const shownEndOf = (store: Store, runId: string): Promise<number | undefined> => store.runs.get(runId).then((run) => run?.endedAt ?? undefined, () => undefined);
+
 /** What to serve beside the run: the refusal that is the end or wait it shows; null when that end was recorded as saying
  *  none; undefined (no field) when there is no record of this end, or none that reads. */
-export async function shownGatewayRefusal(store: Store, runId: string): Promise<GatewayRefusal | null | undefined> {
+export async function shownGatewayRefusal(store: Store, runId: string, before: number | undefined): Promise<GatewayRefusal | null | undefined> {
   try {
     const ended = (await store.runs.get(runId))?.endedAt;
     const kept = (await store.settings.get(gatewayRefusalKey(runId))) as { endedAt?: unknown; refusal?: unknown } | undefined;
-    if (ended === null || ended === undefined || kept?.endedAt !== ended) return undefined;
+    // An end that landed since `before` is not the one the body shows.
+    if (before === undefined || ended !== before || kept?.endedAt !== ended) return undefined;
     return kept.refusal === null ? null : gatewayRefusalFieldsOf(kept.refusal);
   } catch {
     return undefined;

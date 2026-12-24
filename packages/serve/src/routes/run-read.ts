@@ -1,5 +1,5 @@
 // The run reads behind dispatch. Scope, purge and access checks stay in the router.
-import { type GatewayRefusal, shownGatewayRefusal } from "../gateway-refusal.js";
+import { type GatewayRefusal, shownEndOf, shownGatewayRefusal } from "../gateway-refusal.js";
 import type { ServerResponse } from "node:http";
 import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -131,8 +131,9 @@ export function runReadRoutes({
 
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean, refusalAsker: boolean) {
     // The refusal's facts ride this read alone, added to each answer past what is kept and shared.
+    const endBefore = refusalAsker ? await shownEndOf(readSources.store, id) : undefined;
     const withRefusal = async <T extends object>(run: T): Promise<T & { gateway_refusal?: GatewayRefusal | null }> => {
-      const refusal = refusalAsker ? await shownGatewayRefusal(readSources.store, id) : undefined;
+      const refusal = refusalAsker ? await shownGatewayRefusal(readSources.store, id, endBefore) : undefined;
       return refusal !== undefined ? { ...run, gateway_refusal: refusal } : run;
     };
     let host_scope: HostScope | undefined;

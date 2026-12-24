@@ -11,6 +11,7 @@ import { REFUSAL_BLOCKED, REFUSAL_OVER, gatewayRefusalOf, keepsRefusalOf, refusa
 import { piTurnError } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { noAnswerEnd } from "../dist/runner/loop-contract.js";
+import { openStore } from "../dist/store/open.js";
 import { storeCall } from "../dist/runner/run-child-host.js";
 import { keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
 import { RunStorage } from "../dist/store/journal/storage.js";
@@ -404,6 +405,53 @@ test("a turn that heard a refusal and ends with no words has no record, never nu
   assert.deepEqual(heard().record({ state: "failed", summary: "another error" }, true), { refusal: null });
   assert.deepEqual(heard().record({ state: "ended" }, true), { refusal: null }, "a completed end");
 });
+
+/** The next read of `runId` that asks for the facts, with `meanwhile` done between its body and its facts. */
+async function readAcross(t, at, store, runId, meanwhile) {
+  const get = store.runs.get;
+  let armed = true;
+  const mock = t.mock.method(store.runs, "get", async (...args) => {
+    if (armed && new Error().stack.includes("shownGatewayRefusal")) {
+      armed = false;
+      await meanwhile();
+    }
+    return get(...args);
+  });
+  const read = (await at.api("GET", `/runs/${runId}`)).body;
+  mock.mock.restore();
+  assert.equal(armed, false, "the facts were asked for");
+  return read;
+}
+
+const BLOCKED_TEAM = { status: 401, type: "auth_error", message: "Authentication Error, Team=made-up-team is blocked." };
+const SPENT_TEAM = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Team=made-up-team Current cost: 1.5, Max budget: 1.25" };
+
+for (const [what, first, extra, ends] of [
+  ["an end", undefined, {}, ["completed", "failed"]],
+  ["a reopened wait", SPENT, { on_model_key_spent: "wait" }, ["input_required", "input_required"]],
+]) {
+  test(`claude-agent: ${what} that lands between a read's body and its facts leaves the key off`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
+    const opened = [];
+    const at = await behindGateway(t, "claude-agent", { openStore: async (args) => (opened.push(await openStore(args)), opened.at(-1)) });
+    // The server opens its store first, its runner after.
+    const [served] = opened;
+    at.state.refusal = first;
+    const runId = await at.start(extra);
+    const before = await at.settle(runId);
+    assert.equal(before.status, ends[0], JSON.stringify(before));
+    assert.ok("gateway_refusal" in before, JSON.stringify(before));
+    at.state.refusal = first ? BLOCKED_TEAM : SPENT_TEAM;
+    const across = await readAcross(t, at, served, runId, async () => {
+      assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY })).status, 202);
+      await at.settle(runId);
+    });
+    assert.deepEqual([across.status, across.ended_at], [before.status, before.ended_at], "the older body");
+    assert.ok(!("gateway_refusal" in across), JSON.stringify(across.gateway_refusal));
+    const after = (await at.api("GET", `/runs/${runId}`)).body;
+    assert.deepEqual([after.status, after.gateway_refusal?.name], [ends[1], "made-up-team"], JSON.stringify(after));
+    assert.deepEqual((await at.api("GET", `/runs/${runId}`)).body.gateway_refusal, after.gateway_refusal, "nothing moved");
+  });
+}
 
 test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const at = await behindGateway(t, "claude-agent", { runnerTiming: { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500 } });
