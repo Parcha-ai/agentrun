@@ -194,7 +194,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
   // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder):
-  // read every 5 s, every 250 ms from 75%, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
+  // read every 250 ms, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
   const ender = startMemoryEnder({
     read: memoryOf,
     runs: () => runner.endable(),

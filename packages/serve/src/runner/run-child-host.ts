@@ -137,7 +137,7 @@ import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from ".
 import { errRoom } from "../line-out.js";
 import { eachOutputLine } from "./output-lines.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
-import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
+import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, stopTreeNow, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -3160,6 +3160,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     async endFor(cause: string): Promise<void> {
       if (endedFor !== undefined || !started) return;
       endedFor = cause;
+      // Its processes are stopped, then killed. Under uid isolation the slot's helper kills them at once.
+      const root = isolation.kind === "uid" || child?.exitCode !== null || child.signalCode !== null ? undefined : child.pid;
+      if (root !== undefined) stopTreeNow(root);
       await kill();
     },
     closing(): void {

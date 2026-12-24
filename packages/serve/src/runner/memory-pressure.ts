@@ -361,16 +361,9 @@ export const MEMORY_END_PCT = 92;
  *  memory a run's end frees takes time to show in the cgroup. */
 export const MEMORY_END_PACE_MS = 60_000;
 
-/** How often a runner reads its container's memory for the end while it holds less than MEMORY_WATCH_PCT, ms. */
-export const MEMORY_END_EVERY_MS = 5_000;
-
-/** From this share of its limit, in percent, a runner reads its container's memory for the end every
- *  MEMORY_WATCH_EVERY_MS: a harness's CLI grows by hundreds of MiB in a few seconds as it starts, faster than the
- *  MEMORY_END_EVERY_MS poll sees it from 75% to the limit. */
-export const MEMORY_WATCH_PCT = 75;
-
-/** How often a runner reads its container's memory for the end from MEMORY_WATCH_PCT, ms: three small files a read. */
-export const MEMORY_WATCH_EVERY_MS = 250;
+/** How often a runner reads its container's memory for the end, ms, whatever it holds. A read is a few small files, under
+ *  a millisecond. */
+export const MEMORY_END_EVERY_MS = 250;
 
 /** The least time between two reads a memory.events change starts (startMemoryEnder), ms: at its limit the kernel
  *  changes the file at each charge it reclaims for. */
@@ -650,8 +643,7 @@ export function moveMemoryEnd(state: MemoryEndState, event: MemoryEndEvent): Mem
  *  and none once an end freed less than that, until the memory is below MEMORY_END_PCT again; a
  *  `runner_memory_end_held` line says why it holds, once per reason. It reads no process while no run has processes of
  *  its own, while an end that freed nothing holds it, and at most once each `paceMs` while no run's processes can be read
- *  or none covers the memory over MEMORY_END_PCT. A read that throws ends nothing. `last` is the memory it read last
- *  (startMemoryEnder's pace). */
+ *  or none covers the memory over MEMORY_END_PCT. A read that throws ends nothing. `last` is the memory it read last. */
 export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number; last(): ContainerMemory | undefined } {
   let lastRead: ContainerMemory | undefined;
   const fresh = (): ContainerMemory | undefined => (lastRead = read());
@@ -795,25 +787,21 @@ export function oomKillTeller({ runner, write, read = containerMemory, count = (
   };
 }
 
-/** memoryEnder, checked every `everyMs` while the container holds less than MEMORY_WATCH_PCT of its limit (or its memory
- *  can't be read) and every `watchMs` from it; and at once (at most once each MEMORY_EVENT_GAP_MS) when the kernel changes
- *  one of `events` (memoryEventFiles: a charge that reached a limit, an OOM kill), until stopped. One check at a time:
+/** memoryEnder, checked every `everyMs`, and at once (at most once each MEMORY_EVENT_GAP_MS) when the kernel changes one of
+ *  `events` (memoryEventFiles: a charge that reached a limit, an OOM kill), until stopped. One check at a time:
  *  the next is timed from the last one's close. `onRead`: called at each check and each change told, before the check
  *  (oomKillTeller's), so what it reads is read on every poll even where no file is watched (cgroup v1, no inotify). */
-export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number; watchMs?: number; events?: readonly string[]; watcher?: WatchFiles; onRead?: () => void }): { stop(): void; ends(): number } {
+export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number; events?: readonly string[]; watcher?: WatchFiles; onRead?: () => void }): { stop(): void; ends(): number } {
   const ender = memoryEnder(options);
   const everyMs = options.everyMs ?? MEMORY_END_EVERY_MS;
-  const watchMs = options.watchMs ?? MEMORY_WATCH_EVERY_MS;
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
   let running: Promise<void> | undefined;
   let lastEventAt = -Infinity;
   const next = () => {
     if (stopped) return;
-    const last = ender.last();
-    const fast = last !== undefined && memoryPct(last) >= MEMORY_WATCH_PCT;
     clearTimeout(timer);
-    timer = setTimeout(run, fast ? watchMs : everyMs);
+    timer = setTimeout(run, everyMs);
     timer.unref?.();
   };
   const told = () => {
