@@ -410,17 +410,23 @@ test("a runner that dies with the lower cap journaled and the message not yet pl
   const sent = await at.send(runId, { max_cost_usd: 2 }, headers);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const timing = { name: at.beside.runner, incarnation: at.beside.incarnation };
-  // The claim's third journal commit is the first after the lowering entry's.
+  // Crash at the first write after the cap change. A claim may journal any number of
+  // phase entries before that change, including its sandbox policy.
+  let lowered = false;
   let dying;
   let died = false;
-  dying = await startInProcessRunner(at.data, { runnerTiming: { ...timing, leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500, pollMs: 50, commandPollMs: 50 }, failJournalCommit: (n) => {
-    if (n < 3) return undefined;
+  dying = await startInProcessRunner(at.data, { runnerTiming: { ...timing, leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500, pollMs: 50, commandPollMs: 50 }, failJournalCommit: (_n, batches) => {
+    if (!lowered) {
+      lowered = batches.some(batch => batch.some(write => write.type === "entry" && write.value.kind === KINDS.raise));
+      return undefined;
+    }
     died = true;
     dying?.kill();
     return new Error("the runner died (a test's fault)");
   } });
   t.after(() => dying());
   for (let tries = 0; !died && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(died && lowered, "the fault fired after the lowering entry");
   const kinds = async () => (await runEntries(at.store, runId, BACKGROUND_CONTEXT)).map((entry) => entry.kind);
   assert.deepEqual([(await kinds()).at(-1), at.posts().length], [KINDS.raise, 2], "the lowering is the journal's last entry and the old turn asked nothing");
   const close = await startInProcessRunner(at.data, { runnerTiming: timing });

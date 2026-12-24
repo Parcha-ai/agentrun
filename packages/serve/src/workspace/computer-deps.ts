@@ -318,7 +318,10 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   const allow = vendorOnly && current() === "none" ? "none" : saved;
   const explicit = run.boxAllowSet === true || ((run.boxAllow === undefined || vendorOnly) && currentSet());
   const network = claimNetwork(kind, forms, allow, explicit);
-  if (network === undefined) throw new NetworkRefused(networkRefusal(entry.label, kind, allow));
+  if (network === undefined) {
+    run.networkRequired?.();
+    throw new NetworkRefused(networkRefusal(entry.label, kind, allow));
+  }
   // A server-authorized open run can widen a proxy list, never override a refusal or an offline computer.
   if (allow !== "none" && run.egress === RUN_EGRESS_OPEN && forms?.includes("open")) return "open";
   return network;
@@ -395,15 +398,10 @@ export const computerReplacedNote = ({ kind, folderKept }: Replaced): string => 
 export const computerFilesNote = ({ kind, screenshot, writes, outlives }: { readonly kind: "desktop" | "phone"; readonly screenshot: boolean; readonly writes: boolean; readonly outlives?: boolean }): string =>
   `${SERVER_NOTE_LABEL}this ${kind}'s own disk is not this run's files: nothing saved on the ${kind} reaches the user, and ${outlives ? `it stays on the ${kind} after the run ends` : "it is deleted when the run ends"}. ${filesKeepWords({ screenshot, writes })}`;
 
-/** What the run's model is told, once in its run, when its computer reaches less than the internet (ClaimComputer.reach),
- *  labelled as the server's (SERVER_NOTE_LABEL), so it never spends its steps retrying what is refused there: with
- *  "none", that nothing on it reaches the internet; with a list, the hosts it reaches, on ports 80 and 443 alone (the
- *  egress proxy's rule in packages/computer/src/hosted/network.ts), and that anything else is refused. Tools that run outside the computer (the
- *  server's own) are not held to it. */
+/** The requested limit, even before a lazy computer starts. Never put the operator's host list in the prompt. */
 export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | "desktop" | "phone"; readonly reach: Reach }): string => {
-  const after = `Don't retry what fails for that; say in your answer what needed it. Tools of yours that don't run on the ${kind} aren't affected.`;
-  if (reach === "none") return `${SERVER_NOTE_LABEL}this ${kind} has no internet access: nothing on it reaches a website or a server outside it, so a page, a download or a package install from the internet fails there. ${after}`;
-  return `${SERVER_NOTE_LABEL}this ${kind} reaches only these hosts on the internet, on ports 80 and 443: ${reach.allow.join(", ")}. Anything else from it is refused. ${after}`;
+  const limit = reach === "none" ? "no internet access" : "internet access limited to approved hosts on ports 80 and 443";
+  return `${SERVER_NOTE_LABEL}this ${kind} is configured for ${limit}. If blocked, report what access you need instead of retrying. Tools outside the ${kind} have their own policies.`;
 };
 
 /** The claim's computer as the runner's specs call it: whose run it is read from the store (this server's id, serverIdOf,

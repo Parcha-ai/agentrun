@@ -1826,6 +1826,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
+          ...(typeof ask.onSandbox === "function" ? { onSandbox: ask.onSandbox } : {}),
           ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
           ...(typeof ask.onMade === "function" ? { onMade: async (kind: string) => void (await ask.onMade!(String(kind))) } : {}),
           ...(ask.startNow === true ? { startNow: true as const } : {}),
@@ -2968,6 +2969,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           at = stepNow();
           const reach = await mcpReachOf(deps);
           const init = {
+            childIsolation: isolation.kind,
             claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}), ...(traced && content ? { content: true } : {}),
             // A learning child's deadline, its abort posted across (run-channel.ts) to the process's request gate.
             ...(loopDeps.pastDeadline ? { pastDeadline: loopDeps.pastDeadline } : {}),
