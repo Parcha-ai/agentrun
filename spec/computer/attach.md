@@ -274,6 +274,12 @@ Any other code, or a drop with none (`1006`), is redialed. A driver waits 1 s be
 time to at most 60 s, less up to a fifth at random so a fleet that lost the server together does not return together
 (`redialDelay`). A socket that stayed up for 60 s resets the count.
 
+The server's answer to an upgrade may name a shorter longest wait, in whole seconds: `Agentrun-Redial-Max: 10`. It does
+for a machine a run made ([Hosted machines that dial](#hosted-machines-that-dial)), whose run waits 90 s for it to come back, and never
+for a paired computer. The driver keeps it until its next socket opens, also while the server is away; the waits still
+double up to it, less up to a fifth at random. One dial, its upgrade's answer included, takes no longer than that either:
+a server that takes the connection and says nothing costs one such wait. A driver that does not know the header waits as above.
+
 ## A drop, and what was in flight
 
 - **On the server.** Every call still waiting on the socket fails at once with the error code `gone`. The server never

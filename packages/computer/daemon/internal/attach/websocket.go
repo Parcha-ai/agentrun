@@ -85,20 +85,24 @@ type Options struct {
 	Egress string
 	// Roots are the certificates a wss:// dial trusts; nil, the system's.
 	Roots *x509.CertPool
+	// Within bounds the whole dial, its upgrade's answer included. 0 bounds the connection and the answer by handshakeFor each.
+	Within time.Duration
 }
 
 // Conn is the client side of one WebSocket (RFC 6455) that carries text messages. As an io.Reader it gives each message
 // the server sends followed by a newline, and as an io.Writer it sends each line written as one message: the stdio
 // binding's lines, framed. One goroutine reads and one writes; pongs, pings and closes may come from any.
 type Conn struct {
-	nc      net.Conn
-	br      *bufio.Reader
-	o       Options
-	wmu     sync.Mutex
-	closed  *Closed
-	done    chan struct{}
-	pending []byte // what Read has yet to give of the last message, its newline included
-	line    []byte // what Write holds of a line not yet ended
+	nc     net.Conn
+	br     *bufio.Reader
+	o      Options
+	wmu    sync.Mutex
+	closed *Closed
+	done   chan struct{}
+	// redialMax is the longest wait before a redial the server's upgrade answer named (redialMaxHeader); 0 when it named none.
+	redialMax time.Duration
+	pending   []byte // what Read has yet to give of the last message, its newline included
+	line      []byte // what Write holds of a line not yet ended
 }
 
 // Dial opens a WebSocket to rawURL (ws:// or wss://, TLS with the system's roots unless o.Roots), through o.Egress when
@@ -111,18 +115,23 @@ func Dial(ctx context.Context, rawURL string, o Options) (*Conn, error) {
 	}
 	var dialer interface {
 		DialContext(context.Context, string, string) (net.Conn, error)
-	} = &net.Dialer{Timeout: handshakeFor}
+	} = &net.Dialer{Timeout: cmp.Or(o.Within, handshakeFor)}
 	port := "80"
 	if u.Scheme == "wss" {
 		// The URL's host by name, whatever address the TCP connection goes to: a relay is never what the TLS is with.
-		dialer, port = &tls.Dialer{NetDialer: &net.Dialer{Timeout: handshakeFor}, Config: &tls.Config{ServerName: u.Hostname(), RootCAs: o.Roots}}, "443"
+		dialer, port = &tls.Dialer{NetDialer: &net.Dialer{Timeout: cmp.Or(o.Within, handshakeFor)}, Config: &tls.Config{ServerName: u.Hostname(), RootCAs: o.Roots}}, "443"
 	}
+	began := time.Now()
 	nc, err := dialer.DialContext(ctx, "tcp", cmp.Or(o.Egress, net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), port))))
 	if err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
-	c, err := handshake(nc, u, o)
+	answerBy := time.Now().Add(handshakeFor)
+	if o.Within > 0 {
+		answerBy = began.Add(o.Within)
+	}
+	c, err := handshake(nc, u, o, answerBy)
 	stop()
 	if err != nil {
 		_ = nc.Close()
@@ -132,8 +141,8 @@ func Dial(ctx context.Context, rawURL string, o Options) (*Conn, error) {
 	return c, nil
 }
 
-func handshake(nc net.Conn, u *url.URL, o Options) (*Conn, error) {
-	_ = nc.SetDeadline(time.Now().Add(handshakeFor))
+func handshake(nc net.Conn, u *url.URL, o Options, answerBy time.Time) (*Conn, error) {
+	_ = nc.SetDeadline(answerBy)
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
 	key := base64.StdEncoding.EncodeToString(nonce)
@@ -161,7 +170,7 @@ func handshake(nc net.Conn, u *url.URL, o Options) (*Conn, error) {
 		return nil, fmt.Errorf("the server's 101 is not a WebSocket of the subprotocol %s (Sec-WebSocket-Protocol %q)", o.Subprotocol, protocol)
 	}
 	_ = nc.SetDeadline(time.Time{})
-	return &Conn{nc: nc, br: br, o: o, done: make(chan struct{})}, nil
+	return &Conn{nc: nc, br: br, o: o, done: make(chan struct{}), redialMax: redialMaxOf(res.Header)}, nil
 }
 
 func (c *Conn) heartbeat() {

@@ -56,6 +56,10 @@ export const PAIRING_CODE_TTL_MS = 10 * 60_000;
 export const PAIRING_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 /** The longest a driver waits between two dials. */
 export const ATTACH_REDIAL_MAX_MS = 60_000;
+/** The longest a machine made for a run waits between two dials: its run waits 90 s for it to come back, so it learns soon that the server is there. */
+export const ATTACH_MACHINE_REDIAL_MAX_MS = 10_000;
+/** The upgrade answer's header that tells a driver a longest wait between two dials shorter than ATTACH_REDIAL_MAX_MS, in whole seconds. */
+export const ATTACH_REDIAL_MAX_HEADER = "agentrun-redial-max";
 
 /** Why a socket closed, as its close code. A driver dials again after any code but the four that need a person. */
 export const ATTACH_CLOSE = {
