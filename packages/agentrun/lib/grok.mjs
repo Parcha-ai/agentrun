@@ -6,14 +6,14 @@
 //
 // Grok is always the pinned release, fetched once from its vendor and checked. It gets a throwaway home (no login, no
 // settings, hooks or plugins of the person's), an empty working folder, and a proxy that answers nothing, so it reaches
-// nothing but this command. grok-guard.mjs keeps it from running an agent of its own on this machine.
+// nothing but this command. tui-guard.mjs keeps it from running an agent of its own on this machine.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startGrokLeader } from "./grok-leader.mjs";
 import { cacheOf, PinError, pinnedPackage } from "./pin.mjs";
-import { runTui, TUI_OPTIONS, tuiEnv } from "./run-tui.mjs";
+import { NO_NETWORK, runTui, TUI_OPTIONS, tuiEnv } from "./run-tui.mjs";
 
 /** The Grok Build release this command runs: the build the grok harness pins, under its public version. */
 export const GROK_VERSION = "1.0.116";
@@ -57,8 +57,6 @@ session_recap = false
 `;
 /** Off: its updates, usage reports, remote control and workflows; its folder, the empty one it runs in, is trusted. */
 const OFF = { GROK_DISABLE_AUTOUPDATER: "1", GROK_TELEMETRY_ENABLED: "0", GROK_REMOTE_CONTROL: "0", GROK_WORKFLOWS: "0", GROK_FOLDER_TRUST: "1" };
-/** A proxy on a port nothing listens on: a request of the TUI's own fails at once. */
-const NOWHERE = "http://127.0.0.1:9";
 const socketOf = (dir) => join(dir, "leader.sock");
 
 /** How the guard is started for the TUI on `helper`, with the TUI's home written in `dir`. */
@@ -72,12 +70,11 @@ export function grokLaunch({ program, runId, dir, work, helper, env }) {
   writeFileSync(join(home, ".grok", "config.toml"), CONFIG, own);
   const at = new Date().toISOString();
   writeFileSync(join(session, "summary.json"), JSON.stringify({ info: { id: runId, cwd: work }, session_summary: `AgentRun run ${runId}`, created_at: at, updated_at: at, num_messages: 1, num_chat_messages: 1, current_model_id: "agentrun", chat_format_version: 1 }), own);
-  const proxies = Object.fromEntries(["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].flatMap((name) => [[name, NOWHERE], [name.toLowerCase(), NOWHERE]]));
   // A link is on the program's own disk, so it is beside it.
-  const guarded = { program, link: join(dirname(program), `.run-${randomUUID()}`), args: ["--leader", "--leader-socket", socketOf(dir), "--sandbox", "off", "--resume", runId], dir };
+  const guarded = { program, link: join(dirname(program), `.run-${randomUUID()}`), args: ["--leader", "--leader-socket", socketOf(dir), "--sandbox", "off", "--resume", runId], dirs: [dir] };
   return {
-    args: [fileURLToPath(new URL("./grok-guard.mjs", import.meta.url)), JSON.stringify(guarded)],
-    env: { ...tuiEnv(env), ...OFF, ...proxies, NO_PROXY: "", no_proxy: "", HOME: home, TMPDIR: join(dir, "tmp") },
+    args: [fileURLToPath(new URL("./tui-guard.mjs", import.meta.url)), JSON.stringify(guarded)],
+    env: { ...tuiEnv(env), ...OFF, ...NO_NETWORK, HOME: home, TMPDIR: join(dir, "tmp") },
     stdio: ["inherit", "inherit", "inherit", "pipe", helper.fd],
   };
 }

@@ -2,63 +2,23 @@
 // program, fetched from its vendor and checked; and the whole command on a stand-in server and a stand-in Grok, which
 // starts an agent of its own on this machine whenever the real one would. The command killed at any moment leaves neither.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { WebSocketServer } from "ws";
 import { GROK_PROGRAMS, GROK_VERSION, pinnedGrok, requirementsAllow } from "../lib/grok.mjs";
-import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY, unseen } from "../lib/grok-leader.mjs";
+import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leader.mjs";
 import { RUN_PAUSED } from "../lib/pane.mjs";
+import { unseen } from "../lib/run-line.mjs";
+import { BIN, dialed, gone, quiet, said, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
-const TOKEN = "grok-cli-test-token-0123456789";
 const OWN = "the person's";
-const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
-const until = async (check, what, ms = 20_000) => {
-  for (const end = Date.now() + ms; ; await sleep(10)) {
-    const found = await check();
-    if (found) return found;
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-  }
-};
-const quiet = { stderr: { write: () => true } };
-const user = (content) => ({ role: "user", content });
-const said = (text) => ({ role: "assistant", content: [{ type: "text", text }] });
 
 // The leader, on a stand-in for the run's socket.
-
-/** The run's socket: what the leader sends on it (`sent`), what the run says (`say`), and its close (`end`). */
-class RunSocket extends EventTarget {
-  readyState = 1;
-  sent = [];
-  constructor(first) {
-    super();
-    setImmediate(() => this.say(first));
-  }
-  say(frame) {
-    this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
-  }
-  event(message) {
-    this.say({ message });
-  }
-  send(text) {
-    this.sent.push(JSON.parse(text));
-    if (this.answer !== undefined) this.say({ ack: this.sent.at(-1).ack, ...this.answer });
-  }
-  end(code, reason = "") {
-    this.readyState = 3;
-    this.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
-  }
-  close(code = 1000) {
-    if (this.readyState === 1) this.end(code);
-  }
-}
 
 /** Grok's side of the leader's socket: `ask(method, params)` resolves its answer, `seen` holds every other message. */
 async function client(path) {
@@ -107,16 +67,7 @@ async function client(path) {
 /** A leader on `first`, the run's history, with a Grok whose session is open. `sockets` are the run's, one a dial. */
 async function led(t, first = { history: [], open: false, model: "grok-4.7" }, more = {}) {
   const { dir } = scratch("grok-leader");
-  const sockets = [];
-  const dials = [];
-  const attach = async (how) => {
-    dials.push(how);
-    if (more.refuse?.(dials.length)) throw Object.assign(new Error("no session"), { status: 404 });
-    const socket = new RunSocket(more.firsts?.[sockets.length] ?? first);
-    socket.answer = {};
-    sockets.push(socket);
-    return socket;
-  };
+  const { attach, sockets, dials } = dialed(first, more);
   const leader = await startGrokLeader({ runId: "run-7", path: join(dir, "l.sock"), attach, redialMs: 5, awayMs: 5, quietMs: 40, settledMs: 40, ...more.line });
   t.after(() => leader.close());
   const grok = await client(join(dir, "l.sock"));
@@ -282,7 +233,7 @@ const at = (name) => new URL(name, import.meta.url);
 const [self, ...args] = process.argv.slice(2);
 if (args[0] === "agent") writeFileSync(at("agent"), "again"), process.exit(0);
 const mode = readFileSync(at("mode"), "utf8");
-const saw = (more) => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), ...more }));
+const saw = (more) => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), repository: spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout?.trim(), ...more }));
 setInterval(() => {}, 1000);
 if (mode === "late") saw();
 else {
@@ -304,37 +255,6 @@ else {
 }
 `;
 
-/** The server: the agent `grok`, the run run-7, and its attach, whose run answers each message with a turn. */
-async function standIn(t) {
-  const seen = { creates: [], upgrades: [], cancels: 0, status: "running" };
-  const server = createServer(async (req, res) => {
-    let body = "";
-    for await (const chunk of req) body += chunk;
-    const json = (code, value) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(value));
-    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
-    if (req.method === "GET" && req.url === "/v2/agents/grok") return json(200, { agent_id: "grok", definition: { harness: "grok", model: "agent-model/grok-4.7" }, home_etag: '"r"' });
-    if (req.method === "GET" && req.url === "/v2/agents/coder") return json(200, { agent_id: "coder", definition: { harness: "codex" }, home_etag: '"r"' });
-    if (req.method === "POST" && req.url === "/v2/agents/grok/runs") return seen.creates.push(JSON.parse(body)), json(201, { run_id: "run-7", status: "queued" });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", status: seen.status });
-    if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
-    res.writeHead(404).end();
-  });
-  const sockets = new WebSocketServer({ server });
-  sockets.on("connection", (ws, req) => {
-    seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
-    ws.send(JSON.stringify({ history: [], open: false, model: "grok-4.7" }));
-    ws.on("message", (data) => {
-      const { event, ack } = JSON.parse(data);
-      ws.send(JSON.stringify({ ack }));
-      for (const message of [{ type: "agent_start" }, { type: "message_end", message: user(event.message) }, { type: "message_end", message: said("hi") }, { type: "agent_settled" }]) ws.send(JSON.stringify({ message }));
-    });
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => (sockets.clients.forEach((ws) => ws.terminate()), server.closeAllConnections(), server.close()));
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
-}
-
 /** A scratch HOME whose cache holds the stand-in Grok in the pinned one's place. Its `#!` names the script, never the link
  *  the guard starts it by, which is gone by the time a script would be read. */
 function setUp(mode) {
@@ -353,22 +273,17 @@ function setUp(mode) {
   const clean = () => assert.deepEqual([readdirSync(join(dir, "tmp")), readdirSync(cache), existsSync(join(dir, "agent"))], [[], ["grok"], false], mode);
   return { dir, saw, clean, env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, XAI_API_KEY: OWN, HTTPS_PROXY: "" } };
 }
-const gone = (pid) => {
-  try {
-    return process.kill(pid, 0), false;
-  } catch {
-    return true;
-  }
-};
-
 test("agentrun grok: a new run, Grok started as its client with nothing of the person's, a message answered, and nothing left", { timeout: 60_000 }, async (t) => {
   const { dir, env, saw, clean } = setUp("ask");
-  const { seen, base } = await standIn(t);
+  // The person keeps their home folder in git.
+  assert.equal(spawnSync("git", ["init", "-q", dir]).status, 0);
+  const { seen, base } = await standIn(t, "grok");
   const out = await cli(env, ["grok", "--agent", "grok", "--base-url", base, "--max-cost-usd", "2"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.creates, [{ input: { content: "" }, max_cost_usd: 2 }]);
   assert.deepEqual([...new Set(seen.upgrades.map(({ url, authorization }) => `${url} ${authorization}`))], [`/v2/runs/run-7/attach/grok Bearer ${TOKEN}`]);
   const tui = saw();
+  assert.equal(tui.repository, tui.cwd, "Grok's workspace is its own folder, never the person's repository");
   assert.deepEqual(tui.args.filter((arg) => !arg.startsWith("/")), ["--leader", "--leader-socket", "--sandbox", "off", "--resume", "run-7"]);
   assert.ok(tui.cwd.startsWith(join(dir, ".cache", "agentrun", "grok-")) && tui.env.HOME.startsWith(join(dir, ".cache", "agentrun", "grok-")), "a folder and a home of its own");
   assert.deepEqual([tui.env.XAI_API_KEY, tui.env.AGENTRUN_API_KEY, tui.env.HTTPS_PROXY], [undefined, undefined, "http://127.0.0.1:9"]);
@@ -382,7 +297,7 @@ test("agentrun grok: a new run, Grok started as its client with nothing of the p
 });
 
 test("the command killed outright, before Grok connects, as it does, or in the run: Grok dies with it, starts no agent on this machine, and leaves nothing", { timeout: 60_000 }, async (t) => {
-  const { base } = await standIn(t);
+  const { base } = await standIn(t, "grok");
   await Promise.all(["late", "mute", "stay"].map(async (mode) => {
     const { dir, env, saw, clean } = setUp(mode);
     const command = spawn(process.execPath, [BIN, "grok", "--agent", "grok", "--base-url", base], { env, cwd: dir, stdio: "ignore" });
@@ -397,7 +312,7 @@ test("the command killed outright, before Grok connects, as it does, or in the r
 
 test("the guard killed alone, or the run ended: the command ends Grok, says how it went, and leaves nothing", { timeout: 60_000 }, async (t) => {
   await Promise.all(["guard", "run"].map(async (which) => {
-    const { seen, base } = await standIn(t);
+    const { seen, base } = await standIn(t, "grok");
     const { dir, env, saw, clean } = setUp("stay");
     const running = cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
     const { pid, guard } = await until(saw, "Grok");

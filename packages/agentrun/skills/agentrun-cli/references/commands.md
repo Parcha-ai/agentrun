@@ -1192,6 +1192,19 @@ List a saved MCP server's tools again, keep them, and say what changed.
 
 Route: `POST /settings/mcp-servers/{name}/refresh`.
 
+## muse
+
+### `agentrun muse`
+
+The Muse Code TUI, pinned and unmodified, attached to a new run on the muse harness (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/muse`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the muse harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_MUSE_AGENT, else the agent muse; on AgentRun cloud, AGENTRUN_MUSE_AGENT, else the muse agent made for you in the workspace, made when there is none)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the muse harness that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+
 ## Observations
 
 ### `agentrun Observations get-observations`

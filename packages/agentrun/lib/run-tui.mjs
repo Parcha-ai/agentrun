@@ -1,10 +1,10 @@
 // A vendor's stock TUI as a client of one run, for the vendors whose TUI speaks a protocol of its own to a process on this
-// machine (`agentrun grok`): the command around it. It starts the run or takes the one named, waits for its session, opens
+// machine (`agentrun grok`, `agentrun muse`): the command around it. It starts the run or takes the one named, waits for its session, opens
 // the helper that answers the TUI from the run's line (run-line.mjs), runs the TUI under its guard, and says how it ended.
 // The rules are `agentrun claude`'s (claude.mjs): one run is one conversation, a run this command started whose TUI never
 // came to it is cancelled, and leaving cancels nothing.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { attachOf, closedWords, refusal } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
@@ -25,9 +25,13 @@ const LEAVE_MS = 2_000;
 const TUI_ENV = /^(PATH|TERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|COLORTERM|COLORFGBG|NO_COLOR|TMUX|LANG|LC_[A-Z]+)$/;
 export const tuiEnv = (env) => Object.fromEntries(Object.entries(env).filter(([key]) => TUI_ENV.test(key)));
 
+/** A proxy on a port nothing listens on, as a TUI's env names it: a request of the TUI's own fails at once. */
+const NOWHERE = "http://127.0.0.1:9";
+export const NO_NETWORK = Object.freeze({ ...Object.fromEntries(["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].flatMap((name) => [[name, NOWHERE], [name.toLowerCase(), NOWHERE]])), NO_PROXY: "", no_proxy: "" });
+
 export const TUI_OPTIONS = Object.freeze({ agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" } });
 
-/** The guard's lines (grok-guard.mjs), one JSON object each, handed to `on` as they come. */
+/** The guard's lines (tui-guard.mjs), one JSON object each, handed to `on` as they come. */
 function linesOf(stream, on) {
   let held = "";
   stream.on("error", () => {}).setEncoding("utf8").on("data", (chunk) => {
@@ -35,6 +39,13 @@ function linesOf(stream, on) {
     held = lines.pop();
     for (const line of lines) on(JSON.parse(line));
   });
+}
+
+/** Makes `work`, the TUI's empty working folder, a git repository of its own. Under a folder of the person's kept in git, a
+ *  TUI would take that one for its workspace: Muse Code then refuses to start, and Grok Build asks to trust it. */
+function ownRepository(work) {
+  for (const path of ["objects", "refs"]) mkdirSync(join(work, ".git", path), { recursive: true, mode: 0o700 });
+  writeFileSync(join(work, ".git", "HEAD"), "ref: refs/heads/main\n", { mode: 0o600, flag: "wx" });
 }
 
 /**
@@ -106,7 +117,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   let helper;
   let launch;
   try {
-    mkdirSync(work, { mode: 0o700 });
+    ownRepository(work);
     helper = await tui.helper({ runId, dir, model, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), state });
     launch = tui.launch({ program, runId, dir, work, helper, env });
   } catch (error) {

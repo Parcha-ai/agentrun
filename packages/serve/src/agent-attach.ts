@@ -99,7 +99,8 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   // session.
   const paused = run !== undefined && idlePaused(run);
   if (paused && !opts.wake) return undefined;
-  // Grok Build's hand-over is kept under pi's name (attachSlot), so a row there is `cli`'s only on a run of its harness.
+  // Grok Build's and Muse Code's hand-overs are kept under pi's name (attachSlot), so a row there is `cli`'s only on a run
+  // of its harness.
   if (now && !paused && (attachSlot(cli) !== PI_CLI || (await harnessAttach(store, runId, cli)))) return now;
   if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A

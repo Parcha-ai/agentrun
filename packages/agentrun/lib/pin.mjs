@@ -1,5 +1,5 @@
 // The program a pane command runs as its TUI, pinned to the release its run speaks (codex-pin.mjs for `agentrun codex`,
-// claude.mjs for `agentrun claude`, grok.mjs for `agentrun grok`, whose vendor publishes the program itself): the one given (a flag, else its variable); else the pinned one in this user's cache;
+// claude.mjs for `agentrun claude`, grok.mjs and muse.mjs for `agentrun grok` and `agentrun muse`, whose vendors publish the program itself): the one given (a flag, else its variable); else the pinned one in this user's cache;
 // else the one on PATH when it says the pinned version; else the pinned npm package, fetched once from the registry into
 // this user's cache, checked against its pinned integrity before anything of it is unpacked, and run from there. A tarball
 // that is not the pinned one is refused and nothing of it is kept or run. The person's own program is never changed: only
@@ -12,8 +12,8 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:pa
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-/** How long a package's download may take (each is 100 to 170 MB). */
-const DOWNLOAD_MS = 10 * 60_000;
+/** How long a program's download may take (each is 100 to 570 MB). */
+const DOWNLOAD_MS = 30 * 60_000;
 const VERSION_MS = 15_000;
 
 /** A refusal of a pinned program: said to the person as it is, and the command exits 1. */

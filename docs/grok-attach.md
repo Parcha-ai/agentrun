@@ -32,7 +32,7 @@ usage reports and remote control are off. Its proxy is a closed port, so it reac
 
 ## If the command dies
 
-Without its leader, Grok starts an agent of its own on the person's machine. `packages/agentrun/lib/grok-guard.mjs`
+Without its leader, Grok starts an agent of its own on the person's machine. `packages/agentrun/lib/tui-guard.mjs`
 stands between them so it can't:
 
 - It holds a line to the command. When the command ends in any way, SIGKILL included, the guard kills Grok, restores the
@@ -58,6 +58,7 @@ Each is refused in words, or said here.
 | Model, mode and other settings | Refused: the run decides them. |
 | Editing or removing a queued message | Refused: the run already has it. |
 | Approving a tool | Done in the console. The terminal stays open and says what waits. |
+| A message sent while a tool waits for approval | It declines that tool, with the message as the reason, as anywhere else in AgentRun. The terminal says so. |
 | Ctrl+C before a turn's first answer | The turn stops, and Grok puts the message back in its editor. The run keeps the message it was sent. |
 | Ctrl+C after a message is sent and before its turn starts | There is no turn to stop. Grok says cancelled, and the run may still do that turn, within its cap. |
 

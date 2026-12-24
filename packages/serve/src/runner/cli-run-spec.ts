@@ -29,7 +29,7 @@ import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { CLAUDE_CLI, GROK_CLI, runAttachCliOf } from "../attach-clis.js";
+import { CLAUDE_CLI, followsRecord, runAttachCliOf } from "../attach-clis.js";
 import { type PiAttachHub, piAttachHub } from "./adapters/pi-attach.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
 import { idlePauseOf, openRunFront } from "./run-front-open.js";
@@ -1020,9 +1020,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       options: {
         // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
         // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
-        // Claude Code's TUI refuses a `!command` itself, and so does Grok Build's leader: their screens take none.
-        ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : attachCli === GROK_CLI ? { screen: "pi" as const } : {}),
-        ...(attachCli !== CLAUDE_CLI && attachCli !== GROK_CLI && tools.shell === "computer" && granted.includes("bash")
+        // Claude Code's TUI refuses a `!command` itself, and so do the commands behind Grok Build's and Muse Code's: their screens take none.
+        ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : followsRecord(attachCli) ? { screen: "pi" as const } : {}),
+        ...(attachCli !== CLAUDE_CLI && !followsRecord(attachCli) && tools.shell === "computer" && granted.includes("bash")
           ? {
               shell: computerShell(tools.hands, tools.cwd, async (command) => {
                 const callId = `user-shell-${randomUUID()}`;
@@ -1072,8 +1072,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       let closeFront: (() => Promise<void>) | undefined;
       let hub: PiAttachHub | undefined;
       try {
-        // Grok Build's session has no attach point of its own: its clients follow the run's record.
-        if (attached && attachCli === GROK_CLI) {
+        // Grok Build's session and Muse Code's have no attach point of their own: their clients follow the run's record.
+        if (attached && followsRecord(attachCli)) {
           hub = await piAttachHub(await run.harness.root(context), context, undefined, { model: chosen.model.modelId });
           Object.assign(session, { attach: hub.attach, background: hub.background });
         }

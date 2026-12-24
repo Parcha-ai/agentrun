@@ -2,7 +2,7 @@
 // with its own token (claude.mjs attachOf) and dialed again when it is lost, for a vendor's TUI whose helper on this
 // machine (grok-leader.mjs) turns the run's frames into that TUI's protocol. The frames are pi's (docs/pi-attach.md):
 // `{history, open, model?, truncated?}` first on every connection, then `{message}`, each an event, and `{ack}` answers.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { PAUSED_WORDS, RUN_PAUSED, silentMsOf } from "./pane.mjs";
 
 /** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
@@ -25,7 +25,29 @@ export function inert(value) {
  *  other (the run's end, a refusal) is final. */
 const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 const LOST = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
-const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+export const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+export const partsOf = (content) => (typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content.filter(isObject) : []);
+export const textOf = (content) => partsOf(content).filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
+
+/** What tells one message of the conversation from another, the same live and in a history. */
+const keyOf = (message) => (message.role === "toolResult" ? `result ${message.toolCallId}` : createHash("sha256").update(JSON.stringify([message.role, message.content, message.errorMessage])).digest("base64"));
+
+/** The messages of `history` after the last one in `shown`, or undefined when none of it follows what was shown. Both are
+ *  the conversation up to some point, their starts perhaps left out, so the longest end of `shown` that `history` starts
+ *  with is where they meet: words said twice are told apart by all that came before them. */
+export function unseen(history, shown) {
+  if (!shown.length) return history;
+  const fresh = history.map(keyOf);
+  const had = shown.map(keyOf);
+  for (let from = 0; from < had.length; from++) if (had.length - from <= fresh.length && had.slice(from).every((key, i) => key === fresh[i])) return history.slice(had.length - from);
+  // Something of it was shown another way: its last messages alone.
+  const tail = had.slice(-8);
+  for (let end = fresh.length; end > 0; end--) {
+    const from = Math.max(0, end - tail.length);
+    if (fresh.slice(from, end).every((key, i) => key === tail[tail.length - (end - from) + i])) return history.slice(end);
+  }
+  return undefined;
+}
 
 /**
  * Opens the line, and resolves once the run's first history is in and handed on. Rejects when that history says the

@@ -196,6 +196,7 @@ const PANE_HARNESSES = {
   codex: { tui: "a Codex TUI", on: "Codex's harness", sandbox: "a Codex TUI's commands run in the run's sandbox" },
   "claude-agent": { tui: "a Claude Code TUI", on: "the claude-agent harness", sandbox: undefined },
   grok: { tui: "a Grok Build TUI", on: "the grok harness", sandbox: undefined },
+  muse: { tui: "a Muse Code TUI", on: "the muse harness", sandbox: undefined },
   pi: { tui: "pi's TUI", on: "the pi harness", sandbox: "the server attaches pi's TUI only to a pi run on a sandbox" },
 };
 
