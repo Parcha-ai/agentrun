@@ -713,6 +713,9 @@ describe('live', { concurrency: true }, () => {
 
   const sh = (body) => ({ sh: body });
   const realHost = (sh, more) => ({ sh: sh.replaceAll('$STAND_IN', `"${process.execPath}" "${STAND_IN_HOST}"`), ...more });
+  // Ended by RLIMIT_DATA (ulimit -d), which counts V8's anonymous mappings on Linux alone: elsewhere the script would take the
+  // machine's memory, so the rows that run it skip.
+  const skipOom = skip || (process.platform !== 'linux' && 'no RLIMIT_DATA over anonymous mappings here');
   const OOM = 'let a = []; for (;;) a.push(new Array(1e6).fill(Math.random()));';
   const SPOOF = 'text("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");';
   const standIn = (mode) => ({ sh: `exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}` });
@@ -788,7 +791,7 @@ describe('live', { concurrency: true }, () => {
 
   describe('a script lost with its host is told to the model, and the turn goes on', { concurrency: 4 }, () => {
     for (const [what, host] of LOST_ROWS) {
-      test(what, { skip, timeout: 150_000 }, async () => {
+      test(what, { skip: host.script?.includes(OOM) ? skipOom : skip, timeout: 150_000 }, async () => {
         const body = host.sh.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host'));
         const r = await turn({ model: 'gpt-6-sol', script: host.script ?? LOOKUP_JS, run: { ...binDir(`lost-${++dirs}`, body) }, ...(host.waitOn ? { waitOn: host.waitOn } : {}) });
         completed(r);
@@ -798,7 +801,7 @@ describe('live', { concurrency: true }, () => {
       });
     }
 
-    test('a script out of memory, then one that runs: the second has a host of its own, and the first is not run again', { skip, timeout: 150_000 }, async () => {
+    test('a script out of memory, then one that runs: the second has a host of its own, and the first is not run again', { skip: skipOom, timeout: 150_000 }, async () => {
       const body = `ulimit -c 0\nulimit -d 800000\nexec "${join(dirname(binary.path), 'codex-code-mode-host')}"`;
       const r = await turn({ model: 'gpt-6-sol', script: `await tools.lookup({ q: "before" });\n${OOM}`, more: ['text("one")', LOOKUP_JS], run: binDir(`lost-${++dirs}`, body) });
       completed(r);
