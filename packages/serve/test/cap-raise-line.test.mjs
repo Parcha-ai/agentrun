@@ -98,7 +98,9 @@ async function paused(t, harness, during, cap = 0.2, checked = false, late = fal
   let unread = late;
   await up(late ? (opened) => {
     const [commands, journalOf] = [opened.commands.bind(opened), opened.journal.bind(opened)];
-    opened.commands = async (...args) => (await commands(...args)).filter((command) => !unread || command.kind !== "steer");
+    const [seen, commandsOf] = [(command) => !unread || command.kind !== "steer", opened.commandsOf.bind(opened)];
+    opened.commands = async (...args) => (await commands(...args)).filter(seen);
+    opened.commandsOf = async (runs) => new Map([...(await commandsOf(runs))].map(([run, rows]) => [run, rows.filter(seen)]));
     opened.journal = (claim) => { const journal = journalOf(claim), commit = journal.commit.bind(journal);
       journal.commit = async (batches, ...rest) => { const done = await commit(batches, ...rest); unread &&= !JSON.stringify(batches).includes(`"kind":"${KINDS.budget}"`); return done; };
       return journal;
@@ -462,12 +464,17 @@ const rows = {
     assert.ok(raw.indexOf("Call it off.") < raw.indexOf("Waiting words."), raw);
   },
   "c: a waiting message a Stop withdrew is as if it never came": async (at) => {
+    // One Stop ends a run whose message was left untaken as its turn stopped: named, so nothing can open it again. pi's
+    // runner is handed no such late message here, so its first Stop is of a paused run with none.
+    const first = at.harness === "pi" ? [] : ["withdrawn_by_stop"];
+    await at.until(async () => (await at.state()) === "parked", "parked");
     await at.stop();
+    assert.deepEqual([(await at.read()).refused_messages.map((each) => each.code), (await at.read()).cost.usd, at.posts().length, (await at.raise()).status], [first, at.spent, at.asked, 409]);
     await at.send("Withdrawn words.");
     await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
     await at.stop();
-    await at.until(async () => (await at.read()).refused_messages?.length === 1, "named as not run");
-    assert.deepEqual((await at.read()).refused_messages.map((each) => each.code), ["withdrawn_by_stop"]);
+    await at.until(async () => (await at.read()).refused_messages?.length === first.length + 1, "named as not run");
+    assert.deepEqual((await at.read()).refused_messages.map((each) => each.code), [...first, "withdrawn_by_stop"]);
     assert.equal((await at.raise()).status, 409);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     assert.equal(at.posts().length, at.asked);
@@ -475,7 +482,7 @@ const rows = {
     await at.until(async () => (await at.state()) === "parked", "back at the cap");
     assert.equal((await at.raise()).status, 200);
     await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Later words\./ });
-    assert.ok(!at.posts().at(-1).raw.includes("Withdrawn words."));
+    assert.ok(!at.posts().some((post) => post.raw.includes("Withdrawn words.") || post.raw.includes("Call it off.")));
   },
   "d5: a cancel while the message waits: named as not run once, never started": async (at) => {
     await at.stop();
@@ -560,6 +567,6 @@ const rows = {
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
   for (const [name, row] of Object.entries(rows)) {
-    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^(e[23]?|b2):/.test(name) ? "Call it off." : undefined, name.startsWith("row 3:") ? 0.001 : undefined, name.startsWith("CHECKED"), name.startsWith("e3:"))));
+    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^(e[23]?|b2):/.test(name) || (harness !== "pi" && name.startsWith("c: a waiting")) ? "Call it off." : undefined, name.startsWith("row 3:") ? 0.001 : undefined, name.startsWith("CHECKED"), name.startsWith("e3:") || (harness !== "pi" && name.startsWith("c: a waiting")))));
   }
 }

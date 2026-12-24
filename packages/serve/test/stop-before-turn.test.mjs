@@ -139,7 +139,7 @@ const CASES = [
     run: "stopped", fates: { m1: "withdrawn", m2: "withdrawn" },
   },
   {
-    name: "g2. a run paused at its cap, or on a question, has begun its turn: the stop leaves a waiting message to run",
+    name: "g2. a run on a question has begun its turn: the stop leaves a waiting message to run",
     steps: [{ claim: true }, { entries: [KINDS.turnStart, KINDS.message, KINDS.ask] }, { steer: "m1" }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
     run: "running", fates: { m1: "waiting" },
   },
