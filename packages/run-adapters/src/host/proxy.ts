@@ -119,6 +119,11 @@ export interface ProviderPolicy {
   /** How many characters of an answer's end the proxy keeps for `usageOf`, `filtered` and `cut`: for a policy that reads
    *  its terminal event whole, where a provider repeats the request's instructions and tools in it. Default 64 KiB. */
   usageWindow?: number;
+  /** Whether the text read of an answer, given as `usageOf` is, holds the event that ends it: an answer its client left
+   *  then (Codex leaves at that event, before the provider closes the stream) was finished, not stopped, and is kept for
+   *  the session's next request (`inputAfter`, `cachedAfter`) as one read to its close. Absent: only an answer read to
+   *  its close is kept. */
+  ended?(text: string): boolean;
   /** Whether the provider stopped a completed answer on its content filter (a refusal), read from its text as `usageOf`
    *  reads it, never by matching its words, and from `lineStarts`, the start of each of its last whole lines (16 KiB of
    *  each, for a line longer than the text kept). Absent: the policy cannot tell, and no answer is read as stopped. */
@@ -3207,7 +3212,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const read = !unread && Number.isSafeInteger(billedInput) && billedInput > 0;
         turnSpan.open({ ...(read ? { inputTokens: billedInput, outputTokens: usage.output } : inputTokensMax === undefined ? {} : { inputTokens: inputTokensMax }), ...(calls === undefined ? {} : { calls }) });
       }
-      if (measuring && answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
+      // One its client left is kept only when it had ended (policy.ended): a stopped one never is, as what its provider
+      // holds of it is not known.
+      let finished = answered !== undefined;
+      if (stoppedByClient) try {
+        finished = policy.ended?.(kept) === true;
+      } catch (error) {
+        finished = false;
+        say(`model proxy (${policy.id}): whether the answer its client left had ended could not be read; it is not kept`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+      if (measuring && finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
         billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body } : {}) });
         if (billed.size > BILLED_KEPT) billed.delete(billed.keys().next().value as string);

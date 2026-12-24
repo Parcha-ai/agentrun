@@ -263,18 +263,9 @@ function cutEnd(text: string): string | undefined {
   return last === undefined || last.startsWith("data:") ? undefined : last;
 }
 
-/**
- * The value of `key` in the response an answer ends with: a stream's `response.completed` (or `response.incomplete`),
- * each `data:` line parsed on its own, or a whole JSON body's. The proxy keeps only the first and last 64 KiB of a long
- * answer, and the completed event carries the whole response (its tools and encrypted reasoning), so its line can be cut
- * at the window's start: then the last `"<key>": {` in the text, whatever its spacing (the kernel's `lastObjectOf`: the
- * response's, which a JSON string cannot contain unescaped), is read as one JSON object. The usage is looked for in all the text kept; `tool_usage` only in the cut end
- * of the last event (`cutEnd`), since the events before the terminal one carry a `tool_usage` of their own (a count of
- * 0 as the response starts). No completed event, or no `key` in it, is undefined.
- */
-function endValue(text: string, key: "usage" | "tool_usage"): unknown {
-  let found: unknown;
-  let ended = false;
+/** The last `response.completed` (or `response.incomplete`) event among the text's whole `data:` lines, or undefined. */
+function paidEnd(text: string): Record<string, unknown> | undefined {
+  let end: Record<string, unknown> | undefined;
   for (const line of text.split("\n")) {
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
@@ -285,12 +276,31 @@ function endValue(text: string, key: "usage" | "tool_usage"): unknown {
     } catch {
       continue; // a line the window cut
     }
-    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) {
-      ended = true;
-      found = isPlain(event.response) ? event.response[key] : undefined;
-    }
+    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) end = event;
   }
-  if (ended) return found;
+  return end;
+}
+
+/** Whether a stream's text holds the event that ends it: read whole, or, for one the window cut, by the usage in its own
+ *  cut end, which no other event carries. */
+export function ended(text: string): boolean {
+  if (paidEnd(text)) return true;
+  const cut = cutEnd(text);
+  return cut !== undefined && lastObjectOf(cut, "usage") !== undefined;
+}
+
+/**
+ * The value of `key` in the response an answer ends with: a stream's `response.completed` (or `response.incomplete`),
+ * each `data:` line parsed on its own, or a whole JSON body's. The proxy keeps only the first and last 64 KiB of a long
+ * answer, and the completed event carries the whole response (its tools and encrypted reasoning), so its line can be cut
+ * at the window's start: then the last `"<key>": {` in the text, whatever its spacing (the kernel's `lastObjectOf`: the
+ * response's, which a JSON string cannot contain unescaped), is read as one JSON object. The usage is looked for in all the text kept; `tool_usage` only in the cut end
+ * of the last event (`cutEnd`), since the events before the terminal one carry a `tool_usage` of their own (a count of
+ * 0 as the response starts). No completed event, or no `key` in it, is undefined.
+ */
+function endValue(text: string, key: "usage" | "tool_usage"): unknown {
+  const end = paidEnd(text);
+  if (end) return isPlain(end.response) ? end.response[key] : undefined;
   const whole = text.trimStart();
   if (whole.startsWith("{")) {
     try {
@@ -580,6 +590,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       const usage = tokensOf(text, body);
       return usage && { ...usage, billing: "plan" as const };
     } : tokensOf,
+    ended,
     ...(plan ? { finalError: planLimitOf } : {}),
     filtered,
     cut,
