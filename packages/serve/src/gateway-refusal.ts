@@ -66,7 +66,9 @@ export function refusalsOfTurn() {
       if (kept) return { refusal: kept };
       // A turn that heard one and ended with no words may have ended on it: not known.
       const wordless = end.state === "failed" && (!end.summary || isNoAnswerEnd(end.summary));
-      if (!sawWholeTurn || (heardAny && (wordless || says(REFUSAL_OVER) || says(REFUSAL_BLOCKED)))) return undefined;
+      // Nor may one no later request passed: a harness that words a failed end itself may mean it.
+      const unpassed = end.state === "failed" && held.size > 0;
+      if (!sawWholeTurn || unpassed || (heardAny && (wordless || says(REFUSAL_OVER) || says(REFUSAL_BLOCKED)))) return undefined;
       return { refusal: null };
     },
   };

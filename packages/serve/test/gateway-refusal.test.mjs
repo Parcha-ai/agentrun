@@ -332,7 +332,8 @@ test("a turn's refusal is cleared by a later answer of the same conversation alo
   assert.deepEqual(turn(heard(main), heard(child, "child"), sent("child")).record(ended, true), { refusal: main });
   assert.equal(turn(heard(main), sent()).record(ended, true), undefined, "nothing held, and the end says a refusal");
   assert.deepEqual(turn(heard(main), sent()).record(says("another error"), true), { refusal: null });
-  assert.deepEqual(turn(heard(main)).record(says("another error"), true), { refusal: null });
+  assert.equal(turn(heard(main)).record(says("another error"), true), undefined, "no later request passed the refusal: a harness's own words for it say nothing");
+  assert.deepEqual(turn(heard(main)).record(says("another error", "stopped"), true), { refusal: null }, "a stop of a run that heard one");
   assert.deepEqual(turn(sent()).record(ended, true), { refusal: null }, "the turn heard none");
   assert.equal(turn(sent()).record(ended, false), undefined, "a resumed turn that heard none");
   assert.equal(turn(heard(main), sent()).record(says("another error"), false), undefined);
@@ -344,7 +345,9 @@ test("an end with no words of its own is judged on this turn's model error, and 
   const noAnswer = { state: "failed", summary: noAnswerEnd("failed") };
   const heard = () => { const refusals = refusalsOfTurn(); refusals.heard(main); return refusals; };
   assert.deepEqual(await refusalRecordOf(heard(), noAnswer, true, async () => REFUSAL_OVER), { refusal: main });
-  assert.deepEqual(await refusalRecordOf(heard(), noAnswer, true, async () => "another error"), { refusal: null });
+  const passed = heard();
+  passed.sent();
+  assert.deepEqual(await refusalRecordOf(passed, noAnswer, true, async () => "another error"), { refusal: null }, "a later request passed it");
   assert.equal(await refusalRecordOf(heard(), noAnswer, true, async () => { throw new Error("the journal did not read"); }), undefined);
   const error = (errorMessage) => ({ kind: "pi.assistant", model: [{ stopReason: "error", errorMessage }] });
   assert.equal(piTurnError([error("first"), { kind: KINDS.end }]), undefined, "an earlier turn's error");
