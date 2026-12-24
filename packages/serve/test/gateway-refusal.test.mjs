@@ -393,6 +393,18 @@ test("pi: a journal that does not read at the end leaves the field off, and the 
   assert.ok(!("gateway_refusal" in run), JSON.stringify(run));
 });
 
+test("a turn that heard a refusal and ends with no words has no record, never null", async () => {
+  const main = gatewayRefusalOf("Budget has been exceeded! Key=main");
+  const heard = () => { const refusals = refusalsOfTurn(); refusals.heard(main); refusals.sent(); return refusals; };
+  for (const summary of [noAnswerEnd("failed"), noAnswerEnd("interrupted"), "", undefined]) {
+    assert.equal(heard().record({ state: "failed", summary }, true), undefined, String(summary));
+    assert.equal(await refusalRecordOf(heard(), { state: "failed", summary }, true, async () => undefined), undefined, String(summary));
+    assert.deepEqual(refusalsOfTurn().record({ state: "failed", summary }, true), { refusal: null }, "a turn that heard none");
+  }
+  assert.deepEqual(heard().record({ state: "failed", summary: "another error" }, true), { refusal: null });
+  assert.deepEqual(heard().record({ state: "ended" }, true), { refusal: null }, "a completed end");
+});
+
 test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const at = await behindGateway(t, "claude-agent", { runnerTiming: { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500 } });
   let asked = 0, gate;

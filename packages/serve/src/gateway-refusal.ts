@@ -1,6 +1,7 @@
 // The model gateway's refusal of a run's request (run-adapters proxy.ts gatewayKeyRefusalOf), for a run whose starter
 // asked for it: the run's end or wait says one fixed sentence in place of the gateway's words, and the facts in them are
 // kept apart, served as `gateway_refusal` on that starter's read of the run alone.
+import { isNoAnswerEnd } from "./runner/loop-contract.js";
 import { type GatewayRefusal, GATEWAY_REFUSAL_NAME_CHARS, gatewayRefusalAskedKey, gatewayRefusalFieldsOf, gatewayRefusalKey } from "./store/gateway-refusal-mark.js";
 import type { Store } from "./store/store.js";
 
@@ -56,13 +57,16 @@ export function refusalsOfTurn() {
       held.set(conversation, refusal);
     },
     /** What the end's commit records: the newest held refusal the end or wait says; else null, "the turn was refused
-     *  nothing that ends it", for a turn seen whole that either heard none or says no refusal; else nothing. */
+     *  nothing that ends it", for a turn seen whole that either heard none or ends in words that say no refusal; else
+     *  nothing. */
     record(end: { readonly state: string; readonly summary?: string; readonly modelKeySpent?: { readonly said: string } }, sawWholeTurn: boolean): { refusal: GatewayRefusal | null } | undefined {
       // A completed end says no refusal: a run that completes and quotes the sentence was not ended by one.
       const says = (sentence: string) => end.state !== "ended" && !!(end.summary?.includes(sentence) || end.modelKeySpent?.said.includes(sentence));
       const kept = [...held.values()].reverse().find((refusal) => says(refusalSentence(refusal)));
       if (kept) return { refusal: kept };
-      if (!sawWholeTurn || (heardAny && (says(REFUSAL_OVER) || says(REFUSAL_BLOCKED)))) return undefined;
+      // A turn that heard one and ended with no words may have ended on it: not known.
+      const wordless = end.state === "failed" && (!end.summary || isNoAnswerEnd(end.summary));
+      if (!sawWholeTurn || (heardAny && (wordless || says(REFUSAL_OVER) || says(REFUSAL_BLOCKED)))) return undefined;
       return { refusal: null };
     },
   };
