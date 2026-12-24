@@ -178,6 +178,20 @@ test("a run woken with no command waits for its wake", async (t) => {
   assert.equal((await f.claim()).from, "parked");
 });
 
+test("a message, then a wake, in one wait share its one time", async (t) => {
+  const f = await fixture(t);
+  await parked(f);
+  await f.store.command("run-1", { kind: "steer", body: { content: "an answer" } });
+  const until = (await f.mark()).until;
+  f.clock.now += 60_000;
+  await f.there(OLD);
+  assert.equal(await f.store.runs.wake("run-1"), true);
+  const run = await f.store.runs.get("run-1");
+  assert.deepEqual([(await f.mark()).until, run.backoffUntil, run.wakeAt], [until, until, until]);
+  f.left();
+  assert.equal((await f.claim()).from, "parked");
+});
+
 test("a stop makes nothing wait, and an earlier runner never takes a waiting run for one", async (t) => {
   const f = await fixture(t);
   await f.start();
