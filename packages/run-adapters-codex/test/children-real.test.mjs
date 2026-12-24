@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { AppServer } from '../dist/app-server.js';
 import { findCodex } from '../dist/binary.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 
@@ -416,9 +417,13 @@ for (const model of [CODE, CLASSIC]) {
   test(`${model}: a call of a sub-agent still waiting to run when it is interrupted is not run`, { skip, timeout: 60_000 }, async (t) => {
     let calling;
     const called = new Promise((resolve) => (calling = resolve));
+    // The interrupt comes once Codex has asked for both calls, however slow the machine: before that, Codex drops the second
+    // one itself, and there is no call waiting.
+    const asked = t.mock.method(AppServer.prototype, 'answer').mock;
+    const both = () => asked.calls.filter((one) => one.arguments[0].method === 'item/tool/call').length === 2;
     const w = world(t, model, async (who, k) => {
       if (who !== ROOT) return model === CODE ? [{ type: 'custom_tool_call', name: 'exec', input: 'await Promise.all([tools.lookup({ q: "x" }), tools.lookup({ q: "y" })])' }] : [lookupBy(model, 'x'), lookupBy(model, 'y')];
-      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, await until(both), [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
     }, { call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
     const a = await w.open_();
     await a.send('go');
