@@ -152,3 +152,63 @@ test("a child abort reaches the runner's pending result check over the run chann
   await loop.start(claim);
   assert.deepEqual(seen, [["run", true, false], "read stopped"]);
 });
+
+test("only an explicit command grant from the runner enables a child's command tokens", () => {
+  for (const commandGrants of [undefined, false, "true", 1, {}]) {
+    assert.equal(depsOf({ ...init, commandGrants }).commandGrants, false);
+  }
+  assert.equal(depsOf({ ...init, commandGrants: true }).commandGrants, true);
+});
+
+test("strict command grants survive a filtered child environment and the runner refuses direct token requests", { timeout: 30_000 }, async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { childLoops } = await import("../dist/runner/run-child-host.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { sealRunLaunch } = await import("../dist/store/seal.js");
+  const { onePasswordFixture } = await import("./fixtures/onepassword.mjs");
+  const { leaseFor, dropLease } = await import("../dist/onepassword/lease.js");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const { store, dir: data } = await storeOn(t);
+  const hook = await hookServer(t);
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  t.after(besideLearningJudge(data, { url: hook.url, secret: mintSecret() }));
+  const sealKey = Buffer.alloc(32);
+  const vault = onePasswordFixture(data);
+  await store.agents.create({ id: "agent", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: ["bash"] } });
+  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, {
+    body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" }, harness: "pi", github: "operator" }),
+    sealed: sealRunLaunch(sealKey, "run", { onepassword: vault.token }),
+  });
+  const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
+  t.after(() => dropLease(claim));
+  const child = `
+    import { Socket } from "node:net";
+    import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+    import { childDeps } from ${JSON.stringify(new URL("../dist/runner/run-child-deps.js", import.meta.url).href)};
+    delete process.env.AGENTRUN_COMMAND_GRANTS;
+    const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+    channel.expose("loop", async (method, [init]) => {
+      if (method !== "start") return;
+      const held = channel.remote("held");
+      const deps = childDeps(init, {}, {}, held, channel);
+      return { state: "interrupted", sent: init.commandGrants, allowed: deps.commandGrants,
+        github: !!(await held.githubToken()), vault: !!(await held.runOnePassword()) };
+    });
+  `;
+  const deps = { store, data, sealKey, env: { AGENTRUN_COMMAND_GRANTS: "strict", AGENTRUN_1PASSWORD_FAKE: vault.path } };
+  const redact = heldRedactor(text => text);
+  const argv = [process.execPath, "--input-type=module", "-e", child];
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "test" }, log: () => {}, argv })({
+    signal: t.signal, journal: c => store.journal(c), flush: async () => {},
+    delivered: Promise.resolve(), redact,
+  });
+  assert.deepEqual(await loop.start(claim), { state: "interrupted", sent: false, allowed: false, github: false, vault: false });
+  assert.equal(hook.got.some(ask => ask.sent.kind === "github_token"), false);
+  assert.ok(!redact(vault.token).includes(vault.token), "the runner still redacts the token");
+  const ref = "op://Shared/Sentry/credential";
+  const values = await leaseFor(claim, deps).grant([ref]);
+  assert.deepEqual(values.get(ref), { value: vault.values.shared });
+});

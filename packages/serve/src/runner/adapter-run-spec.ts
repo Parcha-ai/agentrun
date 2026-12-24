@@ -128,6 +128,7 @@ import { withRunToken } from "../onepassword/run-token.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
+import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { bindDirectWeb } from "../web-run.js";
 import { recoverDirectCuts, flushDirect, directFor, type DirectDeps } from "../direct-tools.js";
@@ -238,6 +239,8 @@ export interface AdapterSpecDeps extends DirectDeps {
    *  the run's own process (run-child.ts): taken as it is there, never capped again on settings read later, so the run's
    *  tools and the keys it was handed are of one reading. Absent: the claim caps its launch itself. */
   readonly claimedPlane?: RunLaunch["plane"];
+  /** The runner's decision for a child process. In-process claims read the runner's environment directly. */
+  readonly commandGrants?: boolean;
   /** The claim's run row and revision as its runner read them at the claim (run-child-host.ts), handed to the run's own
    *  process with its start (run-child.ts): its loop's choice and its spec take them from here (runAndRevision), never
    *  over the channel again. Absent: each reads them from the store. */
@@ -932,8 +935,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // there is none. Held from the fetch's start, so the release (after the tools' end) removes it however the claim ends; a
   // person's stop ends the fetch at once (run.stopped). On an Archil region with no serverless exec (noExec) the disk runs
   // no command: the checkout waits for the run's computer (below, checkoutWhereNoExec).
-  // A run told it can push its branch: one its operator hands a GitHub token (github: operator), with no bash policy.
-  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && bashPolicyOf(body.toolSettings) === undefined };
+  // Advertise a push only when the shell can receive the operator token.
+  const bashPolicy = bashPolicyOf(body.toolSettings);
+  const commandGrants = deps.commandGrants ?? commandGrantsAllowed(deps.env, bashPolicy);
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && commandGrants };
   let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   mark("child.checkout", at);
@@ -1043,19 +1048,14 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   leaves = computer.keeps !== undefined;
   const loopComputer = loopComputerOf(computer.computer, computer.held, computer.port?.bind(computer));
   const heldComputer = heldSpecOf(launch, loopComputer);
-  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
-  const bashPolicy = bashPolicyOf(body.toolSettings);
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  // A run whose operator gives its GitHub token (launch.github, operator-github.ts): each shell command is handed it,
-  // asked as the command starts, and every token the claim was handed is revoked at its release.
+  // Hold the claim's credentials independently of whether a command may receive them.
   const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
   holds.hold({ github });
-  // The run's own 1Password token as the claim started (onepasswordAtClaim): carried into the run's redactor before its
-  // tools exist, then handed to each shell command beside GitHub's, as OP_SERVICE_ACCOUNT_TOKEN.
   const onepassword = await onepasswordAtClaim;
-  const commandEnv = withRunToken(github?.commandEnv, onepassword);
+  const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
   const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;

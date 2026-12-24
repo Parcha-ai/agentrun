@@ -79,7 +79,7 @@ const FAKE_ARCHIL = "fake-test-key-archil-op-0001";
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_UPLOAD_RETENTION"];
 
 /** A Mode 2 server apart from its runner, with a launch hook whose host mints each run's token at the fake GitHub. */
-async function split(t, { childRuns } = {}) {
+async function split(t, { childRuns, envWith } = {}) {
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["ARCHIL_API_KEY", ...UNSET]);
   const github = await startFauxGitHub();
   t.after(() => github.close());
@@ -112,13 +112,33 @@ async function split(t, { childRuns } = {}) {
     await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
   });
   await saveArchilSettings(store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-  runner = await startInProcessRunner(data, { faux: FAUX_CALLS, mcpOwn: server.own, ownData: runnerData, githubApi: github.url, archil: { makeDisk: diskOf, control: archilControl }, ...(childRuns ? { childRuns } : {}) });
+  runner = await startInProcessRunner(data, { envWith, faux: FAUX_CALLS, mcpOwn: server.own, ownData: runnerData, githubApi: github.url, archil: { makeDisk: diskOf, control: archilControl }, ...(childRuns ? { childRuns } : {}) });
   const api = client(server.baseUrl, server.token);
   assert.equal((await api("PUT", "/settings/tools", { bash: { permission: "allow" } })).status, 200);
   return { api, store, hook, secret, github, minted, disks, data };
 }
 
 for (const [name, childRuns] of [["in the runner's process", undefined], ["in a run's own process", {}]]) {
+  test(`strict command grants ${name}: bash receives neither service token and never asks the hook`, { timeout: 180_000 }, async (t) => {
+    const { api, hook, store } = await split(t, { childRuns, envWith: { AGENTRUN_COMMAND_GRANTS: "strict" } });
+    assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);
+    // The dev package can predate the release floor for accepting onepassword_token.
+    const { RUN_ONEPASSWORD_FLOOR } = await import("../dist/runner/presence.js");
+    const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
+    const runner = await until(async () => (await store.runners.live(RUNNER_STALE_MS))[0], 15_000, "runner presence");
+    await store.runners.put({ ...runner, version: RUN_ONEPASSWORD_FLOOR });
+    const command = 'echo "grants=[${GH_TOKEN+git}${GH_PROMPT_DISABLED+prompt}${GIT_CONFIG_VALUE_1+helper}${OP_SERVICE_ACCOUNT_TOKEN+vault}]"';
+    const input = { content: `Email calls: ${JSON.stringify([["bash", { command }]])}` };
+    const started = await whenFree(() => api("POST", "/agents/builder/runs", { input, github: "operator", onepassword_token: randomBytes(32).toString("hex") }));
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const id = started.body.run_id;
+    await follow(api, id, ["completed", "failed"], { deadlineMs: 120_000 });
+    const view = (await api("GET", `/runs/${id}`)).body;
+    assert.equal(view.status, "completed", JSON.stringify(view));
+    assert.match(view.result.final_answer, /grants=\[\]/);
+    assert.equal(hook.got.some((ask) => ask.sent.kind === "github_token"), false);
+  });
+
   test(`Mode 2, runner apart, ${name}: the bash command gets the operator's token through the relay; the timeline and journal hold none of it; the release revokes it at GitHub`, { timeout: 180_000 }, async (t) => {
     const { api, hook, secret, github, minted, disks, data } = await split(t, { childRuns });
     assert.equal((await whenFree(() => api("POST", "/agents", agent("builder", { harness: "pi", tools: ["bash"] })))).status, 201);

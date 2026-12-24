@@ -1157,9 +1157,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  arguments, once it would run, and runs only on the host's allow. Only on a server with a launch hook, which its
        *  answer says (the capabilities route); false here, where no server's options are read. */
       tool_quota_check: false as boolean,
-      /** A run's start takes `github: "operator"` (githuboperator/1, runner/operator-github.ts): each shell command of the
-       *  run is handed a GitHub installation token the launch hook's host gives for the run, in that command's environment
-       *  alone. Only on a server with a launch hook, which its answer says (the capabilities route); false here. */
+      /** A run's start takes `github: "operator"` (githuboperator/1, runner/operator-github.ts): the runner may request a
+       *  GitHub installation token from the host. Only on a server with a launch hook, which its answer says (the capabilities route); false here. */
       github_operator: false as boolean,
       /** A run's start takes `model_access` (modellogin/1, model-access.ts): its model requests go on a model login its host
        *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
@@ -1176,7 +1175,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  says (the capabilities route); false here. */
       model_login_store: false as boolean,
       /** A run's start and a message take `onepassword_token` (runonepassword/1, onepassword/run-token.ts): the run's own
-       *  1Password service account token, sealed with its launch and handed to each of its shell commands as
+       *  1Password service account token, sealed with its launch and by default handed to its shell commands as
        *  OP_SERVICE_ACCOUNT_TOKEN. The capabilities route answers it against the live runners' builds (runner/presence.ts
        *  runOnePasswordKnown), as run_tool_denies. */
       run_onepassword: true as boolean,
@@ -4115,7 +4114,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     issues.push(...ceilingIssues(body, capOfBody(body), body.pane === undefined ? undefined : 0));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
-    if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": each shell command of the run is handed a GitHub installation token the launch hook's host gives for the run. Absent: no command is handed one.` });
+    if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": the runner can ask the launch hook's host for a GitHub installation token. Omit github to skip this grant.` });
     else if (body.github === GITHUB_OPERATOR && !options.launchHook) issues.push({ field: "github", reason: "not_allowed", message: `github "${GITHUB_OPERATOR}" asks the launch hook's host for the run's GitHub token, and this server has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}).`, fix: `Remove github, or start the run on a server with a launch hook (capabilities.features.github_operator).` });
     // A model login its host supplies (modellogin/1, model-access.ts): its shape, this server's host and isolation (its
     // runners' where it has none of its own: the route's check, run-create.ts), and

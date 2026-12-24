@@ -154,6 +154,13 @@ export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
   PI_CODING_AGENT_DIR: "@earendil-works/pi-coding-agent",
 };
 
+/** Only the runner can enable automatic GitHub and 1Password command grants. Unset preserves existing deployments.
+ *  Strict and unrecognized settings withhold both, as does any bash policy. Trusted operations use the claim directly. */
+export function commandGrantsAllowed(env: NodeJS.ProcessEnv, bashPolicy: string | undefined): boolean {
+  const policy = env.AGENTRUN_COMMAND_GRANTS;
+  return bashPolicy === undefined && (policy === undefined || policy === "legacy");
+}
+
 /** Every name a run's process is started with, where its runner has it. */
 export const RUN_ENV_NAMES: ReadonlySet<string> = new Set([...PROCESS_ENV, ...LOCALE_ENV, ...AGENTRUN_ENV, ...READ_SETTINGS, ...Object.keys(PACKAGE_SETTINGS)]);
 
