@@ -32,7 +32,7 @@ async function journalRows(data, runId) {
 }
 
 /** With `checked`, the server has the message check on (message-check.ts): `hook` is its host, which allows all. */
-async function paused(t, harness, during, cap = 0.2, checked = false) {
+async function paused(t, harness, during, cap = 0.2, checked = false, late = false) {
   const hook = checked ? await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ verdict: "allow" }))) : undefined;
   const checking = hook ? { launchHook: { url: hook.url, secret: mintSecret() }, messageCheck: true, accounts: true, openSetup: true } : {};
   await serverStoreOnTarget();
@@ -94,7 +94,16 @@ async function paused(t, harness, during, cap = 0.2, checked = false) {
     for (const one of lost) await one();
   });
   t.after(down);
-  await up();
+  /** With `late`, the runner reads the message only once the pause is in the journal: handed to a turn that is stopping. */
+  let unread = late;
+  await up(late ? (opened) => {
+    const [commands, journalOf] = [opened.commands.bind(opened), opened.journal.bind(opened)];
+    opened.commands = async (...args) => (await commands(...args)).filter((command) => !unread || command.kind !== "steer");
+    opened.journal = (claim) => { const journal = journalOf(claim), commit = journal.commit.bind(journal);
+      journal.commit = async (batches, ...rest) => { const done = await commit(batches, ...rest); unread &&= !JSON.stringify(batches).includes(`"kind":"${KINDS.budget}"`); return done; };
+      return journal;
+    };
+  } : undefined);
   const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: cap }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const message = (runId, content, more = {}) => server.api("POST", `/runs/${runId}/messages`, { content, model_key: KEY, ...more });
@@ -112,6 +121,8 @@ async function paused(t, harness, during, cap = 0.2, checked = false) {
     await working.arrived;
     const sent = await message(runId, during);
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    // The run takes it while it works, not as its turn stops.
+    for (let i = 0; !late && i < 400 && !(await server.store.commands(runId, 0)).some((command) => command.kind === "steer" && command.takenAt !== null); i++) await new Promise((resolve) => setTimeout(resolve, 25));
     working.release();
   }
   const read = async () => (await server.api("GET", `/runs/${runId}`)).body;
@@ -385,6 +396,22 @@ const rows = {
     assert.equal((await at.raise()).status, 200);
     await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
   },
+  "LOST AT A SMALL RAISE: a runner lost at its entry, on a stopped run's message, leaves the message waiting": async (at) => {
+    await at.stop(), await at.down(), await at.send("Call it off.");
+    assert.equal((await at.raise(0.21)).status, 200);
+    await at.upToDie(KINDS.raise);
+    await at.up();
+    await waitsUnderTooSmall(at);
+  },
+  "LOST AT A SMALL RAISE, PARKED: the same where the run already waited at its cap": async (at) => {
+    await at.stop(), await at.send("Call it off.");
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    await at.down();
+    assert.equal((await at.raise(0.21)).status, 200);
+    await at.upToDie(KINDS.raise);
+    await at.up();
+    await waitsUnderTooSmall(at);
+  },
   "SMALL CAP: a message naming a cap still too small waits, and the next good raise runs it once": async (at) => {
     await at.stop();
     await at.send("Call it off.", { max_cost_usd: 0.21 });
@@ -514,6 +541,12 @@ const rows = {
     // A CLI's follow-up may be sent twice after a lost runner (never lost); pi's submission is placed once.
     assert.ok(at.lines() >= 1 && at.lines() <= (at.harness === "pi" ? 1 : 2), `${at.lines()} lines`);
   },
+  "e3: a message handed over as the turn stops at its cap waits, and the raise's turn is it": async (at) => {
+    await at.until(async () => (await at.state()) === "parked", "parked");
+    assert.equal((await at.raise()).status, 200);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+    assert.equal(at.posts().at(-1).raw.split("Call it off.").length - 1, 1);
+  },
   "f: pause, Stop, raise, no message: nothing starts": async (at) => {
     await at.stop();
     const raised = await at.raise();
@@ -525,6 +558,6 @@ const rows = {
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
   for (const [name, row] of Object.entries(rows)) {
-    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^(e2?|b2):/.test(name) ? "Call it off." : undefined, name.startsWith("row 3:") ? 0.001 : undefined, name.startsWith("CHECKED"))));
+    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^(e[23]?|b2):/.test(name) ? "Call it off." : undefined, name.startsWith("row 3:") ? 0.001 : undefined, name.startsWith("CHECKED"), name.startsWith("e3:"))));
   }
 }

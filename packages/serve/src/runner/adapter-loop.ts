@@ -1375,6 +1375,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       turnInput.enqueue(command, placeSteer);
       return { taken: true };
     }
+    // Handed to a turn that is stopping at its cap, a CLI may never record it: it waits for the raise.
+    if (pausing) return { later: "the run is parking at its cap: the message waits for the raise" };
     if (raiseWaiting) {
       raiseWaiting.push(command);
       return { taken: true };
@@ -3489,15 +3491,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // A feedback round an earlier claim took (feedbackNow): its words are this claim's turn, never the job's input.
         let followedUp = feedbackNow !== undefined;
-        if (heldAtCap) {
+        // So does a claim taking over after a raise's entry: its runner may have been lost before that raise was judged.
+        const waitsOn = heldAtCap ?? (raiseWaiting && !raising.resuming && lastRootStep(foundEntries)?.kind === KINDS.raise ? (foundEntries.findLast((each) => each.kind === KINDS.budget)?.data as BudgetData | undefined) : undefined);
+        if (waitsOn) {
           await deps.delivered;
           const { reason } = loopStop.snapshot;
-          if (reason?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(reason.cancel), [reason.commandId], await cutRows(claim, spec, "stopped"));
+          if (heldAtCap && reason?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(reason.cancel), [reason.commandId], await cutRows(claim, spec, "stopped"));
           // A raise sent before this claim is in by now: judged again. From here a raise row waits for the next claim.
-          const cap = raising.capUsd ?? raisedCapUsd ?? heldAtCap.pending.cap_usd;
-          if (short(cap, heldAtCap)) {
+          const cap = raising.capUsd ?? raisedCapUsd ?? waitsOn.pending.cap_usd;
+          if ((heldAtCap || raiseWaiting?.length) && short(cap, waitsOn)) {
             pausing = true;
-            return await parkAtCap(harness, root, gate, { ...heldAtCap, pending: { ...heldAtCap.pending, cap_usd: cap }, again: true }, "cap");
+            return await parkAtCap(harness, root, gate, { ...waitsOn, pending: { ...waitsOn.pending, cap_usd: cap }, again: true }, "cap");
           }
           await raiseLanding; // the turn's first request is judged under a raise still being written here
         }
