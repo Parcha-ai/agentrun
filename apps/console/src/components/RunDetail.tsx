@@ -368,6 +368,12 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           )}
           {refused && refused.id !== approval?.id && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {refused.text}</p>}
           {askRefused && askRefused.at !== ask?.asked_at && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {askRefused.text}</p>}
+          {!!run.refused_messages?.length && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
+              <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (
+                <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
+                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
+          )}
           {approval ? <ApprovalCard key={approval.id} pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} />
             : ask ? <ComputerAskCard key={askKey} ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} />

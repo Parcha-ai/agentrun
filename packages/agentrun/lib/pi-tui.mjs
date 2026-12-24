@@ -577,6 +577,7 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   };
   pausing?.({
     asleep: () => screen.asleep,
+    told: (line) => screen.say(line, "error"),
     looking: () => {
       const at = turn;
       return (answer) => {

@@ -13,7 +13,7 @@ import { GROK_PROGRAMS, GROK_VERSION, pinnedGrok, requirementsAllow } from "../l
 import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leader.mjs";
 import { RUN_PAUSED } from "../lib/pane.mjs";
 import { unseen } from "../lib/run-line.mjs";
-import { BIN, dialed, gone, quiet, said, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
+import { BIN, dialed, gone, quiet, said, saysRefused, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const OWN = "the person's";
@@ -227,7 +227,7 @@ test("a machine whose own requirements set Grok's sandbox is refused: they would
  *  ended, when it can start itself  */
 const FAKE_GROK = `
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 const at = (name) => new URL(name, import.meta.url);
 const [self, ...args] = process.argv.slice(2);
@@ -247,8 +247,9 @@ else {
   let held = "";
   socket.on("data", (chunk) => {
     held += chunk.toString("latin1");
+    if (mode === "stay" && existsSync(at("saw.json"))) appendFileSync(at("drawn"), chunk);
     if (mode === "ask" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw(), acp(2, "session/prompt", { prompt: [{ type: "text", text: "hello" }] });
-    else if (mode === "stay" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw();
+    else if (mode === "stay" && /\\\\"id\\\\":1,/.test(held)) (held = ""), saw(), acp(3, "initialize", {}); // it asks more once open, and is live from then
     else if (/\\\\"id\\\\":2,/.test(held)) process.exit(0);
   });
   socket.on("error", () => writeFileSync(at("agent"), "inside")).on("close", () => existsSync(self) && spawnSync(self, ["agent", "leader"]));
@@ -323,4 +324,11 @@ test("the guard killed alone, or the run ended: the command ends Grok, says how 
     if (which === "run") assert.match(out.err, /run run-7 ended \(completed\): its Grok Build session with it/);
     clean();
   }));
+});
+
+test("a message the run did not take is said in Grok once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const drawn = () => (saw() ? (existsSync(join(dir, "drawn")) ? readFileSync(join(dir, "drawn"), "utf8") : "") : undefined);
+  await saysRefused({ seen, drawn, start: () => cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir }) });
 });

@@ -43,6 +43,20 @@ export const RUN_PAUSED = { code: 1000, reason: "the run is paused" };
 export const PAUSED_WORDS = "paused after 10 minutes with nothing to do. A message wakes it.";
 /** Whether run `answer` (GET /runs/{id}), paused before, is paused no more: a message woke it, or it ended. */
 export const wokenOf = (answer) => answer?.status !== undefined && answer.idle_paused !== true;
+/** Reads a run's `refused_messages` for its terminal: called with each read's answer (GET /runs/{id}), it returns a line
+ *  for each message the run did not take since the first read, each said once. The message may be another client's, so a
+ *  line names it by its id, never as one typed here; nothing is sent again. A server that lists none says nothing. */
+export function refusedMessages() {
+  let told;
+  return (answer) => {
+    if (!Array.isArray(answer?.refused_messages)) return [];
+    const listed = answer.refused_messages.filter((one) => typeof one?.message_id === "string" && typeof one.reason === "string");
+    const fresh = told ? listed.filter(({ message_id: id }) => !told.has(id)) : [];
+    told ??= new Set();
+    for (const { message_id: id } of listed) told.add(id);
+    return fresh.map(({ message_id: id, reason }) => `agentrun: message ${spoken(id, 100)} to this run: ${spoken(reason, 500)}`);
+  };
+}
 /** How often a paused run is read while its terminal waits for a person. */
 export const PAUSED_POLL_MS = 10_000;
 

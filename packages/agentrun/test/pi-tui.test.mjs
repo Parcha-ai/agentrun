@@ -527,7 +527,7 @@ async function pausable(t, hub, options = {}) {
   const attach = async ({ wake }) => (wakes.push(wake), hub.attach());
   const on = await tuiOf(t, hub, { attach, pausing: (handle) => (tui = handle), ...options });
   const paused = () => until(async () => (await on.term.screen()).includes(PAUSED_FOOTER), "the paused footer");
-  return { ...on, wakes, paused, read: (answer) => tui.looking()(answer), looking: () => tui.looking() };
+  return { ...on, wakes, paused, told: (line) => tui.told(line), read: (answer) => tui.looking()(answer), looking: () => tui.looking() };
 }
 
 test("a run that pauses keeps the TUI: no dial, nothing sent, the typed text kept; Enter with text wakes it and sends the text once it is back", async (t) => {
@@ -711,4 +711,14 @@ test("the footer counts the run's background commands: one, two, none at zero; a
   hub.live({ type: "something_newer", tasks: [{}] });
   await settle();
   assert.equal(await term.screen(), before);
+});
+
+test("a line about a message the run did not take is drawn, and nothing is sent", async (t) => {
+  const hub = await hubOf(t);
+  const { term, told } = await pausable(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  told("agentrun: message m-1 to this run: it did not run.");
+  await until(async () => (await term.screen()).includes("message m-1 to this run: it did not run."), "the line");
+  await settle();
+  assert.deepEqual(hub.got, []);
 });

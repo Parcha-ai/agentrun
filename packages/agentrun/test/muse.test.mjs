@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { MUSE_PROGRAMS, MUSE_VERSION, pinnedMuse } from "../lib/muse.mjs";
 import { MUSE_SPEAKS, NEW_RUN, NO_SHELL, startMuseHost, TEXT_ONLY } from "../lib/muse-host.mjs";
-import { BIN, dialed, gone, quiet, said, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
+import { BIN, dialed, gone, quiet, said, saysRefused, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const OWN = "the person's";
@@ -185,7 +185,7 @@ test("Muse Code comes from its vendor, held to its checksum: kept and run only w
  *  it can, and writes `agent`: worse than the real one, which only says so. */
 const FAKE_MUSE = `
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 const at = (name) => new URL(name, import.meta.url);
@@ -202,6 +202,7 @@ else {
   let held = "";
   socket.on("data", (chunk) => {
     held += chunk;
+    if (mode === "stay" && existsSync(at("saw.json"))) appendFileSync(at("drawn"), chunk);
     if (/"id":1,/.test(held)) (held = ""), saw(), mode === "ask" && ask(2, "turn/start", { commandId: "h", input: [{ type: "text", text: "hello" }] });
     else if (/turn\\/completed/.test(held)) process.exit(0);
   });
@@ -264,4 +265,11 @@ test("the command killed outright, before Muse connects or in the run, or its gu
     await ended;
     clean(tui);
   }));
+});
+
+test("a message the run did not take is said in Muse once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 60_000 }, async (t) => {
+  const { seen, base } = await standIn(t, "muse");
+  const { dir, env, saw } = setUp("stay");
+  const drawn = () => (saw() ? (existsSync(join(dir, "drawn")) ? readFileSync(join(dir, "drawn"), "utf8") : "") : undefined);
+  await saysRefused({ seen, drawn, start: () => cli(env, ["muse", "--agent", "muse", "--base-url", base], { cwd: dir }) });
 });

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { runLocal } from "../lib/cli.mjs";
-import { paneUp } from "../lib/pane.mjs";
+import { paneUp, refusedMessages } from "../lib/pane.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pane-up-test-token-0123456789";
@@ -206,4 +206,16 @@ test("a wait for a session says once why the run's read says it waits, and goes 
   const code = await runLocal(wait(false), ["wait", "--base-url", `http://127.0.0.1:${server.address().port}/v2`], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
   assert.equal(code, 0, said.join(""));
   assert.equal(said.join("").split("waiting for a free runner").length, 2, said.join(""));
+});
+
+test("the messages a run did not take: the first read says none, each new one is said once by its id, its controls cut; a server that lists none says nothing", () => {
+  const read = refusedMessages();
+  const one = (id, reason = "It did not run.") => ({ message_id: id, reason, refused_at: "2026-12-24T05:00:00Z" });
+  const line = (id) => `agentrun: message ${id} to this run: It did not run.`;
+  assert.deepEqual([undefined, {}, { refused_messages: null }].map(read), [[], [], []], "an older server, or no answer");
+  assert.deepEqual(read({ refused_messages: [one("before")] }), []);
+  assert.deepEqual(read({ refused_messages: [one("before"), one("a"), one("b")] }), [line("a"), line("b")]);
+  assert.deepEqual(read(undefined), []);
+  assert.deepEqual(read({ refused_messages: [one("before"), one("a"), one("b"), null, { reason: "x" }, { message_id: "c" }] }), []);
+  assert.doesNotMatch(read({ refused_messages: [one("d\u001b[2J", "a\u001b]0;t\u0007\nb")] })[0], /[\u0000-\u001f]/);
 });
