@@ -6,8 +6,8 @@
 // versions it alone wrote; its saves stay as facts with no text, its merge key still taken, and its diff is gone.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { storeOn } from "./store-helpers.mjs";
-import { client, postgresOnly, raw, schemaOf } from "./store-target.mjs";
+import { storeOn, T0 } from "./store-helpers.mjs";
+import { client, postgresOnly, raw, schemaOf, sqliteOnly } from "./store-target.mjs";
 
 const { learningCommit, putCorrections } = await import("../dist/learn/commit.js");
 const { learningOf, readAt, readView, runMergeOf, writeLearning } = await import("../dist/learn/rows.js");
@@ -957,4 +957,39 @@ test("a purge reads a large ledger of seeded runs in bounded groups and keeps on
   await purge("run_purge");
   const items = (await store.settings.get(resetLedgerKey(AGENT)))?.items ?? [];
   assert.deepEqual(items, [{ workflow: "x", digest, k: 5, runs: ["run_live"] }]);
+});
+
+// Several unpurged runs can share one launch seed and offer the same workflows. A purge reads each (seed, workflow)
+// body once for those runs, not the workflow body once per run sharing the seed.
+test("a purge reads each shared seed and workflow body once across unpurged runs", sqliteOnly("a recording SQLite transaction"), async (t) => {
+  const { store, file } = await storeOn(t);
+  await endedWith(store, [["run_w", 0.1, { path: "agent" }]]);
+  await merge(learningOf(store, AGENT), {
+    runId: "run_w",
+    files: [...flow("x", "XWORD"), ...flow("y", "YWORD")],
+  });
+  const seed = (await store.learning.newest(AGENT)).save.id;
+  for (const id of ["run_a", "run_b", "run_c"]) {
+    await store.runs.create({ id, agentId: AGENT, revisionId: "rev-1" }, {
+      body: { input: { content: "Q" }, title: "t", place: { mode: "runner" }, learning: { seed, section: "", workflows: ["x", "y"] } },
+    });
+  }
+  const { Connection } = await import("../dist/store/sqlite/connection.js");
+  const { dropRunLearning } = await import("../dist/store/sqlite/learning-rows.js");
+  const connection = await Connection.open(file);
+  t.after(() => connection.close());
+  const bodies = [];
+  await connection.transaction(async (tx) => {
+    const recording = {
+      ...tx,
+      all: async (sql, ...params) => {
+        const rows = await tx.all(sql, ...params);
+        if (sql.includes("i.name, i.digest, i.body")) bodies.push(...rows);
+        return rows;
+      },
+    };
+    await dropRunLearning(recording, AGENT, "run_w", T0);
+  });
+  assert.equal(bodies.length, 2, "each workflow body was read once for the shared seed, not once per run");
+  assert.deepEqual(bodies.map((row) => row.name).sort(), ["x", "y"]);
 });

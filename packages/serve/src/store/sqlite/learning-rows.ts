@@ -275,6 +275,9 @@ async function unledgeredRevisions(tx: Tx, agentId: string, runId: string): Prom
   return out;
 }
 
+/** The most ids one query reads: far under what SQLite (32,766) or Postgres (65,535) binds. */
+const ID_READ_GROUP = 1000;
+
 /** Revisions an unpurged run other than `runId` of agent `agentId` was offered by its launch seed, read before any
  *  workflow version is rewritten (a run still serving a revision whose first turn has not written metrics yet). Every
  *  unpurged run counts, whatever its state or lease: a run may already have laid its seed, a claim may have read it
@@ -286,32 +289,62 @@ async function seededRevisions(tx: Tx, agentId: string, runId: string): Promise<
   const d = tx.dialect;
   const body = readableJson(d, "l.body");
   const seed = d.jsonText(body, ["learning", "seed"]);
-  const rows = await tx.all<{ run_id: string; name: string; digest: string; body: string; workflows: string | null; no_workflows: string | null }>(
-    `SELECT r.id AS run_id, i.name, i.digest, i.body,
+  // Read each unpurged run's seed and offered workflow names first. A seed and workflow body are the same for every run
+  // sharing them, so the next query reads each (seed, workflow) pair once, in bounded groups of seed ids, rather than
+  // returning the workflow body again for each run.
+  const launches = await tx.all<{ run_id: string; seed_id: string; workflows: string | null; no_workflows: string | null }>(
+    `SELECT r.id AS run_id, s.id AS seed_id,
             ${d.jsonValue(body, ["learning", "workflows"])} AS workflows,
             ${d.jsonValue(body, ["learning", "noWorkflows"])} AS no_workflows
        FROM runs r
        JOIN run_launch l ON l.run_id = r.id
        JOIN learning_saves s ON s.agent_id = r.agent_id AND s.id = ${seed}
-       JOIN learning_items i ON i.agent_id = s.agent_id AND i.kind = 'workflow'
-        AND i.version = (SELECT MAX(j.version) FROM learning_items j
-                           WHERE j.agent_id = i.agent_id AND j.kind = 'workflow' AND j.name = i.name AND j.version <= s.version)
       WHERE r.agent_id = ? AND r.id <> ? AND r.purged_at IS NULL
-        AND ${seed} IS NOT NULL
-        AND i.body IS NOT NULL AND i.digest IS NOT NULL`,
+        AND ${seed} IS NOT NULL`,
     agentId, runId,
   );
-  const offered: { run_id: string; name: string; digest: string }[] = [];
-  for (const row of rows) {
-    if (row.workflows === null || !WORKFLOW_NAME.test(row.name)) continue;
+  const runsBySeed = new Map<string, { runId: string; workflows: ReadonlySet<string> }[]>();
+  for (const row of launches) {
+    if (row.workflows === null) continue;
     if (row.no_workflows !== null && JSON.parse(row.no_workflows) === true) continue;
     const workflows: unknown = JSON.parse(row.workflows);
-    if (!Array.isArray(workflows) || !workflows.includes(row.name)) continue;
-    const files = filesIn(row.body);
-    const readme = files[`${WORKFLOWS_DIR}/${row.name}/README.md`];
-    if (readme === undefined || files[`${WORKFLOWS_DIR}/${row.name}/workflow.json`] === undefined) continue;
-    if (learnedStatus(readme) !== "active") continue;
-    offered.push({ run_id: row.run_id, name: row.name, digest: row.digest });
+    if (!Array.isArray(workflows)) continue;
+    const offered = new Set(workflows.filter((name): name is string => typeof name === "string"));
+    if (!offered.size) continue;
+    const runs = runsBySeed.get(row.seed_id) ?? [];
+    runs.push({ runId: row.run_id, workflows: offered });
+    runsBySeed.set(row.seed_id, runs);
+  }
+  const workflowsBySeed = new Map<string, { name: string; digest: string }[]>();
+  const seedIds = [...runsBySeed.keys()];
+  for (let at = 0; at < seedIds.length; at += ID_READ_GROUP) {
+    const group = seedIds.slice(at, at + ID_READ_GROUP);
+    const rows = await tx.all<{ seed_id: string; name: string; digest: string; body: string }>(
+      `SELECT s.id AS seed_id, i.name, i.digest, i.body
+         FROM learning_saves s
+         JOIN learning_items i ON i.agent_id = s.agent_id AND i.kind = 'workflow'
+          AND i.version = (SELECT MAX(j.version) FROM learning_items j
+                             WHERE j.agent_id = i.agent_id AND j.kind = 'workflow' AND j.name = i.name AND j.version <= s.version)
+        WHERE s.agent_id = ? AND s.id IN (${group.map(() => "?").join(", ")})
+          AND i.body IS NOT NULL AND i.digest IS NOT NULL`,
+      agentId, ...group,
+    );
+    for (const row of rows) {
+      if (!WORKFLOW_NAME.test(row.name)) continue;
+      const files = filesIn(row.body);
+      const readme = files[`${WORKFLOWS_DIR}/${row.name}/README.md`];
+      if (readme === undefined || files[`${WORKFLOWS_DIR}/${row.name}/workflow.json`] === undefined) continue;
+      if (learnedStatus(readme) !== "active") continue;
+      const workflows = workflowsBySeed.get(row.seed_id) ?? [];
+      workflows.push({ name: row.name, digest: row.digest });
+      workflowsBySeed.set(row.seed_id, workflows);
+    }
+  }
+  const offered: { run_id: string; name: string; digest: string }[] = [];
+  for (const [seedId, runs] of runsBySeed) {
+    for (const workflow of workflowsBySeed.get(seedId) ?? []) {
+      for (const run of runs) if (run.workflows.has(workflow.name)) offered.push({ run_id: run.runId, name: workflow.name, digest: workflow.digest });
+    }
   }
   const out = new Map<string, { workflow: string; digest: string; runs: Set<string> }>();
   if (!offered.length) return out;
@@ -345,16 +378,13 @@ async function resetLedgerItems(tx: Tx, agentId: string): Promise<ResetRevision[
   return Array.isArray(parsed?.items) ? parsed.items as ResetRevision[] : [];
 }
 
-/** The most saved run ids one query reads: far under what SQLite (32,766) or Postgres (65,535) binds. */
-const RUN_ID_READ_GROUP = 1000;
-
 /** The ids among `ids` naming unpurged runs of agent `agentId`, read in groups and sorted. */
 async function unpurgedRuns(tx: Tx, agentId: string, ids: readonly string[]): Promise<string[]> {
   const unique = [...new Set(ids)];
   if (!unique.length) return [];
   const kept: string[] = [];
-  for (let at = 0; at < unique.length; at += RUN_ID_READ_GROUP) {
-    const group = unique.slice(at, at + RUN_ID_READ_GROUP);
+  for (let at = 0; at < unique.length; at += ID_READ_GROUP) {
+    const group = unique.slice(at, at + ID_READ_GROUP);
     const rows = await tx.all<{ id: string }>(`SELECT id FROM runs WHERE agent_id = ? AND purged_at IS NULL AND id IN (${group.map(() => "?").join(", ")})`, agentId, ...group);
     kept.push(...rows.map((row) => row.id));
   }
