@@ -74,13 +74,13 @@ function sessionFolders({ data, work, runId }) {
 }
 
 /**
- * The host of run `runId`'s session, listed under `data` with the working folder `work`, on the line `line` opens
- * (startRunLine's options). Resolves once the run's conversation is read and the session can be attached to:
+ * The host of run `runId`'s session, listed under `folder()` (made once the run's history is in) with the working folder
+ * `work`, on the line `line` opens (startRunLine's options). Resolves once the run's conversation is read and the session can be attached to:
  * `{ attached, gone, closed, line, close() }`. `attached` resolves once the TUI has opened the session, `gone` once its
  * connection has ended; `closed` is the line's final close. `model`: the run's, where the caller knows it; `settledMs`:
  * SETTLED_MS; `log` takes each message the TUI sends (tests).
  */
-export async function startMuseHost({ runId, data, work, model, settledMs = SETTLED_MS, log = () => {}, ...line }) {
+export async function startMuseHost({ runId, folder, work, model, settledMs = SETTLED_MS, log = () => {}, ...line }) {
   let client; // the TUI's connection
   let ready = false; // it has the session's snapshot, and what the run does goes to it as it comes
   let shown = []; // the conversation as this terminal has it
@@ -318,6 +318,7 @@ export async function startMuseHost({ runId, data, work, model, settledMs = SETT
   });
 
   const run = await startRunLine({ ...line, onHistory, onEvent, note });
+  let data;
   let lock;
   const close = () => {
     clearTimeout(timer);
@@ -328,6 +329,7 @@ export async function startMuseHost({ runId, data, work, model, settledMs = SETT
     lock = undefined;
   };
   try {
+    data = folder();
     const { runtime, entry } = sessionFolders({ data, work, runId });
     const socket = `attach-run-${randomBytes(8).toString("hex")}.sock`;
     await new Promise((resolve, reject) => server.once("error", reject).listen(join(runtime, "attach", socket), resolve));

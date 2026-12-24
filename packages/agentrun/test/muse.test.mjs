@@ -49,7 +49,7 @@ async function hosted(t, first = { history: [], open: false, model: "m-1" }, mor
   const data = mkdtempSync("/tmp/ar-muse-test-");
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const { attach, sockets, dials } = dialed(first, more);
-  const host = await startMuseHost({ runId: "run-7", data, work: "/work", attach, redialMs: 5, awayMs: 5, quietMs: 40, ...more.line });
+  const host = await startMuseHost({ runId: "run-7", folder: () => data, work: "/work", attach, redialMs: 5, awayMs: 5, quietMs: 40, ...more.line });
   t.after(() => host.close());
   const muse = await client(data);
   const opened = (await muse.ask("session/resume")).result;
@@ -140,6 +140,22 @@ test("a lost line is dialed again: what came meanwhile is drawn once, and nothin
   assert.deepEqual(await host.closed, { code: 1000, reason: "the run ended" });
 });
 
+test("the session's folder is made only once the run has answered, so a command killed while it waits leaves none", async (t) => {
+  const data = mkdtempSync("/tmp/ar-muse-test-");
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const { attach } = dialed({ history: [], open: false, model: "m-1" });
+  const up = Promise.withResolvers();
+  let asked = 0;
+  let made = 0;
+  const starting = startMuseHost({ runId: "run-7", folder: () => ((made += 1), data), work: "/work", attach: async (how) => ((asked += 1), await up.promise, attach(how)) });
+  await until(() => asked === 1);
+  await new Promise(setImmediate);
+  assert.equal(made, 0);
+  up.resolve();
+  (await starting).close();
+  assert.equal(made, 1);
+});
+
 test("Muse Code comes from its vendor, held to its checksum: kept and run only when it is the pinned one, and fetched once", async () => {
   const { dir, env } = scratch("muse-pin");
   const bytes = Buffer.from("#!/bin/sh\necho muse\n");
@@ -155,6 +171,9 @@ test("Muse Code comes from its vendor, held to its checksum: kept and run only w
   assert.deepEqual(asked, Array(2).fill(`https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=muse-x86-linux`));
   await assert.rejects(pinnedMuse({ ...from(bytes), platform: "win32-x64" }), /no pinned Muse Code .* for this machine \(win32-x64\)/);
   assert.ok(MUSE_VERSION.startsWith(`${MUSE_SPEAKS.version}-`));
+  // The harness runs the same release: a new pin there needs this command's looked at too.
+  const pin = readFileSync(new URL("../../run-adapters-acp/src/pinned-binary.ts", import.meta.url), "utf8").split("export const MUSE_PIN")[1];
+  assert.equal(/version: "([^"]+)"/.exec(pin)[1], MUSE_VERSION);
   assert.equal(Object.keys(MUSE_PROGRAMS).length, 4);
 });
 

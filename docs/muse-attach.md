@@ -44,6 +44,8 @@ left there either: `packages/agentrun/lib/tui-guard.mjs` ends it at once, restor
 Muse also runs from a link that is removed at its start, so it can't start itself again. A test kills the command and the
 guard at each moment and looks for what is left.
 
+Killed with SIGKILL before Muse has started, the command can leave its own folders, with no conversation in them.
+
 ## What it does not do
 
 | In the terminal | What happens |
@@ -53,6 +55,7 @@ guard at each moment and looks for what is left.
 | Model, permissions, `/compact` and other settings | Refused: the run decides them. |
 | Editing a queued message | Refused: the run already has it. |
 | Approving a tool | Done in the console. The terminal stays open and says what waits. |
+| A message sent while a tool waits for approval | It declines that tool, with the message as the reason, as anywhere else in AgentRun. The terminal says so. |
 | Esc before the model has said anything | The turn stops. Muse puts the message back in the input line and hides it above; the run keeps it, and the next attach shows it. |
 | Esc after a message is sent and before its turn starts | There is no turn to stop. Muse says interrupted, and the run may still do that turn, within its cap. |
 

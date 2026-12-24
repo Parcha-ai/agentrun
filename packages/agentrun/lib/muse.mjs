@@ -40,14 +40,16 @@ const CLIENT = { MUSE_NO_AUTO_UPDATE: "1", MUSE_EXPERIMENTAL_TUI_MSP_CLIENT: "on
  *  socket's path holds 104 on macOS. The folder is this user's alone (mkdtemp's 0700). */
 const SHORT = "/tmp";
 
-/** The host, with the data folder it lists the run's session in. The folder goes with it, however this process exits. */
+/** The host, with the data folder it lists the run's session in. The folder is made only once the run has answered, just
+ *  before the guard that removes it starts, and goes with this process however it exits; until the guard runs, a SIGKILL
+ *  leaves it. */
 export async function museHelper({ dir, ...line }) {
-  const data = mkdtempSync(join(SHORT, "ar-muse-"));
-  const remove = () => rmSync(data, { recursive: true, force: true, maxRetries: 3 });
+  let data;
+  const remove = () => data && rmSync(data, { recursive: true, force: true, maxRetries: 3 });
   process.once("exit", remove);
   const done = () => (process.off("exit", remove), remove());
   try {
-    const host = await startMuseHost({ ...line, data, work: join(dir, "work") });
+    const host = await startMuseHost({ ...line, folder: () => (data = mkdtempSync(join(SHORT, "ar-muse-"))), work: join(dir, "work") });
     return { ...host, data, close: () => (host.close(), done()) };
   } catch (error) {
     done();
