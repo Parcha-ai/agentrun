@@ -99,10 +99,10 @@ async function record(d) {
 const FOLLOWABLE = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped' AND (substr(summary, 1, 24) = 'model_login_plan_limit: ' OR substr(summary, 1, 27) = 'model_login_token_refused: ')))";
 
 // Digests of the calls with only completed turns taken, as they first were (that clause is asserted apart, exact), including SQL whitespace, ordered binds,
-// both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
+// the read of the live runners' versions (new-runner-wait.ts), both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
 for (const [dialect, expected] of [
-  [SQLITE, "9108bbfc4df48dd9828e871c7de4d500854591a90768c4bfb3ac2664f4ac54f4"],
-  [postgresDialect("ends"), "e9181198eb61c73c05f431cbdfcd0db2861816de463511daaed422e57291267f"],
+  [SQLITE, "12a94817e63bef40d29b64454ebcf2da614fd9d075a6d71b2b292e28d1b299a6"],
+  [postgresDialect("ends"), "4a392c1f25a4dbc38ca32b97422383c85601ce03ff073ee5273144a322f55ebe"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);

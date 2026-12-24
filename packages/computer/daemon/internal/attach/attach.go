@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/daemon"
@@ -96,18 +98,41 @@ func RedialDelay(attempt int) time.Duration {
 	return base - rand.N(base/5)
 }
 
+// redialMaxHeader names, in the server's answer to an upgrade, the longest this machine waits between two dials, in
+// whole seconds (attach.md): the server gives it to a machine made for a run, never to a paired computer.
+const redialMaxHeader = "Agentrun-Redial-Max"
+
+// redialMaxOf is the wait h names, or 0 when it names none from 1 to 60 s.
+func redialMaxOf(h http.Header) time.Duration {
+	s, err := strconv.Atoi(h.Get(redialMaxHeader))
+	if err != nil || s < 1 || s > 60 {
+		return 0
+	}
+	return time.Duration(s) * time.Second
+}
+
+// atMost is wait, or longest less up to a fifth at random where wait is over it; longest 0 bounds nothing.
+func atMost(wait, longest time.Duration) time.Duration {
+	if longest == 0 || wait <= longest {
+		return wait
+	}
+	return longest - rand.N(longest/5)
+}
+
 // Run dials until the server says stop, ctx ends or init is gone, and gives the exit code. The token goes in the
 // upgrade alone: no line logger writes holds it.
 func Run(ctx context.Context, cfg Config, logger *log.Logger) int {
+	// The longest wait the last upgrade answer named: it holds while the server is away.
+	var longest time.Duration
 	for attempt := 0; ; attempt++ {
-		code, why, up := once(ctx, cfg, logger)
+		code, why, up := once(ctx, cfg, logger, &longest)
 		if code >= 0 {
 			return code
 		}
 		if up >= cfg.Steady {
 			attempt = 0
 		}
-		wait := cfg.Delay(attempt)
+		wait := atMost(cfg.Delay(attempt), longest)
 		logger.Printf("attach: %s; dialing %s again in %s", why, via(cfg), wait.Round(time.Millisecond))
 		select {
 		case <-ctx.Done():
@@ -123,8 +148,8 @@ const (
 )
 
 // once connects to init, dials one socket and carries it to init until either ends. It gives an exit code when attach
-// ends here; else -1, why the socket ended or never opened, and how long it was up.
-func once(ctx context.Context, cfg Config, logger *log.Logger) (int, string, time.Duration) {
+// ends here; else -1, why the socket ended or never opened, and how long it was up. A socket that opens sets longest.
+func once(ctx context.Context, cfg Config, logger *log.Logger, longest *time.Duration) (int, string, time.Duration) {
 	// init first, each time: once init has ended (at its deadline) the machine stops dialing and ends with it, whether
 	// the server answers or not.
 	initConn, err := daemon.Dial(cfg.Socket)
@@ -133,7 +158,10 @@ func once(ctx context.Context, cfg Config, logger *log.Logger) (int, string, tim
 		return ExitInitGone, "", 0
 	}
 	defer initConn.Close()
-	conn, err := Dial(ctx, cfg.URL, cfg.Options)
+	o := cfg.Options
+	// A machine told to dial again soon gives one dial no longer than that either.
+	o.Within = *longest
+	conn, err := Dial(ctx, cfg.URL, o)
 	var refused *Refused
 	switch {
 	case ctx.Err() != nil:
@@ -150,6 +178,7 @@ func once(ctx context.Context, cfg Config, logger *log.Logger) (int, string, tim
 	}
 	logger.Printf("attach: attached to %s", via(cfg))
 	up := time.Now()
+	*longest = conn.redialMax
 	defer context.AfterFunc(ctx, func() { conn.Close(CloseGoingAway, stopping) })()
 	daemon.Carry(initConn, conn, conn)
 	// The socket ended first (Carry's input ended), or as the daemon closed: either way the machine dials again.

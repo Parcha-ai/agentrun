@@ -383,8 +383,8 @@ func upgrade(t *testing.T, then func(conn net.Conn, r *bufio.Reader)) *httptest.
 }
 
 // upgrading answers the upgrade as serve does: the token and subprotocol checked (401 with WWW-Authenticate: Bearer,
-// 426), the subprotocol echoed. then has the socket and its reader.
-func upgrading(t *testing.T, then func(conn net.Conn, r *bufio.Reader)) http.HandlerFunc {
+// 426), the subprotocol echoed, with the header lines named. then has the socket and its reader.
+func upgrading(t *testing.T, then func(conn net.Conn, r *bufio.Reader), named ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("Authorization") != "Bearer "+testToken {
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -402,7 +402,7 @@ func upgrading(t *testing.T, then func(conn net.Conn, r *bufio.Reader)) http.Han
 			return
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\nSec-WebSocket-Protocol: " + subprotocol + "\r\n\r\n")
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\nSec-WebSocket-Protocol: " + subprotocol + "\r\n" + strings.Join(append(named, ""), "\r\n") + "\r\n")
 		_ = rw.Flush()
 		then(conn, rw.Reader)
 	}

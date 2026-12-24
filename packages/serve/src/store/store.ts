@@ -1682,6 +1682,9 @@ export interface Runs {
    *  write is fenced on epoch 0. Answers the runs it ended. What the server does with runs no runner here can claim
    *  (runner/presence.ts). */
   failUnclaimed(summary: string): Promise<string[]>;
+  /** The runs whose whole wait for a runner of the server's build passed with none taking them (new-runner-wait.ts), each
+   *  answered once: any runner takes one since, as it would with no wait. */
+  newRunnerWaitsOver(): Promise<string[]>;
   /** The runs a runner may claim, oldest first: queued; parked with an untaken command or its wake_at passed; running with
    *  no runner (released at a runner's shutdown: it stays running, a run that started keeps that fact) or its claim run
    *  out. A parked run whose computer is kept for another runner that is still there (its pin, KEPT_PREFIX) is that

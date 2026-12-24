@@ -20,7 +20,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
 import { agent, client, follow, printed, scratch, startServe } from "./support.mjs";
 
-const { ATTACH_PATH, ATTACH_SUBPROTOCOL, AttachHub, HostedProvider, MAX_LINE_BYTES, RUN_LABEL } = await import("@parcha/agentrun-computer");
+const { ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL, AttachHub, HostedProvider, MAX_LINE_BYTES, RUN_LABEL } = await import("@parcha/agentrun-computer");
 const { fakeHost } = await import("../../computer/test/fake-host.mjs");
 const { createAttachRoutes, liveRelays, sha256Hex } = await import("../dist/computer-attach.js");
 const { LIVE_PROOF_HEADER, liveReachOf } = await import("../dist/live-reach.js");
@@ -189,6 +189,7 @@ function machine(address, token, { maxPayload = MAX_LINE_BYTES, headers = {}, be
   machines.add(ws);
   const texts = [];
   ws.on("error", () => undefined);
+  const upgraded = new Promise((resolve) => ws.once("upgrade", (res) => resolve(res.headers)));
   const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: reason.toString("utf8") })));
   const opened = new Promise((resolve) => {
     ws.once("open", () => resolve(true));
@@ -214,7 +215,7 @@ function machine(address, token, { maxPayload = MAX_LINE_BYTES, headers = {}, be
     if (message.method === "hello") ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: HELLO }));
     else if (message.method === "ping") ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} }));
   });
-  return { ws, texts, opened, closed };
+  return { ws, texts, opened, closed, upgraded };
 }
 
 /** A token minted for `runner` in `incarnation` into `store`, as that runner's attach routes mint one (for run `run`). */
@@ -243,6 +244,7 @@ test("a close on either side of a relayed socket closes the other: the machine's
   const one = "m-close-1";
   const first = machine(address, await relay.dial.tokens.mint(one, MINT()));
   assert.equal(await first.opened, true);
+  assert.equal((await first.upgraded)[ATTACH_REDIAL_MAX_HEADER], "10", "the relay's answer names the longest wait of a machine a run made");
   await until(async () => relay.dial.hub.online(one), Boolean, "the runner's hub takes the machine");
   first.ws.close(1000, "done");
   await until(async () => relay.dial.hub.online(one), (online) => online === false, "the machine's close takes it off the runner's hub");
