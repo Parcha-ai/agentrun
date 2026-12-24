@@ -397,10 +397,12 @@ test("a sub-agent's script the host did not run fails the turn, naming the host"
 test("a sub-agent the main thread interrupts in a script fails nothing", { skip, timeout: 60_000 }, async (t) => {
   let calling;
   const called = new Promise((resolve) => (calling = resolve));
+  // The call is answered only after the interrupt, however slow the machine: answered before it, the script would end and
+  // the interrupt could come between two scripts, with none to stop.
   const w = world(t, CODE, async (who, k) => {
     if (who !== ROOT) return [lookupBy(CODE, 'x')];
     return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
-  }, { replay: 'safe', call: () => (calling(), new Promise((resolve) => setTimeout(resolve, 2_000, 'late'))) });
+  }, { replay: 'safe', call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
   const a = await w.open_();
   await a.send('go');
   const end = await a.turnEnd();
