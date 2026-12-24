@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { AppServer } from '../dist/app-server.js';
 import { findCodex } from '../dist/binary.js';
@@ -421,9 +423,21 @@ for (const model of [CODE, CLASSIC]) {
     // one itself, and there is no call waiting.
     const asked = t.mock.method(AppServer.prototype, 'answer').mock;
     const both = () => asked.calls.filter((one) => one.arguments[0].method === 'item/tool/call').length === 2;
+    // Both calls are on record too: a script's second one can have reached us and not yet be in the log.
+    const inLog = async () => {
+      await until(async () => {
+        const records = journalRecords(foldSession('s1', await w.store.read('s1')));
+        const made = records.flatMap(({ stream, data }) => {
+          if (model === CODE) return stream.startsWith('codex.nested:') && data.tool === 'lookup' ? [data.args.q] : [];
+          const item = stream.startsWith('rollout:') ? JSON.parse(data).payload : undefined;
+          return item?.type === 'function_call' && item.name === 'lookup' ? [JSON.parse(item.arguments).q] : [];
+        });
+        return made.includes('x') && made.includes('y');
+      });
+    };
     const w = world(t, model, async (who, k) => {
       if (who !== ROOT) return model === CODE ? [{ type: 'custom_tool_call', name: 'exec', input: 'await Promise.all([tools.lookup({ q: "x" }), tools.lookup({ q: "y" })])' }] : [lookupBy(model, 'x'), lookupBy(model, 'y')];
-      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, await until(both), [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, await until(both), await inLog(), [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
     }, { call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
     const a = await w.open_();
     await a.send('go');
