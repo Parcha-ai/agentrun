@@ -41,6 +41,9 @@ export const HELD_PATH_MAX = 400;
 const SNAPSHOT_BYTES = 1_024;
 /** How often this thread counts up (ms). */
 const BEAT_MS = 100;
+/** How long a stop waits for the worker's end (ms): one inside a write that does not come back (a disk that stalls) ends
+ *  only with it, and the close goes on without it. */
+const STOP_MS = 1_000;
 /** How many functions a line names, and how many callers of each. */
 const NAMED = 3;
 const CALLERS = 4;
@@ -227,7 +230,10 @@ export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, for
   return {
     stop: async () => {
       clearInterval(timer);
-      await worker?.terminate();
+      if (!worker) return;
+      let bound: NodeJS.Timeout | undefined;
+      await Promise.race([worker.terminate(), new Promise((resolve) => (bound = setTimeout(resolve, STOP_MS)))]);
+      clearTimeout(bound);
     },
   };
 }

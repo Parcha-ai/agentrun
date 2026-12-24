@@ -16,6 +16,8 @@ function cutsForever() {
 }
 setTimeout(() => {
   process.stdout.write("holding\n");
+  // `full`: as `js`, with more on stdout than its reader has taken, so the stream has no room as the hold begins.
+  if (kind === "full") process.stdout.write(`${"x".repeat(1_023)}\n`.repeat(8_192));
   if (kind === "native") spawnSync("sleep", ["15"]);
   else cutsForever();
 }, 1_000);

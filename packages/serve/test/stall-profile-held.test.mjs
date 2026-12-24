@@ -4,8 +4,8 @@
 // `profile=unanswered`. One line a hold, at most HELD_LINE_MAX characters: function names, files, lines, counts, ms and
 // the open steps' names alone.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, constants, mkdtempSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -91,4 +91,56 @@ test("a line the worker wrote while the loop was held goes to the log exporter o
   assert.match(lines[0], / still_held=1 held_ms=\d+ level=warn$/);
   assert.deepEqual(shipped, lines, "the same line, exported");
   assert.deepEqual(written, [], "never written to the thread's stream again");
+});
+
+test("a line that finds its stream full is written once the reader takes more, while the loop is still held, on a line of its own", { timeout: 60_000 }, async (t) => {
+  const child = spawn(process.execPath, [CHILD, "full"], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => child.kill("SIGKILL"));
+  // Nothing read until well past the profile's end: the worker met a full stream by then.
+  await sleep(6_000);
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  for (const end = Date.now() + 20_000; !/ event=runner_stall_profile .*\n/.test(out) && Date.now() < end; ) await sleep(50);
+  await sleep(500);
+  const said = profiled(out.split("\n"));
+  assert.equal(said.length, 1, JSON.stringify(said.map((line) => line.slice(0, 200))));
+  assert.match(said[0], /^at=\S+ event=runner_stall_profile .* still_held=1 held_ms=\d+ .*level=warn$/);
+});
+
+test("a write of the line that never comes back holds up no stop", { timeout: 60_000, skip: process.platform === "win32" }, async (t) => {
+  const pipe = join(mkdtempSync(join(tmpdir(), "held-full-")), "pipe");
+  assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
+  // One pipe, full: its blocking end is the worker's, so its write waits for as long as nothing is read.
+  const blocking = openSync(pipe, constants.O_RDWR);
+  const other = openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK);
+  const all = Buffer.alloc(65_536, "x");
+  const until = (step) => {
+    try {
+      while (step() > 0);
+    } catch (error) {
+      assert.equal(error.code, "EAGAIN");
+    }
+  };
+  until(() => writeSync(other, all));
+  until(() => writeSync(other, "x"));
+  const watch = startStallProfile({ write: () => undefined, afterMs: 300, forMs: 500, everyMs: 60_000, heldFd: blocking });
+  let drained;
+  const drain = () => (drained ??= setInterval(() => until(() => readSync(other, all)), 50));
+  t.after(() => {
+    clearInterval(drained);
+    closeSync(blocking);
+    closeSync(other);
+  });
+  await sleep(1_000);
+  for (const end = performance.now() + 2_500; performance.now() < end; ) JSON.stringify({ a: 1 });
+  const began = performance.now();
+  const late = setTimeout(drain, 5_500);
+  await watch.stop();
+  clearTimeout(late);
+  const took = performance.now() - began;
+  // Room again, so the worker's thread ends before its fds are closed.
+  drain();
+  await sleep(500);
+  assert.ok(took >= 500, `the worker was in its write: stop took ${Math.round(took)} ms`);
+  assert.ok(took < 5_000, `${Math.round(took)} ms`);
 });

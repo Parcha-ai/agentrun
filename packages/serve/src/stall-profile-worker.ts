@@ -15,15 +15,26 @@ const watch = workerData as StallProfileWatch;
 const { beat, afterMs, forMs, everyMs, heldFd } = watch;
 
 /** The line of a hold still under way written to `heldFd` at once, whole, then handed to the held thread for its log
- *  exporter, which it reaches once its loop comes back: true when it was written. */
-function said(own: Record<string, string | number>, heldMs: number): boolean {
+ *  exporter, which it reaches once its loop comes back: true when it was written. A stream with no room (EAGAIN: its
+ *  reader is behind) is tried again until it has some, for as long as the hold goes on: the line is wanted most then. */
+async function said(own: Record<string, string | number>, heldMs: number, stillHeld: () => boolean): Promise<boolean> {
   if (heldFd === undefined) return false;
   const line = heldLine(watch, own, heldMs);
-  try {
-    writeSync(heldFd, `${line}\n`);
-  } catch {
-    // A line it could not write never stops the watch.
-    return false;
+  let left = Buffer.from(`${line}\n`);
+  for (let begun = false, full = false; left.length; ) {
+    try {
+      const wrote = writeSync(heldFd, left);
+      if (wrote > 0) begun = true;
+      left = left.subarray(wrote);
+    } catch (error) {
+      // A line it could not write never stops the watch.
+      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") return false;
+      // The loop is back before any of it was written: the thread says the hold itself. One begun is written to its end.
+      if (!begun && !stillHeld()) return false;
+      // The stream may have stopped in the middle of the held thread's own line: this one then starts on a line of its own.
+      if (!begun && !full) (full = true), (left = Buffer.from(`\n${line}\n`));
+      await sleep(LOOK_MS);
+    }
   }
   parentPort!.postMessage({ written: line });
   return true;
@@ -82,9 +93,9 @@ for (;;) {
   // A profile the held thread has not answered well past its end: it holds the thread in a native call, out of V8's
   // reach. Said while the hold is under way, as the hold may end only with the process.
   const late = await Promise.race([profile.then(() => false, () => false), sleep(forMs + STALL_UNANSWERED_MS).then(() => true)]);
-  let written = late && stillHeld() && said({ started_after_ms: Math.round(now - turned), profile: "unanswered", ...kernelWait() }, performance.now() - turned);
+  let written = late && stillHeld() && (await said({ started_after_ms: Math.round(now - turned), profile: "unanswered", ...kernelWait() }, performance.now() - turned, stillHeld));
   const own = stallProfileFields(await profile, now - turned);
-  if (own && !written && stillHeld()) written = said(own, performance.now() - turned);
+  if (own && !written && stillHeld()) written = await said(own, performance.now() - turned, stillHeld);
   // A hold already said here is written once: the thread, its loop back, is handed only that line, for its exporter.
   if (own && !written) parentPort!.postMessage(own);
   await sleep(Math.max(0, everyMs - (performance.now() - now)));
