@@ -61,7 +61,7 @@ export function unseen(history, shown) {
  * `send(event)` sends one event and resolves undefined once the run took it, else its refusal in words. A run paused with
  * nothing to do is woken by it, and it waits for the run to be back. `closed` resolves the final close `{ code, reason }`,
  * or `{ error }` when a dial failed for good. `woken()`: a read saw the paused run going again. `away`: why the run has no
- * connection now, once said.
+ * connection now, once said. `note(words)`: the caller's own `note`.
  */
 export async function startRunLine({ attach, onHistory, onEvent, note, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, firstMs = 60_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}) }) {
   const acks = new Map();
@@ -246,5 +246,5 @@ export async function startRunLine({ attach, onHistory, onEvent, note, ackMs = 2
   } finally {
     clearTimeout(late);
   }
-  return { send, close, closed, woken: () => wake?.(false), get paused() { return paused; }, get away() { return away; } };
+  return { send, close, closed, note, woken: () => wake?.(false), get paused() { return paused; }, get away() { return away; } };
 }

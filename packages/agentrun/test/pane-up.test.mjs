@@ -5,8 +5,9 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { runLocal } from "../lib/cli.mjs";
-import { paneUp } from "../lib/pane.mjs";
+import { endRead, paneUp, refusedMessages } from "../lib/pane.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pane-up-test-token-0123456789";
@@ -206,4 +207,40 @@ test("a wait for a session says once why the run's read says it waits, and goes 
   const code = await runLocal(wait(false), ["wait", "--base-url", `http://127.0.0.1:${server.address().port}/v2`], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
   assert.equal(code, 0, said.join(""));
   assert.equal(said.join("").split("waiting for a free runner").length, 2, said.join(""));
+});
+
+test("the messages a run did not take: the first read says none, each new one is said once by its id, its controls cut; a server that lists none says nothing", () => {
+  const read = refusedMessages();
+  const one = (id, reason = "It did not run.") => ({ message_id: id, reason, refused_at: "2026-12-24T05:00:00Z" });
+  const line = (id) => `agentrun: message ${id} to this run: It did not run.`;
+  assert.deepEqual(read(undefined), [], "no answer: the next read is the first");
+  assert.deepEqual(read({ refused_messages: [one("before")] }), []);
+  assert.deepEqual(read({ refused_messages: [one("before"), one("a"), one("b")] }), [line("a"), line("b")]);
+  assert.deepEqual(read(undefined), []);
+  assert.deepEqual(read({ refused_messages: [one("before"), one("a"), one("b"), null, { reason: "x" }, { message_id: "c" }] }), []);
+  const none = refusedMessages();
+  assert.deepEqual([{}, { refused_messages: null }, { status: "running" }].map(none), [[], [], []], "an older server, or a run that refused none");
+  assert.deepEqual(none({ refused_messages: [one("a")] }), [line("a")], "the run's first");
+  assert.doesNotMatch(read({ refused_messages: [one("d\u001b[2J", "a\u001b]0;t\u0007\nb")] })[0], /[\u0000-\u001f]/);
+});
+
+test("a closed session's run is read again only while it was closed as ended and its read says neither its end nor its cap, for 5 s at most with a slow server too; no answer is not asked for again", { timeout: 20_000 }, async () => {
+  const reads = async (answers, over) => {
+    let n = 0;
+    const answer = await endRead(async () => answers[Math.min(n++, answers.length - 1)], over);
+    return [answer?.status, n];
+  };
+  const [going, end] = [{ status: "running" }, { status: "cancelled" }];
+  assert.deepEqual(await reads([going, going, going, end], true), ["cancelled", 4]);
+  assert.deepEqual(await reads([going, end], false), ["running", 1], "another close");
+  assert.deepEqual(await reads([{ status: "input_required", pending: { kind: "budget" } }, end], true), ["input_required", 1]);
+  assert.deepEqual(await reads([undefined, end], true), [undefined, 1]);
+  const lasted = async (read) => {
+    const from = Date.now();
+    assert.equal((await endRead(read, true))?.status, "running");
+    return Date.now() - from;
+  };
+  // A server that answers at once, and one that takes 1.9 s for each read, the last of them given up.
+  const slowly = (signal) => sleep(1_900, going, { signal }).catch(() => undefined);
+  for (const took of await Promise.all([lasted(async () => going), lasted(slowly)])) assert.ok(took >= 4_700 && took < 5_500, `${took} ms`);
 });

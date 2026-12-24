@@ -1048,6 +1048,38 @@ test("an end for memory on a tool that keeps starting processes in sessions of t
   assert.equal(left, "none", `sleepers left after the end for memory: ${marked(mark).length}`);
 });
 
+test("an end for memory stops the run's processes before its kill; a run's own end stops none", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const mark = `stopped-memory-${process.pid}-${Date.now()}`;
+  t.after(() => killMarked(mark));
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  // The run's process has a tool in a session of its own, as a harness CLI's is.
+  const before = `require("node:child_process").spawn("perl", ["-e", "sleep 600", ${JSON.stringify(mark)}], { stdio: "ignore", detached: true }).unref()`;
+  const states = async (ms, over) => {
+    const seen = [];
+    let root;
+    const walk = async () => {
+      const [tool] = marked(mark);
+      // A stop is delivered a moment after it is sent: up to a second for it, the walk (and so the kill) held meanwhile.
+      const now = () => [stateOf(root)[0], stateOf(tool)[0]];
+      for (let i = 0; tool !== undefined && i < 50 && now().join("") !== "TT"; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (tool !== undefined) seen.push(now());
+      return treeRows();
+    };
+    const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, ms, { state: "completed" })], { walk });
+    root = await until(() => loop.processes()?.root);
+    assert.ok(root, "the run's process is up");
+    assert.ok(await until(() => marked(mark).length === 1), "its tool is up");
+    await over(loop);
+    await started.catch(() => undefined);
+    assert.ok(await until(() => marked(mark).length === 0), "its tool is killed");
+    assert.match(stateOf(root), /^(gone|Z )/, "the run's process is ended");
+    return seen[0];
+  };
+  assert.deepEqual(await states(120_000, (loop) => loop.endFor("the runner's memory")), ["T", "T"]);
+  const own = await states(1_000, async () => {});
+  assert.ok(own !== undefined && !own.includes("T"), `at its own end: ${own}`);
+});
+
 test("at a run's own end, a tree that never empties gets 4 rounds of kills while the run's process is alive, then a line on the runner's log", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
   const { treeRows } = await import("../dist/runner/memory-pressure.js");
   const lines = [];
@@ -1264,10 +1296,6 @@ test("the shim in front of a run's process: prctl by its number on x64 and arm64
 // A burst (several runs' CLIs starting at once) grows on past one end: once the reads after an end saw its memory freed,
 // the next end comes at the next check, not a minute on, when the OOM kill would have come first.
 test("an end whose memory the reads after it saw freed ends the pace: a burst still over 92% gets its next end at the next check", async () => {
-  const { MEMORY_WATCH_PCT, MEMORY_WATCH_EVERY_MS, MEMORY_END_EVERY_MS } = await import("../dist/runner/memory-pressure.js");
-  assert.equal(MEMORY_WATCH_PCT, 75);
-  assert.equal(MEMORY_WATCH_EVERY_MS, 250);
-  assert.equal(MEMORY_END_EVERY_MS, 5_000);
   const ended = [];
   const clock = { now: 0 };
   let used = 990;
@@ -1302,33 +1330,24 @@ test("an end whose memory the reads after it saw freed ends the pace: a burst st
   assert.equal(fieldsOf(lines.at(-1)).why, "not_freed");
 });
 
-test("startMemoryEnder reads every everyMs below 75% of the limit, every watchMs from it, and at once when the kernel changes a memory.events file it watches", async () => {
-  const { startMemoryEnder, memoryEventFiles } = await import("../dist/runner/memory-pressure.js");
-  let pct = 50;
+test("startMemoryEnder reads every 250 ms, and at once when the kernel changes a memory.events file it watches", async () => {
+  const { MEMORY_END_EVERY_MS, startMemoryEnder, memoryEventFiles } = await import("../dist/runner/memory-pressure.js");
+  assert.equal(MEMORY_END_EVERY_MS, 250);
   let reads = 0;
   let poke;
   const watched = [];
   const running = startMemoryEnder({
-    read: () => (reads++, at(pct)),
+    read: () => (reads++, at(14)),
     runs: () => [],
     write: () => {},
     runner: "runner-1",
-    everyMs: 400,
-    watchMs: 20,
     events: ["/cg/memory.events"],
     watcher: (files, changed) => (watched.push(...files), (poke = changed), { close: () => watched.splice(0) }),
   });
   try {
     assert.deepEqual(watched, ["/cg/memory.events"]);
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    const slow = reads;
-    assert.ok(slow >= 1 && slow <= 3, `below 75%: about one read each 400 ms, ${slow} in 900`);
-    pct = 80;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    const fast = reads - slow;
-    assert.ok(fast >= 8, `from 75%: a read each 20 ms once the next 400 ms read saw it, ${fast} in 500`);
-    pct = 50;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.ok(reads >= 4 && reads <= 8, `at 14% of the limit: a read each 250 ms, ${reads} in 2 s`);
     const before = reads;
     poke();
     await new Promise((resolve) => setTimeout(resolve, 10));

@@ -53,9 +53,9 @@ const HISTORY = { history: [{ role: "user", content: "hello from the history", t
  *  cloud's; the run run-7, read `status` and `pending`. Each upgrade is answered by `answers` in turn (a status, or `{ status, body }`
  *  a refusal), else 101 and the history; `closeWith` ({ code, reason }) closes each socket past the first (the TUI's,
  *  after the wait's probe) once its history is out, or with `closeOnce` the first of them alone. The read says what `run`
- *  holds, the test's to change; each upgrade is noted with `wake` where it asked to wake the run. */
-async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, closeOnce = false, status = "running", pending } = {}) {
-  const seen = { requests: [], made: [], creates: [], upgrades: [], wakes: [], cancels: 0 };
+ *  holds, the test's to change, or what `reads(n, seen)` gives for the nth read; the TUI's dials are taken after `dialMs`; each upgrade is noted with `wake` where it asked to wake the run. */
+async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith, closeOnce = false, status = "running", pending, reads, dialMs = 0 } = {}) {
+  const seen = { requests: [], made: [], creates: [], upgrades: [], wakes: [], cancels: 0, reads: 0 };
   const run = { run_id: "run-7", status, pending };
   let closes = 0;
   const sockets = new Set();
@@ -79,12 +79,13 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
     if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, run);
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, reads?.(++seen.reads, seen) ?? run);
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
     notFound();
   });
-  server.on("upgrade", (req, socket) => {
+  server.on("upgrade", async (req, socket) => {
+    if (seen.upgrades.length && dialMs) await sleep(dialMs);
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization });
     seen.wakes.push(req.headers["agentrun-wake"] !== undefined);
     sockets.add(socket);
@@ -309,4 +310,35 @@ test("a pause the TUI did not hear is found by a read, the socket still open or 
   gone.term.type("\x04");
   assert.equal(await within(gone.code), 0, gone.err());
   assert.match(gone.err(), /run run-7 stays paused/);
+});
+
+test("a run whose session closes before its end is written is read until it is: its end and the message it did not take are said after the TUI", { timeout: 60_000 }, async (t) => {
+  let old = 3;
+  const going = { run_id: "run-7", status: "running" };
+  const over = { run_id: "run-7", status: "cancelled", refused_messages: [{ message_id: "m-3", reason: "The run was cancelled, so it did not run.", refused_at: "2026-12-24T05:00:00Z" }] };
+  // Its socket closes 300 ms after the history: the TUI's first read is before, the ones the close asks for after.
+  let closedAt;
+  const reads = (_n, seen) => (seen.upgrades.length > 1 && (closedAt ??= Date.now() + 250) < Date.now() && old-- <= 0 ? over : going);
+  const { base } = await standIn(t, { closeWith: { code: 1000, reason: "the run ended" }, reads });
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  assert.equal(await within(run.code), 0, run.err());
+  assert.ok(old < 0, "read past the reads that came too early");
+  assert.match(run.err(), /^agentrun: message m-3 to this run: The run was cancelled, so it did not run\.$/m);
+  assert.match(run.err(), /^agentrun pi: run run-7 ended \(cancelled\)/m);
+});
+
+test("a run just woken that still reads as paused at the first read keeps its history and its socket", { timeout: 60_000 }, async (t) => {
+  const paused = { run_id: "run-7", status: "running", idle_paused: true };
+  // The TUI's first read says paused, answered before its dial is taken; the ones after do not.
+  let first;
+  const reads = (n, seen) => (seen.upgrades.length > 0 && (first ??= n) === n ? paused : undefined);
+  const { seen, base } = await standIn(t, { reads, dialMs: 500 });
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  await drawn(run);
+  await until(() => run.over() || first !== undefined, "the first read");
+  await sleep(1_000);
+  assert.equal(run.over(), false, run.err());
+  const screen = await run.term.screen();
+  assert.ok(screen.includes("hello from the history") && !screen.includes(PAUSED_FOOTER), screen);
+  assert.equal(seen.upgrades.length, 2, "the wait's probe and the TUI's one dial");
 });
