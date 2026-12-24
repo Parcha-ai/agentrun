@@ -128,6 +128,18 @@ test("a park waits for the writes under way no longer than its limit", { timeout
   assert.equal(entries.length, 1);
 });
 
+test("a step written from a sub-agent's error notice says it is a turn's error; an ordinary notice's step does not", async () => {
+  const { open, entries } = fixture();
+  const record = await open();
+  record.onEvent({ type: "notice", text: "refused", error: true, conversation: "a" });
+  record.onEvent({ type: "notice", text: "resumed", conversation: "a" });
+  record.onEvent({ type: "notice", text: "noted" });
+  await record.flushChildren();
+  await record.flushText();
+  const steps = entries.filter(({ kind }) => kind === "agentrun.phase").map(({ data }) => [data.summary, data.turnError]);
+  assert.deepEqual(steps.toSorted(), [["noted", undefined], ["refused", true], ["resumed", undefined]]);
+});
+
 test("the error of a cut turn is the run's only until another turn ends or starts", async () => {
   const cut = async () => {
     const { open } = fixture();

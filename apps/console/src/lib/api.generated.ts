@@ -2161,6 +2161,7 @@ export interface components {
     usage?: components["TimelineUsage"];
     paused?: true;
     refused?: true;
+    turn_error?: true;
     origin?: "server" | "trigger";
     source?: "user_shell";
     trigger?: {

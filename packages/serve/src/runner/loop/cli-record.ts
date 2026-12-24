@@ -314,7 +314,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         else if (event.type === "notice") {
           void inTurn(async () => {
             const at = await keepChild({ id: child });
-            await harness.commit((tx) => tx.appendEntry(at, { kind: HOST_PHASE, data: { summary: event.text, at: now() } as unknown as JsonValue }), context);
+            await harness.commit((tx) => tx.appendEntry(at, { kind: HOST_PHASE, data: { summary: event.text, at: now(), ...(event.error ? { turnError: true } : {}) } as unknown as JsonValue }), context);
           }).catch(() => undefined);
         }
         return;
@@ -445,7 +445,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       const said = cutError;
       cutError = undefined;
       return inTurn(async () => {
-        if (said !== undefined) await harness.commit((tx) => tx.appendEntry(root.id, { kind: HOST_PHASE, data: { summary: clean(said), at: now() } as unknown as JsonValue }), context);
+        if (said !== undefined) await harness.commit((tx) => tx.appendEntry(root.id, { kind: HOST_PHASE, data: { summary: clean(said), at: now(), turnError: true } as unknown as JsonValue }), context);
       });
     },
     async sending(commandId) {

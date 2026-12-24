@@ -331,7 +331,7 @@ test("stopped after a message the CLI made itself, unmarked: its step shows no s
       await app.close();
     },
   });
-  assert.ok(timeline.rows.some((row) => row.kind === "phase" && row.summary === "The key is [redacted] here."), JSON.stringify(timeline.rows));
+  assert.ok(timeline.rows.some((row) => row.kind === "phase" && row.summary === "The key is [redacted] here." && !("turn_error" in row)), JSON.stringify(timeline.rows));
   assert.ok(!JSON.stringify(timeline).includes(made));
   assert.ok(stream.includes("The key is [redacted] here.") && !stream.includes(made), stream.replaceAll(made, "<made>"));
 });
@@ -371,6 +371,7 @@ async function escaped(t, then, { attached = {}, before, open = "running", end =
     read: async (dir) => {
       const app = await serve(t, { data: dir, runner: false });
       page.rows = (await app.api("GET", "/runs/run-1/timeline")).body.rows;
+      page.exported = (await app.api("GET", "/runs/run-1/export")).body;
       const res = await fetch(`${app.baseUrl}/runs/run-1/timeline`, { headers: { accept: "text/event-stream", authorization: `Bearer ${app.token}` }, signal: AbortSignal.timeout(20_000) });
       const reader = res.body.getReader();
       let stream = "";
@@ -391,6 +392,11 @@ async function escaped(t, then, { attached = {}, before, open = "running", end =
   assert.equal(page.rows.filter((row) => JSON.stringify(row).includes("Request refused")).length, 1, JSON.stringify(page.rows));
   assert.equal(page.stream.split("Request refused").length - 1, 1, page.stream.replaceAll(made, "<made>"));
   assert.ok(!page.stream.includes(made) && !JSON.stringify(page.rows).includes(made));
+  // The step says it is a turn's error, on the page, the stream and, once the run has ended, the export.
+  const marked = (rows) => rows.filter((row) => row.turn_error).map((row) => [row.kind, row.summary, row.turn_error]);
+  assert.deepEqual(marked(page.rows), [["phase", "Request refused for [redacted].", true]]);
+  assert.equal(page.stream.split('"turn_error":true').length - 1, 1);
+  if (end === "ended") assert.deepEqual(marked(page.exported.rows ?? []), marked(page.rows), JSON.stringify(page.exported).slice(0, 400));
   return out;
 }
 

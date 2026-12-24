@@ -11266,6 +11266,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     usage: TimelineUsage
     paused: Literal[True]
     refused: Literal[True]
+    turn_error: Literal[True]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger

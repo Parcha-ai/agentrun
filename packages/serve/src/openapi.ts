@@ -6188,6 +6188,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On the `tool_result` row of a call refused before it ran: a tool set to deny, a pin, a person's deny, or a call held for an approval the run stopped or ended without. That call never ran, so it never failed. Also on a `codemode` script's or a `tools_call`'s row that stopped at such a call: there the calls it made before that one ran and may have done their work (their own rows say so), and that call and every call after it did not. Its `summary` reads \"Refused: …\" and its `tool_status` stays `failed` (it did not do its work): a client shows it apart from a call that ran and failed (the console: a neutral Refused chip, never the red Error one). Absent on every other row.",
       "x-agentrun-serve": "refused/1",
     },
+    turn_error: {
+      const: true,
+      description: "On a `phase` row that is a turn's error: what the harness reported as an error in a turn of the run or of a sub-agent, where no `error` row says it because what it ran in went on. A reader that counts errors counts it too. Absent on every other row.",
+      "x-agentrun-serve": "turnerror/1",
+    },
     origin: {
       enum: ["server", "trigger"],
       description: "On the row of a message the person did not write: `server`, one the server wrote into the run (a raised cap's follow-up, an approval's resume), a `phase` row \"AgentRun: <its first line>\"; `trigger`, a trigger's input (a started run's first message, or a firing's message), a `phase` row \"<its source: Schedule, Webhook, Slack or GitHub> <the trigger's name as it is now, or its id once it is gone>: <its first line>\". Either is where a person's message would be a `user_message` row, and counts, as a person's does, as the message its turn took. Absent on every other row.",
