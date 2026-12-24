@@ -271,6 +271,7 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
  *  under its claim and is released a few seconds later), with its wake_at passed, an untaken stop or cancel, or an untaken command
  *  that can answer it once its backoff (a failed resume's) has passed. A row marked `answers: false` (a trigger's
  *  follow-up message) answers no park: it waits, untaken, and its loop gets it after the person's answer wakes the run.
+ *  A message marked `wakes: false` (untaken as its run parked for what no message answers: release `messagesWait`) waits the same way.
  *  A run paused idle (idle-pause.ts) waits on no answer: any steer not taken or refused wakes it, a trigger's included.
  *  With `claimer` (a claim's runner), a parked run whose computer is pinned to another runner (keptElsewhere) is left
  *  out while only its wake or an answering command makes it claimable; without it (a count of what waits) it is in.
@@ -291,7 +292,7 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
     EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
     OR (((wake_at IS NOT NULL AND wake_at <= ${n.sql})
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
-        AND (${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} OR (runs.summary = ? AND commands.kind = 'steer' AND commands.refused IS NULL)))))${pin ? `
+        AND ((${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["wakes"])}) OR (runs.summary = ? AND commands.kind = 'steer' AND commands.refused IS NULL)))))${pin ? `
       AND NOT ${pin.sql}` : ""}))))`,
     params: [...n.params, ...n.params, ...(held?.params ?? []), ...n.params, ...n.params, ...n.params, IDLE_PAUSED_WORDS, ...(pin?.params ?? [])],
   };
@@ -3996,6 +3997,16 @@ class SqliteStore implements Store, LeaseStore {
           if (key !== row.key_value) await tx.run(`UPDATE ${PI_TABLE.documents} SET key_value = ?, record = ? WHERE run_id = ? AND id = ?`, key, rekeyedText(row.record), row.run_id, row.id);
         }
       }
+      // A message's mark (release `messagesWait`) is for the park it was made at: what this claim parks on next judges it anew.
+      const woken = picked.filter(({ state }) => state === "parked").map(({ id }) => id);
+      if (woken.length > 0) {
+        const { dialect } = this.#db;
+        const marked = await tx.all<{ id: number; body: string }>(`SELECT id, body FROM commands WHERE run_id IN (${woken.map(() => "?").join(", ")}) AND taken_at IS NULL AND kind = 'steer' AND NOT (${dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["wakes"])})`, ...woken);
+        for (const { id, body } of marked) {
+          const { wakes: _, ...said } = JSON.parse(body) as { wakes?: unknown };
+          await tx.run("UPDATE commands SET body = ? WHERE id = ?", json(said), id);
+        }
+      }
       // A newer claim of a run supersedes its release here: journal() refuses by epoch, and the newer epoch passes.
       for (const { id } of picked) this.#released.delete(id);
       // A running run that still names its runner was taken from it: that runner's lease ran out mid-run (CLAIMABLE).
@@ -4172,7 +4183,7 @@ class SqliteStore implements Store, LeaseStore {
     });
   }
 
-  async release(claim: Claim, { state, wakeAt = null, backoffUntil = null, cut, died, fault }: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<void> {
+  async release(claim: Claim, { state, messagesWait, wakeAt = null, backoffUntil = null, cut, died, fault }: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<void> {
     // The end commit is the one write that makes a run final (applyRunPatch: the leftover rows refused and the run_live
     // row deleted with it). A release never does: asked to, it is refused before anything is written.
     if (isFinalRunState(state)) throw new TypeError(`a release never makes a run final (asked for ${state}): only the run's end commit does, refusing its leftover rows with it`);
@@ -4186,6 +4197,10 @@ class SqliteStore implements Store, LeaseStore {
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
+      if (messagesWait) {
+        const waiting = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", claim.runId);
+        for (const { id, body } of waiting) await tx.run("UPDATE commands SET body = ? WHERE id = ?", json({ ...JSON.parse(body), wakes: false }), id);
+      }
       // Why the claim let its run go unfinished, on its own row, in the release's transaction: the next claim reads it.
       // A death's hand-back says how the run's process died on the same row, in this same write (after the fenced move of
       // the epoch above: a claim that lost the run writes neither), so the next claim's count of deaths (Claim.deaths) is

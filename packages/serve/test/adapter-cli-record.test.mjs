@@ -7,6 +7,7 @@
 // that calls its tools through the host's gate, as every CLI adapter's tool bridge does.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { observed, queue, recorder, release, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
@@ -309,6 +310,25 @@ test("a CLI call parked on its ask is on the record while it waits, its start ma
   assert.deepEqual(said.map((result) => result.text), ["found"], "the model is handed its result");
   assert.deepEqual(callsOf(records).map((call) => [call.callId, call.tool, call.status]), [["call-1", "lookup", "done"]]);
   assert.deepEqual(startsOf(records), [["call-1", true]], "one start for the call: the one written while it waited");
+});
+
+test("a message sent to a run parked on an ask, its harness taking none mid-turn, wakes it once at most: it stays parked and is the next turn after the allow", async (t) => {
+  let allowed = false;
+  const { said, records } = await refusedRun(t, {
+    gate: () => (allowed ? "allow" : "ask"),
+    meanwhile: async (server, row) => {
+      const told = await sendCommand(server, "run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
+      const marked = async () => (await server.commands("run-1", 0)).find(({ id }) => id === told.id);
+      await until(async () => (await marked()).body.wakes === false, "the message marked to wait", 10_000);
+      await sleep(STEADY.pollMs * 20);
+      const waiting = await server.runs.get("run-1");
+      assert.deepEqual([waiting.state, waiting.epoch, (await marked()).takenAt], ["parked", row.epoch + 2, null], "claimed once for the message, then left parked");
+      allowed = true;
+      await sendCommand(server, "run-1", { kind: "approve", body: { approval: "call-1" } });
+    },
+  });
+  assert.equal(said.length, 2, `the allowed call's turn, then the message's own: ${JSON.stringify(said)}`);
+  assert.match(JSON.stringify(records.entries), /one more thing/, "the message is on the record");
 });
 
 test("a CLI call parked on its ask that a stop withdraws reads not run on the record and never runs (#2371)", async (t) => {
