@@ -100,9 +100,11 @@ const FOLLOWABLE = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stoppe
 
 // Digests of the calls with only completed turns taken, as they first were (that clause is asserted apart, exact), including SQL whitespace, ordered binds,
 // the read of the live runners' versions (new-runner-wait.ts), both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
+// Each reopen that lands also reads, after the usage head, the run's messages (whether the caller answers an older stop)
+// and, with no launch secrets handed, the launch (whether the run spends only its caller's keys).
 for (const [dialect, expected] of [
-  [SQLITE, "12a94817e63bef40d29b64454ebcf2da614fd9d075a6d71b2b292e28d1b299a6"],
-  [postgresDialect("ends"), "4a392c1f25a4dbc38ca32b97422383c85601ce03ff073ee5273144a322f55ebe"],
+  [SQLITE, "f48ae304cae496810ee44664b558b7e6ba21623d3d7ca7e688faf232904c7870"],
+  [postgresDialect("ends"), "9d8c526f1ab30f3eb525f38654acde736ed86d8484033deff2a81ccab17e5d6d"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);

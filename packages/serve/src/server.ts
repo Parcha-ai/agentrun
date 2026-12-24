@@ -159,7 +159,7 @@ import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
-import { harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, modelLoginKnown, offersRunnersRun, operatorSystemKnown, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, modelLoginKnown, offersRunnersRun, operatorSystemKnown, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -1192,6 +1192,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
        *  their Idempotency-Key holds, which starts nothing (replayOnly). */
       replay_only: true,
+      /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
+       *  when the model gateway refuses its own key for a spent budget. */
+      model_key_spent_wait: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -2649,6 +2652,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
     // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
     refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
+    refuseRunKeyWait: () => refuseRunKeyWaitWhileEarlierRunner(store.runners, beside),
     mediaReady: () => mediaRunnersReady(store.runners, store.settings).catch(() => false),
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
@@ -4122,6 +4126,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
+    if (body.on_model_key_spent !== undefined && body.on_model_key_spent !== "wait" && body.on_model_key_spent !== "fail") issues.push({ field: "on_model_key_spent", reason: "not_an_option", message: `on_model_key_spent is "wait" or "fail" (the default): what the run does when the model gateway refuses its own model_key for a spent budget.` });
     if (body.file_ids !== undefined && !Array.isArray(body.file_ids)) issues.push({ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" });
     if (body.workflow_first !== undefined && typeof body.workflow_first !== "boolean") issues.push({ field: "workflow_first", reason: "wrong_type", message: "workflow_first is true or false" });
     if (isObject(body.learning)) issues.push(...runLearningIssues(body.learning));
@@ -4782,10 +4787,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (extra.length) throw invalid(extra);
         // Check the new ceiling against the requested cap. A pane's existing ceiling also bounds both (raiseCap).
         const ceiling = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
+        const after = body.after_message_id;
+        if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id when sent" }]);
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
           const run = await needRun(id);
-          const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders);
+          const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders, after);
           const { status, state } = await runStatusState(run.id);
           return send(res, 200, { run_id: run.id, max_cost_usd: capUsd, limits: limitsBody(limits), resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
         }
@@ -4796,7 +4803,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const run = await needRun(id);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling);
+        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after);
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }

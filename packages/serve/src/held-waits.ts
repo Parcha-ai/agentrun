@@ -62,7 +62,7 @@ export type WaitsDeps = {
   now?: () => number;
 };
 
-const WAIT_KINDS = new Set(["question", "approval", "budget", "browser", "computer", "stopped"]);
+const WAIT_KINDS = new Set(["question", "approval", "budget", "browser", "computer", "stopped", "model_key_spent"]);
 
 // One root page per due claim per poll. Rotate even on a failed read or a long history,
 // so neither can use the whole budget or starve another claim.
@@ -170,10 +170,12 @@ export class Waits {
     const card = (view.pending as { kind?: unknown } | null | undefined)?.kind;
     // A stop asked for and not yet taken reads stopped (store-view's stopAsked) before its row ends: it is told once the
     // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
-    if (card === "stopped" && row.endedAt === null) return true;
+    // A wait on a spent key is written by that same end: one seen here on a row read just before it is told the same way.
+    const byEnd = card === "stopped" || card === "model_key_spent";
+    if (byEnd && row.endedAt === null) return true;
     // One marker per ask, so the held read and the let-go read of one ask agree, whatever row shows last. A stop's is when
     // its stop ended the row: rows its stopped turn still streams in (a late result, a charge) never move it.
-    const marker = card === "stopped" && row.endedAt !== null ? `stopped:${new Date(row.endedAt).toISOString()}` : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    const marker = byEnd && row.endedAt !== null ? `stopped:${new Date(row.endedAt).toISOString()}` : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
     if (!marker) return (this.read.set(row.id, seen), true);
     // Its kind is the read's own `pending.kind` (a stop's is stoppedTurn's), so the notice and GET never disagree; a wait
     // whose card is withheld is a question. A run idle on nothing named (its harness ended its turn on its own) names no kind.

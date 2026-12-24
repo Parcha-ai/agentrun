@@ -97,7 +97,7 @@ test("a move writes a run on a key with its message: no login, the same model, i
     const { epoch, endedAt } = await store.runs.get(id);
     const last = `${epoch}.${endedAt}`;
     assert.deepEqual([view.model_payer, view.web_ranking.enabled], [{ now: "host_login" }, false]);
-    const sent = await send(id, MOVE);
+    const sent = await send(id, { ...MOVE, after_message_id: null });
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     assert.deepEqual([sent.body.run_id, sent.body.mode], [id, "follow_up"]);
     const { model_access_moved: moved, ...after } = await launch(id);
@@ -126,6 +126,14 @@ test("a retry of a move under its key is its first answer; a second move, sent a
   const next = await send(id, { content: "More.", model_key: "not-a-secret-key" });
   assert.equal(next.status, 202, JSON.stringify(next.body));
   assert.deepEqual((await launch(id)).model_access_moved, kept);
+});
+
+test("a move that names the last message is refused, in its write, once another message came first", { timeout: 120_000 }, async (t) => {
+  let id, between = async () => { between = undefined; await store.runs.reopen(id, { kind: "steer", body: { text: "Another first.", message_id: "msg_other" } }); await finish(store, id, LIMIT_END); };
+  const { store, run, launch, send } = await hosted(t, { beforeSubmit: () => between?.() });
+  id = await run(LIMIT_END);
+  const late = await send(id, { ...MOVE, after_message_id: null });
+  assert.deepEqual([late.status, late.body.error?.code, (await launch(id)).model_access?.kind], [409, "raise_superseded", "host_login"], JSON.stringify(late.body));
 });
 
 test("a move aimed at a completed turn, as a run with per-turn budgets asks: taken at that turn alone", { timeout: 120_000 }, async (t) => {
@@ -309,7 +317,7 @@ test("a move to a newer sign-in is refused for another connection, a generation 
     assert.deepEqual(await said(newer(6, over)), [422, [["model_access", "model_access_invalid"]]], JSON.stringify(over));
   }
   assert.deepEqual(await said({ ...newer(6), model_key: "not-a-secret-key" }), [422, [["model_key", "model_access_model_key"]]]);
-  for (const over of [{ expect_mode: "steer" }, { question_asked_at: "2026-01-01T00:00:00.000Z" }]) {
+  for (const over of [{ expect_mode: "steer" }, { question_asked_at: "2026-01-01T00:00:00.000Z" }, { max_cost_usd: 1 }, { max_cost_usd: 1, ...MOVE }]) {
     assert.deepEqual(await said({ ...newer(6), ...over }), [422, [[Object.keys(over)[0], "model_access_turn"]]]);
   }
   const person = await refused(id, newer(6), asOwner(server));

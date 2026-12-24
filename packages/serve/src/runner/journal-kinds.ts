@@ -219,6 +219,18 @@ export interface RaiseData {
   readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
   readonly ceilingUsd?: number;
   readonly keyUsd?: number;
+  /** A LOWER cap a message carried: the id of that message's steer command. It takes no raise row. */
+  readonly lowers?: number;
+}
+
+/** The lower cap a message set (its steer row's `max_cost_usd`, marked `cap_fence`) that no entry has journaled yet. */
+export function loweringOf(commands: readonly { readonly id: number; readonly kind: string; readonly body?: unknown }[], entries: readonly { readonly kind: string; readonly data?: unknown }[]): { readonly id: number; readonly capUsd: number } | undefined {
+  const message = commands.findLast((command) => {
+    const body = command.body as { cap_fence?: unknown; max_cost_usd?: unknown } | null | undefined;
+    return command.kind === "steer" && body?.cap_fence === true && typeof body.max_cost_usd === "number";
+  });
+  if (!message || entries.some((entry) => entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers === message.id)) return undefined;
+  return { id: message.id, capUsd: (message.body as { max_cost_usd: number }).max_cost_usd };
 }
 
 /** A KINDS.raise entry that raised the cap (above 0). */
@@ -252,7 +264,8 @@ export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
  *  (its launch's figure holds). */
 export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
-  const grown = entries.findLast((entry) => raisedEntry(entry) && figure((entry.data as RaiseData).keyUsd));
+  // A lowered cap drops what an earlier raise's host grew the key to.
+  const grown = entries.findLast((entry) => raisedEntry(entry) && (figure((entry.data as RaiseData).keyUsd) || (entry.data as RaiseData).lowers !== undefined));
   return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
 
@@ -553,6 +566,9 @@ export interface EndData {
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;
   readonly summary?: string;
+  /** A stopped end that waits on the run's model key: the gateway refused it for a spent budget or a block, in these
+   *  words, at this time. The run reads `pending` kind model_key_spent until a message continues it. */
+  readonly modelKeySpent?: { readonly said: string; readonly at: string };
   /** A failed end's class (failure-cause.ts FailureCause): which part of the run failed, beside its words (`summary`).
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */

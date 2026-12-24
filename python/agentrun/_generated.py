@@ -1367,6 +1367,7 @@ __all__ = [
     "RunPending5",
     "RunPending6",
     "RunPending6PlanLimit",
+    "RunPending7",
     "RunPlace1",
     "RunPlace2",
     "RunPlanLimit",
@@ -1412,6 +1413,7 @@ __all__ = [
     "RunSummaryPending5",
     "RunSummaryPending6",
     "RunSummaryPending6PlanLimit",
+    "RunSummaryPending7",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -3985,7 +3987,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     error: RunError | None
     learning: RunSummaryLearning | None
     review: RunSummaryReview | None
-    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | None
+    pending: RunSummaryPending1 | RunSummaryPending2 | RunSummaryPending3 | RunSummaryPending4 | RunSummaryPending5 | RunSummaryPending6 | RunSummaryPending7 | None
     imported_from: RunSummaryImportedFrom | None
     trigger: RunSummaryTrigger | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
@@ -4416,6 +4418,12 @@ class RunSummaryPending6PlanLimit(_RunSummaryPending6PlanLimitRequired, total=Fa
     limit: str
     used_percent: float
     resets_at: str
+
+
+class RunSummaryPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class RunSummaryImportedFrom(TypedDict):
@@ -7953,10 +7961,12 @@ class Run(_RunRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     cap_pricing: Literal["expected"]
+    on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
+    after_message_id: str | None
     folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
@@ -7969,7 +7979,7 @@ class Run(_RunRequired, total=False):
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
-    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | None
+    pending: RunPending1 | RunPending2 | RunPending3 | RunPending4 | RunPending5 | RunPending6 | RunPending7 | None
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
@@ -8401,6 +8411,12 @@ class RunPending6PlanLimit(_RunPending6PlanLimitRequired, total=False):
     limit: str
     used_percent: float
     resets_at: str
+
+
+class RunPending7(TypedDict):
+    kind: Literal["model_key_spent"]
+    said: str
+    at: str
 
 
 class RunImportedFrom(TypedDict):
@@ -10331,6 +10347,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
+    on_model_key_spent: Literal["wait", "fail"]
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -10895,6 +10912,8 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    max_cost_usd: float
+    after_message_id: str | None
     question_asked_at: str
     follow_up_after: str
     resolve_only: Literal[True]
@@ -10932,13 +10951,17 @@ class MessageCreateTriggerFiring(TypedDict):
 SendMessageResponse: TypeAlias = "MessageResult"
 
 
-class MessageResult(TypedDict):
+class _MessageResultRequired(TypedDict):
     run_id: Id
     message_id: Id
     mode: Literal["steer", "answer", "follow_up"]
     status: RunStatus
     state: RunState
     poll_after_ms: int
+
+
+class MessageResult(_MessageResultRequired, total=False):
+    max_cost_usd: float
 
 
 class PauseRunResponse(TypedDict):
@@ -10948,6 +10971,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
+    after_message_id: str | None
     ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
@@ -11037,6 +11061,7 @@ class RunCreate(_RunCreateRequired, total=False):
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
+    on_model_key_spent: Literal["wait", "fail"]
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -11776,6 +11801,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
     run_tool_denies: bool

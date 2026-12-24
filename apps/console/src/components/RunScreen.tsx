@@ -370,13 +370,14 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
 }
 
 /** What a waiting run waits on its person for: its pending's kind. */
-export type WaitsFor = "approval" | "question" | "budget" | "browser" | "computer";
+export type WaitsFor = "approval" | "question" | "budget" | "browser" | "computer" | "model_key_spent";
 const WAITING: Record<WaitsFor, string> = {
   approval: "Waiting for your approval.",
   question: "Waiting for your answer.",
   budget: "Waiting for you to raise the spend cap.",
   browser: "Waiting for you.",
   computer: "Waiting for you.",
+  model_key_spent: "Waiting: the model key's budget is spent.",
 };
 
 /** The row a park writes on the run's timeline when it keeps its desktop or phone for the resume (the server's

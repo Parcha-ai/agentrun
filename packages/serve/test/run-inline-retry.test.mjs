@@ -91,7 +91,7 @@ test("inline creates recover one launch per key and replay before checking hande
   }
 
   const missing = "0fd770ab2a00564d4cb85f08197bd71573f36a7bdf6bc6f48518b0ee7e287e60";
-  const started = "60f28eadc7deb50ead1e40b79e291301e5f3ee216390aabd056620b5195c1696";
+  const started = "b41ac09a02fcc6e4cad3216ea98e177cce73ffa50656155360b4855f19dc6203";
   await post("one", attached, 404, missing, { read: true });
   await post("bad", { ...body, ceiling_usd: 0.1 }, 422, "222bc3d5489f58ae8a9bdffbb31b0e732b1919e94f2a9db09b6cd2afa86dce16");
   await post("bad", { ...body, tool_quotas: "invalid" }, 422, "08e27a5ac6ff14fabbb4436a259af6a597485732f5ad2c7aa5c2cd0de944e3fd");
@@ -109,7 +109,7 @@ test("inline creates recover one launch per key and replay before checking hande
 
   server = await start(server.data);
   await post("one", reattached, 202, started, { replayed: true });
-  assert.equal((await post("one", {}, 202, "579a11b98fae290d21bb3ddf6a4ebbcc4381c93c226b6f19ee975ac931374d38", { replayed: true, read: true })).input, null);
+  assert.equal((await post("one", {}, 202, "516ea3072c5fe336ce44c178759ca20eee5cf39d50c88225785d0ebcae50928a", { replayed: true, read: true })).input, null);
   await server.stop();
 
   // Leave only the durable run origin, as after a crash before the reply was saved.
@@ -123,8 +123,8 @@ test("inline creates recover one launch per key and replay before checking hande
   const changed = { ...body, run_id: run(2), definition: { ...definition, name: "Eight", instructions: "Explain." } };
   await post("two", changed, 409, "ddd2d9dcb1a35ff385b86877c89088eb4fc6712108fc0aca4575ad5a47ad71bc");
   assert.equal(writes.length, 1);
-  const next = await post("two", { ...changed, external: { ...external, version: 8 } }, 202, "80e8e023dea3b8b04aeabbd191ecf39335c986e5c0e8f9f9d387a6563bee6088");
-  const reused = await post("three", { ...body, run_id: run(3) }, 202, "44f3ab0b8ddb10859f599449477178f9d8233a39673bd099e8d2c3536f968c1a");
+  const next = await post("two", { ...changed, external: { ...external, version: 8 } }, 202, "965048a8f4b6a2cb5ff27a2465997171fece68d0e92cbaa4679d6993374d4224");
+  const reused = await post("three", { ...body, run_id: run(3) }, 202, "7550a9080b09c8cb333585d803abd9888c56a53b7fd75b550642bab31ced6ed4");
   assert.notEqual(next.revision, first.revision);
   assert.equal(reused.revision, first.revision);
   assert.equal(reused.agent_id, first.agent_id);

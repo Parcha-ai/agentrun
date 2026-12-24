@@ -3,7 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CENSUS_UNSCANNED, endedReason, STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP, Fenced, RUNNER_STALE_MS, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -286,6 +286,15 @@ async function recordEach(connection: Pick<StoreConnection, "all" | "dialect" | 
     after = page.at(-1)!.id;
   }
   if (mark) await connection.transaction((tx) => tx.run(`UPDATE store_meta SET ${mark} = 1 WHERE singleton = 1`).then(() => undefined));
+}
+
+/** The check of what a message or a raise names as `after_message_id`, under the run's row lock. A raise that names none
+ *  is held to it too once a message lowered the run's cap (its steer marked `cap_fence`). */
+export async function refuseMovedOn(tx: Pick<SqliteExecutor, "all">, runId: string, named: unknown, raise?: true): Promise<void> {
+  const rows = await tx.all<{ kind: string; body: string; refused: string | null }>("SELECT kind, body, refused FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') ORDER BY id", runId);
+  const commands = rows.map((row) => ({ kind: row.kind, refused: row.refused, body: JSON.parse(row.body) as { cap_fence?: unknown } | null }));
+  if (named === undefined && !(raise && commands.some((command) => command.body?.cap_fence === true))) return;
+  if (named !== lastMessageId(commands)) throw new CapFenced();
 }
 
 /** The one reopen a run that ended may take (runs.reopen, and a run's end with a person's message waiting): back to running
