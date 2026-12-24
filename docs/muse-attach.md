@@ -53,6 +53,7 @@ guard at each moment and looks for what is left.
 | Model, permissions, `/compact` and other settings | Refused: the run decides them. |
 | Editing a queued message | Refused: the run already has it. |
 | Approving a tool | Done in the console. The terminal stays open and says what waits. |
+| Esc before the model has said anything | The turn stops. Muse puts the message back in the input line and hides it above; the run keeps it, and the next attach shows it. |
 | Esc after a message is sent and before its turn starts | There is no turn to stop. Muse says interrupted, and the run may still do that turn, within its cap. |
 
 Two lines of Muse's own can mislead. At the start it says the session records no usable model: the run's model is in the
