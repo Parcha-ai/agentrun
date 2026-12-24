@@ -1490,7 +1490,7 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
-test("a pane in a workspace started with github operator: its repository is cloned with the run's operator token on the server's side, push_branch and open_pull_request are offered, and Codex's own environment holds no GitHub credential", { timeout: 120_000 }, async (t) => {
+for (const policy of ["legacy", "strict"]) test(`a pane in a workspace started with github operator (${policy} command grants): trusted clone and revocation, push and pull request tools, and a separate command environment`, { timeout: 120_000 }, async (t) => {
   const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
   const { hookServer } = await import("./trigger-support.mjs");
   const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
@@ -1513,8 +1513,11 @@ test("a pane in a workspace started with github operator: its repository is clon
   await new Promise((resolve) => github.listen(0, "127.0.0.1", resolve));
   t.after(() => (github.closeAllConnections(), github.close()));
   const api = `http://127.0.0.1:${github.address().port}`;
+  const shown = join(scratch(t, "pane-gh-shown"), "shown.txt");
   const { server, entries, logged, dir } = await paneRun(t, {
     workspace: "team:acme",
+    hostEnv: { AGENTRUN_COMMAND_GRANTS: policy },
+    instructions: `Code. [fake: run printenv GH_TOKEN into ${shown}]`,
     launched: { repo: "acme/private", github: "operator" },
     // The operator's token is checked against a GitHub of the test's own (the App's name, the token's revoke).
     hosted: { githubWeb: site.url, githubApi: api },
@@ -1527,6 +1530,8 @@ test("a pane in a workspace started with github operator: its repository is clon
   const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
   assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch", "web_search"], "the workspace's pane is offered the repository's tools");
   assert.deepEqual(told.github_env, [], "Codex's own environment is handed no GitHub variable: the token stays on the server's side");
+  await until(() => existsSync(shown), "the command ran through the exec-server relay");
+  assert.equal(readFileSync(shown, "utf8"), policy === "strict" ? "exit 1" : `${"*".repeat(token.length)}\nexit 0`);
   assert.match(told.instructions, /cloned the repository acme\/private/);
   const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
   assert.equal(git(workspace, "rev-parse", "HEAD"), pull.base, "cloned at the default branch's tip");
@@ -1547,10 +1552,11 @@ test("a pane in a workspace started with github operator: its repository is clon
 // redactor before the CLI starts and hands it to each command the CLI starts in the sandbox, cut from what the CLI is
 // shown; under a bash policy it is carried and handed to no command. `printenv` runs in the stand-in exec-server with the
 // environment the relay sent it, and the stand-in app-server writes what came back of it as Codex would show it.
-async function paneWithRunToken(t, policy) {
+async function paneWithRunToken(t, policy, hostEnv) {
   const token = `ops_pane-run-token-${"x9Kq2".repeat(8)}`;
   const shown = join(scratch(t, "pane-op-shown"), "shown.txt");
   const { server, entries, logged } = await paneRun(t, {
+    hostEnv,
     handed: { onepassword: token },
     // The token in the thread as a person who pasted it into the conversation would leave it there.
     instructions: `Code. [fake: run printenv OP_SERVICE_ACCOUNT_TOKEN into ${shown}] Pasted: ${token}`,
@@ -1571,6 +1577,12 @@ test("a pane started with its own 1Password token: the command its CLI starts in
   assert.match(mirrored.instructions, /Pasted: \S/, "the thread's line holding the token reached the journal");
   assert.ok(!journal.includes(token), "the journal cuts the token the run's redactor carries");
   assert.ok(!said.includes(token), "nor does the runner's log hold it");
+});
+
+test("strict command grants keep the run's 1Password token out of a pane command and redact it from the journal", { timeout: 120_000 }, async (t) => {
+  const { token, shown, journal } = await paneWithRunToken(t, undefined, { AGENTRUN_COMMAND_GRANTS: "strict" });
+  assert.equal(shown, "exit 1");
+  assert.ok(!journal.includes(token));
 });
 
 test("a pane under a bash policy started with its own 1Password token: no command it starts gets the token, and the journal still holds none of it", { timeout: 120_000 }, async (t) => {

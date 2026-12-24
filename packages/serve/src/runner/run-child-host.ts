@@ -22,7 +22,8 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
-import { forRun } from "./run-env.js";
+import { commandGrantsAllowed, forRun } from "./run-env.js";
+import { bashPolicyOf } from "../bash-read-only.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
@@ -1046,7 +1047,7 @@ interface ClaimReads {
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
   readonly login: ClaudeAgentLogin | undefined;
   /** The run's own 1Password token as the runner opened it when it took the claim (claimRunToken), before the run's
-   *  process started: what runOnePassword hands the process. None: opened at the process's ask. */
+   *  process started: what runOnePassword hands the process if allowed. None: opened at the process's ask. */
   readonly onepassword?: Promise<string | undefined>;
   /** The listener this runner made for the run's browser viewer and handed its process (openRunViewer): where every
    *  hand-over of the claim says its viewer answers, whatever the process names. None: no viewer is handed over. */
@@ -1170,7 +1171,7 @@ export function isolatedHeldFor(...args: Parameters<typeof heldFor>) {
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; roomReads: RoomReads; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; commandGrants: boolean; ledger: RunnerLedger; roomReads: RoomReads; jev: ReturnType<typeof heldJev>; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, revision, claimed } = reads;
   const launch = deps.claimedPlane ? { ...reads.launch, plane: deps.claimedPlane } : reads.launch;
   /** The CLI whose TUI the claim's run takes as a client (attach-clis.ts runAttachCliOf: by its harness, and a pi run's by
@@ -1266,9 +1267,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // The run's operator tokens (launch.github, operator-github.ts): asked here for the run's process, each held in the
   // runner's redactor and carried for the run's journal, and each revoked at the claim's release.
   let operatorTokens: OperatorGithubTokens | undefined;
-  let operatorReleased = false;
+  // Decide here even if a child asks for a raw token directly. A launcher can filter the child's environment.
+  const commandGrants = launch.hold?.agent !== false && commandGrantsAllowed(deps.env ?? {}, bashPolicyOf(revision.body.toolSettings));
+  let grantsReleased = false;
   releases.push(() => {
-    operatorReleased = true;
+    grantsReleased = true;
     return operatorTokens?.release();
   });
   /** The run's folder as the computer this claim made mounts it (Mode 2), where the claim's MCP files once it is made. */
@@ -1616,7 +1619,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     githubToken: async () => {
       // None once the claim is let go: a process its runner could not reap asks for nothing more.
-      if (launch.github !== GITHUB_OPERATOR || operatorReleased) return undefined;
+      if (!commandGrants || grantsReleased || launch.github !== GITHUB_OPERATOR) return undefined;
       operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
       return operatorTokens.current();
     },
@@ -1684,7 +1687,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     runOnePassword: async () => {
       const token = await (reads.onepassword ?? claimRunToken(claim, { runs: store.runs, sealKey }));
       if (token !== undefined) cut.carry(claim.runId, [token]);
-      return token;
+      return commandGrants && !grantsReleased ? token : undefined;
     },
     // A held run its model kept from running is answered keyless, no saved key read: none of its spend is the server's.
     serverKeyless: async () => modelRefused || serverKeyless(keys),
@@ -1946,6 +1949,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   };
   return {
     held,
+    commandGrants,
     ledger, jev,
     roomReads,
     inputs: () => projectCall(async () => {
@@ -2596,7 +2600,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const launchRead = deps.store.runs.launch(claim.runId);
         // The run's own 1Password token, opened from that launch as the claim is taken (claimRunToken), before its
         // process starts: the process asks for it at its start (claimOnePasswordTokenAtStart, held.ts runOnePassword),
-        // and is handed this one, the token its run held when the claim was taken.
+        // and gets the token from this claim only when command grants are allowed.
         const onepasswordRead = deps.sealKey ? claimRunToken(claim, { runs: deps.store.runs, sealKey: deps.sealKey }, launchRead) : undefined;
         // Every secret the server keeps sealed held by the runner's one redactor before the run's process starts, as a claim
         // run in the runner holds them (adapter-run-spec.ts, workflow-spec.ts): the process holds none of them, so the words
@@ -2970,6 +2974,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
             jev: heldSide.jev.child,
+            commandGrants: heldSide.commandGrants,
             ...(resultCheck ? { resultCheck: true } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it

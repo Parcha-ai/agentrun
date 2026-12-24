@@ -39,6 +39,8 @@ export interface ChildInit {
   readonly where?: unknown;
   readonly mcpLoopback?: true;
   readonly resultCheck?: true;
+  /** The runner decides whether commands may receive service tokens before starting the child. */
+  readonly commandGrants: boolean;
   readonly jev?: Omit<HostedJev, "guard">;
   readonly mcpOwn?: readonly string[];
   readonly githubApi?: string;
@@ -243,6 +245,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       },
     }),
     data: init.data,
+    commandGrants: init.commandGrants === true,
     journal: () => journal,
     store: store as AdapterSpecDeps["store"],
     sealKey: undefined,

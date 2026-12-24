@@ -87,6 +87,7 @@ import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 import { paneGetsOperatorToken, runOperatorGithub } from "./operator-github.js";
 import { withRunToken } from "../onepassword/run-token.js";
+import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { claimSubagents } from "../subagents-setting.js";
 import { repoMintOf } from "./repo-token.js";
@@ -645,22 +646,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // for that one repository the agent never sees; every thread is told what was found or made, or why not.
             // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
             // mounted (a computer only this claim has run anything in), let go once the clone is done.
-            // The run's operator GitHub tokens (launch.github, operator-github.ts): each command the pane runs (the tool
-            // bridge's for Claude Code; Codex's exec-server relay and a person's `!command`) is handed the token in
-            // its environment, each carried into the run's redactor first and cut from what the CLI is shown, and each
-            // revoked when the claim's holds go. None under a bash policy, as run-tools.ts does. Made before the
-            // repository's access: a run in a workspace, withheld the server's App, clones, pushes and opens its pull
-            // requests with them (repo-token.ts), on the server's side alone.
+            // A workspace's trusted repository operations use the claim's operator tokens even when commands get
+            // none. Keep their redaction and release independent of the command environment.
             const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
               ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
-            // The run's own 1Password token (onepassword/run-token.ts): carried into the run's redactor before the CLI starts,
-            // and handed to each command the pane runs beside GitHub's token, cut from what the CLI is shown. Under a bash
-            // policy, carried and handed to no command, as GitHub's token is not.
             const onepassword = await onepasswordAtClaim;
-            const paneToken = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings) === undefined ? onepassword : undefined;
-            const paneCommandEnv = withRunToken(operatorGithub?.commandEnv, paneToken);
+            const bashPolicy = bashPolicyOf((revision.body as { toolSettings?: unknown }).toolSettings);
+            // Keep masking held values in the bridge and Codex relay even when the runner injects nothing.
+            // An explicit agentrun-secret grant is already in env and passes through unchanged.
+            const paneCommandEnv = commandGrantsAllowed(host.env, bashPolicy)
+              ? withRunToken(operatorGithub?.commandEnv, onepassword)
+              : undefined;
             const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
             const repoMint = launch.repo === undefined ? undefined : repoMintOf(github, operatorGithub);
             if (repoMint?.from === "operator") host.log?.(`pane ${claim.runId}: the workspace's run reaches ${launch.repo} with its operator's GitHub token, not the server's App`);
@@ -1148,7 +1146,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const common = {
               serverFacts: host.serverFacts,
               runId: claim.runId,
-              ...(paneCommandEnv ? { github: { commandEnv: paneCommandEnv, shown: () => [...(operatorGithub?.shown() ?? []), ...(paneToken !== undefined ? [paneToken] : [])] } } : {}),
+              ...(operatorGithub || onepassword !== undefined ? { github: {
+                commandEnv: paneCommandEnv ?? (async (env: Readonly<Record<string, string>>) => env),
+                shown: () => [...(operatorGithub?.shown() ?? []), ...(onepassword !== undefined ? [onepassword] : [])],
+              } } : {}),
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
                 underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
