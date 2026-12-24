@@ -857,17 +857,19 @@ test("an orphan whose parent and group leader both exited (a daemon's start) is 
   const B = `${spawnOf(holding(150), "T", false)} setTimeout(() => process.exit(0), 700);`;
   const C = `setTimeout(() => { ${spawnOf(B, "B", true)} }, 100); setInterval(() => {}, 60000);`;
   const R = `${spawnOf(C, "C", true)} setInterval(() => {}, 60000);`;
-  const pidsOf = (tag) => procRows().filter((one) => {
+  const isTask = (one) => {
     try {
-      return readFileSync(`/proc/${one.pid}/cmdline`, "utf8").split("\0").includes(`${mark}-${tag}`);
+      return readFileSync(`/proc/${one.pid}/cmdline`, "utf8").split("\0").includes(`${mark}-T`);
     } catch {
       return false;
     }
-  }).map((one) => one.pid);
+  };
   const { loop, started } = await childLoopOn(t, [process.execPath, "-e", R]);
   const orphan = await until(() => {
-    const [pid] = pidsOf("T");
-    return pid !== undefined && pidsOf("B").length === 0 && procRows().find((one) => one.pid === pid && one.memBytes > 140 * MIB) ? pid : undefined;
+    const task = procRows().find(isTask);
+    // B's command line can vanish before T is reparented. T's group ID is B's PID.
+    // Wait for B to be reaped, then check who adopted T independently below.
+    return task && task.memBytes > 140 * MIB && stateOf(task.pgid) === "gone" ? task.pid : undefined;
   });
   assert.ok(orphan, "T up and holding, B gone");
   t.after(() => {
