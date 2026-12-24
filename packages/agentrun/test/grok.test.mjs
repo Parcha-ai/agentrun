@@ -216,12 +216,12 @@ test("a run that waits on its person keeps the terminal open and says why, a mes
   sockets[0].end(1012);
   await until(() => leader.line.away, "the words");
   assert.equal((await grok.prompt("hurry")).error.message, `agentrun: your message was not sent: the run ${waits}`);
+  await until(() => dials.length > 1, "a dial while it waits");
   waits = undefined;
-  await until(() => sockets.length === 2 && !leader.line.away, "the run back");
+  await until(() => sockets.length === 2 && !leader.line.away && JSON.stringify(grok.seen).includes("connected to the run again"), "the run back");
   assert.ok(dials.length > 2 && dials.every(({ wake }) => !wake), "dialed, never woken");
   const drawn = grok.drawn();
   assert.equal(drawn.filter((line) => line.includes("waits for your approval of bash")).length, 2, drawn.join("\n"));
-  assert.ok(drawn.some((line) => line.includes("connected to the run again")));
 });
 
 test("a paused run is woken by the next message, which is sent once it is back; one woken to its cap says so", async (t) => {
