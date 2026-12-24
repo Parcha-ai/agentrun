@@ -77,9 +77,9 @@ export const CLAUDE_SCREEN: ScreenRules = {
   name: "claude-run-front",
   past: (message) => message.type === "user" || message.type === "assistant" || isNotice(message),
   words: claudeCapWords,
-  // The run's background commands: rebuilt from their fields, each description redacted as any message is.
+  // The run's background commands and sub-agents: rebuilt from their fields, each description redacted as any message is.
   live: (message) => {
-    if (isBackground(message)) return { type: "system", subtype: "background_tasks_changed", tasks: Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: "local_bash", description: String(one.description) })) : [] };
+    if (isBackground(message)) return { type: "system", subtype: "background_tasks_changed", tasks: Array.isArray(message.tasks) ? message.tasks.filter(isObject).map((one) => ({ task_id: String(one.task_id), task_type: one.task_type === "local_agent" ? "local_agent" : "local_bash", description: String(one.description) })) : [] };
     return LIVE.has(message.type as string) || isNotice(message) ? claudeCapWords(message) : undefined;
   },
   shape: (message) => (isBackground(message) ? { ...message, tasks: (message.tasks as Frame[]).map((one) => ({ ...one, description: "[redacted]" })) } : undefined),

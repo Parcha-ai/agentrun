@@ -193,6 +193,7 @@ class ModalHost implements MachineHost {
 	readonly facts: HostFacts;
 	/** connect exec alone: a dial host has none (HostFacts.connect). */
 	readonly exec?: MachineHost["exec"];
+	readonly dialExit?: MachineHost["dialExit"];
 	readonly #sdk: SdkClient;
 	readonly #appName: string;
 	/** Each sandbox create or a read gave, by id: let go of at its delete. */
@@ -228,6 +229,7 @@ class ModalHost implements MachineHost {
 			labels: { count: MAX_TAGS, bytes: MAX_TAG_BYTES, packed: { unpacked: true } },
 		};
 		if (connect === "exec") this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
+		else this.dialExit = (id) => this.#dialExit(id);
 		// The account is the client's token id (public, never the secret) with its server and the app: no token id in the
 		// client's profile, no account to scope an image to, and no bake.
 		const { serverUrl, tokenId } = (sdk as { profile?: { serverUrl?: unknown; tokenId?: unknown } }).profile ?? {};
@@ -384,6 +386,15 @@ class ModalHost implements MachineHost {
 	async get(id: string, ctx: HostCall): Promise<Machine | undefined> {
 		void ctx;
 		return this.#machine(await this.#sandbox(id));
+	}
+
+	/**
+	 * agentrun-dial's exit code (MachineHost.dialExit): on dial it is the sandbox's command, so the sandbox finishes with it
+	 * and poll answers its code. undefined while the sandbox runs. The machine is gone by then, so there is no redial, and
+	 * no dialLog: the code alone says why.
+	 */
+	async #dialExit(id: string): Promise<number | undefined> {
+		return (await (await this.#sandbox(id)).poll()) ?? undefined;
 	}
 
 	/** One sandbox read: none once it has finished or Modal no longer knows it. */

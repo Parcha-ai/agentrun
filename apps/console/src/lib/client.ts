@@ -600,6 +600,25 @@ export async function allPages<P extends { next_cursor: string | null }, T>(page
   return out;
 }
 
+/** The most pages newestRuns reads: each page of runs gets at least one run further, so a server that keeps answering a
+ *  cursor ends here. */
+const RUN_PAGES_MOST = 40;
+
+/** The newest `want` runs of a list, each once, and whether the list has more. A page of runs can hold fewer than its
+ *  limit, or none, while more follow (the server ends a page early while it builds runs again), so this reads on by
+ *  `next_cursor` until it has them all. A run started between two reads shifts the next page onto one already read. */
+export async function newestRuns(page: (limit: number, cursor: string | null) => Promise<{ runs: Run[]; next_cursor: string | null }>, want: number): Promise<{ runs: Run[]; more: boolean }> {
+  const runs = new Map<string, Run>();
+  let cursor: string | null = null;
+  for (let i = 0; i < RUN_PAGES_MOST; i++) {
+    const read = await page(Math.min(want, 50), cursor);
+    for (const run of read.runs) if (!runs.has(run.run_id)) runs.set(run.run_id, run);
+    cursor = read.next_cursor;
+    if (!cursor || runs.size >= want) break;
+  }
+  return { runs: [...runs.values()].slice(0, want), more: !!cursor || runs.size > want };
+}
+
 /** Follows a run's timeline from its cursor until the server says the timeline is final and has no more rows (or
  *  `signal` aborts), handing the merged rows to `onRows` after each page. With no `onRows` it watches the run's status
  *  alone: each page goes to `onPage` and only the cursor is kept, no row is merged or held. A request in flight when

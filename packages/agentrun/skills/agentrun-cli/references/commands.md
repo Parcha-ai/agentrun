@@ -737,6 +737,19 @@ Route: `PUT /workspace/disk/files/{path}`. PATH keeps its slashes.
 - `--body JSON|@FILE|-` (application/json, application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any type is sent as given.
 
+## grok
+
+### `agentrun grok`
+
+The Grok Build TUI, pinned and unmodified, as a client of a new run on the grok harness (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/grok`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the grok harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_GROK_AGENT, else the agent grok; on AgentRun cloud, AGENTRUN_GROK_AGENT, else the grok agent made for you in the workspace, made when there is none)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the grok harness that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+
 ## harness
 
 ### `agentrun harness install HARNESS`
@@ -1178,6 +1191,19 @@ Route: `GET /settings/mcp-servers/oauth/private-hosts`.
 List a saved MCP server's tools again, keep them, and say what changed.
 
 Route: `POST /settings/mcp-servers/{name}/refresh`.
+
+## muse
+
+### `agentrun muse`
+
+The Muse Code TUI, pinned and unmodified, attached to a new run on the muse harness (its loop and tools run in AgentRun).
+
+Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/muse`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent to start a run of, on the muse harness (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_MUSE_AGENT, else the agent muse; on AgentRun cloud, AGENTRUN_MUSE_AGENT, else the muse agent made for you in the workspace, made when there is none)
+- `--run RUN_ID` (string, this CLI's own): attach to a run on the muse harness that is still going, at its conversation
+- `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message)
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
 
 ## Observations
 

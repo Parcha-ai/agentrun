@@ -375,9 +375,13 @@ type RunHistory = {
   refresh: () => void; loadMore: () => void; reloadLatest: (() => void) | null;
 };
 
+/** The most pages one refresh reads. */
+const REFRESH_READS = 100;
+
 /** Refresh through the oldest loaded run or past its start time if it was archived. Both current and legacy servers
  * order by start time descending, but use different tie-breakers; don't infer equal-time order from run ids. Bound
- * ambiguous refreshes to the loaded pages plus one shift page, preserving the snapshot until explicit recovery. */
+ * ambiguous refreshes to the loaded runs plus one shift page, counted in runs since a page can hold fewer than its limit
+ * while more follow (and in reads, should they come back empty), preserving the snapshot until explicit recovery. */
 function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>, poll: () => Promise<unknown>): RunHistory {
   const [runs, setRuns] = useState<Run[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -387,7 +391,6 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
   const [limited, setLimited] = useState(false);
   const asked = useRef(0);
   const shown = useRef<Run[]>([]);
-  const pages = useRef(0);
   const busy = useRef(false);
   const read = async (after: string | null, metadata = false, reset = false, background = false) => {
     if (busy.current) return;
@@ -400,11 +403,11 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
       let loaded: Run[] = [];
       const boundary = after || reset ? undefined : shown.current.at(-1);
       const oldestAt = boundary ? Date.parse(boundary.created_at) : NaN;
-      const budget = pages.current + 1;
+      let widest = 0;
       let reached = false;
       const visited = new Set<string | null>();
       do {
-        if (visited.size >= budget) {
+        if (visited.size && (loaded.length >= shown.current.length + widest || visited.size >= REFRESH_READS)) {
           setLimited(true);
           setError({ title: "Run history could not be refreshed.", why: "Previous runs are still shown. The run list changed too much to refresh them safely.", next: "Try again, or reload the latest runs to reset the loaded history." });
           return;
@@ -413,12 +416,12 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
         visited.add(next);
         const page = await v2.listAgentRuns(agent.agent_id, 50, next, !!agent.archived_at);
         if (n !== asked.current) return;
+        widest = Math.max(widest, page.runs.length);
         loaded = appendRuns(loaded, page.runs); next = page.next_cursor;
         reached ||= page.runs.some((run) => run.run_id === boundary?.run_id || Date.parse(run.created_at) < oldestAt);
       } while (!after && next && boundary && !reached);
       if (n === asked.current) {
         shown.current = after ? appendRuns(shown.current, loaded) : loaded;
-        pages.current = after ? pages.current + 1 : visited.size;
         setRuns(shown.current); setCursor(next); setError(null); setLimited(false);
       }
     } catch (e) { if (n === asked.current) setError(problem(e, after ? "more runs" : "the runs")); }
@@ -428,7 +431,7 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
     }
   };
   useEffect(() => {
-    busy.current = false; shown.current = []; pages.current = 0; setRuns(null); setCursor(null); setError(null); setLimited(false);
+    busy.current = false; shown.current = []; setRuns(null); setCursor(null); setError(null); setLimited(false);
     void read(null);
     const refreshVisible = () => { if (!document.hidden) void read(null, true, false, true); };
     window.addEventListener("focus", refreshVisible);

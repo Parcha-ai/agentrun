@@ -70,7 +70,7 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     const { id, summary, at } = change;
     const n = storeNow(tx.dialect, () => at);
     const row = await tx.get<RunRecord>(
-      `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
+      `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state IN ('queued', 'running') AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
       summary, at, ...n.params, id,
     );
     if (!row) return false;
@@ -81,7 +81,7 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     return true;
   }
   if (change.kind === "stopUnclaimed") {
-    // Only a run no runner ever claimed (queued, epoch 0, no runner): it holds nothing to tear down, no journal, sandbox or
+    // Only a run no runner ever claimed (queued, or waiting for a new runner; epoch 0, no runner): it holds nothing to tear down, no journal, sandbox or
     // folder mounted, so the store ends it in its runner's place. A claim that won the race moved its epoch, and this
     // changes nothing (false). Its stop or cancel is taken, as a runner's end takes it; the end's words are endedBy's
     // (loop-contract.ts), outcome 'cancelled' as every pane's stop (never reopened by a message). Its cost is a known $0
@@ -92,7 +92,7 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     const row = await tx.get<RunRecord>(
       `UPDATE runs SET state = 'stopped', outcome = 'cancelled', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1,
         cost_usd = CASE WHEN cost_usd IS NULL AND ${SPENT_NOTHING} THEN 0 ELSE cost_usd END
-        WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL
+        WHERE id = ? AND state IN ('queued', 'running') AND epoch = 0 AND runner IS NULL
         AND EXISTS (SELECT 1 FROM commands c WHERE c.run_id = runs.id AND c.kind IN ('stop', 'cancel') AND c.refused IS NULL) RETURNING ${RUN_COLUMNS}`,
       cancel ? "cancelled" : "stopped by a person", at, ...n.params, id,
     );

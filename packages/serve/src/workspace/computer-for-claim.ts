@@ -388,7 +388,7 @@ export interface ClaimComputer {
    *  The release after it makes none. Absent: the claim's computer holds no synced folder. `copy`: the folder's delta
    *  landed now, the computer still in use and the final sync still to come (made before a job's end is kept for the
    *  run's look-back, from when readers serve the run as ended); undefined as for `sync`. `copyLeft`: its caller stopped waiting for
-   *  `copy`, so a call that syncs no longer waits behind it. `moves`: how often either got
+   *  `copy`, or for the final sync, so nothing that syncs waits behind it any longer. `moves`: how often either got
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). */
@@ -2357,13 +2357,14 @@ export async function computerForClaim(
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
    *  capacity, whose provider was not reached, or that its provider would not start for another reason, is said on the
-   *  run's timeline in the run's error's words. */
+   *  run's timeline in the run's error's words. A start cut by the claim's own signal (a stop, a cancel, the claim given
+   *  up) is no failure of its provider's: nothing is said of it. */
   const startFailed = async (error: unknown): Promise<void> => {
     await meter?.stopAll().catch(() => undefined);
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
     const message = (error as Error | null)?.message;
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
-    if (said !== undefined) deps.onComputerNote?.(said);
+    if (said !== undefined && !deps.signal?.aborted) deps.onComputerNote?.(said);
   };
   /** Whether the run's journal says an earlier claim made it a computer of its own (deps.hadComputer), read once a claim.
    *  The journal is serve's own store: a read that fails is said in its words, never as the provider's. */

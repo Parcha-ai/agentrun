@@ -178,6 +178,7 @@ import { createRunNotices } from "./jobs/run-notices.js";
 import { startAttachTicks } from "./jobs/attach-ticks.js";
 import { startLocalSync } from "./jobs/local-sync.js";
 import { startRefusedSweep } from "./jobs/refused-sweep.js";
+import { startNewRunnerWaits } from "./jobs/new-runner-waits.js";
 import { startUploadRetention } from "./jobs/upload-retention.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
@@ -2583,6 +2584,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
+  stops.unshift(startNewRunnerWaits(store));
   const sourceWorkspaces = { data, sealKey, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) };
   // What the server knows of whom it serves, its environment with it: a capture runs only where it serves no one else.
   const localSources = new LocalSources(store, { serverFacts: () => ({ env: process.env, ...serverFacts() }), secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });

@@ -1685,6 +1685,9 @@ export interface Runs {
    *  write is fenced on epoch 0. Answers the runs it ended. What the server does with runs no runner here can claim
    *  (runner/presence.ts). */
   failUnclaimed(summary: string): Promise<string[]>;
+  /** The runs whose whole wait for a runner of the server's build passed with none taking them (new-runner-wait.ts), each
+   *  answered once: any runner takes one since, as it would with no wait. */
+  newRunnerWaitsOver(): Promise<string[]>;
   /** The runs a runner may claim, oldest first: queued; parked with an untaken command or its wake_at passed; running with
    *  no runner (released at a runner's shutdown: it stays running, a run that started keeps that fact) or its claim run
    *  out. A parked run whose computer is kept for another runner that is still there (its pin, KEPT_PREFIX) is that
@@ -2699,8 +2702,10 @@ export interface Store {
    *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
    *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
    *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
-   *  which the next claim of the turn counts as such (Claim.selfCloses). */
-  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+   *  which the next claim of the turn counts as such (Claim.selfCloses). `messagesWait`: the run waits for what no
+   *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
+   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off. */
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

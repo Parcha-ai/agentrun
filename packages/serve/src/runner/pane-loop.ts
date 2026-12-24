@@ -36,7 +36,7 @@ import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilRegionsEnabled, claimArchilEnv, keepPaneDisk, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
-import { CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
+import { attachSlot, CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
 import { paneRaiseIssue } from "../run-limits.js";
@@ -1069,7 +1069,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 if (!host.sealKey) throw new Error("A pane runs in its runner's process, which holds the seal key.");
                 return putAgentAttach(host.store, host.sealKey, claim, handover);
               },
-              drop: () => host.store.agentAttaches.drop(claim, cli),
+              drop: () => host.store.agentAttaches.drop(claim, attachSlot(cli)),
             };
             const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
             // The keys the owner granted this agent, for a command that asks for them: read through the claim's one lease
@@ -1183,7 +1183,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ...(layers !== undefined ? { layers } : {}),
                 generated: await generatedSections(
                   host.instructionSections ?? [],
-                  { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
+                  { runId: claim.runId, agentId: run.agentId, cli: attachSlot(cli), epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
                   paneLog,
                 ),
               }),

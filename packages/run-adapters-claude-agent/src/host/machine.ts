@@ -19,7 +19,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
-import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch, type ProxyRequest } from "@parcha/agentrun-kernel/host";
 import { EgressRefused, type Forwarder, jailRefused, type LoginEgress, startForwarder } from "./egress.js";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
@@ -67,6 +67,8 @@ export interface LocalMachineOptions {
     webSearchAllowance?: number;
     /** The CLI's own tool search is on: its beta, its tools and its tool references pass (anthropicPolicy). */
     toolSearch?: boolean;
+    /** The CLI runs its own sub-agents, whose requests name them (anthropicPolicy). */
+    subagents?: boolean;
     /** The day of the run's clock, when the host set it: the CLI's date lines say it (anthropicPolicy `day`). */
     day?: () => string;
     /** The tokens' price; each web search a response reports is added to it (`withWebSearches`). */
@@ -221,10 +223,15 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         ...(po.webSearch ? { webSearch: true, ...(po.webSearchAllowance !== undefined ? { webSearchAllowance: po.webSearchAllowance } : {}) } : {}),
         ...(po.auth ? { auth: po.auth } : {}),
         ...(po.toolSearch ? { toolSearch: true } : {}),
+        ...(po.subagents ? { subagents: true } : {}),
         ...(po.day ? { day: po.day } : {}),
         onThinkingDisabled: ({ model: main }) => po.log?.("claude-agent: thinking.disabled", { model: main }),
       }),
-      hooks: po.hooks,
+      // Every other hook stays the host's own, read from it at each use: a copy would lose what its class or getters hold.
+      hooks: Object.create(po.hooks, { beforeRequest: { value: async (request: ProxyRequest) => {
+        if (request.conversation !== undefined) await route.childRecorded?.(request.conversation);
+        return po.hooks.beforeRequest(request);
+      } } }) as ModelProxyHooks,
       ...(po.turn ? { turn: po.turn } : {}),
       model: route.models.model,
       origin: route.target,

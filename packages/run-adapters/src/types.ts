@@ -533,6 +533,8 @@ export interface ChildEvent {
   readonly model?: string;
   readonly effort?: string;
   readonly state: ChildState;
+  /** Said with `idle`: its last work failed or was stopped, so what it said last is no answer. */
+  readonly failed?: boolean;
 }
 
 /** What a harness's own sub-agents support (AdapterFacts.subagents). */

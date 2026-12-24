@@ -1,5 +1,5 @@
 // The program a pane command runs as its TUI, pinned to the release its run speaks (codex-pin.mjs for `agentrun codex`,
-// claude.mjs for `agentrun claude`): the one given (a flag, else its variable); else the pinned one in this user's cache;
+// claude.mjs for `agentrun claude`, grok.mjs and muse.mjs for `agentrun grok` and `agentrun muse`, whose vendors publish the program itself): the one given (a flag, else its variable); else the pinned one in this user's cache;
 // else the one on PATH when it says the pinned version; else the pinned npm package, fetched once from the registry into
 // this user's cache, checked against its pinned integrity before anything of it is unpacked, and run from there. A tarball
 // that is not the pinned one is refused and nothing of it is kept or run. The person's own program is never changed: only
@@ -12,8 +12,8 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:pa
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-/** How long a package's download may take (each is 100 to 170 MB). */
-const DOWNLOAD_MS = 10 * 60_000;
+/** How long a program's download may take (each is 100 to 570 MB). */
+const DOWNLOAD_MS = 30 * 60_000;
 const VERSION_MS = 15_000;
 
 /** A refusal of a pinned program: said to the person as it is, and the command exits 1. */
@@ -101,8 +101,10 @@ const registryOf = (env) => (env.npm_config_registry || "https://registry.npmjs.
  *  `path` and checked there first when it is not there yet: its tarball hashed as it comes, held to `pin` (its npm
  *  integrity) before anything of it is unpacked, unpacked in a folder of its own beside `dir` and moved into place whole,
  *  so a folder in place is a checked one. `label` names it in what is said ("Codex 0.172.0"), `say` leads the line said
- *  as it is fetched, `size` how big it is. Throws PinError when the download fails or the package is not the pinned one. */
-export async function pinnedPackage({ env, io, say, label, platform, path, dir, inside, pin, size, get = fetch }) {
+ *  as it is fetched, `size` how big it is. A vendor's own download, `url`, is the program itself: held to `pin`, its
+ *  sha256 in hex, and kept as `inside`. Throws PinError when the download fails or the package is not the pinned one. */
+export async function pinnedPackage({ env, io, say, label, platform, path, url, dir, inside, pin, size, get = fetch }) {
+  const from = url ? new URL(url).host : registryOf(env);
   const root = dirname(dir);
   const program = join(dir, inside);
   if (ownedFrom(root, program)) return program;
@@ -117,23 +119,24 @@ export async function pinnedPackage({ env, io, say, label, platform, path, dir, 
     io.stderr.write(`${say}: fetching ${label} for ${platform} (${size}, once) into ${dir}\n`);
     let answer;
     try {
-      answer = await get(`${registryOf(env)}${path}`, { signal: AbortSignal.timeout(DOWNLOAD_MS) });
+      answer = await get(url ?? `${from}${path}`, { signal: AbortSignal.timeout(DOWNLOAD_MS) });
     } catch (error) {
-      throw new PinError(`${label} was not fetched from ${registryOf(env)}: ${error?.cause?.code ?? error?.name ?? "failed"}`);
+      throw new PinError(`${label} was not fetched from ${from}: ${error?.cause?.code ?? error?.name ?? "failed"}`);
     }
-    if (!answer.ok || !answer.body) throw new PinError(`${label} was not fetched from ${registryOf(env)}: HTTP ${answer.status}`);
-    const tarball = join(work, "package.tgz");
-    const hash = createHash("sha512");
+    if (!answer.ok || !answer.body) throw new PinError(`${label} was not fetched from ${from}: HTTP ${answer.status}`);
+    const tarball = join(work, url ? inside : "package.tgz");
+    const hash = createHash(url ? "sha256" : "sha512");
     const tee = new Transform({ transform: (chunk, _encoding, done) => (hash.update(chunk), done(null, chunk)) });
     try {
       await pipeline(Readable.fromWeb(answer.body), tee, createWriteStream(tarball, { mode: 0o600 }));
     } catch (error) {
-      throw new PinError(`${label} was not fetched from ${registryOf(env)}: ${error?.cause?.code ?? error?.code ?? error?.name ?? "failed"}`);
+      throw new PinError(`${label} was not fetched from ${from}: ${error?.cause?.code ?? error?.code ?? error?.name ?? "failed"}`);
     }
-    const got = `sha512-${hash.digest("base64")}`;
+    const got = url ? hash.digest("hex") : `sha512-${hash.digest("base64")}`;
     if (got !== pin) throw new PinError(`the ${label} package fetched for ${platform} is not the pinned one (its integrity is ${got}, the pin ${pin}): nothing of it was kept or run`);
-    const unpacked = spawnSync("tar", ["-xzf", tarball, "-C", work], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" });
-    rmSync(tarball, { force: true });
+    const unpacked = url ? { status: 0 } : spawnSync("tar", ["-xzf", tarball, "-C", work], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8" });
+    if (url) chmodSync(tarball, 0o755);
+    else rmSync(tarball, { force: true });
     if (unpacked.error || unpacked.status !== 0) throw new PinError(`the pinned ${label} package was not unpacked: ${unpacked.error?.code ?? String(unpacked.stderr).trim().slice(-200)}`);
     if (!runnable(join(work, inside))) throw new PinError(`the pinned ${label} package holds no ${inside}`);
     // Nothing of it anyone else may write, whatever modes the archive and the umask gave: ownedFrom holds the cache to it.

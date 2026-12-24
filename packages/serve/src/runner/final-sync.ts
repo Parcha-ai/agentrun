@@ -121,15 +121,19 @@ function copyHook(copy: () => Promise<Result<void> | undefined>, final: Pick<Fin
   };
 }
 
+/** `final`'s holder told that its last copy is no longer waited for, so nothing asked beside it waits on. It may answer
+ *  over the run's channel: one that is gone has nothing left to tell. */
+const leftOf = (final: Pick<FinalSync, "copyLeft">) => (): void => void Promise.resolve().then(() => final.copyLeft?.()).catch(() => undefined);
+
 /** The beforeRelease hook of a claim's final sync. */
-export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "moves">, told: Told, spare?: Spare): ReleaseHook => copyHook(() => final.sync(), final, told, spare);
+export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft">, told: Told, spare?: Spare): ReleaseHook => copyHook(() => final.sync(), final, told, spare, leftOf(final));
 
 /** The final sync's hook, and what the release does at its cut (HostLifecycle.releaseCut). A release cut while the copy is
  *  still waited for (a close's window ends before the copy's own limit) leaves the hook before it said anything, so the
  *  cut says it, as a copy given up at the time it had: once, under the claim, before the journal seals. What the copy
  *  answers after that is not said, and its wait ends. One that landed, or was said, before the cut is not said again; a
  *  note being written at the cut is waited for, within the cut's margin. */
-function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
+function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
   return {
     async release(harness, room) {
@@ -137,7 +141,7 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves">, t
       const say = (lost: LostCopy, deadlineMs: number): Promise<void> => (mine.cut ? Promise.resolve() : (mine.saying = tellLost(lost, final.provider, deadlineMs, told, harness)));
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
       try {
-        await copyHook(() => final.sync(), final, told, spare, undefined, say)(harness, under);
+        await copyHook(() => final.sync(), final, told, spare, leftOf(final), say)(harness, under);
       } finally {
         if (waiting === mine) waiting = undefined;
       }
@@ -147,6 +151,7 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves">, t
       if (!left) return;
       if (left.saying) return left.saying;
       left.cut = true;
+      leftOf(final)();
       await tellLost(LATE, final.provider, Math.round(performance.now() - left.began), told, harness);
     },
   };
@@ -178,7 +183,7 @@ export function registerComputerRelease(register: { beforeRelease(hook: (harness
   const { finalSync, settle, ending } = computer;
   if (finalSync) {
     const spare: Spare = { ms: SPARE_MS };
-    register.beforeJobEnd(copyHook(() => finalSync.copy(), finalSync, told, spare, () => finalSync.copyLeft?.()));
+    register.beforeJobEnd(copyHook(() => finalSync.copy(), finalSync, told, spare, leftOf(finalSync)));
     const final = finalSyncHooks(finalSync, told, spare);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);

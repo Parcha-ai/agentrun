@@ -43,6 +43,42 @@ export const RUN_PAUSED = { code: 1000, reason: "the run is paused" };
 export const PAUSED_WORDS = "paused after 10 minutes with nothing to do. A message wakes it.";
 /** Whether run `answer` (GET /runs/{id}), paused before, is paused no more: a message woke it, or it ended. */
 export const wokenOf = (answer) => answer?.status !== undefined && answer.idle_paused !== true;
+/** Reads a run's `refused_messages` for its terminal: called with each read's answer (GET /runs/{id}), it returns a line
+ *  for each message the run did not take since the first read, each said once. The message may be another client's, so a
+ *  line names it by its id, never as one typed here; nothing is sent again. A server that lists none says nothing. */
+export function refusedMessages() {
+  let told;
+  return (answer) => {
+    if (!answer) return [];
+    // A run that refused none lists none: such a first read counts as one.
+    const listed = (Array.isArray(answer.refused_messages) ? answer.refused_messages : []).filter((one) => typeof one?.message_id === "string" && typeof one.reason === "string");
+    const fresh = told ? listed.filter(({ message_id: id }) => !told.has(id)) : [];
+    told ??= new Set();
+    for (const { message_id: id } of listed) told.add(id);
+    return fresh.map(({ message_id: id, reason }) => `agentrun: message ${spoken(id, 100)} to this run: ${spoken(reason, 500)}`);
+  };
+}
+/** How long a run whose session the server closed as ended is read for that end, and how often. */
+const END_WRITTEN_MS = 5_000;
+const END_AGAIN_MS = 250;
+/** How long a read of a run's end may take: a server slow to answer (one restarting) never holds the shell. */
+export const END_READ_MS = 2_000;
+/** The answer of `read(signal)` (GET /runs/{id}) for a run whose session has closed. The server closes the session first
+ *  and writes the end, with the messages the run did not take, after: closed as ended (`over`), the run is read again
+ *  until it says its end or waits at its cap. One that says neither is taken as last read, END_WRITTEN_MS after the call
+ *  at the latest: no read starts later, and one still out then is given up. A server that does not answer the first read
+ *  is not asked again. Each read is given END_READ_MS. */
+export async function endRead(read, over) {
+  const until = Date.now() + END_WRITTEN_MS;
+  const left = () => until - Date.now();
+  const next = () => read(AbortSignal.timeout(Math.max(1, Math.min(END_READ_MS, left()))));
+  let answer = await next();
+  while (over && answer && !endOf(answer) && answer.pending?.kind !== "budget" && left() > END_AGAIN_MS) {
+    await sleep(END_AGAIN_MS);
+    answer = (await next()) ?? answer;
+  }
+  return answer;
+}
 /** How often a paused run is read while its terminal waits for a person. */
 export const PAUSED_POLL_MS = 10_000;
 
@@ -81,6 +117,8 @@ export const goOn = (over, runId, flags) => (over === "completed" || over === "s
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
  *  to do `then`; else undefined. */
 export const atCap = (run, runId, flags, then = "attach again") => (run?.pending?.kind === "budget" ? `is paused at its cap. To go on: ${capPause(runId, run.pending).command}${flags}, then ${then}` : undefined);
+/** What a run that has no session now waits for, in words, by its read's `pending`; `shown` cuts a tool's name to print. */
+export const waitingOn = (pending, shown) => (pending?.kind === "approval" ? `waits for your approval of ${shown(pending.tool) || "a tool call"} in the console` : pending?.kind ? "waits for you in the console" : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -193,6 +231,8 @@ const harnessOf = (agent) => (typeof agent?.definition?.harness === "string" ? a
 const PANE_HARNESSES = {
   codex: { tui: "a Codex TUI", on: "Codex's harness", sandbox: "a Codex TUI's commands run in the run's sandbox" },
   "claude-agent": { tui: "a Claude Code TUI", on: "the claude-agent harness", sandbox: undefined },
+  grok: { tui: "a Grok Build TUI", on: "the grok harness", sandbox: undefined },
+  muse: { tui: "a Muse Code TUI", on: "the muse harness", sandbox: undefined },
   pi: { tui: "pi's TUI", on: "the pi harness", sandbox: "the server attaches pi's TUI only to a pi run on a sandbox" },
 };
 

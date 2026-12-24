@@ -10,7 +10,8 @@
 //   one the console posts to), under the client's message id. The host sends it to the session, the drive places it
 //   (durable) and starts the Codex turn itself, and the client's `turn/start` is answered with that turn. Every turn has
 //   one writer and an intent before it starts, whoever typed it.
-// - `turn/interrupt` is the host's interrupt of the run's turn, when it names the turn running (or none).
+// - `turn/interrupt` is the host's interrupt of the run's turn, when it names the turn running (or none); while sub-agents
+//   work, it is Codex's own, of the main thread alone.
 // - `thread/unsubscribe` is the client's own: answered here, the harness's one connection kept subscribed.
 // - `thread/start` and `thread/fork` are refused: a new conversation is a new run. `thread/resume` and `thread/read` name
 //   the run's thread whatever id was sent, and `thread/list` lists it alone.
@@ -48,6 +49,11 @@ export interface Attached {
 export interface AttachLink {
   readonly init: unknown;
   readonly threadId: string;
+  /** The threads of the run's sub-agents, each with whether its turn runs now. */
+  children?(): ReadonlyMap<string, boolean>;
+  /** While sub-agents work, a client's Esc stops the main thread's turn alone, as Codex's own does. False: the host stops
+   *  the run's turn. */
+  interrupt?(): Promise<boolean>;
   request(method: string, params: unknown): Promise<unknown>;
 }
 
@@ -60,8 +66,8 @@ export interface AttachPoint {
   link(link: AttachLink): void;
   /** `drive`: the drive's signal, which says why one that was halted was. */
   unlink(link: AttachLink, drive?: AbortSignal): void;
-  /** app-server's notification, for every client. */
-  notify(notification: { method: string; params?: unknown }): void;
+  /** app-server's notification, for every client. `child`: a sub-agent's, whose turns are not the run's. */
+  notify(notification: { method: string; params?: unknown }, child?: boolean): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
   started(id: string, answer: unknown): void;
 }
@@ -80,6 +86,8 @@ export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** The words a new conversation is refused with. */
 /** A stop or a correction naming a turn that is not the one running. */
 export const NOT_RUNNING = 'agentrun: that turn is not running';
+/** A turn, a correction or a stop sent to a sub-agent's thread. */
+export const CHILD_READ_ONLY = "agentrun: a sub-agent takes its work from the agent that started it: go back to the main agent to type or stop";
 /** A request whose drive ended at once (it could not start, or had no time to hold): the client asks again. */
 export const DRIVE_DOWN = 'agentrun: the session could not start its drive: try again';
 
@@ -159,8 +167,13 @@ export class CodexAttachHub implements AttachPoint {
   private readonly resuming = new Map<AttachClient, { pending: number; kept: RpcMessage[]; ok: boolean }>();
   /** Each client's unsubscribes so far: a resume answered after one subscribes no one (the client said it was done). */
   private readonly unsubscribes = new Map<AttachClient, number>();
+  /** The sub-agents' threads each client unsubscribed from: it hears nothing of them until it asks to resume
+   *  them. A resting one's resume is refused (its thread is read instead), and its next work is heard all the same. */
+  private readonly left = new Map<AttachClient, Set<string>>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
+  /** The sub-agents of the last app-server, while none is linked. */
+  private rested: ReadonlyMap<string, boolean> | undefined;
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void; reject: (error: Error) => void };
   private leftAt = -Infinity;
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -172,9 +185,10 @@ export class CodexAttachHub implements AttachPoint {
   /**
    * `used`: whether the session already holds a submission with this id (one an earlier turn took): a client's
    * repeated id is replaced, as the session would replace it, before its start is waited on.
+   * `children`: the sub-agents' threads the session's log holds, known before a drive links.
    */
   /** `host`: the session's host signal, whose abort is a stop. */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; used?: (id: string) => boolean; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -214,6 +228,7 @@ export class CodexAttachHub implements AttachPoint {
   unlink(link: AttachLink, drive?: AbortSignal): void {
     if (this.live !== link) return;
     this.live = undefined;
+    this.rested = link.children?.();
     // That app-server's turn went with it (a halted drive, or its death): its clients are told it ended, so none waits on a
     // turn no one will end. A halt that is no stop (abortedOutcome) failed it, with why; anything else is interrupted, as
     // Codex tells them of a turn it stops. A recovered one is announced anew.
@@ -251,11 +266,13 @@ export class CodexAttachHub implements AttachPoint {
     return { method: 'warning', params: { threadId: params?.threadId, message: content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n') } };
   }
 
-  notify(sent: { method: string; params?: unknown }): void {
+  notify(sent: { method: string; params?: unknown }, child = false): void {
     const notification = this.shown(sent);
     if (!notification) return;
     const turn = (notification.params as { turn?: { id?: unknown } } | undefined)?.turn?.id;
-    if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
+    if (child) {
+      // The run's turn is the main thread's alone.
+    } else if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
     const message = { method: notification.method, ...(notification.params === undefined ? {} : { params: notification.params }) };
     for (const resume of this.resuming.values()) resume.kept.push(message);
@@ -265,6 +282,8 @@ export class CodexAttachHub implements AttachPoint {
 
   /** A message to one client: one whose send throws loses it, and no other client or the session does. */
   private deliver(client: AttachClient, message: RpcMessage): void {
+    const thread = (message.params as { threadId?: unknown } | undefined)?.threadId;
+    if (typeof thread === 'string' && this.left.get(client)?.has(thread)) return;
     try {
       client.send(message);
     } catch (error) {
@@ -306,7 +325,11 @@ export class CodexAttachHub implements AttachPoint {
         if (!open || typeof message?.method !== 'string' || message.id === undefined) return;
         const id = message.id;
         const method = message.method;
-        if (method === 'thread/unsubscribe') {
+        const child = this.childOf(message.params);
+        if (child !== undefined && method === 'thread/resume') this.left.get(client)?.delete(child);
+        // Done with a sub-agent's thread, a client still follows the run's.
+        if (child !== undefined && method === 'thread/unsubscribe') this.left.set(client, (this.left.get(client) ?? new Set()).add(child));
+        else if (method === 'thread/unsubscribe') {
           this.subscribed.delete(client);
           this.resuming.delete(client);
           this.unsubscribes.set(client, (this.unsubscribes.get(client) ?? 0) + 1);
@@ -358,6 +381,7 @@ export class CodexAttachHub implements AttachPoint {
         this.subscribed.delete(client);
         this.resuming.delete(client);
         this.unsubscribes.delete(client);
+        this.left.delete(client);
         if (this.clients.size === 0) {
           this.leftAt = Date.now();
           // The grace's end is a change too: a holding drive looks again then.
@@ -391,8 +415,16 @@ export class CodexAttachHub implements AttachPoint {
     }
   }
 
+  /** The sub-agent whose thread a request names. */
+  private childOf(params: unknown): string | undefined {
+    const id = (params as { threadId?: unknown } | null | undefined)?.threadId;
+    return typeof id === 'string' && ((this.live ? this.live.children?.() : this.rested)?.has(id) || this.options.children?.().includes(id)) ? id : undefined;
+  }
+
   private async answer(method: string, raw: unknown, door: AttachDoor, own: Set<string>, took: () => void): Promise<unknown> {
     const params = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+    // Never taken as the run's: the words were for the sub-agent.
+    if (method.startsWith('turn/') && this.childOf(params) !== undefined) throw new Refused(INVALID_REQUEST, CHILD_READ_ONLY);
     switch (method) {
       case 'thread/start':
       case 'thread/fork':
@@ -430,7 +462,7 @@ export class CodexAttachHub implements AttachPoint {
         // A stop for a turn that already ended (sent late, or another client's turn runs now) stops nothing.
         const named = params.turnId;
         if (typeof named === 'string' && named !== this.turnId) throw new Refused(INVALID_REQUEST, NOT_RUNNING);
-        await door.interrupt();
+        if (!(await this.live?.interrupt?.())) await door.interrupt();
         return {};
       }
       case 'hooks/list':
@@ -447,33 +479,41 @@ export class CodexAttachHub implements AttachPoint {
     }
     if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
     const link = await this.whenLinked();
+    const threadId = this.childOf(params) ?? link.threadId;
     switch (method) {
       case 'initialize':
         return link.init;
       case 'thread/resume':
+        // A resting sub-agent's thread may not be loaded, and a resume would load it with none of its own settings: the
+        // client reads it instead.
+        if (threadId !== link.threadId && !link.children?.().get(threadId)) throw new Refused(INVALID_REQUEST, 'agentrun: that sub-agent is not working now: read its thread');
         // The run's thread as the session's app-server holds it: a client's own model, folder, policy or config are not
         // the run's to change. What it asks of the answer's shape (turns left out, its first page) it keeps.
         return shortOutputs(await link.request('thread/resume', {
           ...(params.excludeTurns === true ? { excludeTurns: true } : {}),
           ...(params.initialTurnsPage && typeof params.initialTurnsPage === 'object' ? { initialTurnsPage: params.initialTurnsPage } : {}),
-          threadId: link.threadId,
+          threadId,
         }));
       case 'thread/read':
-        return shortOutputs(await link.request('thread/read', { ...withoutPaths(params), threadId: link.threadId }));
+        return shortOutputs(await link.request('thread/read', { ...withoutPaths(params), threadId }));
       case 'thread/list': {
         // The run's thread, whatever the client filters on: a TUI's `resume --last` asks app-server's index only, for its
         // own sources and account, and the harness's thread is in neither. Read from the thread itself. A list of
-        // sub-agents (a thread's children, or sub-agent sources only) is empty: the run's thread is no one's sub-agent, and
-        // a TUI that finds its own thread there takes it for one and stops sending its prompts.
+        // sub-agents (a thread's children, or sub-agent sources only) never holds the run's thread: a TUI that finds its
+        // own thread there takes it for one and stops sending its prompts.
         const kinds = Array.isArray(params.sourceKinds) ? params.sourceKinds : [];
         const children = typeof params.parentThreadId === 'string' || typeof params.ancestorThreadId === 'string' || (kinds.length > 0 && kinds.every((kind) => typeof kind === 'string' && kind.startsWith('subAgent')));
-        if (children) return { data: [], readStates: {}, nextCursor: null, backwardsCursor: null };
-        const read = (await link.request('thread/read', { threadId: link.threadId })) as { thread?: unknown } | undefined;
-        return { data: read?.thread ? [read.thread] : [], readStates: {}, nextCursor: null, backwardsCursor: null };
+        const ids = children ? [...(link.children?.().keys() ?? [])] : [link.threadId];
+        // One Codex can't read (it started just now) is left out, not the whole list.
+        const read = await Promise.all(ids.map((id) => link.request('thread/read', { threadId: id }).catch((error: unknown) => (children ? undefined : Promise.reject(error)))));
+        const threads = read.flatMap((one) => (one as { thread?: { id?: unknown; parentThreadId?: unknown } } | undefined)?.thread ?? []);
+        const parents = new Map(threads.map((one) => [one.id, one.parentThreadId]));
+        const under = (id: unknown): boolean => parents.has(id) && (parents.get(id) === params.ancestorThreadId || under(parents.get(id)));
+        return { data: threads.filter((one) => (typeof params.parentThreadId !== 'string' || one.parentThreadId === params.parentThreadId) && (typeof params.ancestorThreadId !== 'string' || under(one.id))), readStates: {}, nextCursor: null, backwardsCursor: null };
       }
       case 'thread/turns/list':
       case 'thread/items/list':
-        return shortOutputs(await link.request(method, { ...withoutPaths(params), threadId: link.threadId }));
+        return shortOutputs(await link.request(method, { ...withoutPaths(params), threadId }));
       default:
         // A folder a client names is on the runner, not in the run's computer: the session's own are used.
         return link.request(method, withoutPaths(params));

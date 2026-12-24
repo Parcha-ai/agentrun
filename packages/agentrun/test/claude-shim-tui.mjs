@@ -4,8 +4,9 @@
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered. A step ["pause", ms] ends the attach as a paused run does,
-// and the next one takes `ms` to come. Prints one JSON line: each capture of the pane, the frames
-// the front got, the shim's request log, and why the shim said it was over, if it did.
+// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused. Prints
+// one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
+// was over, if it did.
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
@@ -132,6 +133,7 @@ try {
   for (const [kind, arg, ms = 20_000] of JSON.parse(stepsJson)) {
     if (kind === "sleep") await sleep(arg);
     if (kind === "pause") (wakes = arg), pause();
+    if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);
     if (kind === "cap") caps[arg] = pane();

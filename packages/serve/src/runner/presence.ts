@@ -547,7 +547,7 @@ export async function operatorSystemKnown(runners: Pick<Runners, "live">, build:
 }
 
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
-function knowsSince(floor: string, version: string | null, server: string): boolean {
+export function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;
   const parsed = VERSION.exec(version);
   if (parsed === null) return false;

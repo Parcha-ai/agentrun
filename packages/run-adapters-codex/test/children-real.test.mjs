@@ -20,7 +20,7 @@ const ROOT = '/root';
 
 /** A session's world: `script(who, asked, body)` gives each answer's items, `who` the sub-agent's path and `asked` how many
  *  requests of its the model had before this one. */
-function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 }, more, ownCalls } = {}) {
+function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 }, attach, more, ownCalls } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-children-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const w = { asked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
@@ -31,6 +31,7 @@ function world(t, model, script, { gate = async () => 'allow', call = async () =
     price: () => 0,
     sessionsDir: join(dir, 'sessions'),
     ...(subagents ? { subagents } : {}),
+    ...(attach ? { attach } : {}),
     ...more,
     fetch: async (_url, init) => {
       const body = JSON.parse(init.body);
@@ -103,7 +104,7 @@ for (const model of [CODE, CLASSIC]) {
     const kids = w.children();
     assert.deepEqual([...kids.keys()].toSorted(), ['child_a', 'child_b']);
     for (const [title, last] of kids) {
-      assert.equal(last.state, 'idle', title);
+      assert.deepEqual([last.state, last.failed], ['idle', false], title);
       assert.ok(last.callId, 'the call that started it');
       assert.equal(last.parent, undefined);
       const own = w.events.filter((e) => e.conversation === last.id);
@@ -261,6 +262,75 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   await a.close();
 });
 
+test('an attached terminal lists the sub-agents, follows and reads each, and can send them nothing', { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    return k === 0 ? [spawn('child_a')] : [words(JSON.stringify(body.input).includes('child done') ? 'all in' : 'waiting')];
+  }, { attach: { graceMs: 200 } });
+  const a = await w.open_();
+  const got = [];
+  const answers = new Map();
+  let n = 0, stops = 0;
+  const tui = a.attach({ send: (m) => (got.push(m), answers.get(m.id)?.(m)) }, { submit: (text, id) => a.send(text, { id }), interrupt: async () => { stops += 1; } });
+  const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
+  const root = (await ask('thread/resume')).result.thread.id;
+  await ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  const { id } = w.children().get('child_a');
+  for (const filter of [{ ancestorThreadId: root }, { parentThreadId: root }, { sourceKinds: ['subAgentThreadSpawn'] }]) assert.deepEqual((await ask('thread/list', filter)).result.data.map((one) => one.id), [id]);
+  assert.deepEqual((await ask('thread/list', { parentThreadId: id })).result.data, []);
+  assert.equal((await ask('thread/resume', { threadId: id })).result.thread.id, id);
+  const input = [{ type: 'text', text: 'for the child' }];
+  for (const [method, params] of [['turn/start', { input }], ['turn/steer', { input }], ['turn/interrupt', {}]]) assert.match((await ask(method, { ...params, threadId: id })).error.message, /sub-agent takes its work/);
+  // A terminal leaves a sub-agent's thread as it shows another, and resumes it as it comes back.
+  await ask('thread/unsubscribe', { threadId: id });
+  assert.equal((await ask('thread/resume', { threadId: id })).result.thread.id, id);
+  finish();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.equal(stops, 0);
+  await until(() => got.some((m) => m.method === 'item/completed' && m.params.threadId === id && m.params.item.text === 'child done'));
+  await until(() => got.some((m) => m.method === 'item/completed' && m.params.threadId === root && m.params.item.text === 'all in'));
+  assert.match((await ask('thread/resume', { threadId: id })).error.message, /not working now/);
+  assert.ok(JSON.stringify((await ask('thread/read', { threadId: id, includeTurns: true })).result.thread.turns).includes('child done'));
+  assert.ok(!JSON.stringify(w.bodies.map((b) => b.body)).includes('for the child'));
+  tui.close();
+  await a.close();
+});
+
+test('Esc in an attached terminal stops the main thread alone, which takes a message while its sub-agent works', { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    if (k === 0) return [spawn('child_a')];
+    const said = JSON.stringify(body.input);
+    return said.includes('child done') ? [words('all in')] : said.includes('typed') ? [words('told it')] : new Promise(() => {});
+  }, { attach: { graceMs: 200 } });
+  const a = await w.open_();
+  const answers = new Map();
+  let n = 0, stops = 0;
+  const tui = a.attach({ send: (m) => answers.get(m.id)?.(m) }, { submit: (text, id) => (text === 'go' ? a.send(text, { id }) : a.steer(text, id)), interrupt: async () => { stops += 1; } });
+  const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
+  const say = (text) => ask('turn/start', { input: [{ type: 'text', text }] });
+  const threadId = (await ask('thread/resume')).result.thread.id;
+  const turnId = (await say('go')).result.turn.id;
+  await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT));
+  assert.deepEqual((await ask('turn/interrupt', { threadId, turnId })).result, {});
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(w.children().get('child_a').state, 'running');
+  assert.ok((await say('typed')).result.turn.id, 'the terminal is told its turn started');
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it'));
+  await until(() => w.events.at(-1).type === 'text_end' && w.events.at(-1).conversation === undefined);
+  finish();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.ok(w.events.some((e) => e.type === 'text' && e.delta === 'all in'));
+  assert.equal(stops, 0);
+  tui.close();
+  await a.close();
+});
+
 for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent whose answer is cut at the output limit is not paid for again: its turn ends, its parent hears, and it goes on when asked`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => {
     if (who !== ROOT) return k === 0 ? Object.assign([words('half an ans')], { cut: true }) : [words('whole')];
@@ -340,6 +410,78 @@ test("a sub-agent the main thread interrupts in a script fails nothing", { skip,
   await a.close();
 });
 
+for (const model of [CODE, CLASSIC]) {
+  test(`${model}: a call of a sub-agent still waiting to run when it is interrupted is not run`, { skip, timeout: 60_000 }, async (t) => {
+    let calling;
+    const called = new Promise((resolve) => (calling = resolve));
+    const w = world(t, model, async (who, k) => {
+      if (who !== ROOT) return model === CODE ? [{ type: 'custom_tool_call', name: 'exec', input: 'await Promise.all([tools.lookup({ q: "x" }), tools.lookup({ q: "y" })])' }] : [lookupBy(model, 'x'), lookupBy(model, 'y')];
+      return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+    }, { call: async () => (calling(), await until(() => w.children().get('child_a')?.state === 'idle'), 'late') });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await until(async () => (await w.store.read('s1')).some((r) => JSON.stringify(r).includes("before the call's turn to run came")));
+    assert.equal(w.ran.length, 1, 'the one that ran when it was interrupted');
+    await a.close();
+  });
+}
+
+test('a call of a sub-agent interrupted while the gate looks at it is not run', { skip, timeout: 60_000 }, async (t) => {
+  let asking, answered;
+  const asked = new Promise((resolve) => (asking = resolve));
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (who !== ROOT) return [lookupBy(CLASSIC, 'x')];
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await asked, [agent('interrupt_agent', { target: '/root/child_a' })]) : (await until(() => answered), [words('stopped it')]);
+  }, { gate: async () => (asking(), await until(() => w.children().get('child_a')?.state === 'idle'), setTimeout(() => (answered = true), 200), 'allow') });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual([w.gated.length, w.ran, w.children().get('child_a').failed], [1, [], true]);
+  await a.close();
+});
+
+test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 60_000 }, async (t) => {
+  // The rollouts are not read by themselves (every 2 s): what the log holds at the crash is what the interrupt put there.
+  const every = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 2000 ? () => {} : work, ms, ...args));
+  let calling;
+  const called = new Promise((resolve) => (calling = resolve));
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (w.crashed) return [words('done')];
+    if (who !== ROOT) return [lookupBy(CLASSIC, 'x'), lookupBy(CLASSIC, 'y')];
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : new Promise(() => {});
+  }, { replay: 'safe', call: (_args, { signal }) => (w.crashed ? 'again' : (calling(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })))) });
+  const stop = new AbortController();
+  const a = await w.open_(stop.signal);
+  await a.send('go');
+  await until(() => w.children().get('child_a')?.state === 'idle');
+  await until(async () => (await w.store.read('s1')).some((r) => /_call_output.*aborted/.test(JSON.stringify(r))), 5_000).catch(() => undefined);
+  w.crashed = true;
+  stop.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  const b = await w.open_();
+  await b.recover();
+  assert.equal((await b.turnEnd()).status, 'completed');
+  assert.equal(w.ran.length, 1, 'the one that ran before the crash');
+  await b.close();
+});
+
+test("a sub-agent's web search is kept as it ends, while an earlier one is still being written", { skip, timeout: 60_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const ownCalls = { opened: () => held, nestedIn: () => {}, ended: async () => {} };
+  const search = (query) => ({ type: 'web_search_call', status: 'completed', action: { type: 'search', query } });
+  const w = world(t, CLASSIC, async (who, k) => (who === ROOT ? (k === 0 ? [spawn('child_a')] : [words('main')]) : [search('first'), search('second'), words('found')]), { more: { webSearch: 'live' }, ownCalls });
+  const a = await w.open_();
+  await a.send('go');
+  await until(async () => (await w.store.read('s1')).map((r) => JSON.stringify(r)).some((r) => r.includes('codex.web_search') && r.includes('second')), 10_000);
+  release();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+});
+
 test("a sub-agent's own web search is a call of its own, on the live events and the host's record", { skip, timeout: 60_000 }, async (t) => {
   const rows = [];
   const ownCalls = { opened: async (...row) => void rows.push(row), nestedIn: () => {}, ended: async (id) => void rows.push([id, 'ended']) };
@@ -358,6 +500,55 @@ test("a sub-agent's own web search is a call of its own, on the live events and 
   assert.equal(rows[0][2].query, query);
   await a.close();
 });
+
+test("a sub-agent's script is a row of its own on the host's record, and one in the history it was started with is not", { skip, timeout: 60_000 }, async (t) => {
+  const rows = [];
+  const ownCalls = { opened: async (...row) => void rows.push(['opened', ...row]), nestedIn: (...row) => void rows.push(['nestedIn', ...row]), ended: async (...row) => void rows.push(['ended', ...row]) };
+  const w = world(t, CODE, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [lookupBy(CODE, 'main')] : k === 1 ? [spawn('child_a', 'all')] : [words('main')];
+    return k === 0 ? [lookupBy(CODE, 'child')] : k === 1 ? [{ type: 'custom_tool_call', name: 'exec', input: 'text("no call")' }] : [words('done')];
+  }, { ownCalls });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const { id } = w.children().get('child_a');
+  const opened = rows.filter(([what]) => what === 'opened');
+  assert.deepEqual(opened.map(([, , name, input, whose]) => [name, /"main"|"child"|"no call"/.exec(input.script)[0], whose]), [['exec', '"main"', undefined], ['exec', '"child"', id], ['exec', '"no call"', id]]);
+  const scripts = opened.map(([, exec]) => exec);
+  assert.deepEqual(rows.filter(([what]) => what === 'nestedIn').map(([, , exec]) => exec), scripts.slice(0, 2));
+  await until(() => rows.filter(([what]) => what === 'ended').length >= 3);
+  assert.deepEqual(rows.filter(([what]) => what === 'ended').map(([, exec, , failed]) => [exec, failed]), scripts.map((exec) => [exec, false]));
+  await a.close();
+});
+
+for (const deep of ['/root/child_a', '/root/child_a/child_b']) {
+  test(`a script of ${deep} a crash cut ends failed on the host's record after the restart`, { skip, timeout: 60_000 }, async (t) => {
+    const [opened, ended] = [[], []];
+    const ownCalls = { opened: async (exec) => void opened.push(exec), nestedIn: () => {}, ended: async (exec, _output, failed) => void ended.push([exec, failed]) };
+    let running;
+    const reached = new Promise((resolve) => (running = resolve));
+    const w = world(t, CODE, async (who, k) => {
+      if (w.crashed) return [words('done')];
+      if (who === deep) return [lookupBy(CODE, 'x')];
+      return k === 0 ? [spawn(who === ROOT ? 'child_a' : 'child_b', 'all')] : [agent('wait_agent', { timeout_ms: 60_000 })];
+    }, { ownCalls, call: (_args, { signal }) => (running(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true }))) });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await reached;
+    w.crashed = true;
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    assert.deepEqual([opened.length, ended], [1, []]);
+    const b = await w.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await until(() => ended.length > 0, 5_000);
+    assert.deepEqual(ended, [[opened[0], true]]);
+    await b.close();
+  });
+}
 
 test("a sub-agent started with a history that holds a script a restart answered fails nothing", { skip, timeout: 60_000 }, async (t) => {
   let running;

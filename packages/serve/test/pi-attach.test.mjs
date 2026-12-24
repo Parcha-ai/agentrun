@@ -408,8 +408,15 @@ test("a client's turns go to the door, text alone, one after another; its abort 
 test("an abort through the door stops the turn: clients see the call cut and the run settle aborted; after the session closes, a client is sent nothing", async (t) => {
   const bash = heldBash();
   let session;
+  let closed = false;
   const watching = client();
-  const run = await piRun(t, { script: [{ call: "bash", args: { command: "sleep 100" } }, { say: "never" }], tools: [bash.tool], onOpen: (opened) => void ((session = opened), session.attach(watching, door())) });
+  const onOpen = (opened) => {
+    session = opened;
+    const close = opened.close;
+    opened.close = async () => (await close.call(opened), void (closed = true));
+    session.attach(watching, door());
+  };
+  const run = await piRun(t, { script: [{ call: "bash", args: { command: "sleep 100" } }, { say: "never" }], tools: [bash.tool], onOpen });
   await bash.started;
   await until(() => watching.saw("tool_execution_start"), "the call's start");
   const stopper = client();
@@ -421,6 +428,8 @@ test("an abort through the door stops the turn: clients see the call cut and the
   assert.equal(events.find((event) => event.type === "tool_execution_end").isError, true);
   assert.deepEqual(events.at(-1), { type: "agent_settled", aborted: true });
   await run.ended();
+  // The run is let go before its session closes.
+  await until(() => closed, "the session closed");
 
   const after = client();
   const shut = door();

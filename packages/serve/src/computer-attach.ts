@@ -35,7 +35,7 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_PATH, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, embeddedHelloProblem, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, upgradeRefusal } from "@parcha/agentrun-computer";
+import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_MACHINE_REDIAL_MAX_MS, ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, embeddedHelloProblem, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, upgradeRefusal } from "@parcha/agentrun-computer";
 import { WebSocket, WebSocketServer } from "ws";
 import { BODY_FIELDS, hasExactFields } from "./body-fields.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -502,6 +502,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const sockets = new Set<WebSocket>();
   let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_LINE_BYTES, clientTracking: false, handleProtocols: (asked) => attachSubprotocolOf([...asked]) ?? false });
+  /** The upgrades of hosted machines, made for a run or not: their answer says how long such a machine waits between two dials at most. */
+  const machineDials = new WeakSet<IncomingMessage>();
+  wss.on("headers", (headers, req) => {
+    if (machineDials.has(req)) headers.push(`${ATTACH_REDIAL_MAX_HEADER}: ${ATTACH_MACHINE_REDIAL_MAX_MS / 1000}`);
+  });
 
   // The server's side of the paired computers' routes (no owner: this is the server, not a runner's listener).
   /** Each paired computer whose socket is in this hub, by its id: the socket the tick closes for a move. */
@@ -903,6 +908,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       // this server: this hub).
       const routed = row !== undefined && !options.owner && settings !== undefined ? await seeRoute(settings, row.id) : undefined;
       if (socket.destroyed || closing) return void socket.destroy();
+      if (machine !== undefined) machineDials.add(req);
       if (relayed) return relayDial(machineTarget(machine, bearer!), bearer!, req, socket, head, deny);
       if (row !== undefined && routed !== undefined && routed.route.runner !== null && !besideRoute(routed.route)) return relayPaired(row, routed.route, routed.seen, bearer!, req, socket, head, deny);
       wss.handleUpgrade(req, socket, head, (ws) => {
