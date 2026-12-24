@@ -8076,6 +8076,11 @@
                             "minimum": 0,
                             "description": "On `tokens`: the sum of the `stopped_requests`' figures, in `usd`."
                           },
+                          "stopped_cached_tokens": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "On `tokens`: of the `stopped_requests`' input, the tokens counted as read from the provider's cache: what an answer reported before its stop, else what the provider was expected to read (what the answer before it in the same conversation, on the same model, left in the cache under 4 minutes earlier). A count, not a price, for a host that bills from its own meter. Absent with none."
+                          },
                           "not_metered_calls": {
                             "type": "integer",
                             "minimum": 1,

@@ -11488,6 +11488,7 @@ class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=
     unmetered_requests: int
     stopped_requests: int
     stopped_usd: float
+    stopped_cached_tokens: int
     not_metered_calls: int
     resource: Literal["vcpu", "memory", "gpu", "disk"]
     gpu_type: str | None

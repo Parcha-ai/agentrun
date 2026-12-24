@@ -26,7 +26,7 @@
 // `price`, as Goose's does (goosePolicy, whose reading of usage, limits and notes this policy keeps).
 import { randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
-import { outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
+import { messagesCachedAfter, outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 import { deltaBytesOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
@@ -554,6 +554,8 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
     },
     // Grok's summary offers no tools: no step of the turn, so the host's one-time note waits for the next step.
     answers: (body) => body.tools !== undefined,
+    // Of its input, what the answer before it in the conversation reported cached: a stop counts it at the cache-read rate.
+    cachedAfter: messagesCachedAfter,
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),

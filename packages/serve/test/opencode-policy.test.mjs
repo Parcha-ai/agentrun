@@ -262,3 +262,24 @@ test("an OpenCode request whose hidden reasoning (a short summary) came before 8
     "the summary and the text it showed count, and nothing of the budget",
   );
 });
+
+test("a request that carries the one before it whole is expected to read what that one's answer reported read and written, on OpenCode's own bodies", async (t) => {
+  let reported = { input_tokens: 5_000, output_tokens: 5, input_tokens_details: { cached_tokens: 1_000, cache_write_tokens: 3_000 } };
+  const asked = [];
+  const p = await startModelProxy({
+    policy: openCodePolicy({ model: RECORDED_PLAIN.model, tools: toolsOf(RECORDED_PLAIN) }), model: RECORDED_PLAIN.model, origin: "https://provider.invalid", credential: () => "provider-secret", price: () => 0.001, log: () => {},
+    hooks: { beforeRequest: async (r) => { asked.push(r); return { turn: asked.length }; }, afterRequest: async () => {} },
+    fetch: async () => new Response(`data: ${JSON.stringify({ type: "response.completed", response: { usage: reported } })}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  }, KEY);
+  t.after(() => p.close());
+  // The recorded request answers a tool call: the one before it is its input up to that call.
+  const before = { ...RECORDED_PLAIN, input: RECORDED_PLAIN.input.slice(0, 2) };
+  await send(p.url, before);
+  await send(p.url, RECORDED_PLAIN);
+  assert.equal(asked[0].inputTokensCached, undefined, "a first request");
+  assert.equal(asked[1].inputTokensCached, Math.min(4_000, asked[1].inputTokensMax), "read and written, never the whole 5,000, and never past its bound");
+  reported = { input_tokens: 5_000, output_tokens: 5 };
+  await send(p.url, before);
+  await send(p.url, RECORDED_PLAIN);
+  assert.equal(asked[3].inputTokensCached, undefined, "an answer that reported no cache: none, whatever its prompt");
+});
