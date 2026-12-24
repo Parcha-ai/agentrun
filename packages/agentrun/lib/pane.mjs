@@ -81,6 +81,8 @@ export const goOn = (over, runId, flags) => (over === "completed" || over === "s
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
  *  to do `then`; else undefined. */
 export const atCap = (run, runId, flags, then = "attach again") => (run?.pending?.kind === "budget" ? `is paused at its cap. To go on: ${capPause(runId, run.pending).command}${flags}, then ${then}` : undefined);
+/** What a run that has no session now waits for, in words, by its read's `pending`; `shown` cuts a tool's name to print. */
+export const waitingOn = (pending, shown) => (pending?.kind === "approval" ? `waits for your approval of ${shown(pending.tool) || "a tool call"} in the console` : pending?.kind ? "waits for you in the console" : undefined);
 /** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
 const CAP_READ_MS = 3_000;
 
@@ -193,6 +195,7 @@ const harnessOf = (agent) => (typeof agent?.definition?.harness === "string" ? a
 const PANE_HARNESSES = {
   codex: { tui: "a Codex TUI", on: "Codex's harness", sandbox: "a Codex TUI's commands run in the run's sandbox" },
   "claude-agent": { tui: "a Claude Code TUI", on: "the claude-agent harness", sandbox: undefined },
+  grok: { tui: "a Grok Build TUI", on: "the grok harness", sandbox: undefined },
   pi: { tui: "pi's TUI", on: "the pi harness", sandbox: "the server attaches pi's TUI only to a pi run on a sandbox" },
 };
 

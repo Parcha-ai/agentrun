@@ -131,7 +131,7 @@ export function attachOf(target, path, { tries = ATTACH_TRIES, backoffMs = ATTAC
 
 /** What the server closes the run's socket with, said once the TUI is gone: the close frame's code and reason, or the
  *  shim's error when its redial failed. The run's end (1000) is said apart. */
-function closedWords({ code, reason, error }) {
+export function closedWords({ code, reason, error }) {
   if (error) return printable(error.message).replace(/^agentrun: /, "");
   if (code === 1009) return "a message was too large for the run's connection, so the server closed it. The run goes on.";
   if ([1008, 4401, 4403].includes(code)) return printable(reason).slice(0, 300) || "Attaching a terminal to this run was refused.";

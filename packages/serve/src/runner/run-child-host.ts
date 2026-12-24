@@ -93,7 +93,7 @@ import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
-import { runAttachCliOf } from "../attach-clis.js";
+import { attachSlot, runAttachCliOf } from "../attach-clis.js";
 import { ATTACH_FD_ENV, attachCheck, attachMessage } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
@@ -1722,7 +1722,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       cut.carry(claim.runId, [token]);
       return putAgentAttach(store, sealKey, claim, { cli: frontCli, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
     },
-    codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, frontCli))),
+    codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, attachSlot(frontCli)))),
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.

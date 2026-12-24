@@ -15,7 +15,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal } from "./claude.mjs";
 import { endedFirst, QUIET, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, sayCapKept, startPaneRun, targetFlags, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, cancelUnattached, endOf, goOn, ID, paneUp, PAUSED_POLL_MS, REFUSED, sayCapKept, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -24,8 +24,6 @@ export const PI_MODEL = "agent-model/particle-1";
 const END_READ_MS = 2_000;
 /** How long between two dials of a run that has no session now. */
 const AWAY_MS = 2_000;
-/** What the TUI's footer says while the run has no session: what it waits for (its read's `pending`), else reconnecting. */
-const waitingOn = (pending, shown) => (pending?.kind === "approval" ? `waits for your approval of ${shown(pending.tool) || "a tool call"} in the console` : pending?.kind ? "waits for you in the console" : undefined);
 
 export const PI = {
   command: ["pi"],
