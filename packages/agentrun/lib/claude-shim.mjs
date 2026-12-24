@@ -159,7 +159,8 @@ const firstWords = (content) => {
   const words = [...printable(textOf(content))];
   return words.length > 60 ? `${words.slice(0, 60).join("").trimEnd()}...` : words.join("");
 };
-const toolOutput = (message) => Array.isArray(message.message?.content) && message.message.content.some((block) => block?.type === "tool_result");
+const blocksOf = (message, type) => (Array.isArray(message.message?.content) ? message.message.content.filter((block) => block?.type === type) : []);
+const toolOutput = (message) => blocksOf(message, "tool_result").length > 0;
 
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text, `tool(key: value, ...)`, the one way the TUI shows it at all (its result
@@ -186,6 +187,10 @@ export function shownAs(message, tools) {
 }
 
 // --- The shim. ---
+
+/** Claude Code's own words for a call the turn's end cut. 2.1.355 draws a result as interrupted by these words and the mark
+ *  `non_execution_kind` together: one without the other is drawn as an error. */
+const CUT = "[Request interrupted by user for tool use]";
 
 /** The startup answers the TUI waits on, each the least that lets it go on. */
 const PROFILE = {
@@ -236,6 +241,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const typed = new Map();
   const told = new Set();
   const tools = new Map();
+  const waiting = new Set(); // the calls drawn with no result yet, by id
   const streams = new Set();
   const acks = new Map();
   let socket;
@@ -290,6 +296,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What `/bashes` lists, read from the live stream alone too: each one said takes the place of the last.
   const background = () => push({ type: "system", subtype: "background_tasks_changed", tasks, uuid: randomUUID() });
   const idle = () => push({ type: "result", subtype: "success", is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, result: "", total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, uuid: randomUUID() });
+  // A turn that ends under its calls (Esc, a cap) sends no result for them, and the TUI would draw them as running for
+  // good: each is given one that says it was interrupted.
+  const cut = () => {
+    for (const id of waiting) push({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: true, content: CUT }] }, tool_result_meta: [{ id, non_execution_kind: "cancelled" }], parent_tool_use_id: null, uuid: randomUUID() });
+    waiting.clear();
+  };
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message) => {
     if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
@@ -309,6 +321,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       model = shown.message.model;
       nameModel();
     }
+    if (shown.type === "assistant") for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
+    if (shown.type === "user") for (const block of blocksOf(shown, "tool_result")) waiting.delete(block.tool_use_id);
+    if (shown.type === "result") cut();
     push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
@@ -327,7 +342,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       if (frame.truncated === true) note("agentrun: only the latest part of this run's conversation is shown");
       for (const message of frame.history) serve(message);
-      if (frame.open === false && last !== "result") idle();
+      if (frame.open === false && last !== "result") cut(), idle();
       started = true;
       paused = false;
       atCap = undefined;

@@ -589,6 +589,30 @@ test("Esc: the interrupt goes to the run as is, and its answer reaches the TUI f
   assert.deepEqual([answer.source, answer.payload.response], ["worker", { subtype: "success", request_id: "r-1" }]);
 });
 
+test("a turn that ends under its calls: each with no result is given one that says it was interrupted, before the turn's end; an answered one is left alone", async (t) => {
+  const { hub, events } = await shimOf(t);
+  const call = (id) => ({ type: "assistant", uuid: `a-${id}`, message: { id: "m-1", role: "assistant", content: [{ type: "tool_use", id, name: "mcp__hands__bash", input: { command: "sleep 45" } }] } });
+  const back = { type: "user", uuid: "u-back", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t-1", content: "done" }] } };
+  for (const message of [call("t-1"), call("t-2"), call("t-3"), back, { type: "result", subtype: "error_during_execution", is_error: true, uuid: "r-1" }]) hub.send({ message });
+  const sent = (await events("sort_order=asc&cursor=6")).data;
+  assert.deepEqual(sent.map((event) => event.payload.type), ["assistant", "assistant", "assistant", "user", "user", "user", "result"]);
+  for (const [at, id] of [[4, "t-2"], [5, "t-3"]]) {
+    const { message, tool_result_meta } = sent[at].payload;
+    assert.deepEqual([sent[at].source, message.content, tool_result_meta], ["worker", [{ type: "tool_result", tool_use_id: id, is_error: true, content: "[Request interrupted by user for tool use]" }], [{ id, non_execution_kind: "cancelled" }]]);
+  }
+  hub.send({ message: { type: "result", subtype: "success", uuid: "r-2" } });
+  assert.equal((await events("sort_order=asc&cursor=13")).data.length, 1, "said once");
+});
+
+test("attached after a stop: a call the history leaves with no result is drawn as interrupted, and as running while the turn runs", async (t) => {
+  const history = [{ type: "assistant", uuid: "a-1", message: { id: "m-1", role: "assistant", content: [{ type: "tool_use", id: "t-1", name: "mcp__hands__bash", input: { command: "sleep 45" } }] } }];
+  const read = async (open) => (await (await shimOf(t, standIn({ history, open }))).events("sort_order=asc")).data.map((event) => event.payload);
+  const stopped = await read(false);
+  assert.deepEqual(stopped.map((payload) => payload.type), ["assistant", "user", "result"]);
+  assert.deepEqual(stopped[1].tool_result_meta, [{ id: "t-1", non_execution_kind: "cancelled" }]);
+  assert.deepEqual((await read(true)).map((payload) => payload.type), ["assistant"]);
+});
+
 test("an effort picked in the TUI, which says it is set whatever the run answers: the shim says the run keeps its own", async (t) => {
   const { hub, post, events } = await shimOf(t);
   const settings = (given, id) => ({ type: "control_request", request_id: id, request: { subtype: "apply_flag_settings", settings: given } });
@@ -666,7 +690,7 @@ const PINNED = (() => {
 const has = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
 const CONTRACT_SKIP = process.platform !== "linux" ? "the netns contract runs on Linux" : !PINNED ? "no pinned Claude Code binary (the SDK's platform package)" : !has("tmux", ["-V"]) ? "no tmux on this machine" : !has("unshare", ["-rn", "true"]) ? "unshare -rn is not allowed here (no unprivileged user namespaces)" : !has("unshare", ["-rn", "ip", "link", "set", "lo", "up"]) ? "no ip command to bring loopback up" : false;
 
-test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a message the run refused after it had it, a turn typed in a pause with a slow wake, a refusal, /clear, and Esc", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
+test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a message the run refused after it had it, a turn typed in a pause with a slow wake, a refusal, /clear, Esc, and a call Esc cut drawn as interrupted", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
   const steps = [
     ["wait", "please run the tests", 40_000],
     ["wait", "Bash\\(npm test\\)"],
@@ -702,6 +726,12 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["key", "Escape"],
     ["sleep", 2000],
     ["cap", "end"],
+    ["type", "one to cut short"],
+    ["key", "Enter"],
+    ["wait", "one to cut short[\\s\\S]*Bash\\(npm test\\)"],
+    ["sleep", 500],
+    ["key", "Escape"],
+    ["wait", "one to cut short[\\s\\S]*Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Interrupted"],
     ["key", "C-c"],
     ["sleep", 300],
     ["key", "C-c"],
@@ -730,7 +760,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.end, /Couldn't send your message.{1,3}agentrun: a new conversation is a new run/);
   assert.match(out.caps.end, /❯ please run the tests/);
   const users = out.got.filter((frame) => frame.event?.type === "user").map((frame) => frame.event.message.content);
-  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn"]);
+  assert.deepEqual(users, ["hello from the tui", "hello after the pause", "please refuse this one", "another turn", "one to cut short"]);
   assert.ok(out.got.some((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt"), "Esc sent an interrupt");
   assert.deepEqual(out.closed, { left: true }, "two Ctrl-C: the person left");
   // On a Linux desktop the TUI asks `gsettings` whether the person wants less animation, and that program keeps this cache.
