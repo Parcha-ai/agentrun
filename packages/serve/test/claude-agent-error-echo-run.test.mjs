@@ -60,6 +60,8 @@ function scripted(plan, opts = {}) {
               if (step.syn !== undefined) {
                 const message = { id: id("msg_syn"), model: "<synthetic>", role: "assistant", content: [{ type: "text", text: step.syn }] };
                 yield { type: "assistant", parent_tool_use_id: null, uuid: id("u"), session_id: sessionId, message, ...(step.error ? { error: step.error } : {}) };
+              } else if (step.call !== undefined) {
+                await step.call();
               } else if (step.hang !== undefined) {
                 const signal = params.options.abortController.signal;
                 step.hang();
@@ -100,7 +102,7 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -154,7 +156,8 @@ async function run(t, plan, { booked = false, stopAt } = {}) {
     },
     { restartLimit: MAX_RESTARTS },
   );
-  runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING });
+  if (command) command.stop = () => server.command("run-1", { kind: "stop" });
+  runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING, ...(commandPollMs ? { commandPollMs } : {}) });
   if (stopAt) await stopAt.then(() => server.command("run-1", { kind: "stop" }));
   const deadline = Date.now() + 60_000;
   let row;
@@ -268,4 +271,14 @@ test("stopped after a message the CLI made that reports no error: a step of the 
   assert.deepEqual(out.rows.text, []);
   assert.deepEqual(out.rows.errors, []);
   assert.ok(out.rows.phases.includes("No response requested."), JSON.stringify(out.rows.phases));
+});
+
+// The stop is written after the error message and before its result, and the runner's next poll of commands is far off:
+// the loop takes it up only after the turn has already failed, before it writes the run's end.
+test("stopped after the turn has failed and before the run's end is written: the run ends stopped, with no error row and no answer", { timeout: 120_000 }, async (t) => {
+  const command = {};
+  const out = await run(t, [{ syn: API_ERROR, error: "unknown" }, { call: () => command.stop() }, { result: API_ERROR }], { command, commandPollMs: 60_000 });
+  assert.equal(out.state, "stopped");
+  assert.deepEqual(out.rows.text, []);
+  assert.deepEqual(out.rows.errors, []);
 });

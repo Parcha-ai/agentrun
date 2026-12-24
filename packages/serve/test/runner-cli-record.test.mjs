@@ -127,3 +127,23 @@ test("a park waits for the writes under way no longer than its limit", { timeout
   await record.flushChildren(5_000);
   assert.equal(entries.length, 1);
 });
+
+test("the error of a cut turn is the run's only until another turn ends or starts", async () => {
+  const cut = async () => {
+    const { open } = fixture();
+    const record = await open();
+    await record.message("go");
+    record.onEvent({ type: "notice", text: "refused", error: true });
+    record.onEvent({ type: "turn_end", status: "interrupted" });
+    await record.turnEnded("interrupted");
+    assert.equal(record.cutError(), "refused");
+    return record;
+  };
+  const ended = await cut();
+  // A turn that says and calls nothing, asked with no message of its own on the record.
+  ended.onEvent({ type: "turn_end", status: "completed" });
+  assert.equal(ended.cutError(), undefined);
+  const started = await cut();
+  await started.message("again");
+  assert.equal(started.cutError(), undefined);
+});
