@@ -1238,6 +1238,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
 
         const runTurn = async () => {
           const stopSteering = steering();
+          let failed = false;
           try {
             for (;;) {
               let ended: TurnEnd;
@@ -1259,6 +1260,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               }
               const capCut = ended.stopReason === 'length' ? options.capCut?.() : undefined;
               const end = capCut ? { ...ended, capCut } : ended;
+              failed = end.status === 'failed';
               // The CLI rests the main conversation while its sub-agents work, and starts a turn of it for each answer: the
               // session's turn ends with the last of them. What it said so far is a message of its own.
               // One it started itself to say what a restart cut has answered none of what was sent.
@@ -1280,9 +1282,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (goesOn || end.queued > 0 || outstanding.size > 0) continue;
               if (working) {
                 await store.flush();
-                const failed = new Error(end.error ?? 'the turn failed');
-                ctx.halt?.(failed);
-                throw ctx.signal.reason ?? failed;
+                const error = new Error(end.error ?? 'the turn failed');
+                ctx.halt?.(error);
+                throw ctx.signal.reason ?? error;
               }
               await stopSteering();
               // A steer placed while the turn was ending starts another turn.
@@ -1294,7 +1296,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // The CLI writes its end-of-turn lines (last-prompt, mode, cost) right
           // after the result: let them ride in the turn's last batch.
           await new Promise((r) => setTimeout(r, 30));
-          children?.told();
+          // One that failed may have ended before the model read it: told again.
+          if (!failed) children?.told();
           await store.flush();
           // The note reached the model in a turn that committed: a later attach doesn't show it again (unless the Drive was lost again since).
           if (noteSent) {
