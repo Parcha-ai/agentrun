@@ -10,10 +10,7 @@
 // and sweep() clears what a killed exec left.
 //
 // An exec asked to run with no network (ExecOptions.network "deny", a bash policy's shell: run-tools.ts) is sent with
-// its egress denied (DENY_EGRESS): the container reaches the two mounted folders and nothing else. Archil refuses a
-// network policy on a plan without one (its Free plan). Then the command runs with the network open, as the owner's
-// plan allows, and its stderr starts with one line saying so and why, Archil's words included. The workspace remembers
-// the refusal, so its later execs are sent without the policy and say the same.
+// its egress denied (DENY_EGRESS). A refusal fails that command. Every later guarded command still requires denial.
 //
 // Durability. Archil commits a put, an append or a delete before it answers 200, so each call returns once the API
 // has answered. A write is one put; a create (writeNew) is one conditional put, which never replaces (archil-disk.ts
@@ -53,7 +50,7 @@
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
-import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
+import { archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
 import { GLOB_MAX, globMatcher } from "./glob.js";
@@ -258,8 +255,6 @@ class ArchilWorkspace implements Workspace {
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
-  /** Why Archil refused an exec's network policy, once it has: an exec asking for no network then runs with it open. */
-  #egressOpen: string | undefined;
   #rooted = false;
 
   constructor(disk: ArchilDisk, root: string, options: ArchilWorkspaceOptions = {}) {
@@ -894,6 +889,7 @@ class ArchilWorkspace implements Workspace {
           await this.#settle("", () => this.#disk.putObject(files.in, stdin)).catch((error: unknown) => { throw this.#failed(error, "", "exec's stdin"); });
         }
         let job: ExecJob = {
+          ...(options.network === "deny" ? { network: DENY_EGRESS } : {}),
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
@@ -909,24 +905,10 @@ class ArchilWorkspace implements Workspace {
         // The caller gave up while the folders, the stdin or the mounts were made ready (each an await): what it no longer
         // waits for is never sent, so no command starts after its stop.
         if (signal?.aborted) throw abortError(signal);
-        const deny = options.network === "deny";
-        let read: ExecResult | undefined;
-        if (deny && this.#egressOpen === undefined) {
-          try {
-            read = await archilExec(this.#disk, { ...job, network: DENY_EGRESS });
-          } catch (error) {
-            // Archil's plan takes no network policy: nothing ran, so the command runs again with the network open.
-            if (!(error instanceof ArchilEgressRefused)) throw error;
-            this.#egressOpen = error.message;
-            // The caller gave up while Archil answered: the command it no longer waits for is not started now.
-            if (signal?.aborted) throw abortError(signal);
-          }
-        }
-        read ??= await archilExec(this.#disk, job);
+        const read = await archilExec(this.#disk, job);
         // Archil answers once the command has ended: each stream once, whole. An error the caller's callback throws is
         // not the call's.
-        const warning = deny && this.#egressOpen !== undefined ? `agentrun: this command ran with the network open. ${this.#egressOpen}\n` : "";
-        const stderr = Buffer.from(`${warning}${read.stderr}`, "utf8");
+        const stderr = Buffer.from(read.stderr, "utf8");
         for (const chunk of [{ stream: "stdout", data: read.stdout }, { stream: "stderr", data: stderr }] as const) {
           try { options.onOutput?.(chunk); } catch { /* the caller's callback */ }
         }

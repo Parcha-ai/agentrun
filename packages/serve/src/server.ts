@@ -2258,6 +2258,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const pairedAllowed = async (workspace: string | null | undefined, setting: { kind: string; provider: string }) =>
     grantsEmbedded(embeddedGrant, workspace, setting) && !!grantedDevice(embeddedGrant, await store.pairedComputers.get(setting.provider));
 
+  const explicitNetwork = boxAllowSetIn(process.env);
   const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } },
     { noFolder = false, disk, reading = false, workspace = null, agent }: {
       noFolder?: boolean; disk?: { region: string }; reading?: boolean; workspace?: string | null; agent?: string;
@@ -2278,7 +2279,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           return { refused: (error as Error).message };
         }
       }
-      return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), keys, dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(target ?? defaults), { noFolder });
+      return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), keys, dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(target ?? defaults), { noFolder, explicitNetwork });
     };
     // Agent reads and save warnings describe the same computer. A start checks only its
     // selected disk. A new definition has no agent disk yet, so use the agent rule.
@@ -2633,7 +2634,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
   const pinnedOf = runRevisionSelector(agents.revision);
-  const explicitNetwork = boxAllowSetIn(process.env);
   const startDeps: StartDeps = {
     heldNetwork: (kind, provider) => {
       const entry = claimRegistry().PROVIDERS.find(one => one.id === provider);

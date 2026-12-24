@@ -2408,7 +2408,9 @@ A desktop, a phone and a browser run in either mode. The run's folder is at
   Docker gets the file tools and no shell.
 - With no computer that mounts it in **Mode 2**, `bash` runs on Archil's serverless exec: a fresh container that holds
   the run's folder alone, never a process of this server. Only `bash`: the background tools answer that background
-  programs need a computer. `bash` is held to its own setting, as on a computer. Archil's limits hold for it: a command
+  programs need a computer. With a bash policy, every shell command requires Archil to deny network access.
+  If Archil refuses that policy, the command fails with `REFUSED`. Serve never retries it with an open network.
+  Server operations such as fetching a checkout keep their own network access. A command
   runs at most 295 s (Archil cuts a call at 300 s, and a longer timeout is refused, not cut); once sent it can't be
   stopped, so a cancel answers at once while the command runs on to its own deadline, holding the folder (later writes
   and commands wait for it); and its output comes back whole when it ends, not as it runs. Through Archil's file API a
@@ -2444,9 +2446,16 @@ Daytona, Modal, E2B or Agent37 sandbox reaches the same list through an egress p
 programs' network. An Orgo desktop has no network of its own (loopback only). A desktop (Docker's, Agent37's, E2B's) and
 Local Chrome are open to the public internet, through their egress proxy, unless this server sets `AGENTRUN_BOX_ALLOW`;
 then only those hosts (the default list, a sandbox's package registries, is no browsing policy). Either way the proxy
-refuses private, link-local and metadata addresses. A phone and a hosted browser are on their vendor's own network,
-whatever the list says. Under
-`AGENTRUN_BOX_ALLOW=none`, each of these is refused at the run's start, in words that name the setting.
+refuses private, link-local and metadata addresses. Phones and hosted browser computers use their vendor's network.
+Paired computers use the paired machine's network. These computers are available by default. When you set
+`AGENTRUN_BOX_ALLOW` to a host list, even the default hosts written out, Serve excludes computers that support
+only an open network. Choose a provider that enforces the list or runs offline. With `AGENTRUN_BOX_ALLOW=none`,
+Serve also refuses Local Chrome and any other provider that needs a network.
+
+Serve checks open-only providers at discovery, run start and claim, including before it reattaches a computer.
+An explicit restriction in either the saved launch or the current runner settings rules out these providers,
+even for a run with `egress: "open"`. This setting covers the run's computer. Tools running on the server
+have their own network access.
 
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
 its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
