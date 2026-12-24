@@ -293,7 +293,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
       // Workspace has writeNew (local, attached, an Archil run disk) a file another writer makes after this check is kept
       // too; where it doesn't, web_save keeps its check then a write.
       if (beforeWrite) await unlessAborted(signal, beforeWrite);
-      const saved = await saveOnce(work, at, file.bytes, { checkThenWrite: true });
+      const saved = await saveOnce(work, at, file.bytes, { checkThenWrite: true, ...(guard.signal ? { signal: guard.signal } : {}) });
       if ("held" in saved) return { ...heldWords(saved.held), url: final };
     } catch (error) {
       return { ...failed(error), url: final };

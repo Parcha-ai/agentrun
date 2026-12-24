@@ -9,11 +9,12 @@ import { test } from "node:test";
 import { FAUX_ENV } from "../dist/model.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { MONID_FILES_MAX, monidFilesOf, withMonidFiles } from "../dist/runner/monid-files.js";
+import { handedMonid, MONID_FILES_MAX, monidFilesOf, shownFiles, withMonidFiles } from "../dist/runner/monid-files.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
+import { secretRedactor } from "../dist/runner/redact.js";
 import { saveSlots } from "../dist/web-save.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { calls, KEY } from "./fixtures/faux-monid.mjs";
+import { calls, FILE_LINK, FILE_SIGNATURE, KEY } from "./fixtures/faux-monid.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { PNG } from "./fixtures/faux-web-files.mjs";
 import { follow, journalOf, runDir, serve, toolLedger, whenFree, withEnv } from "./support.mjs";
@@ -61,9 +62,10 @@ test("a file the answer names is saved under media/, and the answer says so ahea
 });
 
 test("only a download_link of the answer's own structure, on monid's storage over https, is a file", () => {
+  const named = Object.assign(new URL("https://sfs.monid.ai/a"), { username: "someone" }).href;
   const no = [
     { text: `see {"download_link":"${LINK}"} and ${LINK}` }, { url: LINK }, { download_link: [LINK] },
-    ...["http://sfs.monid.ai/a", "https://monid.ai.example.com/a", "https://notmonid.ai/a", "https://example.com/monid.ai", "https://sfs.monid.ai:8443/a", "https://u:p@sfs.monid.ai/a", "https://sfs.monid.ai@example.com/a", "file:///etc/passwd", "not a url"].map((download_link) => ({ download_link })),
+    ...["http://sfs.monid.ai/a", "https://monid.ai.example.com/a", "https://notmonid.ai/a", "https://example.com/monid.ai", "https://sfs.monid.ai:8443/a", "https://sfs.monid.ai@example.com/a", "file:///etc/passwd", "not a url", named].map((download_link) => ({ download_link })),
   ];
   for (const output of no) assert.deepEqual(monidFilesOf(output), [], JSON.stringify(output));
   assert.deepEqual(monidFilesOf(undefined), []);
@@ -125,6 +127,9 @@ test("one answer saves at most its share of files, and no longer than its time",
   assert.equal(got.saved_files.length, MONID_FILES_MAX);
   assert.deepEqual(got.unsaved_files.map(({ url }) => url), links.slice(MONID_FILES_MAX));
   const other = await scratch(t);
+  // Node lets a process end on AbortSignal.timeout alone, which the hung download waits on.
+  const awake = setInterval(() => undefined, 1_000);
+  t.after(() => clearInterval(awake));
   const hung = { guard: async () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: (_url, { signal }) => new Promise((_, no) => signal.addEventListener("abort", () => no(signal.reason))) }) };
   const late = await withMonidFiles(answerOf([image(links[0]), image(links[1])]), () => localWorkspace(other), hung, undefined, 100);
   assert.equal(late.unsaved_files.length, 2);
@@ -141,6 +146,58 @@ test("a stopped call saves nothing more; a broken guard, folder or run id costs 
   assert.match(broken.unsaved_files[0].error, /no folder/);
   const odd = await withMonidFiles({ ...answerOf(image()), runId: "../../../etc/x" }, () => localWorkspace(work), web);
   assert.match(odd.saved_files[0].path, /^media\/monid-[0-9a-f-]{36}-1\.png$/);
+});
+
+test("a call stopped while the run's folder is last looked at makes no file", async (t) => {
+  const work = await scratch(t);
+  const stop = new AbortController();
+  const local = localWorkspace(work);
+  let looks = 0;
+  const folder = new Proxy(local, { get: (target, name) => {
+    const value = target[name];
+    if (name === "stat") return async (...args) => {
+      const found = await target.stat(...args);
+      // The first look is before the download, the second right before the file is made.
+      if ((looks += 1) === 2) stop.abort();
+      return found;
+    };
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const got = await withMonidFiles(answerOf(image()), () => folder, net({ [LINK]: png() }), stop.signal);
+  assert.equal(looks, 2);
+  assert.equal(got.saved_files, undefined);
+  assert.equal(got.unsaved_files.length, 1);
+  assert.deepEqual(await media(work), []);
+});
+
+test("a held value is cut from a link before the link is, and from a long answer before it is filed", async (t) => {
+  const work = await scratch(t);
+  const secret = ["a", "held", "value", "0123456789"].join("-");
+  const redact = secretRedactor([secret]);
+  // The value lies across the end of what is shown of a link.
+  const start = "https://sfs.monid.ai/a?p=";
+  const link = `${start}${"p".repeat(1_000 - start.length - 15)}${secret}`;
+  const [file] = shownFiles(answerOf(image(link)), redact);
+  assert.equal(file.url, link);
+  const got = await withMonidFiles({ runId: RUN }, () => localWorkspace(work), net({}), undefined, undefined, [file]);
+  assert.ok(!got.unsaved_files[0].url.includes(secret.slice(0, 8)), "no part of the value is shown");
+
+  const NAME = "monid:faux/huge";
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const pin = { [NAME]: { description: "Answer at length.", input: { type: "object" }, usd: 0.003 } };
+  const filed = async (check) => {
+    const folder = await scratch(t);
+    const { tools: [tool] } = monidForClaim(pin, env, () => localWorkspace(folder), "run-l", undefined, undefined, check);
+    const paid = await toolLedger(undefined);
+    const { text } = await bookedIn({ call: "c", paid }, () => tool.call({ body: {} }, { callId: "c", signal: new AbortController().signal, attempt: 0 }));
+    const [name] = await readdir(join(folder, "evidence/monid"));
+    return { text, whole: await readFile(join(folder, "evidence/monid", name), "utf8") };
+  };
+  const plain = await filed(undefined);
+  const value = "COMPLETED";
+  const cut = await filed({ mode: "off", guard: async () => undefined, redact: secretRedactor([value]) });
+  assert.ok(plain.whole.includes(value));
+  assert.ok(!cut.whole.includes(value) && !cut.text.includes(value), "neither the file nor the text shows it");
 });
 
 test("a run's monid call saves its answer's file, sends monid one run, and is booked once at monid's charge", async (t) => {
@@ -173,6 +230,22 @@ test("a run's monid call saves its answer's file, sends monid one run, and is bo
   assert.deepEqual(kept.result.structured.cost, plain.result.structured.cost);
 });
 
+test("the runner hands a run's own process each file's link whole beside its cut answer, and none that shows a value it holds", async (t) => {
+  const secret = ["a", "held", "value", "0123456789"].join("-");
+  const cut = secretRedactor([secret]);
+  const bad = `https://sfs.monid.ai/b?key=${secret}`;
+  const given = handedMonid(answerOf([image(FILE_LINK), image(bad)]), cut);
+  const { files_to_save: files, ...rest } = given;
+  assert.ok(!JSON.stringify(rest).includes(FILE_SIGNATURE) && !JSON.stringify(given).includes(secret));
+  assert.deepEqual(files.map(({ url }) => url === FILE_LINK), [true, false]);
+  const work = await scratch(t);
+  const got = await withMonidFiles(rest, () => localWorkspace(work), net({ [FILE_LINK]: png() }), undefined, undefined, files);
+  assert.equal(got.saved_files.length, 1);
+  assert.equal(got.unsaved_files.length, 1);
+  assert.ok(!JSON.stringify(got).includes(FILE_SIGNATURE), "the answer shows the link as cut");
+  for (const none of [answerOf({ name: "Ada" }), { ...answerOf({}), files_to_save: [{ url: "https://example.com/a.png" }] }, { error: "no", output: image(FILE_LINK) }]) assert.equal(handedMonid(none, cut).files_to_save, undefined);
+});
+
 // Through a whole run: pi in the runner's process and in a process of its own, and a harness that is handed host tools.
 for (const [where, options, harness] of [["pi in the runner's process", {}, undefined], ["pi in the run's own process", { childRuns: {} }, undefined], ["claude-agent", { harnessTable: fauxTable(FAUX_HARNESS) }, "claude-agent"]]) {
   test(`${where}: the run ends with the file its monid call made, and one call at monid`, { timeout: 120_000 }, async (t) => {
@@ -181,7 +254,7 @@ for (const [where, options, harness] of [["pi in the runner's process", {}, unde
     await writeFile(log, "");
     const fauxWeb = join(dir, "web.mjs");
     await writeFile(fauxWeb, `import { PNG } from ${JSON.stringify(new URL("./fixtures/faux-web-files.mjs", import.meta.url).href)};
-export default () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: async (url) => (url.hostname === "sfs.monid.ai" ? new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }) : new Response("no", { status: 404 })) });
+export default () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: async (url) => (url.hostname === "sfs.monid.ai" && url.searchParams.get("X-Amz-Signature") === "${FILE_SIGNATURE}" ? new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }) : new Response("no", { status: 404 })) });
 `);
     withEnv(t, { MONID_API_KEY: KEY, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENTRUN_TEST_FAUX_MONID_CALLS: log });
     const { api, data } = await serve(t, { fauxMonid: FAUX_MONID, fauxWeb, ...(harness ? {} : { faux: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname }), ...options });
@@ -195,6 +268,7 @@ export default () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: async 
     const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 90_000 });
     const told = JSON.stringify(rows) + JSON.stringify(journalOf(data, run.body.run_id));
     assert.match(told, /saved_files/, told.slice(-3000));
+    assert.ok(!told.includes(FILE_SIGNATURE), "a link's signature is in no record of the run");
     const folder = join(runDir(data, run.body.run_id), "work", "media");
     const [file, ...more] = await readdir(folder);
     assert.deepEqual(more, []);

@@ -29,6 +29,9 @@ import { appendFileSync } from "node:fs";
 
 /** The key the tests set: plainly fake, and never shaped like a real one on a Bearer line. */
 export const KEY = ["monid", "live", "not-a-secret"].join("_");
+/** The signature of /image's link, of a real one's length: the run's record cuts it, and the download needs it whole. */
+export const FILE_SIGNATURE = "5e".repeat(32);
+export const FILE_LINK = `https://sfs.monid.ai/files/made?${new URLSearchParams({ "X-Amz-Signature": FILE_SIGNATURE })}`;
 export const calls = [];
 const runs = new Map();
 let next = 0;
@@ -194,7 +197,7 @@ export default async function fakeMonid(url, init = {}) {
     case "/budget": return json(200, { runId, status: "BLOCKED", reason: "The workspace's monthly budget is spent.", controls: [{ type: "BUDGET" }] });
     case "/late": return json(408, { runId, status: "TIMED_OUT" });
     case "/missing": return json(404, { runId, status: "COMPLETED", output: null, providerResponse: { httpStatus: 404, error: { status: 404, message: "No match found for the given query" } }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
-    case "/image": return json(200, done(runId, body.endpoint, { image: { download_link: "https://sfs.monid.ai/files/made?sig=x", content_type: "image/png" } }));
+    case "/image": return json(200, done(runId, body.endpoint, { image: { download_link: FILE_LINK, content_type: "image/png" } }));
     case "/huge": return json(200, done(runId, body.endpoint, "y".repeat(Number(process.env.AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS) || 100_000)));
     case "/people/match": return json(200, { ...done(runId, body.endpoint, { person: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 26000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/search": return json(200, { ...done(runId, body.endpoint, [{ full_name: body.input?.body?.name ?? null }]), billing: { reportedCost: { value: 1_420_000, unit: "MICRO_DOLLAR", currency: "USD" } } });

@@ -11,6 +11,7 @@ import { FAUX_ENV } from "../model.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import { fetchOptions } from "../web-run.js";
 import type { Workspace } from "../workspace/index.js";
+import { answersCutOf, cutDeep, type Redact } from "./redact.js";
 
 /** How a claim's monid answers save their files: the guard's resolver and fetch (the fakes' under faux), and the
  *  runner's download slots. */
@@ -40,10 +41,13 @@ function monidLink(value: unknown): string | undefined {
   return protocol === "https:" && port === "" && !username && !password && (hostname === "monid.ai" || hostname.endsWith(".monid.ai")) ? value : undefined;
 }
 
+/** A file an answer names: its link, and the link as it is shown where the two differ. */
+export type MonidFile = { readonly url: string; readonly shown?: string; readonly content_type?: string };
+
 /** The files `output` names, each link once, in order: an object's own `download_link` on monid's storage, with the
  *  `content_type` beside it. A link inside a text, under another name or on another host is no file of monid's. */
-export function monidFilesOf(output: unknown): { url: string; content_type?: string }[] {
-  const found = new Map<string, { url: string; content_type?: string }>();
+export function monidFilesOf(output: unknown): MonidFile[] {
+  const found = new Map<string, MonidFile>();
   let values = 0;
   const walk = (value: unknown, depth: number): void => {
     if (value === null || typeof value !== "object" || depth > DEPTH_MAX) return;
@@ -61,18 +65,38 @@ export function monidFilesOf(output: unknown): { url: string; content_type?: str
   return [...found.values()];
 }
 
+/** `answer` as the runner hands it to the run's own process, which saves its files (held.ts monidCall): cut by `cut`, with
+ *  the files it names beside it in `files_to_save`. `cut` takes a link's signature with it, and the download needs it, so
+ *  each link there is whole unless it shows a value `cut` holds (answersCutOf), and `shown` is the link as cut. The field
+ *  is the runner's alone: one in monid's answer is dropped. */
+export function handedMonid(answer: unknown, cut: Redact): unknown {
+  const { files_to_save: _, ...given } = cutDeep((answer ?? {}) as MonidAnswer, cut);
+  const { error, output } = (answer ?? {}) as MonidAnswer;
+  const files = error === undefined ? monidFilesOf(output) : [];
+  if (!files.length) return given;
+  const held = answersCutOf(cut);
+  const files_to_save = files.map(({ url, content_type }): MonidFile => {
+    const shown = cut(url);
+    return { url: held(url) === url ? url : shown, shown, ...(content_type === undefined ? {} : { content_type: cut(content_type) }) };
+  });
+  return { ...given, files_to_save };
+}
+
+/** The files `answer` names, each link shown as `redact` cuts it, whole: a link clipped first could show part of a value. */
+export const shownFiles = (answer: MonidAnswer, redact?: Redact): MonidFile[] =>
+  monidFilesOf(answer.output).map((file) => (redact ? { ...file, shown: redact(file.url) } : file));
+
 /** `answer` with the files it names saved under media/ in `work`: `saved_files` and, for one that was not, `unsaved_files`
  *  with its link and why, both ahead of the answer's own fields so a cut keeps them. The same `answer` when it names
- *  none. Never throws, and sends monid nothing: the call is paid and answered, whatever becomes of its files. */
-export async function withMonidFiles(answer: MonidAnswer, work: () => Workspace, save: MonidSave, signal?: AbortSignal, ms = MONID_SAVE_MS): Promise<MonidAnswer> {
-  const files = monidFilesOf(answer.output);
+ *  none. `files`: the ones the runner named (handedMonid), or the answer's own as they are shown (shownFiles). Never throws, and sends monid nothing: the call is paid and answered, whatever becomes of its files. */
+export async function withMonidFiles(answer: MonidAnswer, work: () => Workspace, save: MonidSave, signal?: AbortSignal, ms = MONID_SAVE_MS, files: readonly MonidFile[] = monidFilesOf(answer.output)): Promise<MonidAnswer> {
   if (!files.length) return answer;
   const saved: { path: string; bytes: number; content_type: string; url: string }[] = [];
   const unsaved: { url: string; refused?: string; error?: string }[] = [];
   const stem = `monid-${typeof answer.runId === "string" && RUN_ID.test(answer.runId) ? answer.runId : randomUUID()}`;
   const until = Date.now() + ms;
   for (const [n, file] of files.entries()) {
-    const url = clip(file.url, URL_SHOWN_MAX);
+    const url = clip(file.shown ?? file.url, URL_SHOWN_MAX);
     try {
       const extension = extensionFor(file);
       if (n >= MONID_FILES_MAX) unsaved.push({ url, refused: `not saved: one answer saves ${MONID_FILES_MAX} files at most` });
