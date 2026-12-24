@@ -20,7 +20,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 
 const CAP = 0.01;
-const FOLLOW_UP = (usd) => cap.followUpOf(usd).text;
+const FOLLOW_UP = (usd) => cap.followUpOf(usd, true).text;
 /** The bound on a wait for a runner's own event: it caps the wait, it never orders anything. */
 const EVENT_WAIT_MS = 30_000;
 

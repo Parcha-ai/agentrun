@@ -1,5 +1,5 @@
 // PATCH /runs/{id} {max_cost_usd} raises a run's spend cap, and only raises it. A run paused at its cap goes on: its
-// runner sends it one follow-up turn, "The cap was raised to $X; continue the task.", the server's row in the Timeline,
+// runner sends it one follow-up turn, "The cap was raised to $X; go on from the last message.", the server's row in the Timeline,
 // under the id the answer names (message_id), and runs it under the new cap. A step a working run's runner has under way
 // keeps the cap it was admitted at, and the answer says so. A server started again raises a paused run's cap the same.
 import assert from "node:assert/strict";
@@ -151,11 +151,12 @@ test("a server started again raises a paused run's cap the same: the run goes on
   assert.deepEqual([raised.status, raised.body.resumed], [200, true], JSON.stringify(raised.body));
   await follow(api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
   const run = await view(api, runId);
-  assert.deepEqual([run.status, run.cost.cap_usd, run.result.final_answer], ["completed", 2, "On The cap was raised to $2; continue the task.: done."], JSON.stringify(run));
+  assert.deepEqual([run.status, run.cost.cap_usd, run.result.final_answer], ["completed", 2, "On The cap was raised to $2; go on from the last message.: done."], JSON.stringify(run));
 });
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
-const CONTINUE = (cap) => `The cap was raised to ${cap}; continue the task.`;
+/** pi paused before its first request goes on from the message no request has carried; the faux CLIs' line continues the task. */
+const CONTINUE = (cap, harness = "pi") => `The cap was raised to ${cap}; ${harness === "pi" ? "go on from the last message" : "continue the task"}.`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** What the person's side of the run says, in order: its user messages' text. */
 /** The run's messages in order: the person's (user_message) and the server's own (its "AgentRun: …" row, MessageOrigin). */
@@ -188,7 +189,7 @@ for (const harness of ["claude-agent", "codex"]) {
     const run = await view(api, run_id);
     assert.deepEqual([run.status, run.error, run.cost.cap_usd, run.result?.final_answer], ["completed", null, 1, "Read it."], JSON.stringify(run));
     // The person's message, the server's follow-up (its row from the CLI's own record), then the wrap-up told in its request.
-    assert.deepEqual(said(rows), ["go", CONTINUE("$1"), WRAP_UP_FIRST("$1")], JSON.stringify(said(rows)));
+    assert.deepEqual(said(rows), ["go", CONTINUE("$1", harness), WRAP_UP_FIRST("$1")], JSON.stringify(said(rows)));
   });
 }
 
@@ -229,7 +230,7 @@ for (const harness of ["claude-agent", "codex"]) {
     const { rows } = await follow(api, run_id, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
     const run = await view(api, run_id);
     assert.deepEqual([run.status, run.error, run.pending], ["completed", null, null], JSON.stringify(run));
-    assert.deepEqual(said(rows), ["go", CONTINUE("$1"), WRAP_UP_FIRST("$1"), "Once more."]);
+    assert.deepEqual(said(rows), ["go", CONTINUE("$1", harness), WRAP_UP_FIRST("$1"), "Once more."]);
     assert.deepEqual(rows.filter((row) => row.kind === "error" || row.paused === true).map((row) => row.kind), ["phase"], `no error row, and one pause row, the paused turn's refusal: ${JSON.stringify(rows.filter((row) => row.kind === "error" || row.paused === true))}`);
   });
 }
@@ -256,7 +257,7 @@ test("a raise is the same cap within a float's tail: a cap a hair above the run'
 
 for (const harness of ["pi", "claude-agent"]) {
   // A CLI's run records its follow-up in its own record (CliRecord.followUp), with the server's origin.
-  test(`${harness}: a raise's follow-up shows as the server's, "AgentRun: The cap was raised to $1; continue the task.", never as the person's "You: …"`, { timeout: 120_000 }, async (t) => {
+  test(`${harness}: a raise's follow-up shows as the server's, "AgentRun: The cap was raised to $1; …", never as the person's "You: …"`, { timeout: 120_000 }, async (t) => {
     const { api } = await serve(t, { faux: OUTPUT_PRICED, ...(harness === "pi" ? {} : { harnessTable: fauxTable(FAUX_HARNESS) }) });
     assert.equal((await api("POST", "/agents", agent(`said-${harness}`, { ...(harness === "pi" ? {} : { harness }), instructions: "Make three requests." }))).status, 201);
     const { run_id } = (await api("POST", `/agents/said-${harness}/runs`, { input: { content: "go" }, max_cost_usd: 0.05 })).body;
@@ -267,7 +268,7 @@ for (const harness of ["pi", "claude-agent"]) {
     assert.equal((await view(api, run_id)).status, "completed");
     assert.deepEqual(rows.filter((r) => r.kind === "user_message").map((r) => r.summary), ["You: go"], "the person's one message");
     // Told at step 0: pi in the follow-up's request, in the budget's words.
-    assert.deepEqual(rows.filter((r) => r.kind === "phase" && r.summary?.startsWith("AgentRun:")).map((r) => [r.summary, r.text]), [[`AgentRun: ${CONTINUE("$1")}`, CONTINUE("$1")], [`AgentRun: ${WRAP_UP_FIRST("$1")}`, WRAP_UP_FIRST("$1")]], "the server's rows: the raise's follow-up, then the wrap-up told in its request");
+    assert.deepEqual(rows.filter((r) => r.kind === "phase" && r.summary?.startsWith("AgentRun:")).map((r) => [r.summary, r.text]), [[`AgentRun: ${CONTINUE("$1", harness)}`, CONTINUE("$1", harness)], [`AgentRun: ${WRAP_UP_FIRST("$1")}`, WRAP_UP_FIRST("$1")]], "the server's rows: the raise's follow-up, then the wrap-up told in its request");
   });
 }
 

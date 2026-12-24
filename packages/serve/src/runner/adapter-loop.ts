@@ -277,6 +277,8 @@ export interface AdapterRunSpec {
     /** A cap a message carried that `entries` has not journaled yet (journal-kinds.ts loweringOf, over the run's
      *  command rows). Absent: the harness takes no such message. */
     lowering?(entries: Parameters<typeof loweringOf>[1]): Promise<ReturnType<typeof loweringOf>>;
+    /** The cap of the newest raise sent and not yet taken. */
+    raiseSent?(): Promise<number | undefined>;
     park(refusal: { message: string; forGood: boolean; figures?: Refusal["figures"] }, capUsd: number): { outcome: "parked"; pending: BudgetData["pending"]; words: string } | { outcome: "failed"; error: string };
     /** The kernel cap's raise rule (checkRaise), as E2 hands it in: the loop never imports the cap. Absent: a raise is
      *  refused, the run having no cap rule to raise by. */
@@ -3453,7 +3455,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (restarts === 0 && endBeforeReopen && reopen) {
           // A message that named a cap with room for the refused step runs; one naming less waits, under the cap it set.
           const paused = stoppedAtCap(foundEntries);
-          const cap = raisedCapUsd ?? paused?.pending.cap_usd;
+          // A raise accepted before this claim is not journaled yet: it counts here, and raise() takes it.
+          const cap = paused && Math.max(raisedCapUsd ?? paused.pending.cap_usd, (await spec.cap?.raiseSent?.()) ?? 0);
           if (paused && !(cap! > paused.pending.cap_usd && cap! >= paused.pending.least_cap_usd - CAP_TOLERANCE)) heldAtCap = { ...paused, pending: { ...paused.pending, cap_usd: cap! } };
         }
         // A claim woken by a raise, or one taking over after the raise's entry with no turn started since.
@@ -3521,6 +3524,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // cut run.
           const { reason: stopReason } = loopStop.snapshot;
           if (stopReason?.kind === "command") {
+            // A message handed over goes into the paused turn first, as any does: the Stop keeps what the run accepted.
+            for (const each of raiseWaiting ?? []) await placeSteer(each);
             return await writeEnd(harness, root, gate, stopEnd(stopReason.cancel), [stopReason.commandId], await cutRows(claim, spec, "stopped"));
           }
           const paused = raising.budget;
@@ -3529,12 +3534,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // claim read before its raise entry's commit: a raise row that reaches it from now on, that commit's wait
           // included, waits for the run's next claim (raise), never taken by a claim that is parking, which would leave the
           // run parked with nothing to wake it.
-          if (paused && (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf)) pausing = true;
+          // A raise still short of the refused step leaves a waiting message waiting: the pause is put back under it.
+          const short = paused && raiseWaiting?.length && resumes && raising.capUsd! < paused.pending.least_cap_usd - CAP_TOLERANCE ? raising.capUsd : undefined;
+          if (paused && (short !== undefined || !resumes || raising.capUsd === undefined || !spec.cap?.followUpOf)) pausing = true;
           await takeRaises();
           if (paused) {
             // No raise resumed it (each refused, or a retry of one before): its pause stands as it was, its budget entry
             // unanswered, so it parks again on that entry with nothing written, never a second entry at the same cap.
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
+            if (short !== undefined) return await parkAtCap(harness, root, gate, { ...paused, pending: { ...paused.pending, cap_usd: short }, again: true }, "cap");
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
             if (!(await openWithWaiting())) followedUp = await sendRaiseLine(harness, root, raising.capUsd, raising.state?.lastRaise?.pause, true);
           }

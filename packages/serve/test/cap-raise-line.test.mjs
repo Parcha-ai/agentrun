@@ -232,6 +232,7 @@ const rows = {
       return [sent.status, sent.body.error?.code];
     };
     assert.deepEqual(await refusal(), [409, "budget_reached"]);
+    assert.deepEqual((await at.pauses()).map((each) => each.again), [undefined], "the standing pause alone: nothing is put back");
     assert.equal((await at.raise()).status, 200);
     assert.deepEqual(await refusal(), [409, "budget_reached"]);
   },
@@ -320,6 +321,9 @@ const rows = {
     assert.deepEqual([(await at.pauses()).length, again, at.posts().length], [2, { ...first, again: true }, at.asked]);
     const run = await at.read();
     assert.deepEqual([run.status, run.pending.kind, run.pending.cap_usd], ["input_required", "budget", 0.2]);
+    // One card, the first pause's in its usual words; the server leaves the put-back one out of every reader's rows.
+    const { body } = await at.server.api("GET", `/runs/${at.runId}/timeline`);
+    assert.deepEqual((body.data ?? body.rows).map((each) => each.summary).filter((summary) => /at the run's cap|to raise the cap/.test(summary)), ["Paused at the run's cap", "Waiting for you to raise the cap"]);
     assert.equal((await at.raise()).status, 200);
     const done = await at.settle(at.asked + 1);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
@@ -349,6 +353,17 @@ const rows = {
     assert.equal((await at.raise()).status, 409, "a message set the cap: a raise names what it read");
     const raised = await at.server.api("PATCH", `/runs/${at.runId}`, { max_cost_usd: 5, after_message_id: run.after_message_id });
     assert.equal(raised.status, 200, JSON.stringify(raised.body));
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "SMALL RAISE: a raise still too small leaves the message waiting, and the next good raise runs it once": async (at) => {
+    await at.stop();
+    await at.send("Call it off.");
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    assert.equal((await at.raise(0.21)).status, 200);
+    await at.until(async () => (await at.read()).pending?.cap_usd === 0.21 && (await at.state()) === "parked", "at the cap again");
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.equal(at.posts().length, at.asked);
+    assert.equal((await at.raise()).status, 200);
     await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
   },
   "GOOD CAP: a message naming a cap that is room enough runs at once, with no line": async (at) => {

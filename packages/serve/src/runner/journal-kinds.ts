@@ -233,6 +233,11 @@ export function loweringOf(commands: readonly { readonly id: number; readonly ki
   return { id: message.id, capUsd: (message.body as { max_cost_usd: number }).max_cost_usd };
 }
 
+export function raiseSentOf(commands: readonly { readonly kind: string; readonly body?: unknown; readonly takenAt?: unknown; readonly refused?: unknown }[]): number | undefined {
+  const sent = commands.findLast((command) => command.kind === "raise" && !command.takenAt && !command.refused);
+  return (sent?.body as { capUsd?: number } | undefined)?.capUsd;
+}
+
 /** A KINDS.raise entry that raised the cap (above 0). */
 const raisedEntry = (entry: { readonly kind: string; readonly data?: unknown }): boolean => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0;
 const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;

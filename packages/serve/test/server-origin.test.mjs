@@ -11,7 +11,7 @@ import { agent, follow, serve } from "./support.mjs";
 
 /** The faux model priced on output only, $100 a million: a request's least (1,024 tokens) is $0.1024, over a $0.05 cap. */
 const OUTPUT_PRICED = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
-const RAISED = "The cap was raised to $1; continue the task.";
+const RAISED = "The cap was raised to $1; go on from the last message.";
 const textOf = (entry) => {
   const content = entry.model[0].content;
   return typeof content === "string" ? content : content.filter((b) => b.type === "text").map((b) => b.text).join("\n");

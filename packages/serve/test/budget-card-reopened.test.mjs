@@ -163,16 +163,15 @@ test("stopped at its cap and sent a message, a run reads at work until that turn
   await at.up({ timing: lease });
   await at.parked();
   assert.deepEqual(await at.reads(), at.AT_CAP);
-  assert.deepEqual(await at.budgetRows(), ["paused", "paused", "waiting"]);
+  assert.deepEqual(await at.budgetRows(), ["paused", "waiting"], "the pause put back is one card");
   assert.equal(at.posts().length, 1, "nothing sent past the cap");
 
   // Again, twice: nothing is spent and one card stands each time.
   const spent = (await at.read()).cost.usd;
   for (const content of ["second round", "third round"]) {
-    const pauses = await at.pauses();
     await at.stop();
     assert.equal((await at.send(content)).status, 202);
-    await until(async () => (await at.pauses()) > pauses && (await at.read()).pending?.kind === "budget", "paused anew");
+    await at.parked();
     assert.deepEqual([at.posts().length, (await at.read()).cost.usd, (await at.budgetRows()).filter((row) => row === "waiting")], [1, spent, ["waiting"]]);
   }
 
@@ -208,16 +207,15 @@ test("an earlier raise's words are not sent again when a later pause is stopped 
   await at.completed();
   assert.equal((await at.send("second ask")).status, 202);
   await at.parked();
-  const pauses = await at.pauses();
   await at.stop();
   assert.equal((await at.send("third ask")).status, 202);
-  await until(async () => (await at.pauses()) > pauses && (await at.read()).pending?.kind === "budget", "paused anew");
+  await at.parked();
   assert.equal(at.posts().length, 2, "nothing sent past the cap");
 
   await at.raise(30);
   await at.completed();
   assert.equal(at.posts().length, 3);
-  assert.equal(at.asked().filter((text) => RAISED.test(text)).length, 2, "one for each raise of a paused run");
+  assert.equal(at.asked().filter((text) => RAISED.test(text)).length, 1, "the first raise's alone: the message waiting at the second is its turn");
   for (const content of ["second ask", "third ask"]) assert.equal(count(at.asked(), content), 1, content);
 });
 
@@ -299,10 +297,9 @@ for (const when of ["before the claim", "after the new pause"]) {
     await at.stop();
     const early = when === "before the claim";
     if (early) await at.running().down();
-    const pauses = await at.pauses();
     assert.equal((await at.send("third ask")).status, 202);
     if (early) assert.deepEqual(await at.reads(), at.AT_WORK);
-    else await until(async () => (await at.pauses()) > pauses && (await at.read()).pending?.kind === "budget", "paused anew");
+    else await at.parked();
     assert.equal(at.posts().length, 2, "nothing sent past the lowered cap");
     await at.raise(lower + 1);
     if (early) await at.up();
