@@ -11,7 +11,7 @@
 // removed here when the command could not. LIFELINE is a socket to the command: `{"pid"}` once the TUI has started and
 // `{"code","signal"}` once it has exited go out on it, a line each, and its end is the command's.
 import { spawn } from "node:child_process";
-import { linkSync, rmSync, writeSync } from "node:fs";
+import { linkSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { Socket } from "node:net";
 import { pathToFileURL } from "node:url";
 import { childSignals, keptTerminal } from "./codex.mjs";
@@ -66,4 +66,4 @@ function guard({ program, link, args, dir }) {
   });
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) guard(JSON.parse(process.argv[2]));
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) guard(JSON.parse(process.argv[2]));

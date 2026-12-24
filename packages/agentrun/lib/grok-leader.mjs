@@ -20,8 +20,8 @@ export const SENT = "agentrun: the run already has this message: it can't be cha
 
 /** The largest message read from the TUI. */
 const MAX_FRAME = 16 << 20;
-/** How long after a turn's end a message the run took, and never showed, is still waited for. */
-const SETTLED_MS = 5_000;
+/** How long an idle run's message, taken and not shown yet, is waited for: a paused run may take a while to start its turn. */
+const SETTLED_MS = 60_000;
 /** AgentRun's tools by the kind Grok draws each as. */
 const KINDS = { bash: "execute", read: "read", write: "edit", edit: "edit", glob: "search", grep: "search", web_search: "search", web_fetch: "fetch" };
 
@@ -32,11 +32,16 @@ const textBlock = (text) => ({ type: "text", text });
 /** What tells one message of the conversation from another, the same live and in a history. */
 const keyOf = (message) => (message.role === "toolResult" ? `result ${message.toolCallId}` : createHash("sha256").update(JSON.stringify([message.role, message.content, message.errorMessage])).digest("base64"));
 
-/** The messages of `history` after the last one in `shown`, or undefined when none of it follows what was shown. */
+/** The messages of `history` after the last one in `shown`, or undefined when none of it follows what was shown. Both are
+ *  the conversation up to some point, their starts perhaps left out, so the longest end of `shown` that `history` starts
+ *  with is where they meet: words said twice are told apart by all that came before them. */
 export function unseen(history, shown) {
   if (!shown.length) return history;
   const fresh = history.map(keyOf);
-  const tail = shown.slice(-8).map(keyOf);
+  const had = shown.map(keyOf);
+  for (let from = 0; from < had.length; from++) if (had.length - from <= fresh.length && had.slice(from).every((key, i) => key === fresh[i])) return history.slice(had.length - from);
+  // Something of it was shown another way: its last messages alone.
+  const tail = had.slice(-8);
   for (let end = fresh.length; end > 0; end--) {
     const from = Math.max(0, end - tail.length);
     if (fresh.slice(from, end).every((key, i) => key === tail[tail.length - (end - from) + i])) return history.slice(end);
@@ -151,17 +156,18 @@ export async function startGrokLeader({ runId, path, model, settledMs = SETTLED_
     }
     if (message.stopReason === "error") agentText(`agentrun: ${message.errorMessage || "the turn failed"}`);
   };
+  /** The TUI's messages the run took and has not shown, answered: nothing waits for them any more. */
+  const letGo = (stopReason) => {
+    for (const one of own.filter(({ taken }) => taken)) answer(one.request, { stopReason });
+    own = own.filter(({ taken }) => !taken);
+    queue();
+  };
   /** The run is idle: its turn ends on screen, and a message of the TUI's it took and never showed is let go. */
   const settle = (aborted) => {
     running = false;
     endTurn(aborted ? "cancelled" : "end_turn");
     clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (running) return;
-      for (const one of own.filter(({ taken }) => taken)) answer(one.request, { stopReason: "end_turn" });
-      own = own.filter(({ taken }) => !taken);
-      queue();
-    }, settledMs);
+    timer = setTimeout(() => running || letGo("end_turn"), settledMs);
     timer.unref();
   };
 
@@ -273,7 +279,11 @@ export async function startGrokLeader({ runId, path, model, settledMs = SETTLED_
       case "session/prompt":
         return void prompt(id, params);
       case "session/cancel":
-        return void run.send({ type: "abort" }).then((words) => words && note(words));
+        // The run stops what it was sent before this and has not started, too.
+        return void run.send({ type: "abort" }).then((words) => {
+          if (words) return note(words);
+          if (!turn) letGo("cancelled");
+        });
       default:
         // Edits of its queue: the run has those messages, so the queue is said again as it is.
         if (/x\.ai\/queue\//.test(method)) return note(SENT), queue(), id === undefined ? undefined : refuse(id, SENT);

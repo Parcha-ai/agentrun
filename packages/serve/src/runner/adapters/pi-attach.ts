@@ -23,7 +23,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, ConversationView, ConversationWindow, Cursor, EntryId, EntryQuery, EntryRecord, InboxState, LiveState } from "@earendil-works/pi-durable";
 import type { AttachDoor } from "../codex-run-front.js";
 import { KINDS } from "../journal-kinds.js";
-import { recordMessagesOf, recordTurnOf } from "./record-attach.js";
+import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
 
 type Frame = Record<string, unknown>;
 
@@ -150,6 +150,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   const onLine = (work: () => unknown): Promise<void> => (line = line.then(work).then(() => undefined, () => undefined));
 
   /** The tool calls an answer made, by id: a call's start carries its arguments, which pi's live slot does not. */
+  const startOf = (callId: string, call: { name: unknown; args: unknown }): Frame => ({ type: "tool_execution_start", toolCallId: callId, toolName: call.name, args: call.args });
   const remember = (message: Frame) => {
     if (message.role !== "assistant" || !Array.isArray(message.content)) return;
     for (const part of message.content) if (isObject(part) && part.type === "toolCall" && typeof part.id === "string") calls.set(part.id, { name: part.name, args: part.arguments });
@@ -198,12 +199,22 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     } while (cursor !== undefined);
   };
 
-  // A record says a turn runs by its entries alone: the newest one that opens or ends a turn.
-  if (record) await read({ maxEntryId: last as EntryId }, (entry) => {
-    const turn = recordTurnOf(entry);
-    if (turn) running = turn === "open";
-    return turn === undefined;
-  });
+  // A record says a turn runs by its entries alone: the newest one that opens or ends a turn. Its calls with no end yet
+  // are read with it.
+  if (record) {
+    const since: EntryRecord[] = [];
+    await read({ maxEntryId: last as EntryId }, (entry) => {
+      const turn = recordTurnOf(entry);
+      if (turn) running = turn === "open";
+      else since.push(entry);
+      return turn === undefined;
+    });
+    if (running) for (const entry of since.reverse()) {
+      for (const message of messagesOf(entry)) message.role === "toolResult" ? calls.delete(String(message.toolCallId)) : remember(message);
+      const runs = recordCallRunsOf(entry);
+      if (runs !== undefined) started.add(runs);
+    }
+  }
 
   /** The conversation up to entry `through`, the latest HISTORY_MAX bytes of it, whole messages, oldest first. A read that
    *  fails is said in the frame: the client is told, never shown an empty conversation as the run's. */
@@ -245,6 +256,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     const open = running;
     const said = model;
     const waiting = queue;
+    // A record's history shows a call the same whether it runs or waits on an approval: those that run are said after it.
+    const runs = record ? [...calls].filter(([callId]) => started.has(callId)).map(([callId, call]) => startOf(callId, call)) : [];
     void history(through).then(({ history, truncated, error }) => {
       if (member.gone) return;
       const kept = member.kept ?? [];
@@ -254,6 +267,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       if (member.overflowed) deliver(member, { history: [], open: running, error: UNREAD });
       else {
         deliver(member, { history, open, ...(said === undefined ? {} : { model: said }), ...(truncated ? { truncated } : {}), ...(error === undefined ? {} : { error }) });
+        for (const message of runs) deliver(member, { message });
         // The queue goes out only when it changes: a client that joins while messages wait is sent them here.
         if (waiting !== NO_QUEUE) deliver(member, { message: { type: "queue_update", ...JSON.parse(waiting) } });
       }
@@ -279,7 +293,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       const call = calls.get(callId);
       if (!call || started.has(callId)) return;
       started.add(callId);
-      events.push({ type: "tool_execution_start", toolCallId: callId, toolName: call.name, args: call.args });
+      events.push(startOf(callId, call));
     };
     const settled = (aborted: boolean) => {
       events.push({ type: "agent_settled", ...(aborted ? { aborted: true } : {}) });
@@ -295,7 +309,6 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
         if (message.role !== "toolResult") {
           remember(message);
           events.push({ type: "message_end", message });
-          if (record && entry.kind === KINDS.callStart) start((message.content as { id: string }[])[0]!.id);
           continue;
         }
         // A call's result: its start first when the watch never saw it run (a call that ran between two of its calls).
@@ -304,6 +317,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
         events.push({ type: "tool_execution_end", toolCallId: callId, toolName: message.toolName ?? calls.get(callId)?.name ?? "tool", result: { content: message.content, ...(isObject(message.details) ? { details: message.details } : {}) }, isError: message.isError === true });
         calls.delete(callId);
       }
+      const runs = record && recordCallRunsOf(entry);
+      if (runs) start(runs);
       if (turn === "open") running = true;
       else if (turn && running) {
         settled(turn.aborted);

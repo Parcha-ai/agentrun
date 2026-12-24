@@ -43,3 +43,12 @@ export function recordTurnOf(entry: EntryRecord): "open" | { readonly aborted: b
   if (entry.kind === KINDS.turnStart) return "open";
   return entry.kind === KINDS.turnEnd ? { aborted: (entry.data as unknown as TurnRecordData).status === "interrupted" } : undefined;
 }
+
+/** The call an entry says runs from here: one whose start was written as it was sent, or, written while it waited on an
+ *  approval (CallStartData.parked), its later mark that it is sent. */
+export function recordCallRunsOf(entry: EntryRecord): string | undefined {
+  if (entry.kind === KINDS.callSent) return (entry.data as unknown as { callId: string }).callId;
+  if (entry.kind !== KINDS.callStart) return undefined;
+  const { callId, parked } = entry.data as unknown as CallStartData;
+  return parked ? undefined : callId;
+}

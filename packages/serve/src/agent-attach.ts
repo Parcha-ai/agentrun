@@ -99,7 +99,8 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   // session.
   const paused = run !== undefined && idlePaused(run);
   if (paused && !opts.wake) return undefined;
-  if (now && !paused) return now;
+  // Grok Build's hand-over is kept under pi's name (attachSlot), so a row there is `cli`'s only on a run of its harness.
+  if (now && !paused && (attachSlot(cli) !== "pi" || (await harnessAttach(store, runId, cli)))) return now;
   if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.

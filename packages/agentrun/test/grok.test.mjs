@@ -18,6 +18,7 @@ import { RUN_PAUSED } from "../lib/pane.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const TOKEN = "grok-cli-test-token-0123456789";
+const OWN = "the person's";
 const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 const until = async (check, what, ms = 20_000) => {
   for (const end = Date.now() + ms; ; await sleep(10)) {
@@ -181,6 +182,16 @@ test("what a terminal can't do is refused in words: a command, an image, a new c
   await until(() => run.sent.at(-1)?.event.type === "abort", "the stop");
 });
 
+test("a message the run took is waited for past its slow start, and Ctrl+C before it has begun lets it go", async (t) => {
+  const { grok, sockets: [run] } = await led(t, undefined, { line: { settledMs: 60_000 } });
+  const waiting = grok.prompt("wait for me");
+  await until(() => run.sent.some(({ event }) => event.type === "prompt"), "the message sent");
+  run.event({ type: "agent_settled" });
+  assert.equal(await Promise.race([waiting, new Promise((resolve) => setTimeout(resolve, 100, "waits"))]), "waits");
+  void grok.ask("session/cancel");
+  assert.equal((await waiting).result.stopReason, "cancelled");
+});
+
 test("a lost line is dialed again: what came meanwhile is drawn once, and nothing twice; the run's end is final", async (t) => {
   const past = [user("one"), said("a")];
   const { grok, leader, sockets } = await led(t, undefined, { firsts: [{ history: past, open: false }, { history: [...past, user("two"), said("b")], open: false }] });
@@ -191,6 +202,9 @@ test("a lost line is dialed again: what came meanwhile is drawn once, and nothin
   sockets[1].end(1000, "the run ended");
   assert.deepEqual(await leader.closed, { code: 1000, reason: "the run ended" });
   assert.deepEqual(unseen([user("x"), user("y")], [user("z")]), undefined, "nothing in common: shown whole");
+  const hi = [user("Hi"), said("Hello")];
+  assert.deepEqual(unseen([...hi, ...hi], hi), hi, "the same words again are new");
+  assert.deepEqual(unseen([hi[1], ...hi, user("x")], [user("w"), ...hi, ...hi]), [user("x")], "a history whose start is left out");
 });
 
 test("a run that waits on its person keeps the terminal open and says why, a message meanwhile is refused with it, and the run goes on where it was", async (t) => {
@@ -337,7 +351,7 @@ function setUp(mode) {
   const saw = () => existsSync(join(dir, "saw.json")) && readFileSync(join(dir, "saw.json"), "utf8").endsWith("}") && JSON.parse(readFileSync(join(dir, "saw.json"), "utf8"));
   /** Nothing of a launch is left, and no agent was started. */
   const clean = () => assert.deepEqual([readdirSync(join(dir, "tmp")), readdirSync(cache), existsSync(join(dir, "agent"))], [[], ["grok"], false], mode);
-  return { dir, saw, clean, env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, XAI_API_KEY: "the person's", HTTPS_PROXY: "" } };
+  return { dir, saw, clean, env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, XAI_API_KEY: OWN, HTTPS_PROXY: "" } };
 }
 const gone = (pid) => {
   try {

@@ -10,10 +10,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { serve, withEnv } from "./support.mjs";
-import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { putAgentAttach, paneAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { attachSlot, RUN_ATTACH_CLIS, runAttachCliOf } from "../dist/attach-clis.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
-import { recordMessagesOf, recordTurnOf } from "../dist/runner/adapters/record-attach.js";
+import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "../dist/runner/adapters/record-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -100,7 +100,7 @@ test("a run whose record the loop keeps is served as pi's frames: each commit li
     { type: "message_end", message: user("Find it.") }, { type: "agent_start" }, { type: "message_end", message: said("Looking.") }, { type: "message_end", message: call }, { type: "tool_execution_start", toolCallId: "c1", toolName: "look", args: { path: "a.txt" } }, ...rest,
   ]);
   assert.deepEqual(late.frames[0], { history: [user("Find it."), said("Looking."), call], open: true, model: "grok-4.7" });
-  assert.deepEqual(late.frames.slice(1).map(({ message }) => message), rest);
+  assert.deepEqual(late.frames.slice(1).map(({ message }) => message), [{ type: "tool_execution_start", toolCallId: "c1", toolName: "look", args: { path: "a.txt" } }, ...rest], "and told its call runs");
 });
 
 test("the record's other entries: a trigger's message without its sender, a failed call and a failed turn in words, a stop; the host's own entries never", () => {
@@ -108,6 +108,7 @@ test("the record's other entries: a trigger's message without its sender, a fail
   assert.deepEqual(recordMessagesOf({ kind: KINDS.callEnd, data: { callId: "c1", status: "refused" } }), [{ role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "The call ended refused." }], isError: true }]);
   assert.deepEqual(recordMessagesOf({ kind: KINDS.turnEnd, data: { status: "failed", error: "no credit" } }), [{ role: "assistant", content: [], stopReason: "error", errorMessage: "no credit" }]);
   assert.deepEqual(recordMessagesOf({ kind: KINDS.endOfRunTurn, data: { role: "person", text: "sum up" } }), []);
+  assert.deepEqual([[KINDS.callStart, {}], [KINDS.callStart, { parked: true }], [KINDS.callSent, {}], [KINDS.callEnd, {}]].map(([kind, data]) => recordCallRunsOf({ kind, data: { callId: "c1", ...data } })), ["c1", undefined, "c1", undefined], "a call waiting on an approval does not run yet");
   assert.deepEqual([KINDS.turnStart, KINDS.turnEnd, KINDS.message].map((kind) => recordTurnOf({ kind, data: { status: "interrupted" } })), ["open", { aborted: true }, undefined]);
 });
 
@@ -129,6 +130,7 @@ test("a grok run attaches at /attach/grok alone, its hand-over kept under pi's n
     assert.equal(await putAgentAttach(store, key, claim, { cli: harness, port: session.address().port, token: secret() }), true);
   }
   assert.equal((await readAgentAttach(store, key, "run-g", "grok")).port, session.address().port);
+  assert.deepEqual([await paneAttach(store, key, "run-g", "pi"), await paneAttach(store, key, "run-p", "grok")], [undefined, undefined], "the other's session is never handed over");
   const dial = (run, cli) => new Promise((resolve, reject) => {
     const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${run}/attach/${cli}`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 10_000 });
     t.after(() => ws.terminate());
