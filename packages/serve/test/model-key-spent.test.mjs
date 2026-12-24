@@ -14,7 +14,7 @@ import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { attachMessage } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { StoreBusy } from "../dist/store/store.js";
-import { entriesOf } from "./learn-support.mjs";
+import { ended, entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -145,6 +145,10 @@ for (const wait of [true, false]) {
     if (!wait) {
       assert.equal(graded.body.feedback, "correction", JSON.stringify(graded.body));
       assert.equal((await at.store.commands(runId, 0)).length, before + 1);
+      // The command is durable before the feedback round runs. Keep the gateway alive
+      // until the runner has finished using it, including the learning step.
+      await ended(at.api, runId);
+      assert.equal((await at.api("GET", `/runs/${runId}/learning`)).body.graded.feedback_status, "ended");
       return;
     }
     assert.equal(graded.body.feedback, null, JSON.stringify(graded.body));
