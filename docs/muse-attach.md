@@ -32,9 +32,6 @@ It gets a home and a config of its own, no key, no AgentRun token and none of th
 reports and messages between sessions are off. Its provider is `echo`, Muse's own with no model and no sign-in. Its proxy
 is a closed port, so it reaches only the command.
 
-Its working folder is empty and a git repository of its own. Without that, a home folder kept in git would be its
-workspace, and it would refuse to start.
-
 Its data folder is under `/tmp`, readable by this user alone, because a socket's path has a short limit. Muse unpacks
 about 85 MB there at each start. The folder is removed at the end.
 

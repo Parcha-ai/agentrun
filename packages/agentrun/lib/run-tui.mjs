@@ -4,7 +4,7 @@
 // The rules are `agentrun claude`'s (claude.mjs): one run is one conversation, a run this command started whose TUI never
 // came to it is cancelled, and leaving cancels nothing.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { attachOf, closedWords, refusal } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
@@ -39,6 +39,13 @@ function linesOf(stream, on) {
     held = lines.pop();
     for (const line of lines) on(JSON.parse(line));
   });
+}
+
+/** Makes `work`, the TUI's empty working folder, a git repository of its own. Under a folder of the person's kept in git, a
+ *  TUI would take that one for its workspace: Muse Code then refuses to start, and Grok Build asks to trust it. */
+function ownRepository(work) {
+  for (const path of ["objects", "refs"]) mkdirSync(join(work, ".git", path), { recursive: true, mode: 0o700 });
+  writeFileSync(join(work, ".git", "HEAD"), "ref: refs/heads/main\n", { mode: 0o600, flag: "wx" });
 }
 
 /**
@@ -110,7 +117,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   let helper;
   let launch;
   try {
-    mkdirSync(work, { mode: 0o700 });
+    ownRepository(work);
     helper = await tui.helper({ runId, dir, model, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), state });
     launch = tui.launch({ program, runId, dir, work, helper, env });
   } catch (error) {

@@ -2,7 +2,7 @@
 // program, fetched from its vendor and checked; and the whole command on a stand-in server and a stand-in Grok, which
 // starts an agent of its own on this machine whenever the real one would. The command killed at any moment leaves neither.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -233,7 +233,7 @@ const at = (name) => new URL(name, import.meta.url);
 const [self, ...args] = process.argv.slice(2);
 if (args[0] === "agent") writeFileSync(at("agent"), "again"), process.exit(0);
 const mode = readFileSync(at("mode"), "utf8");
-const saw = (more) => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), ...more }));
+const saw = (more) => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), repository: spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout?.trim(), ...more }));
 setInterval(() => {}, 1000);
 if (mode === "late") saw();
 else {
@@ -275,12 +275,15 @@ function setUp(mode) {
 }
 test("agentrun grok: a new run, Grok started as its client with nothing of the person's, a message answered, and nothing left", { timeout: 60_000 }, async (t) => {
   const { dir, env, saw, clean } = setUp("ask");
+  // The person keeps their home folder in git.
+  assert.equal(spawnSync("git", ["init", "-q", dir]).status, 0);
   const { seen, base } = await standIn(t, "grok");
   const out = await cli(env, ["grok", "--agent", "grok", "--base-url", base, "--max-cost-usd", "2"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.creates, [{ input: { content: "" }, max_cost_usd: 2 }]);
   assert.deepEqual([...new Set(seen.upgrades.map(({ url, authorization }) => `${url} ${authorization}`))], [`/v2/runs/run-7/attach/grok Bearer ${TOKEN}`]);
   const tui = saw();
+  assert.equal(tui.repository, tui.cwd, "Grok's workspace is its own folder, never the person's repository");
   assert.deepEqual(tui.args.filter((arg) => !arg.startsWith("/")), ["--leader", "--leader-socket", "--sandbox", "off", "--resume", "run-7"]);
   assert.ok(tui.cwd.startsWith(join(dir, ".cache", "agentrun", "grok-")) && tui.env.HOME.startsWith(join(dir, ".cache", "agentrun", "grok-")), "a folder and a home of its own");
   assert.deepEqual([tui.env.XAI_API_KEY, tui.env.AGENTRUN_API_KEY, tui.env.HTTPS_PROXY], [undefined, undefined, "http://127.0.0.1:9"]);

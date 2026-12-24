@@ -11,7 +11,8 @@ Codex, Claude Code, pi, Grok Build and Muse Code were built this way. Their desi
 Two parts are shared, so a new terminal needs less of its own. A harness whose record the loop keeps needs no hub
 (step 1): `packages/serve/src/runner/adapters/record-attach.ts` reads that record as pi's messages. A tool whose screen talks to
 a local program needs only that program and a launch: `packages/agentrun/lib/run-line.mjs` is the line to the run, and
-`run-tui.mjs` is the whole command around it.
+`run-tui.mjs` is the whole command around it. It runs the tool in an empty folder that is a git repository of its own,
+so a home folder kept in git is never the tool's workspace.
 
 ## The rules every terminal keeps
 
