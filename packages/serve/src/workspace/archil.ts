@@ -1136,7 +1136,7 @@ class ArchilWorkspace implements Workspace {
         }
       },
       entries: (onPage) => this.#syncEntries(onPage),
-      read: (path, size) => this.#syncRead(path, size),
+      read: (path, size, signal) => this.#syncRead(path, size, signal),
       readMeta: async () => {
         let got: { readonly status: number; readonly body: Uint8Array };
         try {
@@ -1152,8 +1152,8 @@ class ArchilWorkspace implements Workspace {
 
   /** The first `size` bytes of file `path`, fewer where it is shorter now, as one ranged read's body streams: each chunk
    *  handed on as it comes, so what is held is a chunk, never the file, and the file is one request. A read Archil fails
-   *  throws in serve's words. */
-  async *#syncRead(path: string, size: number): AsyncGenerator<Uint8Array> {
+   *  throws in serve's words; one `signal` ended throws its reason, no failure of Archil's. */
+  async *#syncRead(path: string, size: number, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
     if (size === 0) return;
     let key: string;
     try {
@@ -1161,13 +1161,14 @@ class ArchilWorkspace implements Workspace {
     } catch (error) {
       throw this.#failed(error, path, "read");
     }
-    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`)[Symbol.asyncIterator]();
+    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`, signal)[Symbol.asyncIterator]();
     try {
       for (;;) {
         let step: IteratorResult<Uint8Array>;
         try {
           step = await chunks.next();
         } catch (error) {
+          signal?.throwIfAborted();
           throw this.#failed(error, path, "read");
         }
         if (step.done) return;
