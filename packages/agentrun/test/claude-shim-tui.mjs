@@ -5,7 +5,7 @@
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered; one holding "cut short" stays at its call, with no result, until
 // an interrupt ends it. A step ["pause", ms] ends the attach as a paused run does,
-// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused. Prints
+// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
 import { execFileSync } from "node:child_process";
@@ -140,6 +140,7 @@ try {
     if (kind === "sleep") await sleep(arg);
     if (kind === "pause") (wakes = arg), pause();
     if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
+    if (kind === "rested") shim.rested();
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);
     if (kind === "cap") caps[arg] = pane();
