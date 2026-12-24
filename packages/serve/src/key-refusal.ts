@@ -53,7 +53,9 @@ function detailOf(rest: string): string {
     }
   }
   const text = rest.replace(/^[\s:.-]*(unauthorized\b)?[\s:.-]*/i, "").replace(/,?\s*url:.*$/is, "").trim();
-  return (text.split(/(?<=[.!?])\s/)[0] ?? "").slice(0, 200).replace(/[.\s]+$/, "");
+  // A sentence serve's own proxies said of a gateway's refusal (gateway-refusal.ts) is kept whole, to its mark.
+  const own = /^[^\n]*?\(gateway_refusal\)/.exec(text)?.[0];
+  return own ?? (text.split(/(?<=[.!?])\s/)[0] ?? "").slice(0, 200).replace(/[.\s]+$/, "");
 }
 
 /** How many texts redacted and withheldWhole have read in this process: a test reads it to see a read of a run's rows

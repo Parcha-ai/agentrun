@@ -19,7 +19,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
-import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch, type ProxyRequest } from "@parcha/agentrun-kernel/host";
+import { gatewayKeyRefusalOf, parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch, type ProxyRequest } from "@parcha/agentrun-kernel/host";
 import { EgressRefused, type Forwarder, jailRefused, type LoginEgress, startForwarder } from "./egress.js";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
@@ -256,7 +256,10 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         // (what of its body comes within REFUSAL_WAIT_MS, never waiting on one that does not end).
         if (answer.status === 401 && route.onKeyRefused && !refused && new URL(String(input instanceof Request ? input.url : input)).pathname.endsWith("/v1/messages")) {
           refused = true;
-          route.onKeyRefused(refusalDetail(await bodyStart(answer)));
+          const body = await bodyStart(answer);
+          // Our gateway's refusal of the run's key, on a host that words it (refusalWords): the turn ends in that sentence.
+          const said = po.gateway === "litellm" && po.hooks.refusalWords ? gatewayKeyRefusalOf(401, body) : undefined;
+          route.onKeyRefused((said === undefined ? undefined : po.hooks.refusalWords!(said)) ?? refusalDetail(body));
         }
         return answer;
       },

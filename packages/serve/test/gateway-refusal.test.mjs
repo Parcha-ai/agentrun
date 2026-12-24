@@ -453,6 +453,48 @@ for (const [what, first, extra, ends] of [
   });
 }
 
+const BLOCKED_RAW = /Authentication Error|made-up-team|is blocked\b/;
+for (const harness of ["claude-agent", "codex", "pi"]) {
+  test(`${harness}: a blocked key on a run that does not wait ends in the whole sentence, with its facts`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
+    const at = await behindGateway(t, harness);
+    at.state.refusal = BLOCKED_TEAM;
+    const run = await at.settle(await at.start());
+    assert.equal(run.status, "failed", JSON.stringify(run));
+    assert.ok(run.error.message.includes(REFUSAL_BLOCKED), run.error.message);
+    const { gateway_refusal: facts, ...rest } = run;
+    assert.deepEqual([facts?.owner, facts?.state, facts?.name], ["team", "blocked", "made-up-team"], JSON.stringify(run));
+    assert.doesNotMatch(JSON.stringify(rest), BLOCKED_RAW);
+    for (const path of [`/runs/${run.run_id}/timeline`, `/runs/${run.run_id}/export`, "/runs"]) {
+      assert.doesNotMatch(JSON.stringify((await at.api("GET", path)).body), BLOCKED_RAW, path);
+    }
+    const db = await rawStore(at);
+    t.after(() => db.close());
+    const tables = await db.all(onPostgres ? "SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()" : "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
+    for (const { name } of tables) {
+      const rows = (await db.all(`SELECT * FROM "${name}"`)).filter((row) => !(name === "settings" && row.key === `gateway_refusal:${run.run_id}`));
+      assert.doesNotMatch(JSON.stringify(rows, (_, value) => (value instanceof Uint8Array ? Buffer.from(value).toString("utf8") : value)), BLOCKED_RAW, name);
+    }
+  });
+}
+
+for (const [what, options, refusal, workspaceSender, field] of [
+  ["a provider's own 401", {}, { status: 401, type: "auth_error", message: "litellm.AuthenticationError: Authentication Error, Team=made-up-team is blocked." }, false, null],
+  ["an unmarked run", {}, BLOCKED_TEAM, true, undefined],
+  ["a gateway that is not LiteLLM", { kind: "" }, BLOCKED_TEAM, false, null],
+]) {
+  test(`claude-agent: ${what} keeps the words it had`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
+    const at = await behindGateway(t, "claude-agent", options);
+    at.state.refusal = refusal;
+    const workspace = workspaceSender ? { "AgentRun-Workspace": "org-1" } : {};
+    const runId = await at.start({}, workspace, workspaceSender ? client(at.baseUrl, at.scoped) : at.api);
+    await follow(at.api, runId, ["completed", "failed"], { deadlineMs: 150_000 });
+    const run = (await at.api("GET", `/runs/${runId}`)).body;
+    assert.ok(run.error.message.includes("Authentication Error, Team=made-up-team is blocked"), run.error.message);
+    assert.ok(!run.error.message.includes("(gateway_refusal)"), run.error.message);
+    assert.equal(run.gateway_refusal, field, JSON.stringify(run));
+  });
+}
+
 test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const at = await behindGateway(t, "claude-agent", { runnerTiming: { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500 } });
   let asked = 0, gate;
