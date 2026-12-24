@@ -3,8 +3,9 @@
 //   unshare -rn node test/claude-shim-tui.mjs <claude binary> <scratch dir> <steps JSON> [startClaudeShim options JSON]
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
-// turn holding "refuse" is refused; an interrupt is answered. A step ["pause", ms] ends the attach as a paused run does,
-// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused. Prints
+// turn holding "refuse" is refused; an interrupt is answered; one holding "cut short" stays at its call, with no result, until
+// an interrupt ends it. A step ["pause", ms] ends the attach as a paused run does,
+// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
 import { execFileSync } from "node:child_process";
@@ -55,6 +56,7 @@ function fresh() {
   });
 }
 
+let cut; // ends the turn that stays at its call
 let pause; // ends the attach as a run's idle pause does
 let wakes = 0; // how long the next attach takes
 const front = createServer((req, res) => res.writeHead(404).end());
@@ -70,13 +72,17 @@ front.on("upgrade", (req, sock) => {
     const event = frame.event;
     if (event?.type === "control_request") {
       const response = event.request?.subtype === "interrupt" ? { subtype: "success", request_id: event.request_id } : { subtype: "error", request_id: event.request_id, error: "agentrun: not served" };
-      return send({ message: { type: "control_response", response } });
+      send({ message: { type: "control_response", response } });
+      return event.request?.subtype === "interrupt" && cut?.();
     }
     if (event?.type !== "user") return;
     if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });
     send({ ack: frame.ack });
     send({ message: { type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null } });
-    for (const message of fresh()) {
+    const messages = fresh();
+    const stays = JSON.stringify(event.message?.content).includes("cut short");
+    if (stays) cut = () => ((cut = undefined), send({ message: { ...messages.at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
+    for (const message of stays ? messages.slice(0, 2) : messages) {
       await sleep(150);
       send({ message });
     }
@@ -134,6 +140,7 @@ try {
     if (kind === "sleep") await sleep(arg);
     if (kind === "pause") (wakes = arg), pause();
     if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
+    if (kind === "rested") shim.rested();
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);
     if (kind === "cap") caps[arg] = pane();
