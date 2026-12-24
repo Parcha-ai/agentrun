@@ -20,7 +20,7 @@ import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { Claim, Store } from "./store/store.js";
 
-import { ATTACH_CLIS, type AttachCli, attachSlot, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
+import { ATTACH_CLIS, type AttachCli, attachSlot, PI_CLI, RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "./attach-clis.js";
 import { nativeOf } from "./native/binding.js";
 import { harnessOfBody } from "./harness.js";
 
@@ -100,7 +100,7 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs" | 
   const paused = run !== undefined && idlePaused(run);
   if (paused && !opts.wake) return undefined;
   // Grok Build's hand-over is kept under pi's name (attachSlot), so a row there is `cli`'s only on a run of its harness.
-  if (now && !paused && (attachSlot(cli) !== "pi" || (await harnessAttach(store, runId, cli)))) return now;
+  if (now && !paused && (attachSlot(cli) !== PI_CLI || (await harnessAttach(store, runId, cli)))) return now;
   if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
   // A pane of `cli`, or a Codex-harness run, whose session hands its front over once it opens (a queued run's, too). A
   // harness run parked (on its cap, on a question) has no session to attach to: an attach wakes a pane alone.

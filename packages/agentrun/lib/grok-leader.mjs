@@ -279,7 +279,7 @@ export async function startGrokLeader({ runId, path, model, settledMs = SETTLED_
       case "session/prompt":
         return void prompt(id, params);
       case "session/cancel":
-        // The run stops what it was sent before this and has not started, too.
+        // It stops the turn that runs. A message the run has taken and not started yet stays with it.
         return void run.send({ type: "abort" }).then((words) => {
           if (words) return note(words);
           if (!turn) letGo("cancelled");
