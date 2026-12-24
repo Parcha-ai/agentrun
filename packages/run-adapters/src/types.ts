@@ -396,7 +396,7 @@ export interface ModelPort {
   /** Set by a host whose run waits when the gateway refuses its own key for a spent budget (ModelProxyHooks.keySpent). */
   keySpent?(said?: string): void;
   /** Set by a host that keeps a gateway's refusal as data (ModelProxyHooks.refusalWords). */
-  refusalWords?(said?: string): string | undefined;
+  refusalWords?(said?: string, conversation?: string): string | undefined;
   /** Records the ids a paid request's response gave it, as its headers arrive and before its answer is read. */
   responded?(ids: Record<string, string>, ticket?: ModelTicket): Promise<void>;
   /** Told once per request, as its stream first shows the model's output (ModelProxyHooks.began): a timing mark only. */

@@ -768,7 +768,7 @@ export interface ModelProxyHooks {
   keySpent?(said?: string): void;
   /** Told the same words, on a LiteLLM gateway, by a host that keeps the refusal as data: what it answers is said to the
    *  client in their place, under the gateway's status. Told nothing (undefined) as each of the turn's requests is sent. */
-  refusalWords?(said?: string): string | undefined;
+  refusalWords?(said?: string, conversation?: string): string | undefined;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
    *  (thinking included) to that many tokens, written into its body by the policy's `limitOutput` before it is sent. */
@@ -2867,7 +2867,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
       const turnsOwn = answering && host === undefined && !route.free && asked === model;
       // A turn that goes on past a refusal has heard none since, however this request ends.
-      if (turnsOwn) hooks.refusalWords?.(undefined);
+      if (turnsOwn) hooks.refusalWords?.(undefined, conversation);
       downstream.waitProvider();
       move({ kind: "send", at: clock() });
       if (options.gateway === "litellm") stopCount?.start();
@@ -2923,7 +2923,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
           const refusedKey = (hooks.keySpent || hooks.refusalWords) && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
           const said = credential && refusedKey !== undefined ? refusedKey.split(credential).join("[redacted]") : refusedKey;
-          const own = said !== undefined && options.gateway === "litellm" ? hooks.refusalWords?.(said) : undefined;
+          const own = said !== undefined && options.gateway === "litellm" ? hooks.refusalWords?.(said, conversation) : undefined;
           if (said !== undefined && hooks.keySpent) {
             final = { message: own ?? said, code: "model_key_spent" };
             hooks.keySpent(final.message);

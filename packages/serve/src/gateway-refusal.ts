@@ -11,18 +11,60 @@ export const REFUSAL_BLOCKED = "The model gateway refused this request: it is pa
 
 export const refusalSentence = (refusal: GatewayRefusal): string => (refusal.state === "over" ? REFUSAL_OVER : REFUSAL_BLOCKED);
 
-/** The facts in the gateway's own words. A user's, a member's or any other budget than a key's or a team's is "other". */
+/** Where the gateway's next part starts after a name it says. */
+const NEXT_PART = /,? (?:\(sk-|Current cost\b|Max budget\b|is blocked\b|over budget\b|[A-Za-z_]+=)/;
+/** Another budget's label than a key's or a team's. */
+const OTHER_LABEL = /^(?:[a-z]+_)?(?:user|member|organi[sz]ation|org|project|tag|provider)(?:_id)?$/i;
+
+/** The name the gateway says after `label=`, whole, or null where it has no next part to end at; undefined with no label. */
+function named(words: string, label: "Key" | "Team"): string | null | undefined {
+  const start = new RegExp(`\\b${label}=`).exec(words);
+  if (!start) return undefined;
+  const rest = words.slice(start.index + start[0].length);
+  const end = rest.search(NEXT_PART);
+  return end > 0 ? rest.slice(0, end) : end < 0 && /^\S+$/.test(rest) ? rest : null;
+}
+
+/** The facts in the gateway's own words. A user's, a member's or any other budget than a key's or a team's is "other",
+ *  told by the gateway's own labels alone: a name never says whose budget it is. */
 export function gatewayRefusalOf(words: string, now = new Date()): GatewayRefusal {
   const state = /\bis blocked\b/i.test(words) && !/budget has been exceeded/i.test(words) ? "blocked" : "over";
-  const other = /\b(user|member|organization|project|tag|provider)\b/i.test(words);
-  const key = /\bKey=([^\s(]+)/.exec(words);
-  const team = /\bTeam=([^\s]+)/.exec(words);
-  const owner = other ? "other" : key || /\bkey is blocked\b/i.test(words) ? "key" : team ? "team" : "other";
+  const key = named(words, "Key"), team = named(words, "Team");
+  let labels = words;
+  for (const [label, value] of [["Key", key], ["Team", team]] as const) if (value) labels = labels.replace(`${label}=${value}`, `${label}=`);
+  const other = [...labels.matchAll(/([A-Za-z_]+)=/g)].some(([, label]) => OTHER_LABEL.test(label!));
+  const owner = other ? "other" : key !== undefined || /\bkey is blocked\b/i.test(words) ? "key" : team !== undefined ? "team" : "other";
   const stated = /\bMax budget:\s*\$?([0-9]+(?:\.[0-9]+)?(?:e[-+]?[0-9]+)?)/i.exec(words);
   const max = stated && Number.isFinite(Number(stated[1])) ? Number(stated[1]) : null;
-  const named = owner === "key" ? key?.[1] : owner === "team" ? team?.[1] : undefined;
-  const name = named !== undefined && named.length <= GATEWAY_REFUSAL_NAME_CHARS ? named : null;
+  const said = owner === "key" ? key : owner === "team" ? team : undefined;
+  const name = said && said.length <= GATEWAY_REFUSAL_NAME_CHARS ? said : null;
   return { owner, state, name, max, at: `${now.toISOString().slice(0, 16)}Z` };
+}
+
+/** The refusals one claim of a turn hears, each held for the conversation it was said to until a later request of that
+ *  conversation is sent: a sub-agent's request never takes back the main conversation's. */
+export function refusalsOfTurn() {
+  const held = new Map<string, GatewayRefusal>();
+  let heardAny = false;
+  return {
+    sent(conversation = ""): void {
+      held.delete(conversation);
+    },
+    heard(refusal: GatewayRefusal, conversation = ""): void {
+      heardAny = true;
+      held.delete(conversation);
+      held.set(conversation, refusal);
+    },
+    /** What the end's commit records, where `says` tells whether the end or wait says a sentence: the newest held refusal
+     *  it says; else null, "the turn was refused nothing that ends it", for a turn seen whole that either heard none or
+     *  says no refusal; else nothing. */
+    record(says: (sentence: string) => boolean, sawWholeTurn: boolean): { refusal: GatewayRefusal | null } | undefined {
+      const kept = [...held.values()].reverse().find((refusal) => says(refusalSentence(refusal)));
+      if (kept) return { refusal: kept };
+      if (!sawWholeTurn || (heardAny && (says(REFUSAL_OVER) || says(REFUSAL_BLOCKED)))) return undefined;
+      return { refusal: null };
+    },
+  };
 }
 
 /** Whether the run's mark is set. A read that fails leaves the run as any other. */

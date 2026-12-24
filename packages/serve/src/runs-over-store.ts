@@ -338,7 +338,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, afterMessageId, relaunch }: { /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, afterMessageId, relaunch, refusalAsked = false }: { /** The sender asked for the gateway's refusal as data: the turn this message opens is marked so. */ refusalAsked?: boolean; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -400,14 +400,14 @@ export async function message(
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content, message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content, message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}), ...(refusalAsked ? { refusal_asked: true } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   if (lower) {
     const { capUsd, endedAt } = lower;
     // Never the steer path: the cap is written with the reopen of the stop it was checked against, or not at all.
-    await store.runs.reopen(moment.id, { kind: "steer", body: { ...body, max_cost_usd: capUsd, cap_fence: true } }, { endedAt, launchSealed, receipt: receipt?.("follow_up", messageId), ...named }).catch((error: unknown) => {
+    await store.runs.reopen(moment.id, { kind: "steer", body: { ...body, max_cost_usd: capUsd, cap_fence: true } }, { endedAt, launchSealed, receipt: receipt?.("follow_up", messageId), refusalAsked, ...named }).catch((error: unknown) => {
       if (error instanceof RunFinal) throw new ApiError("not_continuable", "The run moved on while this message was written, so nothing was: read the run again.");
       throw error;
     });
@@ -418,7 +418,7 @@ export async function message(
   // that runs on the login, nor an answer to one that waits.
   if (moves && !completed) {
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, refusalAsked, ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
       return { mode: "follow_up", messageId };
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
@@ -436,7 +436,7 @@ export async function message(
       const { epoch, endedAt, expectedTurnId } = completed;
       const saved = receipt(mode, messageId);
       const result = await store.runs.reopen(moment.id, { kind: "steer", body }, {
-        epoch, endedAt, receipt: saved, launchSealed, ...named, ...moves,
+        epoch, endedAt, receipt: saved, launchSealed, refusalAsked, ...named, ...moves,
         turn: expectedTurnId === undefined ? undefined : {
           expectedTurnId,
           acknowledge: (cut) => ({
@@ -530,7 +530,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly) throw modeNotExpected("follow_up");
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), refusalAsked: (command.body as { refusal_asked?: true }).refusal_asked === true, ...(firing ? { firing } : {}) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();

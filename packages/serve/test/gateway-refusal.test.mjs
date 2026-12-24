@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { readFile, readdir } from "node:fs/promises";
 import { test } from "node:test";
-import { REFUSAL_BLOCKED, REFUSAL_OVER, gatewayRefusalOf, keepsRefusalOf } from "../dist/gateway-refusal.js";
+import { REFUSAL_BLOCKED, REFUSAL_OVER, gatewayRefusalOf, keepsRefusalOf, refusalsOfTurn } from "../dist/gateway-refusal.js";
 import { storeCall } from "../dist/runner/run-child-host.js";
 import { keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -33,6 +34,18 @@ test("the gateway's words are read into their facts", () => {
   assert.deepEqual([read("Budget has been exceeded!").owner, read("Budget has been exceeded!").max], ["other", null]);
 });
 
+test("the owner is read in the gateway's own label, never in a name, and a name is whole or null", () => {
+  const read = (words) => { const { owner, name } = gatewayRefusalOf(words); return [owner, name]; };
+  const spent = (part) => `Budget has been exceeded! ${part} Current cost: 2, Max budget: 1`;
+  assert.deepEqual(read(spent("Key=my-user-key (sk-...Zz9q)")), ["key", "my-user-key"]);
+  assert.deepEqual(read(spent("Key=project-7")), ["key", "project-7"]);
+  assert.deepEqual(read(spent("Team=org-user-1")), ["team", "org-user-1"]);
+  assert.deepEqual(read(spent("Team Member=u-1 Team=team-a")), ["other", null]);
+  assert.deepEqual(read(spent("Key=two words (sk-...Zz9q)")), ["key", "two words"]);
+  assert.deepEqual(read("Authentication Error, Team=project two is blocked."), ["team", "project two"]);
+  assert.deepEqual(read("Budget has been exceeded! Key=two words and no next part"), ["key", null]);
+});
+
 const inlineRun = (harness, definition = {}, extra = {}) => ({
   external: { source: "backend", kind: "expert", id: "spender", version: 1 },
   definition: { name: "Expert spender", instructions: "Answer.", skills: [], tools: [], harness, max_cost_usd: 5, ...definition },
@@ -44,7 +57,7 @@ const inlineRun = (harness, definition = {}, extra = {}) => ({
 async function behindGateway(t, harness, { definition = {}, kind = "litellm", ...options } = {}) {
   await serverStoreOnTarget();
   const state = { refusal: undefined };
-  const gw = await startFauxGateway({ text: "Answered.", call: (request) => state.call?.(request), refuse: () => (typeof state.refusal === "function" ? state.refusal() : state.refusal) });
+  const gw = await startFauxGateway({ text: "Answered.", call: (request) => state.call?.(request), wait: () => state.wait?.(), refuse: () => (typeof state.refusal === "function" ? state.refusal() : state.refusal) });
   t.after(() => gw.close());
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex", AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_GATEWAY_KIND: kind, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, [...NAMES, "AGENTRUN_SERVE_HARNESSES"]);
   const [host, scoped] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
@@ -64,6 +77,11 @@ async function behindGateway(t, harness, { definition = {}, kind = "litellm", ..
 
 for (const [harness, where, options] of [["claude-agent", "", {}], ["claude-agent", " in a run's own process", { childRuns: {} }]]) {
   test(`${harness}${where}: the host's read of a run ended by a spent key carries the facts, and nothing else names them`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
+    const printed = [];
+    for (const stream of [process.stdout, process.stderr]) {
+      const write = stream.write.bind(stream);
+      t.mock.method(stream, "write", (chunk, ...rest) => (printed.push(String(chunk)), write(chunk, ...rest)));
+    }
     const at = await behindGateway(t, harness, options);
     at.state.refusal = SPENT;
     const runId = await at.start();
@@ -86,6 +104,29 @@ for (const [harness, where, options] of [["claude-agent", "", {}], ["claude-agen
       none(read.body, path);
       assert.ok(!JSON.stringify(read.body).includes("\"gateway_refusal\""), path);
     }
+    // What leaves or is kept anywhere else: the export, the live stream, every row of the store (a webhook's queued
+    // message and the journal among them), the files beside it and what this process printed.
+    for (const path of [`/runs/${runId}/export`, `/runs/${runId}/timeline?stream=true`]) {
+      const read = await at.api("GET", path);
+      assert.equal(read.status, 200, `${path} ${JSON.stringify(read.body)}`);
+      none(read.body, path);
+    }
+    const db = await rawStore(at);
+    t.after(() => db.close());
+    const tables = await db.all(onPostgres ? "SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()" : "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
+    assert.ok(tables.some(({ name }) => name === "settings") && tables.length > 10, JSON.stringify(tables));
+    for (const { name } of tables) {
+      const rows = (await db.all(`SELECT * FROM "${name}"`)).filter((row) => !(name === "settings" && row.key === `gateway_refusal:${runId}`));
+      // The name and the gateway's own figure for the spend; the shorter parts occur by chance in ids and times.
+      const text = JSON.stringify(rows, (_, value) => (value instanceof Uint8Array ? Buffer.from(value).toString("utf8") : value));
+      assert.deepEqual(["made-up-alias", "Zz9q", "7.3141"].filter((part) => text.includes(part)), [], name);
+    }
+    for (const file of await readdir(at.data, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile() || file.name.startsWith("store.sqlite")) continue;
+      const text = await readFile(join(file.parentPath, file.name), "utf8").catch(() => "");
+      assert.ok(!text.includes("made-up-alias"), join(file.parentPath, file.name));
+    }
+    assert.ok(!printed.join("").includes("made-up-alias"), "what was printed");
     for (const [who, headers] of [["a server token sent for a person", { "AgentRun-Caller": "person-1" }]]) {
       const read = await at.api("GET", `/runs/${runId}`, undefined, headers);
       assert.equal(read.status, 200, `${who} ${JSON.stringify(read.body)}`);
@@ -217,6 +258,87 @@ test("claude-agent: a turn refused, then a later one that waits for a person, ha
   assert.ok(!("gateway_refusal" in parked), JSON.stringify(parked));
 });
 
+/** Holds the next model request until released; `asked` resolves when it arrives. */
+function hold(state) {
+  let release, arrived;
+  const held = new Promise((resolve) => (release = resolve));
+  const asked = new Promise((resolve) => (arrived = resolve));
+  state.wait = () => { state.wait = undefined; arrived(); return held; };
+  return { asked, release };
+}
+
+test("claude-agent: the mark is the turn's that a taken message opens", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "claude-agent");
+  // The run is a workspace's, so that workspace's token, which marks nothing, may send it a message too.
+  const workspace = { "AgentRun-Workspace": "org-1" };
+  const unmarked = client(at.baseUrl, at.scoped);
+  const runId = await at.start({}, workspace);
+  await at.settle(runId);
+  const mark = () => at.store.settings.get(`gateway_refusal_asked:${runId}`);
+  const send = (marked, extra = {}) => (marked ? at.api : unmarked)("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY, ...extra }, workspace);
+  const settled = async () => { await follow(at.api, runId, ["completed", "failed"], { deadlineMs: 150_000 }); return (await at.api("GET", `/runs/${runId}`)).body; };
+
+  const refused = await send(false, { max_cost_usd: 1 });
+  assert.ok(refused.status >= 400, JSON.stringify(refused.body));
+  assert.equal(await mark(), true, "a refused message");
+
+  assert.equal((await send(false)).status, 202);
+  assert.equal(await mark(), undefined, "an unmarked sender's turn");
+  await settled();
+
+  assert.equal((await send(true)).status, 202);
+  assert.equal(await mark(), true, "a marked sender's turn");
+  await settled();
+
+  const gate = hold(at.state);
+  at.state.refusal = SPENT;
+  assert.equal((await send(true)).status, 202);
+  await gate.asked;
+  const steered = await send(false);
+  assert.equal(steered.status, 202, JSON.stringify(steered.body));
+  assert.equal(await mark(), true, "a steer into a live turn");
+  gate.release();
+  const run = await settled();
+  assert.ok(run.error.message.includes(REFUSAL_OVER), JSON.stringify(run));
+  assert.equal(run.gateway_refusal?.name, "made-up-alias", JSON.stringify(run));
+});
+
+test("a turn's refusal is cleared by a later answer of the same conversation alone", () => {
+  const [main, child] = [gatewayRefusalOf("Budget has been exceeded! Key=main"), gatewayRefusalOf("Budget has been exceeded! Key=child")];
+  const says = (words) => (sentence) => words.includes(sentence);
+  const turn = (...steps) => { const refusals = refusalsOfTurn(); for (const step of steps) step(refusals); return refusals; };
+  const sent = (conversation) => (refusals) => refusals.sent(conversation);
+  const heard = (refusal, conversation) => (refusals) => refusals.heard(refusal, conversation);
+  const ended = says(`Failed: ${REFUSAL_OVER}`);
+  assert.deepEqual(turn(sent(), heard(main), sent("child")).record(ended, true), { refusal: main }, "main refused, a sub-agent's request after");
+  assert.deepEqual(turn(heard(main), heard(child, "child"), sent("child")).record(ended, true), { refusal: main });
+  assert.equal(turn(heard(main), sent()).record(ended, true), undefined, "nothing held, and the end says a refusal");
+  assert.deepEqual(turn(heard(main), sent()).record(says("another error"), true), { refusal: null });
+  assert.deepEqual(turn(heard(main)).record(says("another error"), true), { refusal: null });
+  assert.deepEqual(turn(sent()).record(ended, true), { refusal: null }, "the turn heard none");
+  assert.equal(turn(sent()).record(ended, false), undefined, "a resumed turn that heard none");
+  assert.equal(turn(heard(main), sent()).record(says("another error"), false), undefined);
+  assert.deepEqual(turn(heard(main)).record(ended, false), { refusal: main });
+});
+
+test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "claude-agent", { runnerTiming: { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500 } });
+  let asked = 0, gate;
+  at.state.refusal = () => {
+    if (asked++ !== 0) return undefined;
+    gate = hold(at.state);
+    return { status: 429, type: "budget_exceeded", message: WORDS };
+  };
+  const runId = await at.start();
+  while (gate === undefined) await new Promise((resolve) => setTimeout(resolve, 100));
+  await gate.asked;
+  await at.crashRunner();
+  gate.release();
+  const run = await at.settle(runId);
+  assert.equal(run.status, "completed", JSON.stringify(run));
+  assert.ok(!("gateway_refusal" in run), JSON.stringify(run));
+});
+
 const RECORD = { owner: "key", state: "over", name: "made-up-alias", max: 7.25, at: "2026-01-02T03:04Z" };
 
 test("a record is kept for a marked run alone, and only of its five fields in their bounds", async () => {
@@ -243,4 +365,49 @@ test("a run's process reads its own mark and no other refusal row, and writes no
 
 test("a mark that can't be read leaves the run as any other", async () => {
   assert.equal(await keepsRefusalOf({ get: async () => { throw new Error("down"); } }, "run-1"), false);
+});
+
+test("claude-agent: a second write of an end and a repair of it leave the facts as the end that is shown", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "claude-agent", { runner: false });
+  const runId = await at.start();
+  const [claim] = await at.store.runs.claimMany("runner-1", 1, { leaseMs: 60_000 });
+  const end = (name) => at.store.runs.update(claim, { state: "failed", summary: REFUSAL_OVER, gatewayRefusal: { refusal: { ...RECORD, name } } });
+  await end("first");
+  const shown = (await at.api("GET", `/runs/${runId}`)).body;
+  assert.equal(shown.gateway_refusal?.name, "first", JSON.stringify(shown));
+  await assert.rejects(end("second"), "the end is written once");
+  await at.store.runs.repairEnd(runId, claim.epoch, { cost: { costUsd: 0.5, costUpperBound: false } });
+  const after = (await at.api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([after.ended_at, after.gateway_refusal], [shown.ended_at, shown.gateway_refusal], JSON.stringify(after));
+});
+
+test("claude-agent: a stop leaves a waiting run's facts with its wait, and a cancel takes both", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "claude-agent");
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.ok(waiting.gateway_refusal, JSON.stringify(waiting));
+  assert.equal((await at.api("POST", `/runs/${runId}/stop`)).status, 200);
+  const stopped = (await at.api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([stopped.pending?.said, stopped.gateway_refusal], [waiting.pending.said, waiting.gateway_refusal], JSON.stringify(stopped));
+  const cancelled = await at.api("POST", `/runs/${runId}/cancel`);
+  assert.ok(cancelled.status < 300, JSON.stringify(cancelled.body));
+  await follow(at.api, runId, ["cancelled"], { deadlineMs: 150_000 });
+  const run = (await at.api("GET", `/runs/${runId}`)).body;
+  assert.ok(!JSON.stringify([run.error, run.pending]).includes("(gateway_refusal)"), JSON.stringify(run));
+  assert.ok(!("gateway_refusal" in run), JSON.stringify(run));
+});
+
+test("claude-agent: a message still waiting when its turn ends opens the next turn with its own sender's mark", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "claude-agent", { runner: false });
+  const done = [];
+  for (const [sender, expected] of [[{}, undefined], [{ refusal_asked: true }, true]]) {
+    const runId = await at.start();
+    const [claim] = await at.store.runs.claimMany("runner-1", 1, { leaseMs: 60_000, except: done });
+    done.push(runId);
+    await at.store.command(runId, { kind: "steer", body: { text: "Go on.", ...sender } });
+    await at.store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", gatewayRefusal: { refusal: null } });
+    assert.equal((await at.store.runs.get(runId)).state, "running", "opened again");
+    assert.equal(await at.store.settings.get(`gateway_refusal_asked:${runId}`), expected, JSON.stringify(sender));
+  }
 });

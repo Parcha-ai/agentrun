@@ -111,13 +111,14 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
 
 test("a host that names a refusal is asked for the turn's own, on a LiteLLM gateway alone: a side call and any other provider keep the words they got", async (t) => {
   const told = [];
+  const conversations = [];
   const spent = body('Budget has been exceeded!', 'budget_exceeded');
-  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => (told.push(said), said && 'the fixed sentence') };
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said, conversation) => (told.push(said), conversations.push(conversation), said && 'the fixed sentence') };
   const start = async (gateway) => {
     const p = await startModelProxy({ policy: { ...policy, modelOf: (sent) => sent.model }, model: 'm', ...(gateway ? { gateway } : {}), origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: () => 1, log: () => {}, fetch: async () => new Response(spent, { status: 400, headers: { 'content-type': 'application/json' } }) }, KEY);
     t.after(() => p.close());
-    return async (model) => {
-      const res = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model }) });
+    return async (model, headers = {}) => {
+      const res = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, ...headers }, body: JSON.stringify({ model }) });
       return [res.status, await res.text()];
     };
   };
@@ -128,4 +129,7 @@ test("a host that names a refusal is asked for the turn's own, on a LiteLLM gate
   assert.deepEqual(told.splice(0), [undefined], 'sent, and no words named');
   assert.deepEqual(await gateway('m'), [400, JSON.stringify({ type: 'error', error: { type: 'budget_exceeded', message: 'the fixed sentence' } })]);
   assert.deepEqual(told, [undefined, 'Budget has been exceeded!'], 'each of the turn\'s requests clears, then hears its own');
+  conversations.length = 0;
+  await gateway('m', { 'x-agentrun-conversation': 'child-1' });
+  assert.deepEqual(conversations, ['child-1', 'child-1'], 'told whose conversation it is');
 });

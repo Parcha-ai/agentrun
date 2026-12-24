@@ -14,7 +14,7 @@ import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
 import { HOLD_TURN, KINDS } from "../../runner/journal-kinds.js";
-import { keepGatewayRefusal } from "../gateway-refusal-mark.js";
+import { keepGatewayRefusal, markGatewayRefusalAsked } from "../gateway-refusal-mark.js";
 import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
 /** Learning.byHandBefore on both stores (agent, the window's oldest run's start and id, how many): the agent's newest
@@ -362,6 +362,10 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       runId,
     );
     if (reopened) {
+      // The new turn's mark is that of the message that opens it: the oldest waiting one that may (the rest join it).
+      const opening = await tx.get<{ body: string }>(`SELECT body FROM commands WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer'
+        AND ${dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["reopens"])} ORDER BY id LIMIT 1`, runId);
+      await markGatewayRefusalAsked(tx, runId, (JSON.parse(opening?.body ?? "null") as { refusal_asked?: unknown } | null)?.refusal_asked === true, now);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       return;
     }

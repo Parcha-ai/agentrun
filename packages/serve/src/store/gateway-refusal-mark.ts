@@ -31,6 +31,12 @@ export function gatewayRefusalFieldsOf(value: unknown): GatewayRefusal | undefin
   return { owner, state, name, max, at };
 }
 
+/** The mark of the turn a message opens, written in the write that opens it: set for a sender that asked, else gone. */
+export async function markGatewayRefusalAsked(tx: Pick<SqliteExecutor, "run">, runId: string, asked: boolean, now: number): Promise<void> {
+  if (!asked) await tx.run("DELETE FROM settings WHERE key = ?", gatewayRefusalAskedKey(runId));
+  else await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, 'true', NULL, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", gatewayRefusalAskedKey(runId), now);
+}
+
 /** An end's record, written in the end's own transaction, for a run whose mark is set; nothing for any other run, or for
  *  a refusal that does not read (the process of a run is what says it). */
 export async function keepGatewayRefusal(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, endedAt: number | null, refusal: unknown, now: number): Promise<void> {

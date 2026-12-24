@@ -11,7 +11,7 @@
 //   beforeResult point), on the host-tool path every adapter's calls take;
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
-import { type GatewayRefusal, gatewayRefusalOf, refusalSentence } from "../gateway-refusal.js";
+import { gatewayRefusalOf, refusalSentence, refusalsOfTurn } from "../gateway-refusal.js";
 import { held as heldSeam, setProcessHolds } from "./held.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
@@ -950,8 +950,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const reports = new EndReports(deps.signal);
   /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
   let runnerNow: string | undefined;
-  /** The gateway's refusal of the turn's latest request, on a run that keeps it (AdapterRunSpec.keepsRefusal). */
-  let refusalHeard: GatewayRefusal | undefined;
+  /** The gateway's refusals of the turn's own requests, on a run that keeps them (AdapterRunSpec.keepsRefusal). */
+  const turnRefusals = refusalsOfTurn();
   /** Whether this claim has the run's open turn from its start, so it knows of every refusal the turn heard. */
   let sawWholeTurn = false;
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
@@ -2574,10 +2574,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // The gateway refused the run's own key on a run that waits for it: the turn's end below says so. A run that
           // holds no key of its own spends the server's, and its refusal ends it as before.
           ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said?: string) => void (spentKey = said === undefined ? undefined : { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
-          ...(spec.keepsRefusal ? { refusalWords: (said?: string) => {
-            if (said === undefined) return void (refusalHeard = undefined);
-            refusalHeard = gatewayRefusalOf(deps.redact(said));
-            return refusalSentence(refusalHeard);
+          ...(spec.keepsRefusal ? { refusalWords: (said?: string, conversation?: string) => {
+            if (said === undefined) return void turnRefusals.sent(conversation);
+            const refusal = gatewayRefusalOf(deps.redact(said));
+            turnRefusals.heard(refusal, conversation);
+            return refusalSentence(refusal);
           } } : {}),
           // A request that took it and left before its admission gives it back: the next request may take it at once.
           noteReturned: (note) => {
@@ -4963,10 +4964,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // An end that keeps the job's takes it too, and stays the job's.
     // The record of the refusal this end says: the one its turn's latest request heard, when the end says its sentence;
     // null when the turn heard none and this claim had all of it; none when it can't be told.
-    const says = refusalHeard && refusalSentence(refusalHeard);
-    const gatewayRefusal = !specNow?.keepsRefusal ? undefined
-      : says ? (base.summary?.includes(says) || base.modelKeySpent?.said.includes(says) ? { refusal: refusalHeard } : undefined)
-      : sawWholeTurn ? { refusal: null } : undefined;
+    const gatewayRefusal = specNow?.keepsRefusal ? turnRefusals.record((sentence) => !!(base.summary?.includes(sentence) || base.modelKeySpent?.said.includes(sentence)), sawWholeTurn) : undefined;
     const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
     // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).
