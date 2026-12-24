@@ -274,7 +274,7 @@ describe("a stop while a copy is slow", { concurrency: true }, () => {
   });
 
   for (const refuse of [0, 1]) {
-    test(`a run's process killed at its grace's end: ${refuse ? "a delete its provider refused is logged, and the computer still goes" : "its computer goes"}, its runner writes the end, and its time is booked once to there`, { timeout: 200_000 }, async (t) => {
+    test(`a run's process killed at its grace's end: ${refuse ? "a delete its provider refused is logged, and the computer still goes" : "its computer goes"}, its runner writes the end, and its time is booked once to there`, { timeout: 200_000, skip: process.platform !== "linux" && "the run's process is found through /proc" }, async (t) => {
       const run = await stoppedRun(t, { where: "process", files: 20, putMs: 50, frozen: true, refuse });
       t.diagnostic(`stop to rest ${run.tookMs} ms, ${run.seen.deletes} deletes, epoch ${run.row.epoch}, booked ${JSON.stringify(run.intervals.map((one) => [one.bookedMs, one.endedAt - one.startedAt]))}`);
       assert.equal(run.killed, true, run.lines.join("\n"));
