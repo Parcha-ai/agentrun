@@ -104,15 +104,18 @@ const WINDOW_LEAST = 8;
 const WINDOW_MOST = 16;
 /** The fewest needles looked for together: one pass costs about what this many searches for one needle each do. */
 const TOGETHER_LEAST = 24;
+/** The bits blockAt's hash keeps, so the most places a table of blocks has. */
+const TABLE_BITS = 20;
 const blockAt = (text: string, at: number, mask: number): number =>
-  (Math.imul(text.charCodeAt(at) ^ (text.charCodeAt(at + 1) << 8) ^ (text.charCodeAt(at + 2) << 16) ^ (text.charCodeAt(at + 3) << 24), 0x9e3779b1) >>> 12) & mask;
+  (Math.imul(text.charCodeAt(at) ^ (text.charCodeAt(at + 1) << 8) ^ (text.charCodeAt(at + 2) << 16) ^ (text.charCodeAt(at + 3) << 24), 0x9e3779b1) >>> (32 - TABLE_BITS)) & mask;
 
 function togetherOf(needles: readonly string[]): Together {
   const always = Uint8Array.from(needles, (needle) => (needle.length < WINDOW_LEAST ? 1 : 0));
   const size = needles.reduce((least, needle) => (needle.length < WINDOW_LEAST ? least : Math.min(least, needle.length)), WINDOW_MOST);
-  // Four to eight places for each block kept, so most of a text's blocks meet none of them (a byte each, 128 KiB at most).
-  const mask = 2 ** Math.min(17, Math.ceil(Math.log2(needles.length * (size - BLOCK + 1))) + 2) - 1;
-  const headMask = 2 ** Math.min(17, Math.ceil(Math.log2(needles.length)) + 1) - 1;
+  // Four to eight places for each block kept, so most of a text's blocks meet none of them (a byte each, 1 MiB at
+  // most).
+  const mask = 2 ** Math.min(TABLE_BITS, Math.ceil(Math.log2(needles.length * (size - BLOCK + 1))) + 2) - 1;
+  const headMask = 2 ** Math.min(TABLE_BITS, Math.ceil(Math.log2(needles.length)) + 1) - 1;
   const shift = new Uint8Array(mask + 1).fill(size - BLOCK + 1);
   const heads = new Int32Array(headMask + 1).fill(-1);
   const next = new Int32Array(needles.length);
@@ -139,7 +142,15 @@ const TOGETHER = new WeakMap<readonly string[], Together>();
 export function maybeIn(hay: string, needles: readonly string[]): readonly string[] {
   if (needles.length < TOGETHER_LEAST) return needles;
   let together = TOGETHER.get(needles);
-  if (!together) TOGETHER.set(needles, (together = togetherOf(needles)));
+  if (!together) {
+    try {
+      together = togetherOf(needles);
+    } catch {
+      // Not made ready (no memory left for its tables): each is searched for alone, none left out.
+      return needles;
+    }
+    TOGETHER.set(needles, together);
+  }
   const { size, mask, headMask, shift, heads, next, always } = together;
   const may = always.slice();
   // The text read once, then each needle compared.
@@ -153,12 +164,15 @@ export function maybeIn(hay: string, needles: readonly string[]): readonly strin
       continue;
     }
     for (let index = heads[block & headMask]!; index >= 0; index = next[index]!) {
-      // One found already is passed over, which counts too: a text can meet it again at every character.
-      const cost = may[index] ? 1 : needles[index]!.length;
-      scanned.chars += cost;
-      left -= cost;
+      // One found already is passed over, which counts too: a text can meet it again at every character. One compared
+      // counts the characters read of it: most differ at their first, however long they are.
+      const needle = needles[index]!;
+      let same = 0;
+      if (!may[index]) while (same < needle.length && needle.charCodeAt(same) === hay.charCodeAt(end - size + same)) same++;
+      scanned.chars += same + 1;
+      left -= same + 1;
       if (left < 0) return needles;
-      if (!may[index] && hay.startsWith(needles[index]!, end - size)) may[index] = 1;
+      if (same === needle.length) may[index] = 1;
     }
     end++;
   }

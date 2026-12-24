@@ -346,7 +346,7 @@ test("result moderation through the relay preserves refusal words, class and ret
   assert.equal((await server.settings.all({ prefix: "result_ask:" })).length, 0);
 });
 
-test("eight slow result checks leave the tool check relay free and the next shadow result skips a full pool", { timeout: 25_000 }, async t => {
+test("eight slow result checks leave the tool check relay free and the next shadow result waits for a slot", { timeout: 25_000 }, async t => {
   const { server, runner, dir } = await stores(t);
   const { guardResult } = await import("../dist/result-guard.js");
   const { logRecordOf } = await import("../dist/otel/logs.js");
@@ -368,10 +368,13 @@ test("eight slow result checks leave the tool check relay free and the next shad
     const shown = await guardResult({ surface: "web", tool: "web_fetch", text: "PAGE-A", agentId: "agent-1", runId: "run-1" },
       { mode: "shadow", check, log: log.resolve });
     assert.equal(shown.text, "PAGE-A");
-    assert.equal(logRecordOf(await log.promise, "info").attributes["agentrun.skipped"], "busy");
     assert.equal(pending.length, 8);
+    answerWith(200, { verdict: "allow" })(pending[0]);
+    const { attributes } = logRecordOf(await log.promise, "info");
+    assert.equal(attributes["agentrun.skipped"], undefined);
+    assert.equal(attributes["agentrun.reason_class"], "allow");
   } finally {
-    for (const res of pending) answerWith(200, { verdict: "allow" })(res);
+    for (const res of pending) if (!res.writableEnded) answerWith(200, { verdict: "allow" })(res);
     await Promise.all(jobs);
     await relay.close();
   }

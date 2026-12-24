@@ -75,7 +75,7 @@ const markers = [
   ["done", "border-success bg-success/40"], ["working", "border-primary bg-primary/20"],
   ["held", "border-dashed border-warning"], ["review", "border-warning bg-warning/60"],
   ["failed", "border-destructive bg-destructive/60"], ["pending", "border-dashed border-border-strong"],
-  ["stopped", "border-muted-foreground"], ["escalated", "border-warning"], ["not-run", "border-dashed border-border"],
+  ["stopped", "border-muted-foreground"], ["escalated", "border-wf-exit"], ["not-run", "border-dashed border-border"],
 ] as const;
 
 /** Pass the same graph and marks as the drawing. A single kind needs no colour key. */
@@ -89,7 +89,7 @@ export function GraphLegend({ graph, marks, run = false, labels, className }: {
   if (!who.length && !shown.length) return null;
   return (
     <div className={cn("flex flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-label text-muted-foreground", className)}>
-      {who.map(([kind, token]) => <span key={kind} className="inline-flex items-center gap-1.5"><span className="inline-block size-2" style={{ background: `hsl(var(--${token}))` }} />{words[kind]}</span>)}
+      {who.map(([kind, token]) => <span key={kind} className="inline-flex items-center gap-1.5"><span className="inline-block size-2" style={{ background: `hsl(var(--${token}))` }} />{words[kind === "exit" ? "escalate" : kind]}</span>)}
       {who.length > 0 && shown.length > 0 && <span className="h-3 border-l" aria-hidden />}
       {shown.map(([state, style]) => <span key={state} className="inline-flex items-center gap-1.5"><span className={cn("inline-block size-2.5 border", style)} />{words[state === "not-run" ? "notRun" : state]}</span>)}
     </div>

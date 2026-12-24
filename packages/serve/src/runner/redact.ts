@@ -7,7 +7,7 @@ import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
 import { heldNeedles, MIN_SECRET, valueMatcher } from "../redact/secrets.js";
-import { cutAt, merged } from "../redact/match.js";
+import { cutAt, maybeIn, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
@@ -118,12 +118,14 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
   let keptChars = 0;
   const ready = (now: readonly string[]): void => {
     if (now.length === values.length && now.every((value, at) => value === values[at])) return;
-    values = [...now];
+    const held = [...now];
     kept.clear();
     keptChars = 0;
-    const needles = heldNeedles(values);
-    left = valueMatcher(values);
+    const needles = heldNeedles(held);
+    left = valueMatcher(held);
     shortest = shortestForm(needles);
+    // Last: values that could not be made ready are made again for the next text, never taken as ready.
+    values = held;
   };
   return (text) => {
     if (!text) return text;
@@ -366,20 +368,34 @@ export class HeldLeft extends Error {
 export function bytesHold(redact: Redact): (latin1: string) => boolean {
   const known = redact.heldValues;
   if (known === undefined) return (latin1) => redact(latin1) !== latin1;
-  return (latin1) => {
-    const values = known();
-    if (values.length === 0) return false;
-    const spelled = values.map((value) => Buffer.from(value, "utf8").toString("latin1"));
-    if (heldSpans(latin1, [...new Set([...values, ...spelled])]).length > 0) return true;
-    const wide = values.flatMap((value) => {
+  // Made again only when the values change: a new array per text derives every value's forms, and their search tables,
+  // again for each text (heldNeedles and maybeIn keep both by array).
+  let values: readonly string[] = [];
+  let plain: readonly string[] = [];
+  let wide: readonly string[] = [];
+  let binaryMin = BINARY_PIECE_MIN;
+  const ready = (now: readonly string[]): void => {
+    if (now.length === values.length && now.every((value, at) => value === values[at])) return;
+    const held = [...now];
+    const spelled = held.map((value) => Buffer.from(value, "utf8").toString("latin1"));
+    // The same list when none is spelled otherwise (ASCII values), so their forms are derived and kept once.
+    plain = spelled.every((value, at) => value === held[at]) ? held : [...new Set([...held, ...spelled])];
+    wide = held.flatMap((value) => {
       const le = Buffer.from(value, "utf16le");
       return [le.toString("latin1"), Buffer.from(le).swap16().toString("latin1")];
     });
-    if (wide.some((form) => latin1.includes(form))) return true;
-    const plain = [...new Set([...values, ...spelled])];
     // Decoded binary runs read from the shortest held form's length, as requestCut reads them: a short value
     // percent-encoded between unprintable bytes inside base64 is a run shorter than BINARY_PIECE_MIN.
-    const reads = decodedReads(latin1, fileReadBudget(latin1.length), binaryMinOf(shortestForm(heldNeedles(values))));
+    binaryMin = binaryMinOf(shortestForm(heldNeedles(held)));
+    // Last: values that could not be made ready are made again for the next text, never taken as ready.
+    values = held;
+  };
+  return (latin1) => {
+    ready(known());
+    if (values.length === 0) return false;
+    if (heldSpans(latin1, plain).length > 0) return true;
+    if (maybeIn(latin1, wide).some((form) => latin1.includes(form))) return true;
+    const reads = decodedReads(latin1, fileReadBudget(latin1.length), binaryMin);
     // Each read for every form the held rule finds in place (a value JSON-escaped in a decoded JSON text among them).
     return reads === undefined || reads.some((read) => heldSpans(read, plain).length > 0);
   };

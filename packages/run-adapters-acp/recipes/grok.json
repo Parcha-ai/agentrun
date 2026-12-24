@@ -1,0 +1,28 @@
+{
+  "id": "grok",
+  "label": "Grok Build",
+  "args": ["agent", "stdio"],
+  "env": {
+    "GROK_AGENT": "agentrun",
+    "GROK_WORKFLOWS": "0",
+    "GROK_DISABLE_AUTOUPDATER": "1",
+    "GROK_REMOTE_CONTROL": "0",
+    "HTTPS_PROXY": "http://127.0.0.1:9",
+    "HTTP_PROXY": "http://127.0.0.1:9",
+    "https_proxy": "http://127.0.0.1:9",
+    "http_proxy": "http://127.0.0.1:9",
+    "NO_PROXY": "127.0.0.1,localhost",
+    "no_proxy": "127.0.0.1,localhost"
+  },
+  "files": {
+    ".grok/agents/agentrun.md": "---\nname: agentrun\ndescription: Works only through the tools of the session's MCP server.\ntools: use_tool, search_tool\n---\nYou work only through the tools of the session's MCP server.\n"
+  },
+  "announces": { "tool": "rawInput.tool_name", "args": "rawInput.tool_input" },
+  "state": [".grok/agent-host/sessions"],
+  "mcpConfigs": ["~/.grok/config.toml", ".grok/config.toml", ".mcp.json", "~/.claude.json", "~/.cursor/mcp.json", ".cursor/mcp.json"],
+  "declares": { "load": true, "mcp": "http" },
+  "quirks": { "permissionTie": "title" },
+  "ownTools": "refused",
+  "work": "fresh",
+  "billing": { "kind": "proxy" }
+}

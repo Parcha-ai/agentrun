@@ -107,6 +107,124 @@ test('a steer placed with no turn in flight starts a turn of its own, which the 
   assert.match(said(events), /echo: [^]*and the dates$/, 'the model answered it');
 });
 
+/** What the run's loop does with a message a stop left unread: placed again, then, if the session does not say the model
+ *  has it, the turn left open is recovered (turn-messages.ts cliSteerAnswered). */
+async function again(s, events, id) {
+  await s.steer(`words of ${id}`, id);
+  if (!events.some((e) => e.type === 'message_taken' && e.ids.includes(id)) && s.state === 'open_turn') await s.recover();
+}
+
+test('a message sent as a stop comes, at every point of its placing: the model is handed it once', async (t) => {
+  for (const delay of [0, 1, 2, 4, 8, 16, 32, 64]) {
+    const { s, store, key, events, seen, started, release } = await session(t, `step:stop-race-${delay}`);
+    await s.send('go');
+    await started;
+    const placing = s.steer('words of req-1', 'req-1').catch((error) => error);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const stopped = s.interrupt();
+    release();
+    await Promise.all([stopped, placing]);
+    await again(s, events, 'req-1');
+    await s.turnEnd();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(pendingSubmissions(foldSession(key, await store.read(key))), [], `after ${delay} ms: nothing left pending`);
+    assert.equal(seen.map((m) => m.text).join('\n').split('words of req-1').length - 1, 1, `after ${delay} ms: ${JSON.stringify(seen)}`);
+    assert.ok(events.some((e) => e.type === 'message_taken' && e.ids.includes('req-1')), `after ${delay} ms: the session said the model took it`);
+    await s.close();
+  }
+});
+
+test('two messages at once right after a stop, one of them the message the stop left unread or neither: the model is handed each once', async (t) => {
+  for (const [name, ids] of [['unread first', ['req-1', 'req-2']], ['unread second', ['req-2', 'req-1']], ['two new', ['req-2', 'req-3']]]) {
+    const { s, store, key, events, seen, started, release } = await session(t, `step:at-once-${ids.join('-')}`);
+    await s.send('go');
+    await started;
+    await s.steer('words of req-1', 'req-1');
+    const stopped = s.interrupt();
+    release();
+    await stopped;
+    assert.equal(s.state, 'open_turn', name);
+    await Promise.all(ids.map((id) => (id === 'req-1' ? again(s, events, id) : s.steer(`words of ${id}`, id))));
+    for (let end = await s.turnEnd(); ; ) {
+      assert.equal(end.status, 'completed', name);
+      const next = await s.turnEnd();
+      if (next === end) break;
+      end = next;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(pendingSubmissions(foldSession(key, await store.read(key))), [], `${name}: nothing left pending`);
+    const handed = seen.map((m) => m.text).join('\n');
+    for (const id of new Set(['req-1', ...ids])) {
+      assert.equal(handed.split(`words of ${id}`).length - 1, 1, `${name}: ${id} handed to the CLI once: ${JSON.stringify(seen)}`);
+      assert.ok(events.some((e) => e.type === 'message_taken' && e.ids.includes(id)), `${name}: the session said the model took ${id}`);
+    }
+    await s.close();
+  }
+});
+
+test('a second stop while the message the first left unread is being placed again: nothing runs, and the next message brings it along, once', async (t) => {
+  const { s, events, seen, started, release } = await session(t, 'step:two-stops');
+  await s.send('go');
+  await started;
+  await s.steer('words of req-1', 'req-1');
+  const stopped = s.interrupt();
+  release();
+  await stopped;
+  const handed = seen.length;
+  const recovering = s.recover();
+  await s.interrupt();
+  await recovering;
+  assert.equal((await s.turnEnd()).status, 'interrupted', 'the second stop stopped it');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([s.state, seen.length], ['open_turn', handed], 'the CLI was handed nothing');
+  await s.send('and now this');
+  assert.equal((await s.turnEnd()).status, 'completed');
+  assert.equal(seen.map((m) => m.text).join('\n').split('words of req-1').length - 1, 1, JSON.stringify(seen));
+  assert.ok(events.some((e) => e.type === 'message_taken' && e.ids.includes('req-1')));
+});
+
+test("the runner's own text sent as a stop comes starts no turn after it: the next message brings it along, once", async (t) => {
+  const note = 'agentrun:background-ended:1';
+  for (const delay of [0, 1, 2, 4, 8, 16]) {
+    const { s, events, seen, started, release } = await session(t, `step:own-text-${delay}`);
+    await s.send('go');
+    await started;
+    const placing = s.steer('the suite ended', note).catch((error) => error);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const stopped = s.interrupt();
+    release();
+    await Promise.all([stopped, placing]);
+    const handed = seen.length;
+    await s.steer('the suite ended', note);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual([s.state, seen.length, events.filter((e) => e.type === 'turn_end').length], ['open_turn', handed, 1], `after ${delay} ms: the stopped turn stays stopped`);
+    await s.send('and now this');
+    assert.equal((await s.turnEnd()).status, 'completed');
+    assert.equal(seen.slice(handed).map((m) => m.text).join('\n').split('the suite ended').length - 1, 1, `after ${delay} ms: ${JSON.stringify(seen)}`);
+    await s.close();
+  }
+});
+
+test("a person's unread message and the runner's own text, sent as a stop comes: one turn after it, with each once", async (t) => {
+  const note = 'agentrun:background-ended:1';
+  for (const delay of [0, 1, 2, 4, 8, 16]) {
+    const { s, events, seen, started, release } = await session(t, `step:both-${delay}`);
+    await s.send('go');
+    await started;
+    await s.steer('words of req-1', 'req-1');
+    const placing = s.steer('the suite ended', note).catch((error) => error);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const stopped = s.interrupt();
+    release();
+    await Promise.all([stopped, placing]);
+    await again(s, events, 'req-1');
+    assert.equal((await s.turnEnd()).status, 'completed', `after ${delay} ms`);
+    const handed = seen.map((m) => m.text).join('\n');
+    assert.deepEqual(['words of req-1', 'the suite ended'].map((words) => handed.split(words).length - 1), [1, 1], `after ${delay} ms: ${JSON.stringify(seen)}`);
+    await s.close();
+  }
+});
+
 test('a steer placed as the turn ends, at every point of its ending: the model is handed it once, and the turn the session reports then covers it', async (t) => {
   // From the call's end through the turn's last write: the steer lands mid-turn, as the drive's inbox closes, or after.
   for (const delay of [0, 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 200]) {
@@ -158,3 +276,59 @@ test('a session opened after the steer\'s turn ended (a runner lost before it re
   assert.equal(events.filter((e) => e.type === 'turn_end').length, 0, 'no turn started');
   assert.equal(first.seen.filter((m) => m.text === 'check the totals').length, 1, 'the CLI was handed it once');
 });
+
+// The CLI hands the messages that wait together for a turn to the model as one user message, under the last one's id.
+for (const [what, texts, inTurn] of [
+  ['two messages sent quickly at a turn\'s start', ['one', 'two'], false],
+  ['three messages that wait for the turn in flight, which has no step left to take them', ['one', 'two', 'three'], true],
+]) {
+  test(`${what}: the session says the model took each, in order, and each placed again by the next runner starts nothing`, async (t) => {
+    const key = `step:joined-${texts.length}`;
+    const store = memorySessionStore();
+    const seen = [];
+    const answering = Promise.withResolvers();
+    const letGo = Promise.withResolvers();
+    const quick = { name: 'quick', description: 'Quick.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => ({ text: 'done' }) };
+    const open = async () => {
+      // `go` makes its one call, then says its answer in pieces: held at the first, with no step to come.
+      let naps = 0;
+      const sdk = fakeSdk({
+        mirrorLagMs: 10,
+        script: (text) => (text.endsWith('go') ? 'batch {"n":1,"gapMs":0,"tool":"quick","args":{},"then":{"n":2,"gapMs":0}}' : undefined),
+        sleep: async () => { if (++naps === 2) { answering.resolve(); await letGo.promise; } },
+        onMessage: (m) => seen.push(m.text),
+      });
+      const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: 'https://faux.invalid', credential: () => 'not-a-secret' }, price: () => 0, sessionsDir: join(ROOT, `s${n++}`), standIn: { command: process.execPath }, sdk });
+      const events = [];
+      const s = await adapter.open({ key, label: 'joined', system: [], tools: [quick], context: 'fresh' }, { store, writer: await store.open(key), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+      t.after(() => s.close());
+      return { s, taken: () => events.filter((e) => e.type === 'message_taken').flatMap((e) => e.ids).filter((id) => texts.includes(id)), turns: () => events.filter((e) => e.type === 'turn_end').length };
+    };
+    const first = await open();
+    if (inTurn) {
+      await first.s.send('go');
+      await answering.promise;
+    }
+    const placed = texts.map((text) => first.s.steer(text, text));
+    await Promise.all(placed);
+    letGo.resolve();
+    for (let end = await first.s.turnEnd(); ; ) {
+      assert.equal(end.status, 'completed');
+      const next = await first.s.turnEnd();
+      if (next === end) break;
+      end = next;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.deepEqual(first.taken(), texts);
+    if (inTurn) {
+      assert.ok(JSON.stringify(await store.read(key)).includes(JSON.stringify(texts.join('\n'))), 'they went to the model as one');
+    }
+    await first.s.close();
+
+    const next = await open();
+    for (const text of texts) await next.s.steer(text, text);
+    assert.deepEqual(next.taken(), texts, 'the next runner is told the model has each');
+    assert.equal(next.turns(), 0);
+    assert.deepEqual(seen.filter((text) => texts.includes(text)), texts, 'the CLI was handed each once');
+  });
+}

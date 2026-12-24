@@ -82,7 +82,9 @@ export interface CodeModeDeps {
    *  not a nested call of it ran first (a script that lost its host part way is no completed turn); or the host left the
    *  `exec` or `wait` unanswered for `ms` (HOST_SILENCE_MS past its yield), with no nested call of it running. Not for an
    *  output this drive wrote itself (a recovered exec's). `text`: what to say of it. */
-  hostFailed?(text: string): void;
+  hostFailed?(text: string, exec?: string): void;
+  /** False: the host's silence is not timed, and only what Codex answers tells `hostFailed`. */
+  timed?: false;
   /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
   deadline?: number;
   /** What the host's silence is timed on (CodexHarnessOptions.clock). Default the real clock. */
@@ -134,7 +136,7 @@ export function withOutputKind<T extends { call_id?: unknown; output?: unknown }
 
 /** Where the turn that ended last began, as `openTurn` gave it while that turn was open: the end before its own (a `turn` entry, or a turn the
  *  harness could not run), or -1. With no open turn, the calls whose script could not be told that ran in it are tied to this. */
-function endedTurnSince(state: SessionState): number {
+export function endedTurnSince(state: SessionState): number {
   const ends = [...transcriptOf(state).filter((r) => r.data?.type === "turn").map((r) => r.at), ...state.effectOrder.flatMap((e, i) => (e.name === "unavailable" ? [i] : []))];
   ends.sort((a, b) => a - b);
   return ends.length >= 2 ? ends[ends.length - 2]! : -1;
@@ -253,7 +255,7 @@ export function codeMode(deps: CodeModeDeps) {
   const watch = () => {
     if (silence !== undefined) clock.clearTimeout(silence);
     silence = undefined;
-    if (!awaited || nestedLive > 0 || !deps.hostFailed) return;
+    if (!awaited || nestedLive > 0 || !deps.hostFailed || deps.timed === false) return;
     const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - clock.now());
     const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
     silence = clock.setTimeout(() => {
@@ -302,18 +304,19 @@ export function codeMode(deps: CodeModeDeps) {
   // The lines read live open an `exec`'s row and end it. An `exec` of the log restored is on the host's record already; a
   // cut-off one ends here too, when its recovered output (recoverItems) reaches the rollout: after the rows of the calls the
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
-  machine.onRolloutLine?.((line) => {
+  const readLine = (line: string): void => {
     const said = scripts.note(line);
     if (!said) return;
     // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
     if (said.kind === "finished") ended.add(said.exec);
-    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`);
+    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`, said.exec);
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
     else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);
-  });
+  };
+  machine.onRolloutLine?.(readLine);
 
   /** Each `exec` an answer of the model's carried (the proxy's announcement, before Codex has it), with its script, until
    *  Codex answers it. */
@@ -409,6 +412,11 @@ export function codeMode(deps: CodeModeDeps) {
   const declined = { contentItems: [{ type: "inputText", text: deps.declined }], success: false };
 
   return {
+    /** `never` calls the interrupted turn completed answer their re-issue from the log until the turn ends (a sub-agent's
+     *  thread, whose turn no recovery note resumes: children.ts). */
+    arm,
+    /** A line of the rollout written here, that no tail of it reads (a sub-agent's repair: children.ts). */
+    readLine,
     /** Whether a script is out with the code-mode host now: an `exec` or `wait` waits on it, or a nested call of a script runs.
      *  The host's own silence bound (HOST_SILENCE_MS) times that wait; the harness's bound on Codex's silence does not. */
     withHost(): boolean {

@@ -9,7 +9,7 @@ import { DaemonClient } from "./client.js";
 import { kindServed } from "./kinds.js";
 import { EPOCH_LABEL, epochOf } from "./labels.js";
 import { checkMount, type MountReadBack, WORKSPACE } from "./mount.js";
-import { type ComputerClient, type ComputerKind, type ComputerOs, type DaemonMethod, type DaemonMethods, type HelloResult, helloProblem, PROTOCOL_VERSION } from "./protocol.js";
+import { type ComputerClient, type ComputerKind, type ComputerOs, type DaemonMethod, type DaemonMethods, embeddedHelloProblem, type HelloResult, helloProblem, PROTOCOL_VERSION } from "./protocol.js";
 import { type ComputerCapabilities, type ComputerConnection, type ComputerProvider, type ComputerRef, checkLifetime, kindRefusals, runLifetimeMs } from "./provider.js";
 import { fail, ok, type Result } from "./result.js";
 
@@ -56,6 +56,10 @@ export const PAIRING_CODE_TTL_MS = 10 * 60_000;
 export const PAIRING_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 /** The longest a driver waits between two dials. */
 export const ATTACH_REDIAL_MAX_MS = 60_000;
+/** The longest a hosted machine waits between two dials: a run that has one waits 90 s for it to come back, so it learns soon that the server is there. */
+export const ATTACH_MACHINE_REDIAL_MAX_MS = 10_000;
+/** The upgrade answer's header that tells a driver a longest wait between two dials shorter than ATTACH_REDIAL_MAX_MS, in whole seconds. */
+export const ATTACH_REDIAL_MAX_HEADER = "agentrun-redial-max";
 
 /** Why a socket closed, as its close code. A driver dials again after any code but the four that need a person. */
 export const ATTACH_CLOSE = {
@@ -307,6 +311,8 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 	if (missing.length > 0) {
 		return { code: ATTACH_CLOSE.protocol, message: `${paired.name}'s driver ${hello.version} answered a protocol ${PROTOCOL_VERSION} hello without ${missing.join(", ")}: ${update}` };
 	}
+	const embedded = embeddedHelloProblem(hello);
+	if (embedded) return { code: ATTACH_CLOSE.protocol, message: `${paired.name}: ${embedded}. ${update}` };
 	if (paired.minted) {
 		// A minted desktop says linux until its display answers: its create starts the X server over this socket (desktop.ts).
 		const kind = hello.kind === paired.hello.kind || (paired.hello.kind === "desktop" && hello.kind === "linux");
@@ -320,6 +326,16 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 		const was = paired.hello;
 		return { code: ATTACH_CLOSE.mismatch, message: `${paired.name} paired as a ${was.os} ${was.kind} on ${was.arch} and now says ${hello.os} ${hello.kind} on ${hello.arch}: pair it again` };
 	}
+	// An events-only pairing may announce presence. Neither a minted machine nor
+	// a Wasm computer may switch to that role (or back) on reconnect.
+	if (hello.kind === "embedded" && (hello.groups.includes("events") || paired.hello.groups.includes("events"))) {
+		if (!paired.minted && hello.groups[0] === "events" && paired.hello.groups[0] === "events") return undefined;
+		return { code: ATTACH_CLOSE.mismatch, message: "The driver changed its embedded pairing role" };
+	}
+	// An existing run keeps its original hello. A simulator's pairing must never control hardware.
+	if (hello.kind === "embedded" && (hello.features?.["wasm.simulated"] === true) !== (paired.hello.features?.["wasm.simulated"] === true)) {
+		return { code: ATTACH_CLOSE.mismatch, message: `${paired.name} changed between simulation and hardware: pair it again` };
+	}
 	// A computer that lacks a group its kind needs can't be given to an agent: refused at connect, in the hello's own
 	// words for what it is, never at a run's first call.
 	const lacks = kindServed(hello);
@@ -328,6 +344,9 @@ export function helloMismatch(paired: PairedComputer, hello: HelloResult): { cod
 	}
 	return undefined;
 }
+
+/** A call the hub never sent: the computer has no connection now, or a new one the caller has not used yet. */
+const notSent = (message: string): Result<never> => ({ ok: false, error: { code: "gone", goneReason: "not_connected", message } });
 
 interface Live {
 	socket: AttachSocket;
@@ -369,7 +388,7 @@ export class AttachHub {
 	 * newest dial wins whichever hello answers first: a socket whose hello ends after a newer one went live is closed,
 	 * never put in its place.
 	 */
-	async accept(paired: PairedComputer, socket: AttachSocket): Promise<Result<HelloResult>> {
+	async accept(paired: PairedComputer, socket: AttachSocket, acceptsHello?: (hello: HelloResult) => boolean): Promise<Result<HelloResult>> {
 		const dial = ++this.#dials;
 		const pending = this.#pending.get(paired.id) ?? new Set<AttachSocket>();
 		this.#pending.set(paired.id, pending);
@@ -405,6 +424,12 @@ export class AttachHub {
 		if (wrong !== undefined) {
 			socket.close(wrong.code, wrong.message);
 			return fail("refused", wrong.message);
+		}
+		// An installation can narrow a pairing further. Reject before publishing or replacing a live socket.
+		if (acceptsHello && !acceptsHello(hello.value)) {
+			const why = "The driver does not match the assigned computer";
+			socket.close(ATTACH_CLOSE.mismatch, why);
+			return fail("refused", why);
 		}
 		const older = this.#live.get(paired.id);
 		if (older !== undefined && older.dial > dial) {
@@ -453,22 +478,23 @@ export class AttachHub {
 		// Every caller's calls go over the computer's live socket, looked up per call: a drop fails the calls in flight
 		// with gone. A new socket is a new session whose refs, states and handles are its own, and an old one could name
 		// something else there: the first call after a redial is refused gone, saying so, and the calls after it go over
-		// the new socket.
+		// the new socket; with stay, none does, one made before stay over a later socket included.
 		let using = live;
+		let stays = false;
 		const shared: ComputerClient = {
 			call: (method, params, options) => {
 				if (stop.signal.aborted) return Promise.resolve(fail("gone", "this connection to the computer was closed: connect again"));
 				const now = this.#live.get(id);
-				if (now === undefined) return Promise.resolve(fail("gone", "the computer is not attached now: it dials back on its own, so try again shortly"));
-				if (now !== using) {
+				if (now === undefined) return Promise.resolve(notSent("the computer is not attached now: it dials back on its own, so try again shortly"));
+				if (now !== (stays ? live : using)) {
 					using = now;
-					return Promise.resolve(fail("gone", "the computer dialed back since the last call: its refs, states and handles from before are void, so observe again (this call did not run)"));
+					return Promise.resolve(notSent("the computer dialed back since the last call: its refs, states and handles from before are void, so observe again (this call did not run)"));
 				}
 				return now.client.call(method, params, { ...options, signal: options?.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]) });
 			},
 			close: end,
 		};
-		return { client: shared, hello: live.hello, close: async () => end() };
+		return { client: shared, hello: live.hello, close: async () => end(), stay: () => void (stays = true) };
 	}
 
 	/** Closes every connection given out for the computer. */

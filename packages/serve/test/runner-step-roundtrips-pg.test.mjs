@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { release, stores, until, within } from "./runner-support.mjs";
+import { fakeClock, release, stores, until, within } from "./runner-support.mjs";
 import { PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
 const { RUNNER_LOOPS, startRunner } = await import("../dist/runner/runner.js");
@@ -145,7 +145,10 @@ async function countRun({ run, schema, server }, proxy, trace, id, calls, before
     // The final commit clears the row's runner before its answer reaches the loop. Closing in that gap
     // makes shutdown read commands for a still-active claim, adding a trip to just one of the two runs.
     const released = Promise.withResolvers();
-    const runner = start(name, store, { ...QUIET, presence, onEvent(event) {
+    // As with claim and command polls, keep the independent five-second
+    // search for parked resources out of both measurement windows. Otherwise
+    // only the longer run can pay for a background SELECT unrelated to a step.
+    const runner = start(name, store, { ...QUIET, presence, releasedTimeTimer: fakeClock(), onEvent(event) {
       if (event.type === "released" && event.runId === id) released.resolve(event.end);
     } });
     const [row, end] = await Promise.all([ended(), within(released.promise, `runner released ${id}`, 60_000)]);

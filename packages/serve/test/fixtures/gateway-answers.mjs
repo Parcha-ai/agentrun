@@ -42,14 +42,19 @@ export function messages(res, body, text, usage, stream) {
  *  names one (a run's second call needs its own). */
 export function responsesCall(res, body, call, usage, stream) {
   const args = JSON.stringify(call.input ?? {});
-  const item = { type: "function_call", id: `fc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", name: call.name, arguments: args, status: "completed" };
+  // `custom`: a freeform tool's call (Codex's code mode `exec`), its input as it is.
+  const item = call.custom
+    ? { type: "custom_tool_call", id: `ctc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", name: call.name, input: call.input, status: "completed" }
+    : { type: "function_call", id: `fc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", name: call.name, arguments: args, status: "completed" };
   const response = { id: "resp_faux_1", object: "response", status: "completed", model: body?.model, output: [item], usage: { input_tokens: usage.input, output_tokens: usage.output, total_tokens: usage.input + usage.output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
   if (!stream) return json(res, response);
   sse(res, [
     { type: "response.created", response: { ...response, status: "in_progress", output: [], usage: null } },
-    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", arguments: "" } },
-    { type: "response.function_call_arguments.delta", item_id: item.id, output_index: 0, delta: args },
-    { type: "response.function_call_arguments.done", item_id: item.id, output_index: 0, arguments: args },
+    ...(call.custom ? [] : [
+      { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", arguments: "" } },
+      { type: "response.function_call_arguments.delta", item_id: item.id, output_index: 0, delta: args },
+      { type: "response.function_call_arguments.done", item_id: item.id, output_index: 0, arguments: args },
+    ]),
     { type: "response.output_item.done", output_index: 0, item },
     { type: "response.completed", response },
   ], { done: true });

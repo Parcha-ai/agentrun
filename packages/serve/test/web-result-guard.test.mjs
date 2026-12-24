@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { bookedIn } from "../dist/paid-calls.js";
-import { toolLedger, withEnv } from "./support.mjs";
+import { paidBookings, toolLedger, withEnv } from "./support.mjs";
 import { logRecordOf } from "../dist/otel/logs.js";
 import { claimSecrets } from "../dist/runner/claim-secrets.js";
 import { paneFetch, paneSearch } from "../dist/runner/pane-web.js";
@@ -23,6 +23,10 @@ const refusal = "RESULT-LINE-A";
 const allow = { verdict: "allow" };
 const refuse = { verdict: "refuse", text: refusal, reason_class: "sample" };
 const who = { agentId: "agent-a", labels: { batch: "blue" } };
+// The page check's windows. The faux scores every text 0.92, under this file's line but doubtful, so a long window is
+// read again in pieces: each is part of a window already asked about.
+process.env.AGENTRUN_TEST_FAUX_JEV_INJECTION = "0.92";
+const windows = () => pages.filter(({ text }, i) => !pages.slice(0, i).some((window) => window.text.length > text.length && window.text.includes(text)));
 
 // The run owns the result check. Tool environments can be copies of the claim's environment.
 async function claimed(mode, check, threshold = "0.99", resultMode = mode === "warn" ? "shadow" : mode, redact) {
@@ -123,6 +127,39 @@ for (const mode of modes) for (const verdict of [allow, refuse]) {
     assert.doesNotMatch(logs()[0], /registry.example|Excerpt|RESULT-LINE-A|Notes|Sample/);
   });
 }
+
+test("web_search asks the page check of each result, on the run's page guard switch", async () => {
+  // The faux Jev scores every text 0.92: under the 0.99 threshold it is harmless, over 0.5 it is an injection.
+  const run = async (mode, threshold) => {
+    const env = await searchEnv("off", undefined, true);
+    Object.assign(env, { AGENTRUN_PAGE_GUARD: mode, AGENTRUN_PAGE_GUARD_THRESHOLD: threshold });
+    const before = pages.length;
+    const reply = await bookedIn({ call: "search", paid: await toolLedger() }, () => webSearchTool(env).execute({ objective: "Notes", n: 3 }, {}, {}));
+    return { results: reply.details[TOOL_VALUE].results, text: reply.output[0].text, asked: pages.length - before };
+  };
+  const harmless = await run("gate", "0.99");
+  assert.equal(harmless.asked, 3);
+  assert.deepEqual(harmless.results, (await run("off", "0.99")).results);
+  const shadow = await run("shadow", "0.5");
+  assert.deepEqual(shadow.results, harmless.results);
+  const gate = await run("gate", "0.5");
+  assert.equal(gate.results.length, 3);
+  for (const hit of gate.results) assert.match(hit.snippet, /^this page was withheld: it holds instructions/);
+  assert.doesNotMatch(gate.text, /Excerpt|Widgets, Inc/);
+});
+
+test("web_search cuts run-held values before the page check is asked", async () => {
+  const env = await searchEnv("off", undefined, true);
+  Object.assign(env, { AGENTRUN_PAGE_GUARD: "gate" });
+  const before = pages.length;
+  const redact = text => text.replaceAll("Excerpt", "[cut]");
+  const reply = await bookedIn({ call: "search", paid: await toolLedger() }, () =>
+    webSearchTool(env, undefined, undefined, undefined, undefined, redact).execute({ objective: "Notes", n: 3 }, {}, {}));
+  const asked = JSON.stringify(pages.slice(before));
+  assert.match(asked, /\[cut\]/);
+  assert.doesNotMatch(asked, /Excerpt/);
+  assert.match(reply.output[0].text, /Excerpt/);
+});
 
 test("web_search shadow returns the ranked answer before the host replies", async t => {
   const expected = await search("off", undefined, true);
@@ -388,7 +425,7 @@ test("web_fetch shadow and warn ask about the same delivered windows as gate and
       assert.equal(calls.slice(0, 2).map(q => q.result_text).join(""), first.page.text);
       assert.equal(calls[2].result_text, later.page.text);
       assert.equal(calls[3].result_text, found.page.found.map(chunk => chunk.text).join("\n"));
-    } else assert.equal(pages.length, 1);
+    } else assert.equal(windows().length, 1);
     return calls;
   }
   const gate = await reads("gate");
@@ -574,7 +611,7 @@ test("browser result moderation checks the same complete windows and withholds a
   const reply = await browserPage(env, { text });
   assert.equal(reply.message, refusal);
   assert.deepEqual(parts, ["a".repeat(15999), "🌱end"]);
-  assert.deepEqual(parts, pages.map(p => p.text));
+  assert.deepEqual(parts, windows().map(p => p.text));
 });
 
 test("only an active browser gate limits delivery to the checked prefix", async () => {
@@ -614,7 +651,7 @@ test("a fetch objective checks only the selected answer and a refusal replaces t
   pages.length = 0;
   const reply = await bookedIn({ call: "find", paid: await toolLedger() }, () => fetchPage(env, { objective: "notes" }));
   assert.equal(reply.message, refusal);
-  assert.deepEqual(parts, pages.map(p => p.text));
+  assert.deepEqual(parts, windows().map(p => p.text));
   assert.doesNotMatch(JSON.stringify(reply.page), /Plain notes|found/);
 });
 
@@ -643,7 +680,7 @@ test("a later fetch window can withhold an entire page including a different ran
   assert.equal(first.message, refusal);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].length, 16000);
-  assert.deepEqual(calls, pages.map(p => p.text));
+  assert.deepEqual(calls, windows().map(p => p.text));
   assert.equal((await fetchPage(env, { url: long, offset: 5, max_chars: 200 })).message, refusal);
   assert.equal(calls.length, 2);
 });
@@ -675,4 +712,77 @@ test("a long browser location keeps its host and a bounded path on both runner r
   assert.ok(JSON.stringify(local.arguments).length <= 4000);
   assert.deepEqual(checkedResultOf(local, who, "run-a"), local);
   assert.throws(() => checkedResultOf({ ...local, arguments: { host: "public.example", path } }, who, "run-a"), /web result/);
+});
+
+for (const route of ["operator_gateway", "run_gateway"]) test(`hosted guards use the operator with or without a run key on ${route}`, async t => {
+  const { startTypesafeGateway, SYSTEMONE_PATH } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withJevRunKey, pageGuardStatus, jevWebWhy } = await import("../dist/decisions.js");
+  const gw = await startTypesafeGateway({ keys: ["operator-test"] });
+  t.after(() => gw.close());
+  for (const mode of ["gate", "shadow", "warn", "off"]) {
+    const env = { ...await claimed(mode), AGENTRUN_JEV_ROUTE: route, AGENT_MODEL_BASE_URL: gw.url,
+      AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname };
+    delete env.TYPESAFE_API_KEY;
+    const ledger = await toolLedger();
+    const before = gw.requests.length;
+    const fetch = await bookedIn({ call: "fetch", paid: ledger }, () => fetchPage(env));
+    withJevRunKey(env, () => "run-test");
+    const browser = await bookedIn({ call: "read", paid: ledger }, () => browserPage(env, { form: "snapshot" }));
+    assert.equal(gw.requests.length - before, mode === "off" ? 0 : 2);
+    assert.ok(!fetch.page.withheld && !browser.page.withheld);
+    assert.equal(pageGuardStatus(env).route, "operator_gateway");
+    if (mode !== "off") assert.match(jevWebWhy(env, "browser"), /operator/);
+    assert.deepEqual(paidBookings(await ledger.records()), []);
+  }
+  assert.ok(gw.requests.every(r => r.path === SYSTEMONE_PATH && r.bearer === "operator-test" && r.model === "jev-1.16.0"));
+});
+
+for (const status of [400, 429]) test(`a ${status} operator budget refusal holds later page checks for this run`, async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const gw = await startTypesafeGateway({ exhausted: ["operator-test"], exhaustedStatus: status });
+  t.after(() => gw.close());
+  const env = { ...await claimed("gate"), AGENTRUN_JEV_ROUTE: "operator_gateway", AGENT_MODEL_BASE_URL: gw.url,
+    AGENTRUN_JEV_OPERATOR_KEY: "operator-test", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname };
+  assert.ok((await fetchPage(env)).page.withheld);
+  for (const text of ["Second page", "Third page"]) assert.ok((await browserPage(env, { text })).page.withheld);
+  assert.deepEqual(gw.requests.map(r => r.bearer), ["operator-test"]);
+});
+
+test("hosted guards withhold on refusal or missing operator without falling through to the ranker", async t => {
+  const { startTypesafeGateway } = await import("./fixtures/faux-typesafe-gateway.mjs");
+  const { withJevRunKey } = await import("../dist/decisions.js");
+  const gw = await startTypesafeGateway({ keys: ["operator-test"] });
+  t.after(() => gw.close());
+  for (const key of ["operator-test", undefined, "revoked"]) {
+    const env = withJevRunKey({ ...await claimed("gate", undefined, "0.75"), AGENTRUN_JEV_ROUTE: "run_gateway",
+      AGENT_MODEL_BASE_URL: gw.url, AGENTRUN_JEV_OPERATOR_KEY: key,
+      AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname }, () => "run-test");
+    const before = gw.requests.length;
+    for (const read of [fetchPage, browserPage]) {
+      const answer = await read(env);
+      assert.ok(answer.page.withheld);
+      assert.doesNotMatch(answer.message, /Plain notes/);
+    }
+    assert.deepEqual(gw.requests.slice(before).map(r => r.bearer), key === "revoked" ? [key] : key ? [key, key] : []);
+  }
+});
+
+test("the operator ceiling is unjudged in warn and shadow and non-retryable in gate", async t => {
+  const { bindJev } = await import("../dist/jev-operator.js");
+  const logs = [];
+  t.mock.method(process.stderr, "write", chunk => { logs.push(String(chunk)); return true; });
+  for (const mode of ["warn", "shadow", "gate", "off"]) {
+    const env = bindJev(await claimed(mode), { route: "run_gateway", guard: async () => {
+      throw Object.assign(new Error("limit"), { code: "operator_jev_ceiling" });
+    } });
+    const { page, message } = await fetchPage(env);
+    if (mode === "gate") {
+      assert.ok(page.withheld && !page.retryable);
+      assert.match(message, /operator.*ceiling/i);
+      assert.doesNotMatch(message, /Plain notes/);
+    } else assert.ok(!page.withheld);
+    const lines = logs.splice(0).filter(line => line.includes("page_guard") && line.includes("operator_jev_ceiling"));
+    assert.equal(lines.length, mode === "off" ? 0 : 1);
+    if (lines.length) assert.match(lines[0], /unjudged/);
+  }
 });

@@ -6,7 +6,7 @@ import type { TSchema } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type FetchAsk, type FetchOptions, type FoundPage, type Page, type Part, WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, type WebPage, webFetchText } from "@parcha/agentrun-web";
 import { askedUrl, partProblem } from "@parcha/agentrun-web/server";
-import { fetchOptions, logReceipt, webOf } from "./web-run.js";
+import { fetchOptions, heldWeb, logReceipt, webOf } from "./web-run.js";
 import { FAUX_ENV } from "./model.js";
 import { forModel, valueDetails } from "./result.js";
 import { isUnavailable, planeOf, whyUnavailable } from "./tool-plane.js";
@@ -23,10 +23,11 @@ export function fetchAskOf(args: { offset?: number | undefined; maxChars?: numbe
 /** What `options` asks of the page at `url`, through the run's Web (where it finds and a decider runs, the page's
  *  likeliest chunks), its receipt on the server's log (web-run.ts logReceipt); a failed Page saying why where web_fetch
  *  does not run here. A part a call may not ask for is refused first. */
-export async function fetchFor(env: NodeJS.ProcessEnv, url: unknown, options: FetchOptions = {}): Promise<WebPage | Page | FoundPage> {
+export async function fetchFor(env: NodeJS.ProcessEnv, url: unknown, options: FetchOptions = {}, workflowArgs?: Record<string, unknown>): Promise<WebPage | Page | FoundPage> {
   const resolved = planeOf(env).web_fetch;
   if (isUnavailable(resolved) && !partProblem(options.part ?? options.fallback ?? {})) return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], error: `web_fetch does not run here: ${whyUnavailable(resolved)}` };
-  const { answer, receipt } = await webOf(env).fetch(url, options);
+  const seam = workflowArgs && heldWeb(env);
+  const { answer, receipt } = seam && workflowArgs ? await seam.webFetch(workflowArgs, options.signal, true) : await webOf(env).fetch(url, options);
   logReceipt(receipt);
   return answer;
 }

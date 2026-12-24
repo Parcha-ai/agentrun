@@ -44,16 +44,18 @@ async function oneAtATime<T>(work: Workspace, at: string, save: () => Promise<T>
  *  error (a link on the way, a write that failed). On a Workspace that cannot make a file without the chance of
  *  replacing one (no writeNew) it throws REFUSED, unless `checkThenWrite` is set: then it checks, then writes, and
  *  a file another writer makes between the two is not kept. Another save of `at` on `work`
- *  in this process is never between the two: saves of one path go one at a time (oneAtATime). */
-export async function saveOnce(work: Workspace, at: string, bytes: Uint8Array | string, options: { checkThenWrite?: boolean } = {}): Promise<{ saved: true } | { held: Stat["kind"] }> {
+ *  in this process is never between the two: saves of one path go one at a time (oneAtATime). Once `signal` aborts,
+ *  nothing is made: it is read right before the create, and its reason thrown. */
+export async function saveOnce(work: Workspace, at: string, bytes: Uint8Array | string, options: { checkThenWrite?: boolean; signal?: AbortSignal } = {}): Promise<{ saved: true } | { held: Stat["kind"] }> {
   const create = typeof work.writeNew === "function" ? work.writeNew.bind(work) : undefined;
   if (!create && !options.checkThenWrite) throw new WorkspaceError("REFUSED", "this run's files cannot make a file without the chance of replacing one, so nothing is saved there once", { path: at });
-  return oneAtATime(work, at, () => checkThenCreate(work, at, bytes, create));
+  return oneAtATime(work, at, () => checkThenCreate(work, at, bytes, create, options.signal));
 }
 
-async function checkThenCreate(work: Workspace, at: string, bytes: Uint8Array | string, create: Workspace["writeNew"]): Promise<{ saved: true } | { held: Stat["kind"] }> {
+async function checkThenCreate(work: Workspace, at: string, bytes: Uint8Array | string, create: Workspace["writeNew"], signal?: AbortSignal): Promise<{ saved: true } | { held: Stat["kind"] }> {
   const held = await heldAt(work, at);
   if (held) return { held };
+  signal?.throwIfAborted();
   if (!create) {
     await work.write(at, bytes);
     return { saved: true };

@@ -27,9 +27,9 @@
 // a token. A cancel marks pending approvals canceled. Where no one can approve (accounts off), an ask is refused at once
 // in words, never parked.
 
-import { COMPUTER_OP_TOOL, COMPUTER_TOOLS, computerToolDefs, defaultPermissionOf, hostToolDefs, savePathOf, SHELL_FAMILY, SHELL_WATCHERS, type ShellPlace, shellPermission, shellToolOf } from "@parcha/agentrun-kernel/kernel";
+import { COMPUTER_OP_TOOL, computerToolDefs, defaultPermissionOf, hostToolDefs, savePathOf, SHELL_FAMILY, SHELL_WATCHERS, type ShellPlace, shellPermission, shellToolOf } from "@parcha/agentrun-kernel/kernel";
 import { type AdapterFacts, READ_SKILL_FILE } from "@parcha/agentrun-kernel";
-import { COMPUTER_ROOT, piToolPath, portPath } from "./workspace/paths.js";
+import { COMPUTER_ROOT, piToolPaths, portPath } from "./workspace/paths.js";
 import type { Workspace } from "./workspace/workspace.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { DEFAULT_HARNESS } from "./harness.js";
@@ -62,11 +62,12 @@ const isBuiltin = (name: string): boolean => isToolRow(name) || SERVE_OWN_TOOLS.
 /** Every file tool the registry can offer, by its settings key. On Archil read brings grep under the same key. */
 const FILE_KEYS: ReadonlyMap<string, string> = new Map(hostToolDefs({ maxExecS: 600, shell: "none", grep: true }).map((def) => [def.name, def.settingsKey]));
 
-/** The owner's defaults: a built-in of this server (a row of the tool list, its own tools, a computer kind's key, a
+/** The owner's defaults: a built-in of this server (a row of the tool list, its own tools, a desktop or phone key, a
  *  decision provider's) allows; anything else asks, so a new source never defaults to allow. On a run with no computer,
  *  the kernel's ruled rule (defaultPermissionOf): bash asks first, and the background tools, which need a computer, are
  *  refused. */
 export const defaultPermission = (tool: string, where: ShellWhere = {}): Permission => {
+  if (tool === "embedded") return "deny";
   const name = FILE_KEYS.get(tool) ?? tool;
   if (isCatalogName(name) || !isBuiltin(name) || asksByDefault(name)) return "ask";
   return where.computer === false ? defaultPermissionOf(name, { computer: false }) : "allow";
@@ -89,11 +90,13 @@ export function permissionKeys(tool: string): string[] {
 /** The browser's registrations on pi (pi-browser's BROWSER_TOOL_NAMES, which a test holds this list to): each is a call
  *  of the table's `browser`. */
 const BROWSER_REGISTRATIONS: readonly string[] = ["snapshot", "run", "screenshot", "browser_read", "browser_release", "browser_relaunch", "browser_request_handoff", "browser_downloads", "browser_upload"];
-/** A computer kind's tools, by name, to the one settings key their kind is held to (`desktop`, `phone`): the kernel
+/** A computer kind's tools, by name, to the one settings key their kind is held to (`desktop`, `phone`, `embedded`): the kernel
  *  registry's own definitions say it (their settingsKey), so a tool a kind gains is held to its key with no line here. */
 const KIND_TOOLS: ReadonlyMap<string, readonly string[]> = (() => {
   const keys = new Map<string, string[]>();
-  for (const def of [...computerToolDefs("desktop", []), ...computerToolDefs("phone", [])]) keys.set(def.name, [...new Set([...(keys.get(def.name) ?? []), def.settingsKey])]);
+  for (const kind of ["desktop", "phone", "embedded"] as const) {
+    for (const def of computerToolDefs(kind, [])) keys.set(def.name, [...new Set([...(keys.get(def.name) ?? []), def.settingsKey])]);
+  }
   return keys;
 })();
 /** A script's computer op (computer_op's `op`) that runs on the computer what one of the run's own tools runs, held to
@@ -188,11 +191,12 @@ function runFilePaths(key: string, name: string, args: unknown): NamedFiles | un
   return undefined;
 }
 /** `given` as a path in the run's folder (`names`: its names, this machine's path, the computer's and each alias its file
- *  tools take, a CLI's scratch folder among them), relative to it ("" for the folder), each way a tool opens it: as given,
- *  and as pi's read, write and edit take it (piToolPath: one leading `@` dropped, unicode spaces plain), each resolved by
- *  the port's own portPath. Lexical (posix): no file is read, so a link is not followed. */
+ *  tools take, a CLI's scratch folder among them), relative to it ("" for the folder), each way a tool may open it: every
+ *  spelling pi's file tools try (piToolPaths, as given first), and with one leading `@` dropped, which pi kept to before
+ *  1.11.0 and a CLI's own file tools may. Each is resolved by the port's own portPath. Lexical (posix): no file is read,
+ *  so a link is not followed. */
 const inRunFolder = (names: readonly string[], given: string): string[] =>
-  [...new Set([given, piToolPath(given)])].flatMap((path) => portPath(path, names) ?? []);
+  [...new Set([given, given.replace(/^@/, "")].flatMap(piToolPaths))].flatMap((path) => portPath(path, names) ?? []);
 /** The run-file paths a call saves a file a tool makes at, which inputsRefusal holds: computer_screenshot's save_as as the
  *  kernel saves it and web_save's path as where it saves (runFilePaths), and a browser screenshot's save_as as the write
  *  tool reads a path; each refused in the tool's own name. Undefined for any other call, the agent's own write and edit
@@ -429,7 +433,11 @@ function settingOf(name: string, server: PermissionSettings, agent: PermissionSe
     if (bash.from === "default" && where.computer === false) return { permission: defaultPermission(name, where), from: "default" };
     return { permission: bash.written ? shellPermission(name, bash.permission) : bash.permission, from: bash.from };
   }
-  const { permission, from } = settingFrom(name, server, agent, where);
+  const { permission, from, written } = settingFrom(name, server, agent, where);
+  // Selecting a physical device or allowing it on the server cannot grant this agent control.
+  if (name === "embedded" && permission !== "deny" && (from !== "agent" || !written || permission !== "allow")) {
+    return { permission: "deny", from: "default" };
+  }
   return { permission, from };
 }
 
@@ -479,6 +487,8 @@ export type PendingApproval = {
   /** Why the call asks though its setting allows it (its tool's own ask, ToolEntry.asks), redacted as its arguments are;
    *  absent for a call that asks by its setting. Never among its arguments. */
   asks_because?: string;
+  /** The sub-agent that made the call, by the title its harness gave it, redacted; absent for the main agent's. */
+  child?: string;
   requested_at: string;
   price?: ApprovalPrice;
   /** Present, true, when the run's pin marks the tool destructive (toolEffect): an allow of it needs confirm_destructive. */
@@ -527,11 +537,11 @@ export function runGate(where: { root: string; work: string; names?: readonly st
 /** The host tools that run on a computer that holds the run's shell (the kernel registry's, for shell "computer"). */
 const ON_COMPUTER: ReadonlySet<string> = new Set(hostToolDefs({ maxExecS: 600, shell: "computer" }).map((def) => def.name));
 
-/** The tools a run's computer of `kind` serves, by the names its gate decides them by: a desktop's or a phone's own
- *  (COMPUTER_TOOLS, held to its kind's key), a browser's (its key), and, where the run's shell is on the computer
+/** The tools a run's computer of `kind` serves, by the names its gate decides them by: the kernel's
+ *  computer tools (held to their kind's key), a browser's (its key), and, where the run's shell is on the computer
  *  (`shell` "computer": a sandbox, a desktop that mounts the run's folder), each host tool the agent grants. */
 export function computerToolsOf(kind: string, granted: readonly string[], shell: ShellPlace): readonly string[] {
-  const own = kind === "desktop" || kind === "phone" ? [...COMPUTER_TOOLS] : kind === "browser" ? ["browser"] : [];
+  const own = kind === "desktop" || kind === "phone" || kind === "embedded" ? computerToolDefs(kind, []).map((def) => def.name) : kind === "browser" ? ["browser"] : [];
   return [...own, ...(shell === "computer" ? granted.filter((name) => ON_COMPUTER.has(name)) : [])];
 }
 
@@ -710,7 +720,7 @@ export class RunGate {
    *  runs included: a deny of one of those leaves the computer's own tools as they are. */
   private computerOwns(name: string): string | undefined {
     const kind = this.where.kind;
-    if (kind === "desktop" || kind === "phone") return KIND_TOOLS.has(name) ? kind : undefined;
+    if (kind !== undefined && KIND_TOOLS.get(name)?.includes(kind)) return kind;
     return kind === "browser" && !KIND_TOOLS.has(name) && this.keyOf(name) === "browser" ? kind : undefined;
   }
 
@@ -753,7 +763,7 @@ export class RunGate {
   readonly denyFrom = (tool: string): SettingFrom => this.setting(tool).from;
   private setting(tool: string): { permission: Permission; from: SettingFrom } {
     if (META_TOOLS.has(tool)) return this.settingOf(tool, tool);
-    // A tool the desktop and the phone both have (every computer tool) is held to the stricter of both keys' settings,
+    // A tool the desktop and the phone both have is held to the stricter of both keys' settings,
     // never more permissive than the run's own kind's.
     const kinds = this.kindKeysOf(tool);
     if (kinds) return this.kindSetting(tool, kinds);
@@ -810,7 +820,7 @@ export class RunGate {
    *  run-file path (runFilePaths: the agent's own read, write and edit, web_save, browser_upload, a call node's
    *  pdf_pages) at or under a folder the revision's own `mcp:` setting files answers in, by its words against the run's
    *  folder by every name of it (`work`, the computer's root and the names its file tools take: RunTools.names, a CLI's
-   *  scratch folder among them; `..` and ./ resolved), as given and as pi's file tools take it (a leading `@` dropped), or,
+   *  scratch folder among them; `..` and ./ resolved), in every spelling a file tool may open it by (inRunFolder), or,
    *  for a tool with a rule of its own (pdf_pages, a screenshot's save_as), as that rule opens it, each segment folded as a disk that folds names
    *  takes it. Only grep reads an ancestor recursively, so it is refused there too. A sibling and a path outside the
    *  run's folder are not refused. The gate does not check paths in bash commands. */

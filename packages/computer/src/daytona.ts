@@ -12,14 +12,14 @@ import { COMPUTER_LABEL } from "./drift.js";
 import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
-import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
+import { boundOf, orThrow, readAvailability, seconds, pause as sleep, words } from "./hosted/process.js";
 import { allPages, httpsBase, jsonOf, type Rest, rest } from "./hosted/rest.js";
 import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
 import type { ProviderNote } from "./mount-archil.js";
 import { dialLaunch, shellLine } from "./hosted/scripts.js";
 import { dateOf, isWhole, sizeRefusals } from "./hosted/values.js";
 import { MAX_LINE_BYTES } from "./protocol.js";
-import { type ComputerResources, type ComputerSpec, checkGpu, type PortOpen, type Refusal } from "./provider.js";
+import { type AvailabilityContext, type AvailabilityRow, type ComputerResources, type ComputerSpec, checkGpu, type PortOpen, type Refusal } from "./provider.js";
 import { type ComputerError, type ComputerErrorCode, ok, type Result, vendorFail } from "./result.js";
 
 /** The parts of a WebSocket the host uses: Node's global WebSocket, or a stand-in in tests. */
@@ -41,6 +41,8 @@ export type DaytonaTimeouts = HostedTimeouts & { retryMs: number };
 export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | "maxLifetimeMs" | "timeouts"> {
 	/** The Daytona API key. The caller passes it; this provider never reads the environment and never puts it in a computer. */
 	apiKey: string;
+	/** The organization that owns this key. A live GPU check can also read it from the key itself. */
+	organizationId?: string;
 	/** Default https://app.daytona.io/api. */
 	apiUrl?: string;
 	/** Go's name for the sandboxes' architecture, which hello must report. Default amd64. */
@@ -934,16 +936,41 @@ interface Command {
 	removed?: Promise<void>;
 }
 
+/** GPU totals include fragments that may not fit a sandbox. Only the per-size on-demand count says it fits. */
+function gpuCapacity(data: { observedAt: string; capacity: {
+	gpuType: string;
+	availableSandboxes: { gpuCount: number; onDemand: number }[];
+}[] }, snapshot: DaytonaGpuSnapshot, arch: "amd64" | "arm64", connect: "exec" | "dial"): AvailabilityRow[] {
+	const { observedAt, capacity } = data;
+	if (!Array.isArray(capacity) || typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) throw new Error("Invalid GPU capacity");
+	const rows: AvailabilityRow[] = [];
+	for (const { gpuType, availableSandboxes } of capacity) {
+		if (typeof gpuType !== "string" || !gpuType.trim() || !Array.isArray(availableSandboxes)) throw new Error("Invalid GPU capacity");
+		for (const { gpuCount, onDemand } of availableSandboxes) {
+			if (!Number.isSafeInteger(gpuCount) || gpuCount < 1 || !Number.isSafeInteger(onDemand) || onDemand < 0) throw new Error("Invalid GPU capacity");
+			if (onDemand === 0) continue;
+			rows.push({
+				type: gpuType, gpu: { type: gpuType, count: gpuCount }, arch, observed_at: observedAt,
+				regions_with_capacity: [DAYTONA_GPU_REGION],
+				...(connect === "exec" && gpuType === snapshot.type && gpuCount === snapshot.count ? {} : { startable: false }),
+			});
+		}
+	}
+	return rows;
+}
+
 /**
  * Computers that are Daytona sandboxes, on the shared adapter. A spec's image is a Daytona snapshot (its id or name),
  * which gives the class and the size; "default" is Daytona's default snapshot. See the README's Daytona section for
  * every call, and its citation.
  */
 export class DaytonaProvider extends HostedProvider {
+	readonly available: (context: AvailabilityContext) => Promise<AvailabilityRow[]>;
 	constructor(options: DaytonaProviderOptions) {
 		const {
 			apiKey,
 			apiUrl = DEFAULT_API_URL,
+			organizationId,
 			arch = "amd64",
 			sandboxClass = "container",
 			target,
@@ -984,6 +1011,7 @@ export class DaytonaProvider extends HostedProvider {
 			const value = given[DAYTONA.keys.find((key) => key.name === name)?.option ?? ""];
 			return typeof value === "string" && value !== "";
 		};
+		const snapshot = daytonaGpuSnapshot(gpuSnapshot);
 		const host = new DaytonaHost({
 			// On dial its capabilities declare no GPU (DIAL_NO_GPU).
 			descriptor: { ...DAYTONA, ...mountsOf(DAYTONA, set), ...(via === "dial" ? { capabilities: DAYTONA.capabilities.map(({ gpu: _gpu, ...rest }) => rest) } : {}) },
@@ -993,7 +1021,7 @@ export class DaytonaProvider extends HostedProvider {
 			arch,
 			sandboxClass,
 			...(target === undefined ? {} : { target }),
-			gpu: daytonaGpuSnapshot(gpuSnapshot),
+			gpu: snapshot,
 			autoStop: autoStopMinutes,
 			autoDelete: autoDeleteMinutes ?? NO_AUTO_DELETE,
 			pollMs,
@@ -1007,5 +1035,58 @@ export class DaytonaProvider extends HostedProvider {
 			fetch: fetcher ?? fetch,
 		});
 		super(host, { ...hosted, timeouts: hostedTimeouts });
+		// https://www.daytona.io/docs/en/gpu-sandboxes/#gpu-capacity
+		// Share the key's organization lookup within this provider only. Never cache capacity or a failed lookup.
+		const get = async (path: string, signal: AbortSignal, failure: string) => {
+			signal.throwIfAborted();
+			const response = await (fetcher ?? fetch)(base + path, { method: "GET", headers, signal, redirect: "error" });
+			if (!response.ok) throw new Error(failure);
+			return response.json();
+		};
+		const organization = async (signal: AbortSignal): Promise<string> => {
+			const failure = "Cannot determine the Daytona key's organization";
+			const id = organizationId === undefined ? (await get("/api-keys/current", signal, failure))?.organizationId : organizationId;
+			if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(failure);
+			return id;
+		};
+		let owner: string | { id: Promise<string>; controller: AbortController; waiters: number } | undefined;
+		const ownerFor = async (signal: AbortSignal): Promise<string> => {
+			if (typeof owner === "string") return owner;
+			if (!owner) {
+				const controller = new AbortController();
+				const id = readAvailability({ signal: controller.signal, deadline: Date.now() + requestMs }, organization);
+				owner = { id, controller, waiters: 0 };
+			}
+			const lookup = owner;
+			lookup.waiters++;
+			const leave = () => {
+				if (--lookup.waiters === 0 && owner === lookup) {
+					// A retry can arrive before the abandoned request rejects.
+					owner = undefined;
+					lookup.controller.abort();
+				}
+			};
+			if (signal.aborted) leave();
+			else signal.addEventListener("abort", leave, { once: true });
+			let id: string | undefined;
+			try {
+				id = await lookup.id;
+				return id;
+			} finally {
+				signal.removeEventListener("abort", leave);
+				// Keep a settled id, forget a failure, and never overwrite a newer lookup.
+				if (owner === lookup) owner = id;
+			}
+		};
+		this.available = (ctx) => readAvailability(ctx, async (signal) => {
+			const id = await ownerFor(signal).catch((error: unknown) => {
+				// A late joiner can inherit an almost-spent request budget. Retry that timeout once,
+				// sharing the next lookup too, without extending this caller's original deadline.
+				if (!(error instanceof Error && error.name === "TimeoutError") || signal.aborted || Date.now() >= ctx.deadline) throw error;
+				return ownerFor(signal);
+			});
+			const data = await get(`/organizations/${id}/gpu-capacity`, signal, "GPU capacity check failed");
+			return gpuCapacity(data, snapshot, arch, via);
+		});
 	}
 }

@@ -7,8 +7,9 @@ import { backfillNativeCommandOwners } from '../native-command-owner.js';
 import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
 import { migrationLimits } from "./migration-limits.js";
-import { PgConnection, SCHEMA_NAME } from "./connection.js";
-import { AppliedMigrationChanged, ledgerOf, migrate, migrateMode, migrationsIn, newerSchemaWords, placeOf, refuseBelowFloor, runnerFloorOf, StoreAwaitsMigration, validateChecks, versionOf } from "./migrate.js";
+import { type OwnerHandoff, PgConnection, SCHEMA_NAME } from "./connection.js";
+import type pg from "pg";
+import { AppliedMigrationChanged, ledgerOf, migrate, migrateMode, type Migration, migrationsIn, newerSchemaWords, placeOf, refuseBelowFloor, runnerFloorOf, StoreAwaitsMigration, validateChecks, versionOf } from "./migrate.js";
 
 /** How long Store.schemaState waits for the database before it is Unanswered and its connection is dropped (ms): under
  *  the runner's 10 s floor read, so a read that hangs never outlasts the next one. */
@@ -60,6 +61,11 @@ export interface PostgresStoreOptions {
   /** A server's: told when its owner lock is lost for good (another server took the schema, or it could not be taken back
    *  within ownerWaitMs). Every call is refused from then: the process should exit non-zero, so its platform restarts it. */
   readonly onOwnerLost?: (error: StoreOwned) => void;
+  /** A server's that hands over (AGENTRUN_HANDOFF): it waits for another server's owner lock as a standby
+   *  (connection.ts waitAsStandby), and its store can say it drains and whether a standby waits (Store.handoff). */
+  readonly handoff?: OwnerHandoff;
+  /** A server's that serves beside others (AGENTRUN_SHARED_STORE): PgConnectionOptions.shared. */
+  readonly shared?: boolean;
 }
 
 /** Opens the store in `schema` on the Postgres at `url`. As the server (the default): takes the owner lock (StoreOwned when
@@ -70,6 +76,16 @@ export interface PostgresStoreOptions {
  *  schema not set up yet (SchemaVersionUnknown) and one this build's server has yet to migrate (StoreAwaitsServer), and
  *  opens one a later build migrated while that schema's runner floor is at most this build's version (RunnerBelowFloor
  *  past it). The store it answers reads the version and the floor again (Store.schemaState). */
+/** Throws as an open with AGENTRUN_MIGRATE=off would for this schema: StoreAwaitsMigration when it is behind this build
+ *  or not set up, SchemaVersionUnknown when it is ahead past its runner floor. Reads only. */
+async function servable(client: Pick<pg.ClientBase, "query">, schema: string, migrations: readonly Migration[], known: number): Promise<void> {
+  const { top, pending } = await ledgerOf(client, schema, migrations);
+  if (top === null || pending.length > 0) throw new StoreAwaitsMigration(schema, top, known, pending);
+  if (top <= known) return;
+  const state = await runnerFloorOf(client, schema);
+  if ((state.runnerFloor ?? top) > known) throw new SchemaVersionUnknown(placeOf(schema), state.version ?? top, known);
+}
+
 export async function openPostgresStore(options: PostgresStoreOptions): Promise<Store> {
   const schema = options.schema ?? DEFAULT_SCHEMA;
   if (!SCHEMA_NAME.test(schema)) throw new TypeError(`the store's schema is a lower-case name of letters, digits and underscores, not ${JSON.stringify(schema)}`);
@@ -79,7 +95,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   const migrations = migrationsIn();
   const known = migrations.at(-1)!.version;
   const connection = await PgConnection.open({
-    url: options.url, schema, owner: role === "server", testClock: options.testClock !== undefined,
+    url: options.url, schema, owner: role === "server", shared: options.shared === true, testClock: options.testClock !== undefined,
     ...(options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs }),
     ...(options.poolSize === undefined ? {} : { poolSize: options.poolSize }),
     ...(options.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.connectTimeoutMs }),
@@ -87,6 +103,9 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
     ...(options.ownerWaitMs === undefined ? {} : { ownerWaitMs: options.ownerWaitMs }),
     ...(options.warn ? { onOwnerWait: options.warn } : {}),
     ...(options.onOwnerLost ? { onOwnerLost: options.onOwnerLost } : {}),
+    // A standby checks the schema as the open below will, read-only, before it says it is ready: with AGENTRUN_MIGRATE=off,
+    // a schema behind this build, or past its runner floor, fails the start while the owner still serves.
+    ...(options.handoff && role === "server" ? { handoff: { ...options.handoff, readyCheck: (client: Pick<pg.ClientBase, "query">) => (migrateMode(options.env) === "off" ? servable(client, schema, migrations, known) : Promise.resolve()) } } : {}),
     // Taken back after a loss: the schema must still be one this build's open would take. At least the version this
     // build opened (a later release's migrate may have moved it ahead meanwhile, which this build runs on, as at its
     // open), every applied file this build has still its text (AppliedMigrationChanged), and the runner floor at most
@@ -189,5 +208,6 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   if (role !== "server") return Object.assign(store, { schemaState });
   // The server's readiness reads (GET /v2/health) on the connection's readiness connection, never behind its pool.
   const ready = storeOver(connection.readiness, now, known);
-  return Object.assign(store, { schemaState, rerecordReopened: rerecord!, readiness: { agents: ready.agents, runners: ready.runners } });
+  const handoff = { markServing: () => connection.markServing(), markDraining: () => connection.markDraining(), standbyWaiting: () => connection.standbyWaiting() };
+  return Object.assign(store, { schemaState, rerecordReopened: rerecord!, readiness: { agents: ready.agents, runners: ready.runners }, handoff });
 }

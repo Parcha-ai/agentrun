@@ -40,7 +40,7 @@ const find = (commands, operationId) => commands.find((entry) => entry.operation
 function capRecipe(commands) {
   const raise = find(commands, 'raiseRunCap');
   const approve = find(commands, 'answerApproval');
-  const intro = 'A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud\'s `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it.';
+  const intro = 'A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud\'s `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it. A start refused for the plan\'s limit or the balance on AgentRun cloud, during a fan-out or not: follow [references/limits.md](references/limits.md).';
   if (!raise && !approve) {
     return [`${intro} This version of the CLI has no command for either yet; look for one among the run commands, and if there is none, the person raises the cap or approves the call in the console (the run's \`console_url\`):`, '',
       '```sh', 'agentrun runs --help', '# exit 0: the run commands, one per line', '```'];
@@ -105,7 +105,7 @@ const RECIPES = (commands) => [
   '# exit 0 completed, as in recipe 2',
   '```',
   '',
-  '`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.',
+  '`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. A Codex or Claude Code terminal attached to a run keeps it open between turns (`working`, `idle`): a wait returns there, exit 0, with the turn\'s answer as the run\'s `result`. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.',
   '',
   '### 4. Read what it wrote and what it cost',
   '',
@@ -182,11 +182,11 @@ export function skillText(commands) {
     '## Exit codes',
     '',
     '- 0: done; for `runs wait` and `runs start --wait`, the run completed.',
-    '- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed.',
+    '- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed. For `panes ls` and `panes rm`, a proxy 404 (empty or `{"message":"Not Found"}`) is an unexpected response and exits 1.',
     '- 2: bad usage, nothing sent: a bad flag or argument, or a base URL that is not http or https or has a query, a fragment, a user or a password.',
     '- 3: the server cannot be reached.',
     '- 4: no token, the token was refused, or the config file, the local server\'s record or its token file was refused (open to others, or not what it should hold).',
-    '- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say).',
+    '- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say). `panes ls` and `panes rm` also exit 5 for a 405 or a `no route` 404 from the server.',
     '- 8: the run waits on a person: a question, its spend cap, a stopped turn, or a paused workflow. stderr says what to run next.',
     '',
     '## A report on a schedule',

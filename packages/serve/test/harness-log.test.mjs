@@ -102,3 +102,14 @@ test("an array item past the first is serialized through its own toJSON before t
   assert.deepEqual(JSON.parse(lines[0]).items, [{ said: "it gave [redacted]" }, { said: "it gave [redacted]" }], "each item is what its toJSON gives, cut");
   for (const form of [awkward, JSON.stringify(awkward).slice(1, -1)]) assert.ok(!lines[0].includes(form), `${form} is not in the line`);
 });
+
+test("a run's redactors handed to its harness's log cut what they hold too, in a field, its name and the message, after the environment's keys", () => {
+  const lines = [];
+  const held = `held-${"front-token"}-0123456789`;
+  const env = { OPENAI_API_KEY: `not-a-secret-${"model-key"}` };
+  const redact = (text) => text.replaceAll(held, "[redacted]");
+  harnessLog("codex", env, (line) => lines.push(line), redact)(`codex: stdout noise ${held}`, { line: `the token is ${held}`, [held]: env.OPENAI_API_KEY });
+  const said = JSON.parse(lines[0]);
+  assert.deepEqual([said.message, said.line, said["[redacted]"]], ["codex: stdout noise [redacted]", "the token is [redacted]", "[redacted]"]);
+  for (const value of [held, env.OPENAI_API_KEY]) assert.ok(!lines[0].includes(value), `${value} is not in the line`);
+});

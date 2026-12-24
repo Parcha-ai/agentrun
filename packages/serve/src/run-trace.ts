@@ -18,12 +18,12 @@ import { type ApprovalAnswer, answersOf, asksOf, WITHHELD_SIGN_IN } from "./run-
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { costIsBooked } from "./runner/metrics.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
-import { isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
+import { childrenOf, isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
 import { type LearnedNode, learnedCallEntries } from "./learned-nodes.js";
 import { LEARNED_WORKFLOW_TOOL } from "./learned-workflow.js";
 import { FAL_TOOL } from "./fal-gateway-models.js";
 import type { Store } from "./store/store.js";
-import { answeredRequests, type EntryLike, type TimelineEvent } from "./timeline/index.js";
+import { answeredRequests, type EntryLike, isPersonShellRow, type TimelineEvent } from "./timeline/index.js";
 
 /** The most spans one read serves: the run's first, in the order they started. `dropped` counts the rest. */
 export const TRACE_SPANS_MAX = 2_000;
@@ -144,8 +144,10 @@ export function traceApprovals(entries: readonly { kind?: string; data?: unknown
  *  a row's, cut already. `approvals`: what came of each call that asked for one (traceApprovals): how such a call ended
  *  is read from there, never from its rows, which the Timeline rewords while it waits. `decisions`: a workflow run's
  *  decision receipts (store-reads/decisions.ts), each a model request of its own: a judge's, a route's, a verify's. */
-export function traceSpans(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: { redact?: (text: string) => string; approvals?: TraceApprovals; decisions?: readonly Record<string, unknown>[] } = {}): Pick<RunTrace, "model_requests" | "spans" | "dropped"> {
+export function traceSpans(given: readonly TimelineEvent[], entries: readonly EntryLike[], options: { redact?: (text: string) => string; approvals?: TraceApprovals; decisions?: readonly Record<string, unknown>[] } = {}): Pick<RunTrace, "model_requests" | "spans" | "dropped"> {
   const said = (text: string) => (options.redact ? options.redact(text) : text);
+  // A person's own command (isPersonShellRow) is no span of the run's: no request, call or charge of its model's.
+  const rows = given.filter((row) => !isPersonShellRow(row));
   const cli = isCliRecord(entries);
   const booked = costIsBooked(entries, cli);
   // A CLI harness's messages are no requests: its requests are its booking's (cliRequests), each with its own times.
@@ -216,9 +218,11 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
   // until it is booked.
   const booking = bookedRequests(entries);
   const cliRequests = cli ? booking.filter((request) => request.host === undefined) : [];
+  const childs = childrenOf(entries);
   for (const request of cliRequests) {
+    const child = request.child === undefined ? undefined : childs.get(request.child)?.facts.conversation;
     spans.push({
-      at: request.at, id: `m:${keyOf(request.conv, `r${request.turn}`)}`, kind: "model", parent_id: null, name: said(request.model), agent_label: null,
+      at: request.at, id: `m:${keyOf(request.conv, `r${request.turn}`)}`, kind: "model", parent_id: (child !== undefined && startedBy.get(child)) || null, name: said(request.model), agent_label: (child !== undefined && labels.get(child)) || null,
       started_at: iso(request.at)!, ended_at: request.end === undefined ? null : iso(request.end) ?? null, status: request.status,
       stop_reason: request.status === "failed" ? "error" : request.status === "interrupted" ? "aborted" : null,
       tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
@@ -421,14 +425,15 @@ function learnedNodesOf(entries: readonly EntryLike[]): Map<string, LearnedNode[
   return out;
 }
 
-type BookedRequest = { conv: number; turn: number; model: string; host?: string; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
+/** `child`: the sub-agent of the harness's own that asked it (its id), where one did. */
+type BookedRequest = { child?: string; conv: number; turn: number; model: string; host?: string; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
 
 /** A run's model requests from its booking's records (run-adapters runner.ts: `runner.request` when a request left,
  *  `runner.turn` once it was booked), booked, in the order they left: the session's model's own, and each the host sent
  *  beside them under a side key (`host`, its label: a learned workflow's model node, a grader). Its cost is what the
  *  run was charged for it (`bookedUsd`), else its price; a cut one's is not known (booked at its hold, a bound). */
 function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
-  const sent = new Map<string, { conv: number; turn: number; model: string; host?: string; at: number }>();
+  const sent = new Map<string, { child?: string; conv: number; turn: number; model: string; host?: string; at: number }>();
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     const d = obj(entry.data) ?? {};
@@ -441,7 +446,7 @@ function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
     const host = typeof d.host === "string" && d.host ? d.host : undefined;
     if (host === undefined && (d.side === true || d.host !== undefined)) continue;
     const conv = entry.conversationId ?? 0;
-    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, ...(host === undefined ? {} : { host }), at });
+    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, ...(host === undefined ? {} : { host }), ...(typeof d.conversation === "string" ? { child: d.conversation } : {}), at });
   }
   const booked: BookedRequest[] = [];
   for (const entry of entries) {

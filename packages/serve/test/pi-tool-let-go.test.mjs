@@ -61,7 +61,7 @@ async function sessionWithCall(t) {
   const { piAdapter } = await import("../dist/runner/adapters/pi.js");
   const { heldRedactor } = await import("../dist/runner/redact.js");
   const installed = [];
-  const root = { id: 1, configure: async () => {}, submit: async () => { throw new Error("nothing is sent here"); }, abort: async () => {} };
+  const root = { id: 1, configure: async () => {}, entries: async () => ({ items: [] }), submit: async () => { throw new Error("nothing is sent here"); }, abort: async () => {} };
   const harness = { root: async () => root, conversation: async () => undefined, commit: async (read) => read({ submissionByRequest: () => undefined, entry: async () => undefined }), submission: async () => undefined, inspect: async () => ({ submissions: [] }), waitForIdle: async () => {} };
   const adapter = piAdapter({ run: { harness, registry: { install: (extension) => void installed.push(extension) }, setModels() {} }, redact: heldRedactor((text) => text), model: "claude-sonnet-5-5", provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" } });
   let out;

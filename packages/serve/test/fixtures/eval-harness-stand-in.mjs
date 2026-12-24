@@ -5,7 +5,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-export const PINS = { version: "0.3.286", platform: `${process.platform}-${process.arch}` };
+export const PINS = { version: "0.3.355", platform: `${process.platform}-${process.arch}` };
 
 /** The stand-in's tree, written whole into `dir`. */
 export function writeTree(dir, pins) {

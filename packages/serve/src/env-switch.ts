@@ -3,11 +3,14 @@
 
 /** The API-only profile (api-only.ts). */
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
+/** Several servers on one Postgres store (shared-store.ts). */
+export const SHARED_STORE_ENV = "AGENTRUN_SHARED_STORE";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */
 export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
-/** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
+/** Jev's ranking and picking off for the web tools (web-run.ts jevWebOf), whatever key the server holds: never the
+ *  safety check, but that under it an unset page guard is off (pageGuardFrom). */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
 
 const warned = new Set<string>();
@@ -24,9 +27,16 @@ function resultModeFrom(value: string | undefined, name: "AGENTRUN_RESULT_GUARD"
 export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_RESULT_GUARD, "AGENTRUN_RESULT_GUARD");
 export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_WEB_RESULT_GUARD, "AGENTRUN_WEB_RESULT_GUARD");
 
+/** Whether Jev is asked about MCP results under `env`: the one rule of the runner's check (mcp-run.ts resultGuardForClaim)
+ *  and of what the server says of it (decisions.ts resultInjectionRoute). The page guard has no say. Under
+ *  AGENTRUN_WEB_JEV_OFF, once the way to send TypeSafe nothing, only where AGENTRUN_RESULT_GUARD is set. */
+export const asksJevOfResults = (env: NodeJS.ProcessEnv): boolean => !webJevOff(env) || Boolean(env.AGENTRUN_RESULT_GUARD?.trim());
+
 /** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
 export function pageGuardFrom(env: NodeJS.ProcessEnv) {
-  const mode = env.AGENTRUN_PAGE_GUARD?.trim() || "shadow";
+  // AGENTRUN_WEB_JEV_OFF was once the way to send TypeSafe nothing: under it an unset guard stays off, so an upgrade
+  // never starts sending. A guard that is set wins.
+  const mode = env.AGENTRUN_PAGE_GUARD?.trim() || (webJevOff(env) ? "off" : "shadow");
   if (mode !== "off" && mode !== "warn" && mode !== "shadow" && mode !== "gate") throw new TypeError("AGENTRUN_PAGE_GUARD must be off, warn, shadow or gate");
   const raw = env.AGENTRUN_PAGE_GUARD_THRESHOLD?.trim();
   const threshold = raw ? Number(raw) : undefined;
@@ -46,9 +56,10 @@ const SWITCHES = {
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
   [API_ONLY_ENV]: ["serve the run API only", "the whole server"],
+  [SHARED_STORE_ENV]: ["serve beside the other servers of its Postgres store that set it", "the one server of its store"],
   [RUN_KEYS_ENV]: ["each run brings the tool keys this server does not hold"],
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],
-  [WEB_JEV_OFF_ENV]: ["the web tools run without Jev", "Jev ranks web_search's results where the server holds a TypeSafe key"],
+  [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
@@ -87,7 +98,7 @@ export function servesOthersWhy(env: NodeJS.ProcessEnv): string | undefined {
   return named ? `${named} is set` : undefined;
 }
 
-/** Whether Jev is off for the web tools under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;
+/** Whether Jev's ranking and picking are off under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;
  *  one met later (a runner's claim) reads as off, so a typo never turns Jev on. */
 export function webJevOff(env: NodeJS.ProcessEnv): boolean {
   try {

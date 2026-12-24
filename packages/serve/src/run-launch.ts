@@ -1,8 +1,11 @@
+import { turnRatesOf, type TurnRates } from "./turn-rates.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
+import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
+import { keptModelAccessOf, type ModelAccess, modelAccessBody } from "./model-access.js";
 // The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
 // to build the run spec with its input, placement, effort and spend cap.
 //
@@ -11,7 +14,6 @@ import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./le
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
 import type { HeldNetwork } from "./computer-network.js";
 import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
-import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
@@ -27,6 +29,7 @@ import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
+import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 
 /** What a run is launched with: everything its runner needs to build the run's spec at its claim, nothing derived later.
  *  The server writes it once at start; the runner reads it at each claim (its claim rebuilds the run from the store, this
@@ -61,6 +64,7 @@ export interface RunLaunch {
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
   readonly hostScope?: HostScope;
+  readonly turnRates?: TurnRates;
   readonly initialTurnId?: string;
   readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
@@ -96,6 +100,21 @@ export interface RunLaunch {
    *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
    *  Absent: no command is handed one. */
   readonly github?: "operator";
+  /** A model login its host supplies, which the run's model requests go on (RunCreate `model_access`, model-access.ts):
+   *  the host's connection and its generation, never a credential. Kept for the run: every turn and claim of it reads it,
+   *  and a claim refuses it where its runner cannot keep it (model-access.ts claimRefusal). Absent: the run's model goes
+   *  on a key, as ever. */
+  readonly modelAccess?: ModelAccess;
+  /** The run left its host's model login for a model key (model-access-move.ts): the message that moved it, the turn it
+   *  came after (a `completed_turn`) and when. Written with that message, in `model_access`'s place, and kept for good. */
+  readonly modelAccessMoved?: ModelAccessMoved;
+  /** Whether the run's harness may start sub-agents, and how many (RunCreate `subagents`, subagents-setting.ts): each field
+   *  it gives over its revision's and the server's default, resolved at each claim. Absent: the revision's, else the
+   *  server's. */
+  readonly subagents?: SubagentsSetting;
+  /** The server's sub-agents default when the run started (subagents-setting.ts serverSubagents): what a claim resolves the
+   *  run's and its revision's setting over, so a runner configured apart from the server follows the server's word. */
+  readonly subagentsDefault?: SubagentsSetting;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -117,6 +136,15 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** "open": its start's `egress` (RunCreate, a server token's alone: run-egress.ts), so its computer reaches the public
+   *  internet in place of `boxAllow` where its provider makes an open network (computer-deps.ts networkOf). Kept for the
+   *  run: every claim and turn of it reads it. Absent: `boxAllow`, as ever. */
+  readonly egress?: RunEgress;
+  /** An `egress` kept on the launch that this server does not read (a later server's value, or a damaged field:
+   *  run-egress.ts egressUnread), as it was kept. Never read as `egress`, nor as none: written back as it is (launchBody),
+   *  so a run made from this one (an audit's shadow, a replay) keeps it, and its claim refuses it as this one's does,
+   *  never widening a value narrower than the list to the list. */
+  readonly unreadEgress?: Json | null;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -194,8 +222,11 @@ export interface RunLaunch {
   readonly browserSends?: BrowserSendLimits;
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
-   *  attaching wakes it. */
-  readonly pane?: AttachCli;
+   *  attaching wakes it. Saved runs keep their CLI name even after the runner stops supporting it. */
+  readonly pane?: string;
+  /** EXPERIMENTAL (pane-names.ts): the pane's name, as its start's `pane_name` gave it. Absent: its start named none (the
+   *  store names it, Runs.create `pane`). Kept as `pane_name`. */
+  readonly paneName?: string;
   /** The pane's extra MCP servers as pinned at start. Credentials stay in the launch seal. */
   readonly paneMcpPin?: McpPin;
   /** The region the pane's computer check used when the launch disk does not record it. */
@@ -326,6 +357,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
+    ...(launch.turnRates && { turn_rates: launch.turnRates }),
     ...(launch.hostScope ? { host_scope: launch.hostScope } : {}),
     ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
@@ -344,6 +376,10 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
+    ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
+    ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
+    ...(launch.subagents ? { subagents: launch.subagents } : {}),
+    ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -353,6 +389,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
     ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
+    ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -371,6 +408,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
+    ...(launch.pane && launch.paneName ? { pane_name: launch.paneName } : {}),
     ...(launch.pane && launch.paneMcpPin ? { pane_mcp_pin: launch.paneMcpPin } : {}),
     ...(launch.pane && launch.paneDiskRegion ? { pane_disk_region: launch.paneDiskRegion } : {}),
   };
@@ -421,6 +459,7 @@ function panePin(value: unknown): value is McpPin {
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
   const hostScope = hostScopeOf(stored.host_scope);
+  const turnRates = turnRatesOf(stored.turn_rates);
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
@@ -445,11 +484,17 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (toolSettings === null) return undefined;
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
-  const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
+  const pane = stored.pane;
+  if (pane !== undefined && (typeof pane !== "string" || !pane)) return undefined;
   const paneMcpPin = stored.pane_mcp_pin;
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
+  // A model access kept that can't be read (a corrupt row, another version's) makes the whole launch unreadable: read as
+  // none, the run would go on a key in its host's login's place.
+  const modelAccess = keptModelAccessOf(stored.model_access);
+  if (stored.model_access !== undefined && !modelAccess) return undefined;
   return {
     input: stored.input,
+    ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
@@ -469,8 +514,13 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
+    ...(modelAccess ? { modelAccess } : {}),
+    ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),
+    ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
+    ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
-    ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
+    // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
+    ...(isObject(stored.plane) ? { plane: (modelAccess ? { ...stored.plane, jev: "off" } : stored.plane) as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
     ...(readLeftOut(stored.tools_left_out) ? { toolsLeftOut: readLeftOut(stored.tools_left_out)! } : {}),
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
@@ -478,6 +528,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
+    ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),
@@ -496,10 +547,22 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
+    ...(pane && typeof stored.pane_name === "string" && stored.pane_name ? { paneName: stored.pane_name } : {}),
     ...(paneMcpPin ? { paneMcpPin } : {}),
     ...(pane && typeof stored.pane_disk_region === "string" && stored.pane_disk_region ? { paneDiskRegion: stored.pane_disk_region } : {}),
   };
 }
+
+/** A run's move from its host's model login to a model key, as its launch keeps it. */
+export interface ModelAccessMoved {
+  readonly messageId: string;
+  readonly afterTurn: string;
+  readonly at: number;
+}
+/** `moved` as a launch body keeps it. */
+export const modelAccessMovedBody = (moved: ModelAccessMoved): Json => ({ message_id: moved.messageId, after_turn: moved.afterTurn, at: moved.at });
+const readModelAccessMoved = (value: unknown): ModelAccessMoved | undefined =>
+  isObject(value) && typeof value.message_id === "string" && typeof value.after_turn === "string" && typeof value.at === "number" ? { messageId: value.message_id, afterTurn: value.after_turn, at: value.at } : undefined;
 
 /** A launch's tool quotas as it keeps them (launchBody), else undefined (none kept), or null for ones that can't be read
  *  (a corrupt row, another version's): read as none, the run would call its tools unheld. Checked for shape alone: their

@@ -226,10 +226,14 @@ function FirstTrigger({ go, noAddress }: { go: (hash: string) => void; noAddress
 /** A schedule's raw cron line, the tooltip on its words; none for any other trigger. */
 const cronOf = (t: Trigger): string | undefined => (t.source.kind === "schedule" && "cron" in t.source ? t.source.cron : undefined);
 
+function deviceWhen(source: Extract<Trigger["source"], { kind: "device" }>): string {
+  return source.event === "sensor.reading" ? `Temperature crosses above ${source.above} °F` : "Double clap";
+}
+
 /** A schedule's line (scheduleLine: when it fires and its next time, or "Done · ran …" for a one time that ran) or a
  *  webhook's requests, then the agent it starts or the run it messages. */
 function whatWords(t: Trigger, agentName: (id: string) => string, now: number): string {
-  const when = t.source.kind === "schedule" ? scheduleLine(t.source, t.next_at, { instead: onceWords(onceState(t, now)), now }) : t.source.kind === "github" ? githubWhen(t.source) : t.source.kind === "composio" ? composioWhen(t.source) : t.source.kind === "email" ? emailWhen(t.source) : t.source.kind === "feed" ? feedWhen(t.source) : hookWhen(t.source);
+  const when = t.source.kind === "schedule" ? scheduleLine(t.source, t.next_at, { instead: onceWords(onceState(t, now)), now }) : t.source.kind === "github" ? githubWhen(t.source) : t.source.kind === "composio" ? composioWhen(t.source) : t.source.kind === "email" ? emailWhen(t.source) : t.source.kind === "feed" ? feedWhen(t.source) : t.source.kind === "device" ? `${deviceWhen(t.source)} on ${t.source.computer}` : hookWhen(t.source);
   return `${when} · ${t.target.kind === "start_run" ? agentName(t.target.agent_id) || t.target.agent_id : `messages run ${runLabel(t.target.run_id)}`}`;
 }
 
@@ -350,8 +354,9 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   const feed = isFeedTrigger(trigger) ? trigger : null;
   // An email trigger: the account and mailbox it watches, how often, its last check, its filter; no editor here.
   const mail = isEmailTrigger(trigger) ? trigger : null;
-  if (!hook && !gh && !app && !feed && !mail && !isScheduleTrigger(trigger)) return <NotASchedule />;
-  const runs = trigger as Schedule | WebhookTrigger | GitHubTrigger | ComposioTrigger | FeedTrigger | EmailTrigger;
+  const device = (trigger.source.kind === "device") && trigger.target.kind === "start_run" ? trigger.source : null;
+  if (!device && !hook && !gh && !app && !feed && !mail && !isScheduleTrigger(trigger)) return <NotASchedule />;
+  const runs = trigger as Trigger & { target: Extract<Trigger["target"], { kind: "start_run" }> };
   // A one-time schedule whose time has passed: Done with when it ran (a started firing of its own time, the server's word:
   // nothing to resume), or that its time passed. Resume stays unless the server says it ran: the browser's clock alone
   // may run ahead of the server's.
@@ -411,11 +416,11 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
       <div className="mt-3 flex flex-wrap items-start gap-x-6 gap-y-3">
         <div className="min-w-0 grow basis-64">
           <h1 className="flex flex-wrap items-center gap-2 break-words text-2xl font-semibold leading-tight">{trigger.name}{!trigger.enabled && !done && <OffChip trigger={trigger} />}</h1>
-          <p className="mt-2 break-words font-mono text-small text-muted-foreground">{hook ? `Webhook · ${hookWhen(hook.source)}` : gh ? `GitHub · ${githubWhen(gh.source)}` : app ? `App · ${composioWhen(app.source)}` : feed ? `Feed · ${feedWhen(feed.source)}` : mail ? `Email · ${emailWhen(mail.source)}` : <span title={cronOf(trigger)}>{scheduleLine(runs.source as Schedule["source"], trigger.next_at, { instead: onceWords(done), now: now() })}</span>}</p>
+          <p className="mt-2 break-words font-mono text-small text-muted-foreground">{hook ? `Webhook · ${hookWhen(hook.source)}` : gh ? `GitHub · ${githubWhen(gh.source)}` : app ? `App · ${composioWhen(app.source)}` : feed ? `Feed · ${feedWhen(feed.source)}` : mail ? `Email · ${emailWhen(mail.source)}` : device ? `${TRIGGER_KINDS[device.kind].label} · ${deviceWhen(device)}` : <span title={cronOf(trigger)}>{scheduleLine(runs.source as Schedule["source"], trigger.next_at, { instead: onceWords(done), now: now() })}</span>}</p>
         </div>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {!(done && "ran" in done) && <Button size="sm" onClick={() => void toggle()} disabled={busy !== null}>{trigger.enabled ? <><Pause aria-hidden /> Pause</> : <><Play aria-hidden /> Resume</>}</Button>}
-          {!mail && <Button size="sm" onClick={() => go(`${hashOf(id)}/edit`)}><Pencil aria-hidden /> {hook || gh || app ? "Edit filter" : feed ? "Edit feed" : "Edit"}</Button>}
+          {!device && !mail && <Button size="sm" onClick={() => go(`${hashOf(id)}/edit`)}><Pencil aria-hidden /> {hook || gh || app ? "Edit filter" : feed ? "Edit feed" : "Edit"}</Button>}
           {hook && stream && (!settingSecret ? <Button size="sm" onClick={() => setSettingSecret(true)} disabled={busy !== null || renewing}><KeyRound aria-hidden /> Set secret</Button> : (
             <form className="flex flex-wrap items-center gap-2" aria-label="Stream's signing secret" onSubmit={(e) => { e.preventDefault(); void giveSecret(); }}>
               <Input name="stream-secret" type="password" autoComplete="off" spellCheck={false} aria-label="Stream's signing secret" placeholder="swh_…" className="w-64" value={streamSecret} onChange={(e) => setStreamSecret(e.target.value)} />
@@ -437,7 +442,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
               <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Keep</Button>
             </span>
           )}
-          <Button size="sm" variant="solid" onClick={() => void runNow()} disabled={busy === "fire"}><Zap aria-hidden /> {busy === "fire" ? "Starting" : "Run now"}</Button>
+          {!device && <Button size="sm" variant="solid" onClick={() => void runNow()} disabled={busy === "fire"}><Zap aria-hidden /> {busy === "fire" ? "Starting" : "Run now"}</Button>}
         </div>
       </div>
       {disabledWords(trigger, failuresToPause) && (
@@ -496,6 +501,8 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
           <dt className="caps text-label text-muted-foreground">Read</dt><dd>Every {span(mail.source.every_s)}</dd>
           <dt className="caps text-label text-muted-foreground">Accepts</dt>
           <dd className="min-w-0 break-words">{mail.source.accept?.length ? <ul className="space-y-1 font-mono text-small">{mail.source.accept.map((a, i) => <li key={i}>{acceptWords(a)}</li>)}</ul> : "Every new message"}</dd>
+        </> : device ? <>
+          <dt className="caps text-label text-muted-foreground">Device</dt><dd className="break-words font-mono">{device.computer}</dd>
         </> : <>
           <dt className="caps text-label text-muted-foreground">While a run is going</dt><dd>The next time is skipped.</dd>
         </>}

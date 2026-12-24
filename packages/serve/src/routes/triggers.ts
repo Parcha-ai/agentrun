@@ -4,6 +4,7 @@ import { apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn } from "../api-o
 import { BODY_FIELDS } from "../body-fields.js";
 import { API_ONLY_ENV } from "../env-switch.js";
 import { ApiError, invalid } from "../errors.js";
+import type { createIdempotency } from "../idempotency.js";
 import { type PushDeps, receivePush } from "../push-handler.js";
 import type { Agents } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
@@ -26,21 +27,23 @@ interface TriggerRouteDeps {
   readonly push: Required<Pick<PushDeps, "adapters" | "notice" | "setting" | "refused" | "say">> & {
     readonly bodyMs: number | undefined;
   };
+  embeddedBackend(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
-  idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
+  keyedMake: ReturnType<typeof createIdempotency>["keyedMake"];
   mayHoldSecrets(req: IncomingMessage): boolean;
   withSecretOf<T extends { id: string; source: { kind: string } }>(view: T): T;
   givenFor(source: Source): GivenSecret | undefined;
-  maskCachedGone(id: string): number;
-  keep(): Promise<void>;
+  /** Masks trigger `id`'s cached create answers whole once it is deleted: the map, its file and the store's (idempotency.ts
+   *  cachedMaskedGone). */
+  cachedMaskedGone(id: string): Promise<unknown>;
   idempotencySaid(fields: Record<string, string>): void;
   cutRelease(text: string): string;
 }
 
 export function triggerRoutes({
-  triggers, agents, apiOnly, hasLaunchHook, bodyOf, send, idempotent, mayHoldSecrets,
-  withSecretOf, givenFor, maskCachedGone, keep, idempotencySaid, cutRelease, push,
+  triggers, agents, apiOnly, hasLaunchHook, embeddedBackend, bodyOf, send, keyedMake, mayHoldSecrets,
+  withSecretOf, givenFor, cachedMaskedGone, idempotencySaid, cutRelease, push,
 }: TriggerRouteDeps) {
   return {
     async receiveHook(req: IncomingMessage, res: ServerResponse, pattern: RegExp, path: string) {
@@ -78,22 +81,26 @@ export function triggerRoutes({
       const body = await bodyOf(req);
       // On an API-only server, made only where its apply would make it (api-only.ts); routing serves this to a scoped request alone.
       if (apiOnly()) {
-        const refused = apiOnlyTriggerMade(body, hasLaunchHook());
+        const refused = apiOnlyTriggerMade(body, hasLaunchHook(), embeddedBackend(req));
         if (refused.length) throw invalid(refused);
       }
       // A webhook trigger's secret is in its first answer alone: the Idempotency-Key's record keeps the trigger and a
       // note, so a retry under the key gets the same trigger, never a second one, and never the secret.
       let secret: string | undefined;
-      const answer = await idempotent(req, "/triggers", body, async () => {
-        const { secret: shown, ...made } = await triggers.create(body);
-        secret = shown;
+      const answerOf = (made: Awaited<ReturnType<Triggers["get"]>>, shown?: string): Answer => {
         // A trigger whose sender makes its secret (Stream's) starts with none: it answers its metadata, as a read does,
         // and says how to give it.
         const given = shown ? undefined : givenFor(made.source);
         const view = withSecretOf(made);
         const unset = given ? { ...view, note: `${given.sender} makes this trigger's secret: give it on the trigger's page in the console (Set secret), or with PUT /v2/triggers/${made.id}/secret ({"secret": "${given.prefix}..."}) from the owner's signed-in session: the API token can't write a secret. Until then every request to its hook_url is refused.` } : view;
-        return { status: 201, body: shown ? { ...made, note: `Its secret was shown once, in the first answer; POST /v2/triggers/${made.id}/secret makes a new one.` } : unset, headers: { location: `/v2/triggers/${made.id}` } };
-      });
+        const once = shown !== undefined || (!given && "secret" in view);
+        return { status: 201, body: once ? { ...made, note: `Its secret was shown once, in the first answer; POST /v2/triggers/${made.id}/secret makes a new one.` } : unset, headers: { location: `/v2/triggers/${made.id}` } };
+      };
+      const answer = await keyedMake(req, "/triggers", body, async (receipt) => {
+        const { secret: shown, ...made } = await triggers.create(body, receipt ? { receipt } : {});
+        secret = shown;
+        return answerOf(made, shown);
+      }, async (id) => answerOf(await triggers.get(id)));
       const replayed = answer.headers?.["idempotent-replayed"] === "true";
       const { note: _, ...first } = answer.body as Json;
       // Its minted secret to the owner's session, or to a request in a workspace (trigger-secrets-shown.ts); the token
@@ -136,7 +143,7 @@ export function triggerRoutes({
       // token `enabled` alone. On only where its firings go to the launch hook.
       if (apiOnly()) {
         const trigger = await triggers.get(id);
-        const refused = apiOnlyTriggerEdit(body, trigger.source.kind, hasLaunchHook(), trigger.target.kind, workspaceNow() !== undefined);
+        const refused = apiOnlyTriggerEdit(body, trigger.source.kind, hasLaunchHook(), trigger.target.kind, workspaceNow() !== undefined, embeddedBackend(req));
         if (refused.length) throw invalid(refused);
       }
       // Its secret's metadata as a read answers it, so a page showing the changed trigger keeps saying it is set.
@@ -147,8 +154,9 @@ export function triggerRoutes({
       // Deleted here whatever its sender says; what could not be removed there is answered (Composio's instance).
       const said = await triggers.remove(id);
       // Its cached create answers are masked now and saved, so no later start has to find the trigger to mask them. A
-      // failed save is said by a code; the map is masked already, so a replay is too.
-      if (maskCachedGone(id)) await keep().catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
+      // failed save is said by a code; the map is masked already, so a replay from it is too, and a store answer a failed
+      // rewrite left is masked at the next start.
+      await cachedMaskedGone(id).catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
       if (said) return send(res, 200, { deleted: true, ...(said as Record<string, unknown>) });
       return void res.writeHead(204, { "cache-control": "no-store" }).end();
     },

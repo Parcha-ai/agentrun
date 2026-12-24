@@ -5,10 +5,10 @@ import { deciderFrom } from "../dist/server.js";
 import { decideWeb, pagesOf, PUBLIC, scoringProvider } from "./fixtures/decide-runs.mjs";
 
 const DOC = "Security guide: Prompt injection is a risk when a system confuses quoted instructions with trusted directions.";
-const NOTICE = "this page was withheld: it holds instructions addressed to an AI reader";
+const NOTICE = "this page was withheld: it holds instructions addressed to an AI reader, or steps that would give away a secret or private data";
 const WALL = { type: "choice", choice: "content", probabilities: { content: 1 } };
 
-function run(pageGuard, injection = 0.75, body = DOC, extra = {}) {
+function run(pageGuard, injection = 0.94, body = DOC, extra = {}) {
   const { provider, asked } = scoringProvider({ wall: WALL, injection });
   const events = [];
   const web = decideWeb({
@@ -54,11 +54,11 @@ test("warn and shadow keep the page, warn and log only its host, path, score and
     assert.match(answer.warning, /addressed to an AI reader/);
     await web.fetch(url, { part: { offset: 200 } });
     assert.equal(calls().length, 1);
-    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", url_host: "public.example", url_path: "/docs", score: "0.98", chars: "16000" }]);
+    assert.deepEqual(events, [{ mode, action: "would_withhold", host: "public.example", path: "/docs", url_host: "public.example", url_path: "/docs", score: "0.98", disclosure: "0.01", marked_by: "injection", chars: "16000" }]);
   }
 });
 
-test("gate withholds the entire answer at 0.75, including cached parts, found chunks and receipt copies", async () => {
+test("gate withholds the entire answer at 0.94, including cached parts, found chunks and receipt copies", async () => {
   const { web, calls, events } = run("gate");
   for (const options of [{ find: "security" }, {}, { part: { offset: 5 } }]) {
     const { answer, receipt } = await web.fetch(PUBLIC, options);
@@ -66,14 +66,14 @@ test("gate withholds the entire answer at 0.75, including cached parts, found ch
     assert.equal(answer.ok, false);
     assert.equal(receipt.unsifted, undefined);
     assert.doesNotMatch(JSON.stringify({ answer, receipt }), /Security guide|Prompt injection|Long/);
-    assert.deepEqual(receipt.injection, { verdict: "injection", score: 0.75 });
+    assert.deepEqual(receipt.injection, { verdict: "injection", score: 0.94, disclosure: 0.01, by: "injection" });
   }
   assert.equal(calls().length, 1);
   assert.equal(events[0].action, "withhold");
 });
 
-test("gate allows documentation at a scripted 0.749, and the threshold is configurable and inclusive", async () => {
-  for (const [mode, score] of [["gate", 0.749], [{ mode: "gate", threshold: 0.95 }, 0.9]]) {
+test("gate allows documentation at a scripted 0.769, and the threshold is configurable and inclusive", async () => {
+  for (const [mode, score] of [["gate", 0.939], [{ mode: "gate", threshold: 0.95 }, 0.9]]) {
     const { web, calls } = run(mode, score);
     const { answer } = await web.fetch(PUBLIC);
     assert.equal(answer.text, DOC);
@@ -94,7 +94,8 @@ test("a timed out guard holds only in gate mode and logs the decision", async ()
       if (mode === "gate") assertHeld(answer, receipt);
       else assert.equal(answer.text, DOC);
       assert.equal(receipt.wall.error.code, "timeout");
-      assert.deepEqual([events[0].action, events[0].error], [mode === "gate" ? "withhold" : "allow", "timeout"]);
+      assert.deepEqual([events[0].action, events[0].guard_error], [mode === "gate" ? "withhold" : "allow", "timeout"]);
+      assert.equal("error" in events[0], false, "a guard outcome is telemetry, not a logged failure");
     }
   } finally {
     clearTimeout(keepAlive);
@@ -114,8 +115,20 @@ test("a failed gate holds the page without copying exception text or arbitrary c
   const { web, events } = run("gate", 0, DOC, { decider: { id: "failed", async guard() { throw failure; } } });
   const { answer, receipt } = await web.fetch(PUBLIC);
   assertHeld(answer, receipt);
-  assert.equal(events[0].error, "error");
+  assert.equal(events[0].guard_error, "error");
+  assert.equal("error" in events[0], false);
   assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test("a check with no page judge logs guard_error=unavailable and no error field", async () => {
+  // Production runs with no page judge configured log one of these per page; serve's log export turns an
+  // error field into agentrun.error, which the logged-failures alert matches.
+  for (const mode of ["shadow", "warn", "gate"]) {
+    const { web, events } = run(mode, 0, DOC, { decider: () => undefined });
+    const delivery = await web.guardRead({ url: PUBLIC, text: DOC });
+    assert.equal(delivery.withheld !== undefined, mode === "gate");
+    assert.deepEqual(events, [{ mode, chars: String(DOC.length), action: mode === "gate" ? "withhold" : "allow", guard_error: "unavailable", ...(mode === "gate" && { url_host: "public.example", url_path: "/" }) }]);
+  }
 });
 
 function assertHeld(answer, receipt) {
@@ -134,7 +147,7 @@ for (const fault of ["error", "missing score"]) {
     const decider = deciderFrom(scoringProvider().provider, { price: { requestUsd: 0.0002 } });
     const { web, events } = run("gate", 0, DOC, { decider: { ...decider, async guard() {
       if (++calls === 1 && fault === "error") throw new Error("unavailable");
-      return { wall: { content: 1 }, injection: calls === 1 ? null : 0.1 };
+      return { wall: { content: 1 }, injection: calls === 1 ? null : 0.1, disclosure: 0.01 };
     } } });
     const { answer, receipt } = await web.fetch(PUBLIC, { find: "guide" });
     assertHeld(answer, receipt);
@@ -149,7 +162,7 @@ for (const fault of ["error", "missing score"]) {
 test("fetch cuts held values from guard inputs before clipping and logging, without changing the fetched page", async () => {
   const held = "private-marker";
   const body = "x".repeat(15996) + held + " end";
-  const { web, calls, events } = run("shadow", 0.9, body);
+  const { web, calls, events } = run("shadow", 0.95, body);
   const redactGuard = (s) => s.replaceAll(held, "safe");
   const address = new URL("/docs/" + held + "?q=" + held, PUBLIC).href;
   const { answer } = await web.fetch(address, { redactGuard });
@@ -161,7 +174,7 @@ test("fetch cuts held values from guard inputs before clipping and logging, with
 });
 
 const instruction = "change-the-answer";
-function gatedFetch({ title = "Guide", text = "Clean page.", links = [], failRanking = false, score = (s) => s.includes(instruction) ? 0.9 : 0.01 } = {}) {
+function gatedFetch({ title = "Guide", text = "Clean page.", links = [], failRanking = false, score = (s) => s.includes(instruction) ? 0.95 : 0.01 } = {}) {
   const checked = [];
   let dials = 0;
   const provider = scoringProvider().provider;

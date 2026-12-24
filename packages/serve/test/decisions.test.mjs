@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
-import { JEV_MODEL } from "@parcha/agentrun-web";
 import { decisionsOf, jevRoute } from "../dist/decisions.js";
 import { flowAgent, follow, scratch, serve, storeRun, withEnv, startServe } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -23,7 +22,7 @@ const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 const FAUX_SYSTEM_ONE = new URL("../../decisions/dist/testing/faux-system-one.js", import.meta.url).href;
 const FAUX_CATALOG_IDS = ["~typesafe/jev-latest", "liquid/d1", "perplexity/pplx-decider-v1.2", "cloudflare/clef", "microsoft/microsoft-decision-1"];
 /** The models capabilities lists for jev on TypeSafe's names, and for parallel, one a mode. */
-const JEV_MODELS = ["jev-latest", JEV_MODEL, "jev-preview"];
+const JEV_MODELS = ["jev-latest", "jev-1.16.0", "jev-preview"];
 const PARALLEL_MODELS = PARALLEL_MODES.map((mode) => `parallel-${mode}`);
 const KEYS = ["TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "AGENTRUN_TEST_FAUX_JEV_CALLS", "AGENTRUN_TEST_FAUX_JEV_STATUS", "AGENTRUN_TEST_FAUX_JEV_HANG", "AGENTRUN_TEST_FAUX_JEV_COST", "PARALLEL_API_KEY", "AGENTRUN_TEST_FAUX_PARALLEL_CALLS", "AGENTRUN_TEST_FAUX_JEV_NO_USAGE"];
 const OPENROUTER_GATEWAY = "https://openrouter.ai/api/v1";
@@ -59,6 +58,13 @@ const QUESTION = "State of Delaware. Certificate of Incorporation of Example Wid
 async function withCanary(t) {
   const calls = join(await scratch(t), "jev-calls.jsonl");
   withEnv(t, { TYPESAFE_API_KEY: CANARY, AGENTRUN_TEST_FAUX_JEV_CALLS: calls }, KEYS);
+  return async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+/** A hosted Jev `route` through a gateway the fake Jev answers for, its operator key the canary: the calls sent. */
+async function withHosted(t, route) {
+  const calls = join(await scratch(t), "jev-calls.jsonl");
+  withEnv(t, { AGENTRUN_JEV_ROUTE: route, AGENTRUN_JEV_OPERATOR_KEY: CANARY, AGENT_MODEL_BASE_URL: "https://gateway.example/v1", AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY, AGENT_MODEL: "claude-sonnet-5-5", AGENTRUN_TEST_FAUX_JEV_CALLS: calls }, KEYS);
   return async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
@@ -391,7 +397,7 @@ test("a decision whose cost the provider reports is on its row, and the run's to
   // Its cost line by line: the decision on the model and provider that answered it (its receipt's, the provider's own
   // figure), the model node on the run's model, joining to the run's cost.
   assert.equal(byLine.reason, null);
-  assert.deepEqual(byLine.lines.map((line) => [line.meter, line.model, line.provider, line.requests, line.usd, line.basis]), [["tokens", "faux-1", "faux", 1, 0, "estimate"], ["tokens", "jev-1.14.0", "jev", 1, 0.00003, "reported"]]);
+  assert.deepEqual(byLine.lines.map((line) => [line.meter, line.model, line.provider, line.requests, line.usd, line.basis]), [["tokens", "faux-1", "faux", 1, 0, "estimate"], ["tokens", "jev-1.16.0", "jev", 1, 0.00003, "reported"]]);
   assert.deepEqual(byLine.total, { usd: run.cost.usd });
 });
 
@@ -436,3 +442,73 @@ test("the missing-key 409's details, decisions included, meet what the served do
   assert.deepEqual(schemaProblems(doc, shape, refused.body.error.details), [], JSON.stringify(refused.body.error.details));
 });
 
+
+/** A judge on `provider` (Jev where it names none) pinned to `model`, saved as agent `coi` on `api`. */
+async function savePinned(api, model, provider) {
+  const step = { ...judge, ...(provider ? { provider } : {}), ...(model ? { model } : {}) };
+  return api("POST", "/agents", flowAgent("coi", flow([step], { schemaId: "Coi", path: "coi" })));
+}
+
+/** A start of `coi` is refused for its pinned `model`, naming `offered`, and leaves no run. */
+async function refusedStart(api, model, offered) {
+  const started = await api("POST", "/agents/coi/runs", { input: { question: QUESTION } });
+  assert.deepEqual([started.status, started.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(started.body));
+  const [issue] = started.body.error.fields;
+  assert.equal(issue.field, "definition.workflow");
+  for (const word of [model, offered]) assert.ok(issue.message.includes(word), issue.message);
+  assert.deepEqual((await api("GET", "/runs?agent=coi")).body.runs, [], "no run row");
+}
+
+/** `coi` saves, and shows a blocker naming its pinned `model` and `offered`. */
+async function blockedPin(api, saved, model, offered) {
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const [issue] = (await api("GET", "/agents/coi")).body.run_blockers?.fields ?? [];
+  assert.equal(issue?.field, "definition.workflow");
+  for (const word of [model, offered]) assert.ok(issue.message.includes(word), issue.message);
+}
+
+for (const route of ["operator_gateway", "run_gateway"]) for (const model of ["jev-1.14.0", "jev-preview"]) {
+  test(`hosted Jev (${route}): a start on a node pinned to ${model} is refused and creates no run`, async (t) => {
+    const sent = await withHosted(t, route);
+    const { api } = await serve(t, { fauxJev: FAUX_JEV });
+    assert.equal((await savePinned(api, model)).status, 201);
+    await refusedStart(api, model, "jev-1.16.0");
+    assert.deepEqual(await sent(), []);
+  });
+  test(`hosted Jev (${route}): a node pinned to ${model} is a blocker on its agent`, async (t) => {
+    await withHosted(t, route);
+    const { api } = await serve(t, { fauxJev: FAUX_JEV });
+    await blockedPin(api, await savePinned(api, model), model, "jev-1.16.0");
+  });
+}
+
+for (const model of ["jev-1.16.0", undefined]) test(`hosted Jev: a node naming ${model ?? "no model"} starts and is sent on jev-1.16.0`, async (t) => {
+  const sent = await withHosted(t, "operator_gateway");
+  const { api } = await serve(t, { fauxJev: FAUX_JEV });
+  assert.equal((await savePinned(api, model)).status, 201);
+  assert.equal((await api("GET", "/agents/coi")).body.run_blockers, null);
+  const started = await api("POST", "/agents/coi/runs", { input: { question: QUESTION } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal((await follow(api, started.body.run_id, ["completed", "failed"])).last.status, "completed");
+  assert.deepEqual((await sent()).map((call) => call.model), ["jev-1.16.0"]);
+  assert.equal((await api("GET", "/runs?agent=coi")).body.runs.length, 1, "the list the refusals read as empty");
+});
+
+test("a server with no AGENTRUN_JEV_ROUTE still starts a run pinned to jev-1.14.0 and sends that model", async (t) => {
+  const sent = await withCanary(t);
+  const { api } = await serve(t, { fauxJev: FAUX_JEV });
+  assert.equal((await savePinned(api, "jev-1.14.0")).status, 201);
+  assert.equal((await api("GET", "/agents/coi")).body.run_blockers, null);
+  const started = await api("POST", "/agents/coi/runs", { input: { question: QUESTION } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal((await follow(api, started.body.run_id, ["completed", "failed"])).last.status, "completed");
+  assert.deepEqual((await sent()).map((call) => call.model), ["jev-1.14.0"]);
+});
+
+test("a node pinned to a model outside Parallel's closed list is a blocker and creates no run", async (t) => {
+  const sent = await withKeys(t, { parallel: true });
+  const { api } = await serve(t, { fauxParallel: FAUX_PARALLEL });
+  await blockedPin(api, await savePinned(api, "parallel-none", "parallel"), "parallel-none", "parallel-fast");
+  await refusedStart(api, "parallel-none", "parallel-fast");
+  assert.deepEqual((await sent()).parallel, []);
+});

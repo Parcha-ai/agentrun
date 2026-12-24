@@ -17,6 +17,9 @@ interface LiveViewDeps {
   ownerSignedIn(req: IncomingMessage): boolean;
   sessionValid(value: string): boolean;
   runOver(id: string): Promise<boolean>;
+  /** Why a live view's socket is refused the owner's session (runs-over-store.ts openRunStatus): its run's computer has
+   *  open egress, which a server token alone drives, or its launch cannot be read now. Undefined: it may go on. */
+  openRunStatus(id: string): Promise<string | undefined>;
   moment(id: string): Promise<{ readonly id: string } | undefined>;
   viewerFor(id: string, rest: string): Promise<LiveHandover | undefined>;
   viewerById(id: string, viewer: string): Promise<LiveHandover | undefined>;
@@ -96,6 +99,13 @@ export function liveViewRoutes(deps: LiveViewDeps) {
       if (deps.apiOnly) {
         const admitted = await liveAdmits(req, viewing[1]!, { socket: true });
         if ("error" in admitted) return (authFailed(raw, admitted.reason), deny(admitted.error.code === "unauthenticated" ? "401 Unauthorized" : "403 Forbidden"));
+      }
+      // A viewer drives the computer once taken over: on a run whose computer has open egress, not the owner's session's to
+      // open (runs-over-store.ts openRunStatus). API-only, a viewer credential is minted by a server token alone (POST
+      // computer/viewer, routeOf's OPEN_RUN_DRIVES), so it needs no check here.
+      if (!deps.apiOnly) {
+        const refused = await deps.openRunStatus(viewing[1]!);
+        if (refused) return deny(refused);
       }
       const run = ID.test(viewing[1]!) ? await moment(viewing[1]!) : undefined;
       // The run's live viewer from the store (the runner's browser/computer tool wrote it under its claim): none for a run no

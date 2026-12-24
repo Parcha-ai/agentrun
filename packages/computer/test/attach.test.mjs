@@ -116,6 +116,37 @@ test("a second socket from the same computer replaces the first", async () => {
 	driver.close();
 });
 
+test("a Wasm reconnect cannot switch the paired device between simulation and hardware", async () => {
+	class Board extends FakeUiDriver {
+		constructor(simulated) {
+			super();
+			this.simulated = simulated;
+		}
+		hello() {
+			return { protocol: "0.3", version: "1", kind: "embedded", os: "esp-idf", arch: "xtensa", groups: ["wasm"],
+				features: { "wasm.simulated": this.simulated } };
+		}
+	}
+	for (const [simulated, sameMode] of [[true, true], [undefined, false], [false, undefined]]) {
+		const hub = new AttachHub();
+		const original = new Board(simulated);
+		const paired = pairedFor(original);
+		const first = await dial(hub, paired, original);
+		assert.equal(first.accepted.ok, true);
+		const run = hub.connection(paired.id);
+		const changed = await dial(hub, paired, new Board(!simulated));
+		assert.equal(changed.accepted.ok, false);
+		assert.equal(changed.serve.closed.code, ATTACH_CLOSE.mismatch);
+		assert.match(changed.accepted.error.message, /pair it again/);
+		assert.equal(first.serve.closed, undefined);
+		assert.equal((await run.client.call("ping", {})).ok, true);
+		const same = new Board(sameMode);
+		assert.equal((await dial(hub, paired, same)).accepted.ok, true);
+		assert.equal(first.serve.closed.code, ATTACH_CLOSE.replaced);
+		hub.revoke(paired.id, "the test is over");
+	}
+});
+
 test("an older dial whose hello answers after a newer one went live is closed, never put in its place", async () => {
 	const hub = new AttachHub();
 	let answer;
@@ -194,6 +225,32 @@ test("a run's connection outlives a redial: gone while the computer is away; the
 	assert.equal(replaced.accepted.ok, true);
 	assert.equal((await run.client.call("ping", {})).error?.code, "gone", "a socket replaced between calls is told");
 	assert.equal((await run.client.call("ping", {})).ok, true, "and the call after goes over the one that replaced it");
+	driver.close();
+});
+
+test("a connection told to stay sends nothing on a later socket, two calls at once and a second redial included; one not told goes on over it as before, and a new connection reaches it", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub();
+	const paired = pairedFor(driver);
+	await dial(hub, paired, driver);
+	const [stays, goesOn, late] = [hub.connection(paired.id), hub.connection(paired.id), hub.connection(paired.id)];
+	stays.stay();
+	assert.equal((await stays.client.call("ping", {})).ok, true, "on its own socket it sends");
+	for (let redials = 1; redials <= 2; redials++) {
+		await dial(hub, paired, driver);
+		const refused = await Promise.all([stays.client.call("ping", {}), stays.client.call("ping", {})]);
+		assert.deepEqual(refused.map((one) => [one.error?.code, one.error?.goneReason]), [["gone", "not_connected"], ["gone", "not_connected"]], `redial ${redials}`);
+		assert.equal((await stays.client.call("ping", {})).ok, false, "nor any later one");
+		const both = await Promise.all([goesOn.client.call("ping", {}), goesOn.client.call("ping", {})]);
+		assert.deepEqual(both.map((one) => one.ok), [false, true], "a person's paired computer, not told to stay: the first is refused, the next goes on");
+	}
+	assert.equal((await late.client.call("ping", {})).ok, false);
+	assert.equal((await late.client.call("ping", {})).ok, true);
+	late.stay();
+	assert.equal((await late.client.call("ping", {})).ok, false, "told only once it had moved: it is held to the socket it was made on");
+	const fresh = hub.connection(paired.id);
+	fresh.stay();
+	assert.equal((await fresh.client.call("ping", {})).ok, true);
 	driver.close();
 });
 

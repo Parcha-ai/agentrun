@@ -14,10 +14,11 @@ export interface JevClient {
 export type JevProvider = "typesafe" | "openrouter";
 const keyVariable: Record<JevProvider, string> = { typesafe: "TYPESAFE_API_KEY", openrouter: "OPENROUTER_API_KEY" };
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api";
-/** TypeSafe's published price for Jev, per https://docs.typesafe.ai/models (read 2026-10-29): $0.042 per million input
- *  tokens for jev-1.13 and jev-1.14, and output tokens are free. jevProvider books a TypeSafe call at it as an estimate. */
+/** jevProvider estimates TypeSafe calls at the standard Jev rate, excluding temporary discounts.
+ *  See https://docs.typesafe.ai/models. */
 export const JEV_PUBLISHED_PRICING = Object.freeze({ inputUsdPerMillionTokens: 0.042, outputUsdPerMillionTokens: 0 });
-const OPENROUTER_DEFAULT_MODEL = "~typesafe/jev-latest";
+const TYPESAFE_DEFAULT_MODEL = "jev-1.16.0";
+const OPENROUTER_DEFAULT_MODEL = "typesafe/jev-1.16";
 
 /** The provider an environment's keys select: OpenRouter only when `OPENROUTER_API_KEY` is set and `TYPESAFE_API_KEY` is not. The runner itself never reads this. */
 export function jevProviderFromEnv(env: Record<string, string | undefined> = process.env): JevProvider {
@@ -37,7 +38,7 @@ type RunJudge = NonNullable<WorkflowDeps["runJudge"]>;
  *  every reference must appear, and a Box question needs at least one image. */
 export type JevJudgeParams = Parameters<RunJudge>[0] & {
   assets?: Record<string, JevImage>;
-  /** Names the model for this call, over the runner's `model`. A Box question needs `jev-1.14.0` (or later) or `jev-preview` by name; the default `jev-latest` is refused for it whatever version that alias points at. */
+  /** Names the model for this call, over the runner's `model`. A Box question needs `jev-1.14.0` (or later) or `jev-preview` by name; the TypeSafe default supports Box. An explicit `jev-latest` is refused for Box regardless of its target. */
   model?: string;
 };
 /** The typed answers (choice, noul, score with their probabilities; box with its edges and confidence), the model that answered, its token usage, and
@@ -47,7 +48,7 @@ export type JevJudgeResult = Awaited<ReturnType<RunJudge>>;
 export type JevJudge = (params: JevJudgeParams) => Promise<JevJudgeResult>;
 
 const IMAGE_HEADER = "TypeSafe-Danger-Zone-Images";
-/** Jev's context, in tokens, per https://docs.typesafe.ai/models (read 2026-11-16), the same for Jev 1.13 and 1.14: the
+/** Jev's context, in tokens, per https://docs.typesafe.ai/models (Jev 1.13, 1.14 and 1.16): the
  *  state plus any one question (`perQuestion`) and the state plus all its questions (`perRequest`). A request sent with
  *  the long-context header has `long` for both. Past them Jev answers HTTP 400 `max_tokens_exceeded`. */
 export const JEV_CONTEXT_TOKENS = Object.freeze({ perQuestion: 32_000, perRequest: 64_000, long: 262_000 });
@@ -63,7 +64,7 @@ export const JEV_MAX_IMAGE_SIDE_PX = 1568;
 const MAX_REFERENCE_BYTES = 1024;
 /** The longest delay a Node timer accepts. */
 const MAX_TIMER_MS = 2_147_483_647;
-const BOX_MODEL = "jev-1.14.0";
+const BOX_MODEL = TYPESAFE_DEFAULT_MODEL;
 /** Models that answer a Box question: Jev 1.14 and later by name, and the preview alias. The check is by name, so `jev-latest` is refused whatever version it points at. */
 function answersBox(model: string): boolean {
   if (model === "jev-preview") return true;
@@ -80,7 +81,7 @@ const startsWith = (bytes: Uint8Array, prefix: number[]) => prefix.every((byte, 
 const imageMagic: Record<JevImage["mime"], number[]> = { "image/png": [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "image/jpeg": [0xff, 0xd8, 0xff] };
 
 export interface JevOptions {
-  /** `typesafe` (default) or `openrouter`. OpenRouter sets the API root and the default model (`~typesafe/jev-latest`); its key is `apiKey` or `OPENROUTER_API_KEY`. Cannot be combined with `client`. */
+  /** `typesafe` (default) or `openrouter`. OpenRouter sets the API root and the default model (`typesafe/jev-1.16`); its key is `apiKey` or `OPENROUTER_API_KEY`. Cannot be combined with `client`. */
   provider?: JevProvider;
   apiKey?: string;
   /** API root, without /v1/systemone; useful for an explicitly configured gateway. */
@@ -88,6 +89,7 @@ export interface JevOptions {
   fetch?: Fetch;
   /** When supplied, owns credentials and transport; cannot be combined with apiKey/baseURL/fetch. */
   client?: JevClient;
+  /** Defaults to `jev-1.16.0` on TypeSafe. A model named on the call takes precedence. */
   model?: string;
   signal?: AbortSignal;
   /** null disables the adapter deadline; requires a cancellation-only host client. */
@@ -285,7 +287,7 @@ function prepareRequest(params: JevJudgeParams, model: string, maxStateBytes: nu
   const hasBox = Object.values(request.questions).some(question => isRecord(question) && question.type === "box");
   const carriesImage = references.length > 0;
   if ((carriesImage || hasBox) && provider !== "typesafe") throw invalid("unsupported_provider", "Images and Box questions are sent to TypeSafe's own API only: OpenRouter refuses the multipart body the TypeSafe SDK sends them in. For Jev with images through OpenRouter, use the openrouter decision provider with model typesafe/jev-1.14. No request was sent.");
-  if (hasBox && !answersBox(callModel)) throw invalid("unsupported_model", `A Box question needs a model that answers it, by name: ${BOX_MODEL} or later, or jev-preview; jev-latest is refused whatever version it points at. No request was sent.`);
+  if (hasBox && !answersBox(callModel)) throw invalid("unsupported_model", `For a Box question, use the default ${BOX_MODEL} or name jev-1.14.0 or later, or jev-preview. The jev-latest alias is refused whatever version it points at. No request was sent.`);
   if (hasBox && !carriesImage) throw invalid("invalid_assets", "A Box question locates something in an image, and the request carries none. No request was sent.");
   let assets: Record<string, Image> | undefined;
   let assetDigests: Record<string, { sha256: string; mime: string; bytes: number }> | undefined;
@@ -472,7 +474,7 @@ export function createJevRunner(options: JevOptions = {}): JevJudge {
   const longContext = options.longContext ?? provider === "typesafe";
   const pricing = options.pricing ? { ...options.pricing } : undefined;
   if (pricing) requireConfig([pricing.inputUsdPerMillionTokens, pricing.outputUsdPerMillionTokens].every(n => Number.isFinite(n) && n >= 0), "Configured token prices must be finite nonnegative numbers.");
-  const model = options.model ?? (provider === "openrouter" ? OPENROUTER_DEFAULT_MODEL : "jev-latest");
+  const model = options.model ?? (provider === "openrouter" ? OPENROUTER_DEFAULT_MODEL : TYPESAFE_DEFAULT_MODEL);
   requireConfig(typeof model === "string" && model.trim().length > 0, "model must be a nonempty string.");
   let client: JevClient;
   let apiKey: string | undefined;

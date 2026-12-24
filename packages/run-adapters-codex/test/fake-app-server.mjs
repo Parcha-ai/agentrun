@@ -35,7 +35,8 @@
  * and, once the file `FAKE_CODEX_RELEASE` names is there, ends the turn with its item never completed;
  * `busy lines` writes a rollout line every 50 ms and says nothing, `busy item` has a command open (a `commandExecution`
  * item started, no output), each until the file `FAKE_CODEX_RELEASE` names is there, then ends the turn;
- * a `[Recovery]` message is acknowledged; anything else
+ * a `[Recovery]` message is acknowledged; `noise <text>` writes the text on stdout as a line that is no JSON (as a
+ * Codex that prints a note there), then is echoed; anything else
  * is echoed. A message that starts with an `[Environment]` note is read
  * without it. `FAKE_CODEX_TYPE_MS` slows its typing, `FAKE_CODEX_THINK_MS` its
  * model call after a tool returns and before an echo; `FAKE_CODEX_LOG`
@@ -133,9 +134,13 @@ const typeMs = Number(process.env.FAKE_CODEX_TYPE_MS ?? 2);
 const thinkMs = Number(process.env.FAKE_CODEX_THINK_MS ?? 10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
-const notify = (method, params) => send({ method, params });
+// After `thread/unsubscribe` the connection hears nothing of the thread, as app-server's subscriber does.
+let unsubscribed = false;
+const notify = (method, params) => void (unsubscribed || send({ method, params }));
 const methodLog = process.env.FAKE_CODEX_LOG;
 const frameLog = process.env.FAKE_CODEX_FRAMES;
+// `FAKE_CODEX_PID`: a file this process writes its pid to, the latest app-server's.
+if (process.env.FAKE_CODEX_PID) writeFileSync(process.env.FAKE_CODEX_PID, String(process.pid));
 
 let thread; // { id, path, dynamicTools, lines: [] }
 let active; // { id, steers: [] }
@@ -160,6 +165,19 @@ const request = (method, params) =>
     waiting.set(id, { resolve, reject });
     send({ id, method, params });
   });
+
+/** A rollout's turns as a client reads them on a resume (Codex's `thread.turns`): each task's user and agent messages. */
+function turnsOf(lines) {
+  const turns = [];
+  for (const line of lines) {
+    if (line.type === 'event_msg' && line.payload?.type === 'task_started') turns.push({ id: line.payload.turn_id, items: [] });
+    else if (line.type === 'response_item' && line.payload?.type === 'message' && turns.length) {
+      const text = (line.payload.content ?? []).map((c) => c.text ?? '').join('');
+      turns.at(-1).items.push(line.payload.role === 'user' ? { type: 'userMessage', content: [{ type: 'text', text }] } : { type: 'agentMessage', text });
+    }
+  }
+  return turns;
+}
 
 function findRollout(id) {
   const walk = (d) => {
@@ -414,6 +432,8 @@ async function runTurn(turnId, clientId, text) {
   notify('turn/started', { threadId: thread.id, turn: { id: turnId, status: 'inProgress', items: [] } });
   let last;
   const trimmed = (scripted() ?? text).trim().replace(/^\[Environment\][^\n]*\n\n/, '');
+  const noise = /^noise\s+([\s\S]+)$/.exec(trimmed);
+  if (noise) process.stdout.write(`${noise[1]}\n`);
   const escalate = /^escalate\s+([\s\S]+)$/.exec(trimmed);
   const stdin = /^stdin\s+([\s\S]+)$/.exec(trimmed);
   const shell = /^shell\s+([\s\S]+)$/.exec(trimmed) ?? escalate ?? stdin;
@@ -555,12 +575,13 @@ async function runTurn(turnId, clientId, text) {
       last = `Searched for ${second ?? first}.`;
       await say(turnId, last);
     }
-  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
+  } else if (/^idle(?:\s+ran)?(?:\s+(?:after|dropped|called)\s+[\w-]+)?(?:\s+deaf)?$/.test(trimmed)) {
     // Codex stopped mid-turn: it says a word (and with `after <tool>` calls the tool and writes its output first, the
     // result in hand), then makes no request, sends no notification and writes no line. On `turn/interrupt` it ends the
     // turn interrupted, unless `deaf`: then it never ends it. `dropped <tool>`: the tool's answer is lost on the way, as
     // Codex drops a message it cannot read, so its call's item is never completed.
-    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped)\s+([\w-]+))?/.exec(trimmed);
+    // `called <tool>`: the call's line written and its item started, the host never asked: a stop that came first.
+    const [, ran, how, tool] = /^idle(\s+ran)?(?:\s+(after|dropped|called)\s+([\w-]+))?/.exec(trimmed);
     await say(turnId, 'Working on it.');
     if (ran) {
       // `ran`: a command ran to its end first (its item started and completed), before anything else.
@@ -572,7 +593,7 @@ async function runTurn(turnId, clientId, text) {
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       write('response_item', { type: 'function_call', name: tool, arguments: '{}', call_id: callId });
       notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
-      const result = await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
+      const result = how === 'called' ? undefined : await request('item/tool/call', { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: {} });
       if (how === 'after') {
         write('response_item', { type: 'function_call_output', call_id: callId, output: result.contentItems?.map((c) => c.text).join('') ?? '' });
         notify('item/completed', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool, status: result.success ? 'completed' : 'failed' } });
@@ -691,6 +712,7 @@ async function handle(m) {
       return reply({ thread: { id, path }, approvalPolicy: p.approvalPolicy, sandbox: { type: 'readOnly' } });
     }
     case 'thread/resume': {
+      unsubscribed = false;
       const path = findRollout(p.threadId);
       if (!path) return fail(-32600, `no rollout found for thread id ${p.threadId}`);
       const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -698,7 +720,28 @@ async function handle(m) {
       thread = { id: p.threadId, path, cwd: p.cwd, dynamicTools: lines[0]?.payload?.dynamic_tools ?? [], lines, planted: projectConfig(p.cwd) };
       // As Codex's own: a resumed thread keeps the dynamic tools it was started with (thread/resume takes none).
       if (process.env.FAKE_CODEX_OFFERED) appendFileSync(process.env.FAKE_CODEX_OFFERED, `${JSON.stringify(thread.dynamicTools.map((t) => t.name))}\n`);
-      return reply({ thread: { id: p.threadId, path } });
+      // `FAKE_CODEX_RESUMES`: each resume's thread id, one line each, for a test to read.
+      if (process.env.FAKE_CODEX_RESUMES) appendFileSync(process.env.FAKE_CODEX_RESUMES, `${p.threadId}\n`);
+      const answer = { thread: { id: p.threadId, path, ...(p.excludeTurns ? {} : { turns: turnsOf(lines) }) } };
+      // `FAKE_CODEX_CLIENT_RESUME_MS`: a client's resume, through the hub (the thread's id and the answer's shape alone, where
+      // the harness's names its settings too), is answered that much later.
+      const client = Object.keys(p).every((key) => ['threadId', 'excludeTurns', 'initialTurnsPage'].includes(key));
+      const late = client ? Number(process.env.FAKE_CODEX_CLIENT_RESUME_MS ?? 0) : 0;
+      return void (late ? setTimeout(() => reply(answer), late) : reply(answer));
+    }
+    case 'thread/unsubscribe':
+      unsubscribed = true;
+      return reply({ status: 'unsubscribed' });
+    case 'thread/read': {
+      const path = findRollout(p.threadId);
+      if (!path) return fail(-32600, `no rollout found for thread id ${p.threadId}`);
+      return reply({ thread: { id: p.threadId, preview: '', turns: [] } });
+    }
+    case 'thread/list': {
+      const ids = [];
+      const walk = (d) => existsSync(d) && readdirSync(d).forEach((name) => (statSync(join(d, name)).isDirectory() ? walk(join(d, name)) : /^rollout-.*-([0-9a-f-]{36})\.jsonl$/.test(name) && ids.push(/([0-9a-f-]{36})\.jsonl$/.exec(name)[1])));
+      walk(join(home, 'sessions'));
+      return reply({ data: [...ids, 'not-this-run'].map((id) => ({ id })), nextCursor: 'more' });
     }
     case 'thread/inject_items': {
       ensureMeta();
@@ -750,6 +793,7 @@ rl.on('line', (line) => {
   if (line.trim()) void handle(JSON.parse(line));
 });
 rl.on('close', () => {
+  if (methodLog) appendFileSync(methodLog, 'stdin closed\n');
   // The client went away mid-turn: Codex aborts the turn and says so, and its running command goes with it.
   if (active && thread) write('event_msg', { type: 'turn_aborted', turn_id: active.id, reason: 'interrupted' });
   if (active?.proc?.pid && process.env.FAKE_CODEX_LINGER !== '1') {
@@ -758,5 +802,7 @@ rl.on('close', () => {
     } catch {}
   }
   if (process.env.FAKE_CODEX_LINGER === '1') return setInterval(() => {}, 1 << 30);
+  // Any other figure: gone after that many milliseconds.
+  if (process.env.FAKE_CODEX_LINGER) return setTimeout(() => process.exit(0), Number(process.env.FAKE_CODEX_LINGER));
   process.exit(0);
 });

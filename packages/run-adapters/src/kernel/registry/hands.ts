@@ -25,6 +25,8 @@ export type ProcessInfo = {
   readonly signal: string | null;
   /** Epoch milliseconds. */
   readonly startedAt: number;
+  /** Epoch milliseconds, once it has ended and the computer says when. */
+  readonly endedAt?: number;
   readonly pty: boolean;
 };
 
@@ -44,17 +46,17 @@ export type Processes = {
 };
 
 /** A computer's kind past files and a shell: each adds the computer's tools to the run's (computer.ts COMPUTER_TOOLS). */
-export type CapabilityKind = "desktop" | "phone";
+export type CapabilityKind = "desktop" | "phone" | "embedded";
 
 /** A kind's tool refused in a run whose computer is not of that kind (or lacks the port): the words name the setting. */
 export const needsKindWords = (tool: string, kind: CapabilityKind): string =>
-  `${tool} needs a ${kind} computer: set this agent's computer to ${kind} (Settings → Computers).`;
+  `${tool} needs ${kind === "embedded" ? "an" : "a"} ${kind} computer: set this agent's computer to ${kind} (Settings → Computers).`;
 
 /** One answer of the run's computer: the value a script gets, the text a model reads, and the images beside it. */
 export type ComputerAnswer = { readonly value: unknown; readonly text: string; readonly images: readonly ToolImage[] };
 
 /** The run's computer as its tools reach it: its groups (its hello's), and one call per op (observe, act, screenshot,
- *  input.act, apps.list, apps.open, shell.run, processes.start, files.read, files.write, files.list, files.stat), which
+ *  input.act, apps.list, apps.open, shell.run, processes.start, files.read, files.write, files.list, files.stat, wasm.run), which
  *  @parcha/agentrun-computer's surface answers the same for a per-step tool, a script and the claim's MCP endpoint. A
  *  refusal throws an error with a `kind` (stale, unsupported, ...) and the computer's words; an abort throws. */
 export type ComputerPort = {
@@ -85,8 +87,7 @@ export type Hands = {
   exec(command: string, options: { timeoutS: number; onOutput?: (chunk: { stream: "stdout" | "stderr"; data: string }) => void }, signal?: AbortSignal): Promise<ExecResult>;
   /** The attached computer's processes; absent with no computer, where the background tools are refused. */
   readonly processes?: Processes;
-  /** A desktop's or a phone's surface (computer_observe, computer_act, computer_screenshot); absent
-   *  where the computer is neither, and those tools are refused in words. */
+  /** A desktop, phone or embedded device's surface, absent when the run has no such computer. */
   readonly computer?: ComputerPort;
   /** A desktop's or a phone's hand-over to the person (the run's hold); absent where there is none. */
   readonly handoff?: Handoff;

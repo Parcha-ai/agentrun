@@ -292,6 +292,7 @@ export const KIND_SHAPES: Readonly<Record<ComputerKind, { os: readonly ComputerO
 	ios: { os: ["ios"], daemon: ["none"] },
 	// A browser: the provider answers it, its CDP target the connection's cdp.
 	browser: { os: ["linux"], daemon: ["none"] },
+	embedded: { os: ["esp-idf"], daemon: ["none"] },
 };
 
 /** Why kind, os and daemon are not a valid pair, in words; none when they are. */
@@ -531,8 +532,12 @@ export interface KeyChoice {
  * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
+	/** One launch's server-selected offer. Never supplied by the computer program. */
+	choice?: CapacityChoice;
 	requestId: string;
 	mark?: CreateMark;
+	/** A change in the vendor's boot phase, for the run timeline. */
+	onProgress?: (words: string) => void;
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
@@ -573,7 +578,17 @@ export function requestIdProblem(requestId: unknown): string | undefined {
 /** attach's context: with a claim, an agent's computer is brought back and taken by that run, under that epoch. */
 export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
+	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
+	onParking?: () => void;
+	/**
+	 * The daemon version the caller itself recorded putting in this computer, when an earlier version of this provider made
+	 * it: hello must report exactly it. Absent: the provider's own version.
+	 */
+	daemonVersion?: string;
 }
+
+/** connect's context: daemonVersion as attach's. */
+export type ConnectContext = Pick<AttachContext, "daemonVersion">;
 
 /**
  * How release ends or lets go of a computer. stop: stopped and kept, until deleted. delete: gone. detach: an agent's
@@ -604,10 +619,52 @@ export interface ComputerConnection {
 	 * result, a report or an error.
 	 */
 	cdp?: { url: string };
+	/**
+	 * From here the connection stays on the one socket it was made on: once the machine dials in on another, every call is
+	 * refused as never sent (goneReason not_connected), not the first alone, so nothing reaches the machine before its
+	 * holder has connected again and checked it. Only on a connection over a socket the machine dialed, whose calls go
+	 * over the next one otherwise; every other connection ends with its stream.
+	 */
+	stay?(): void;
+}
+
+export interface AvailabilityContext {
+	signal: AbortSignal;
+	deadline: number;
+	cpus?: number;
+	memoryGb?: number;
+	size?: string;
+}
+
+export interface AvailabilityRow {
+	type: string;
+	/** False for a vendor offer the adapter cannot launch. Omitted means startable. */
+	startable?: boolean;
+	gpu?: GpuSpec;
+	aliases?: string[];
+	cpus?: number;
+	memory_gb?: number;
+	arch?: "amd64" | "arm64";
+	/** null means unknown. Only a successful check can report an empty list. */
+	regions_with_capacity: string[] | null;
+	usd_per_hour?: number;
+	billing?: string;
+	observed_at?: string;
+}
+
+export interface CapacityChoice {
+	row: AvailabilityRow;
+	expires: number;
 }
 
 export interface ComputerProvider {
+	/** A read-only observation, never a reservation. */
+	available?(context: AvailabilityContext): Promise<AvailabilityRow[]>;
 	readonly id: string;
+	/**
+	 * The version its computers' hello must report: the daemon's (daemon-version.ts) where they run computerd, else this
+	 * package's. A kept computer's record holds it (ConnectContext.daemonVersion).
+	 */
 	readonly version: string;
 	capabilities(): ComputerCapabilities;
 	check(spec: ComputerSpec): Refusal[];
@@ -636,7 +693,7 @@ export interface ComputerProvider {
 	/** Reads the network back; with a policy, sets it, or refuses in words when it cannot. Never wider than asked. */
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
-	connect(ref: ComputerRef): Promise<Result<ComputerConnection>>;
+	connect(ref: ComputerRef, context?: ConnectContext): Promise<Result<ComputerConnection>>;
 	/**
 	 * Idempotent: a computer already gone is ok. A "stop" capabilities().release does not declare is refused in words. A
 	 * "detach" is refused in words, the computer as it was, on a provider with no persistence and on a run's computer.

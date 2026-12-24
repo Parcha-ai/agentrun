@@ -5,6 +5,7 @@
 //
 // It is set once per process, at the run's start, and read by the few functions that would open a sealed value: with no
 // seal key (a run's process) they ask it; with one (a runner, a test's in-process runner) they never do.
+import type { Web } from "@parcha/agentrun-web";
 import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
@@ -13,9 +14,9 @@ import type { PlaneBrowsers } from "./plane-browser.js";
 import type { ViewerPublication, ViewerReceipt } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
-import type { OpenedAccount } from "../email/account.js";
-import type { EmailMode, HostVerdict } from "../learning-judge.js";
-import type { SavedCalendar } from "../calendar/address.js";
+import type { ServerKind } from "../email/names.js";
+import type { EmailMode, HostVerdict, ModelLoginAnswer } from "../learning-judge.js";
+import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
 import type { GithubAppAccessAt } from "./github-app.js";
@@ -31,6 +32,7 @@ import type { PaidBooking } from "../paid-calls.js";
 import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { BrowserWaitWriter } from "../browser-wait-ended.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
+import type { AttachCaller } from "../run-caller.js";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
 export interface HeldMcpTool {
@@ -43,7 +45,8 @@ export interface HeldMcpTool {
   readonly effect?: ToolEffect;
   /** ClaimMcp.annotationsOf: the tool's annotations as the run's pin holds them. */
   readonly annotations?: Readonly<Record<string, unknown>>;
-  call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<{ text: string; isError?: true }>;
+  /** `whole`: McpCallContext's; `unanswered`: McpToolAnswer's (mcp-run.ts). */
+  call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string; readonly whole?: true }): Promise<{ text: string; isError?: true; unanswered?: true }>;
 }
 
 /** The most characters of one monid answer's JSON text one channel message carries (held.monidCall): at most 8 MiB as
@@ -117,6 +120,13 @@ export interface Held {
    *  AgentRun's own folder is refused at the claim (run-child-host.ts staysInRunner, LOGIN_MACHINE_NEEDS_SERVER_USER),
    *  before this is asked. */
   claudeLogin(): Promise<{ token(): Promise<string>; refused(sent: string): Promise<void> } | undefined>;
+  /** A run on a model login its host supplies (model-access.ts): one ask of the host for the login, with the X25519
+   *  public key the process made for the claim (`workerPublicKey`, base64url) and, after a token the provider refused,
+   *  that token's fingerprint alone (`refusedFingerprint`). The runner names the run, its epoch and turn, and its
+   *  connection and generation from its own reads of the claim, and answers the host's envelope as the host sealed it
+   *  (only the process's private key opens it) with the ask's event id, or a typed refusal (learning-judge.ts
+   *  modelLoginOf). Never a token. */
+  modelLogin(ask: { readonly workerPublicKey: string; readonly refusedFingerprint?: string }): Promise<ModelLoginAnswer>;
   /** Whether a browser sign-in handed to the run reads back here (sign-ins-store.ts handedSignInReadsBack). */
   signInReadsBack(): Promise<boolean>;
   /** The run's browser sign-in for vendor `resolution` (sign-ins-store.ts runSignIn). */
@@ -129,6 +139,9 @@ export interface Held {
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */
   mcp(ask: HeldMcpAsk): Promise<HeldMcp | undefined>;
+  webSearch(args: Record<string, unknown>, signal?: AbortSignal): ReturnType<Web["search"]>;
+  webFetch(args: Record<string, unknown>, signal?: AbortSignal, workflow?: boolean): ReturnType<Web["fetch"]>;
+  recoverDirectCuts(steps: readonly string[]): Promise<void>;
   /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
    *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the
    *  run's one ledger, which the call carries. Only an endpoint of the pin the runner reads from the claim's revision is
@@ -157,6 +170,10 @@ export interface Held {
    *  none; throws, in words, where the launch does not open under the runner's seal key. Asked again for each message's
    *  key (ClaimModelKey.fresh). */
   runModelKey(): Promise<RunModelKey | undefined>;
+  /** The run's own 1Password service account token, opened from the claim's run's launch (claim-secrets.ts
+   *  openRunOnePassword) and held in the runner's redactor for the run: none where it holds none; throws, in words, where
+   *  the launch does not open under the runner's seal key. */
+  runOnePassword(): Promise<string | undefined>;
   /** Whether the server has a gateway and holds no key for it (claim-secrets.ts serverKeyless): a boolean, never a key. */
   serverKeyless(): Promise<boolean>;
   /** The zone the claim's run's day is told in (environment.ts runZone): its trigger's, read by the runner from the
@@ -174,6 +191,19 @@ export interface Held {
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: ViewerPublication): Promise<boolean>;
   liveViewerDrop(receipt: ViewerReceipt): Promise<void>;
+  /** The claim's session's front handed over for the attach route (codex-run-front.ts), and taken back: its token alone,
+   *  on the listener its runner made and handed the process, under the CLI its runner reads from the claim's harness
+   *  (Codex's, or Claude Code's on a claude-agent run). */
+  codexAttachPut(token: string): Promise<boolean>;
+  codexAttachDrop(): Promise<void>;
+  /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
+   *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
+   *  message check names. */
+  codexAttachMessage(text: string, id: string, caller?: AttachCaller): Promise<void>;
+  /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
+   *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
+   *  text to run and record, cut once. Nothing is written. */
+  codexAttachCheck(text: string, caller?: AttachCaller): Promise<string>;
   /** A change of the claim's computer's hold, committed to the run's journal here: signalled on the runner, whose live
    *  view of the computer tells its open viewer (computer-journal.ts heardComputerHold). */
   computerHold(change: ComputerHoldChange): Promise<void>;
@@ -187,8 +217,10 @@ export interface Held {
    *  its learning end holds to refuse a pointer in what the run learned. */
   signInPeek(resolution: string): Promise<unknown>;
   signInForgotten(resolution: string): Promise<unknown>;
-  /** The server's email account, opened, for a run whose revision grants an email tool; else none. */
-  emailAccount(): Promise<OpenedAccount | undefined>;
+  /** Account operations run on the runner. Filing needs just the layout, and a send's approval check only the reasons. */
+  emailKind(): Promise<ServerKind | undefined>;
+  emailChecks(args: Record<string, unknown>, previous: readonly string[]): Promise<string | undefined>;
+  emailCall(name: string, args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** One email_send call of the claim's own run put to the server's email hook (learning-judge.ts emailSendOf), by the
    *  runner, which names the run and its agent itself: its event id `<run id>:<call_id>`. The run's process holds no
    *  secret to sign it with. Unjudged for a run whose revision grants no email_send. */
@@ -196,8 +228,8 @@ export interface Held {
   /** Where the server sends its runs' mail (learning-judge.ts emailModeOf), by its row as the runner reads it: the run's
    *  process reads no server row itself. */
   emailMode(): Promise<EmailMode>;
-  /** The server's calendar, opened, for a run whose revision grants calendar_events; else none. */
-  calendar(): Promise<SavedCalendar | undefined>;
+  /** The bounded, scrubbed result of one calendar window. */
+  calendarEvents(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
   install(name: string, signal?: AbortSignal): Promise<void>;
   /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts
@@ -235,10 +267,24 @@ export interface Held {
 export type HeldEmailSend = { readonly call_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the
- *  channel (so answered later). */
-export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined> };
+ *  channel (so answered later), and `openHolds`, what the paid steps of the process's own ledger hold open now
+ *  (setProcessHolds), asked over the channel too: a browser session's reserve is held there alone, never on the runner's
+ *  ledger, and its learning room under the turn's guard counts it (learning-end.ts guardRoomOf). */
+export type HeldEndOfRunInput = Omit<Parameters<EndOfRunTurn>[0], "keptOf"> & { readonly keptOf?: (round: number) => Promise<EndOfRunKept | undefined>; readonly openHolds?: () => Promise<ProcessHolds | null> };
+
+/** What a run's process's ledger holds open (setProcessHolds): `heldUsd`, all of it as its cap reads it, its computers'
+ *  stretches with the rest (learning-end.ts processRoomReads). Handed over the run's channel at its end step, never stored. */
+export type ProcessHolds = { readonly heldUsd: number };
 
 let current: Held | undefined;
+let processHolds: (() => ProcessHolds | null) | undefined;
+
+/** Sets what the paid steps of this process's run ledger hold open (adapter-loop.ts RunLedger, as its cap reads them):
+ *  the loop that builds that ledger, in a run's own process. Unset, the process's holds can't be read: its learning
+ *  under the turn's guard gets no room (learning-end.ts processRoomReads). */
+export function setProcessHolds(read: () => ProcessHolds | null): void {
+  processHolds = read;
+}
 
 /** Sets this process's runner seam: run-child.ts, once, before the run's loop starts. */
 export function setHeld(held: Held): void {
@@ -269,7 +315,7 @@ export function heldSignInReads(): { peek(agentId: string, resolution: string): 
 /** A learning run's end-of-run step in a run's own process (learning-end.ts learningEndOfRun): its runner's
  *  (Held.endOfRun), whatever deps the process would have built it with. */
 export function heldEndOfRun(): EndOfRunTurn {
-  return async ({ keptOf, ...input }) => heldOrThrow("a run's end-of-run step").endOfRun({ ...input, ...(keptOf ? { keptOf: async (round: number) => keptOf(round) } : {}) });
+  return async ({ keptOf, ...input }) => heldOrThrow("a run's end-of-run step").endOfRun({ ...input, ...(keptOf ? { keptOf: async (round: number) => keptOf(round) } : {}), openHolds: async () => (processHolds ? processHolds() : null) });
 }
 
 /** A runner's install of a harness, as a run's process asks it (AdapterSpecDeps.installForClaim): the harness's name

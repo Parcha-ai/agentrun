@@ -2,7 +2,8 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForEmptyPrompt, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, inputRefusalOf, isQueueApp, refusedAsUnserved, refusedByContentPolicy, refusedForEmptyPrompt, submittedUnpriced, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falModelIdIssue } from "../fal-gateway-models.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type LedgerRefusal, type PaidBooking, roomOf } from "../paid-calls.js";
 import { permanentDeliveryFailure } from "../tool-admission.js";
@@ -14,16 +15,64 @@ import { MediaProblem } from "./media-failure.js";
  *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
  *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
 type Intent = { turn_id?: string; decision_id?: string; step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
-export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string };
+/** `unpricedSubmit`: this step's own submit made the job unpriced and the gateway stated no charge for it
+ *  (submittedUnpriced), journaled with the receipt this claim wrote: its collection books a completed result with no price
+ *  evidence at $0 (FalJobDeps.receiptUnpriced), freeing its unpriced hold on the cap. Never read from a gateway's receipt
+ *  lookup: a recovered submit's receipt has no mark and stays unknown. */
+export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string; unpricedSubmit?: true };
+
+/** The most media jobs of one run whose unpriced hold a completed result may free (unpricedSubmit): past them, each new
+ *  unpriced job keeps its hold on the cap as before, so the run's cap still bounds its unpriced media work (at most this
+ *  many holds of FAL_UNPRICED_HOLD_USD freed, then the cap). */
+export const MEDIA_UNPRICED_MARKS = 5;
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
 
+/** The end a refused submit gives its run: the caller's own call by its kind (an empty prompt, a model the agent does not
+ *  list, input fields its schema does not take, any other refusal of its input), the gateway's answer that fal does not
+ *  serve the model, else this server's or the gateway's own refusal (gateway_refused). Each says on the runner's log which
+ *  refusal it was: an input refusal by its fixed name and the model id (never the input), one of ours by its own words. */
+export function refusalOf(answer: Extract<FalAnswer, { refused: string }>, model: string, key?: string): MediaProblem {
+  // The run's model key never reaches the log or the run's end: a model id holding it is not named, and any words that
+  // carry it have it cut out.
+  const cut = (words: string) => (key ? words.split(key).join("[the run's key]") : words);
+  const input = inputRefusalOf(answer);
+  if (input) {
+    // The id is named only where it reads as one: a malformed id is the caller's text, not a model's name.
+    const valid = falModelIdIssue(model) === undefined;
+    // A valid id that holds the run's key keeps its kind, and its guidance, but is not named.
+    const id = valid && !(key && model.includes(key)) ? model : undefined;
+    const said = `input=${input.kind}${input.status !== undefined ? ` status=${input.status}` : ""}${id ? ` model=${id}` : ""}`;
+    if (refusedForEmptyPrompt(answer)) return new MediaProblem({ kind: "prompt_empty" }, undefined, said);
+    if (valid && (input.kind === "model_not_listed" || input.kind === "input_fields")) return new MediaProblem({ kind: input.kind, ...(id ? { model: id } : {}) }, undefined, said);
+    return new MediaProblem({ kind: "submission" }, undefined, said);
+  }
+  if (refusedAsUnserved(answer)) return new MediaProblem({ kind: "model_unserved" });
+  return new MediaProblem({ kind: "gateway_refused" }, undefined, cut(answer.refused));
+}
+
+/** What a refused step had available under cap `capUsd` (its spent and held `figures`): what the run has left, or, on a
+ *  run with allowances, its provider's allowance and the pool (roomLeftUsd) where that is less. `by: "allowance"` where it
+ *  is less: the rest of the run's budget is held in another provider's allowance, so the split refused the step, not the
+ *  run's own budget. */
+export function budgetRoom(capUsd: number, figures: { spentUsd: number; heldUsd?: number; allowance?: Parameters<typeof roomLeftUsd>[0]; step?: { holdUsd: number } }): { available: number; by?: "allowance" } {
+  const left = capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
+  const room = figures.allowance ? roomLeftUsd(figures.allowance) : Infinity;
+  // Compared in whole micro-dollars, the ledger's unit: a float sum one ulp under what the run has left is no split. The
+  // split refused the step only where the run's own budget would have held it: a hold past what the run has left is the
+  // run's own limit, whatever the split, and its words say to raise the cap.
+  const micros = (usd: number) => Math.round(usd * 1e6);
+  const hold = figures.step?.holdUsd;
+  const split = micros(room) < micros(left) && (hold === undefined || micros(hold) <= micros(left));
+  return { available: Math.max(0, Math.min(left, room)), ...(split ? { by: "allowance" as const } : {}) };
+}
+
 /** A local admission refusal, before any submit. Only this typed outcome
  * allows a protected run to park and try the intent after a raise. */
 export class MediaBudget extends MediaProblem {
-  constructor(readonly step: string, readonly refusal: LedgerRefusal, hold: number, available: number) {
-    super({ kind: "budget", hold, available });
+  constructor(readonly step: string, readonly refusal: LedgerRefusal, hold: number, available: number, by?: "allowance") {
+    super({ kind: "budget", hold, available, ...(by ? { by } : {}) });
   }
 }
 
@@ -44,6 +93,9 @@ export interface MediaJob {
   capUsd?: number;
   signal: AbortSignal;
   prior?: MediaJobState;
+  /** How many more of the run's jobs may be marked unpricedSubmit (MEDIA_UNPRICED_MARKS less the run's answered jobs that
+   *  carry the mark). Undefined or 0: this job is never marked, and its unpriced hold stays on the cap. */
+  unpricedMarksLeft?: number;
   /** A fenced journal commit and flush. A failure stops this claim. */
   persist(state: MediaJobState): Promise<void>;
 }
@@ -167,13 +219,15 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         return undefined;
       }
     };
-    const receipt = job.tools ? await refresh() : receiptOf(intent, prior);
+    // The mark comes from this run's own journal (prior), never from the gateway's receipt lookup (reconcile).
+    const receipt = job.tools ? await refresh() : { ...receiptOf(intent, prior), ...(prior.unpricedSubmit === true ? { unpricedSubmit: true as const } : {}) };
     if (!receipt) return park(prior, prior.polls + 1);
     if (receipt.request_id !== prior.request_id) throw new Error("Media receipt changed.");
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
     const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
       falJob({ model, request_id: receipt.request_id }, {
         ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
+        ...(receipt.unpricedSubmit ? { receiptUnpriced: true as const } : {}),
       }));
     signal.throwIfAborted();
     // The result read can itself publish metering. Reconcile that evidence
@@ -188,7 +242,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     }
     // Never include provider bodies or asset URLs in task errors. fal's 422 is its refusal of the caller's input: say so
     // by its kind alone, as its body can quote that input.
-    if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: "model_input" });
+    if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: refusedByContentPolicy(answer) ? "content_policy" : "model_input" });
     throw new Error("Media collection failed. The submitted job has a receipt and was not sent again.");
   }
   if (job.tools) {
@@ -229,9 +283,8 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         const refusal = roomOf(error);
         const figures = refusal?.figures;
         if (figures?.step && job.capUsd !== undefined) {
-          const left = job.capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
-          const available = Math.max(0, figures.allowance ? Math.min(left, roomLeftUsd(figures.allowance)) : left);
-          budget = new MediaBudget(step, refusal!, figures.step.holdUsd, available);
+          const { available, by } = budgetRoom(job.capUsd, figures);
+          budget = new MediaBudget(step, refusal!, figures.step.holdUsd, available, by);
         }
         throw error;
       }
@@ -245,12 +298,12 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     // Only a refusal of the call's own input, or the gateway's answer that fal does not serve the model, is the program's;
     // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
     if (!answer.ok && "refused" in answer) {
-      throw budget ?? (refusedForEmptyPrompt(answer) ? new MediaProblem({ kind: "prompt_empty" })
-        : refusedForInput(answer) ? new MediaProblem({ kind: "submission" })
-        : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
-        : new Error("Media submission refused. No job was made for that step."));
+      if (answer.gate) throw new MediaProblem({ kind: "submission", gate: answer.gate });
+      throw budget ?? refusalOf(answer, model, gateway.key?.());
     }
-    receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
+    receipt = !answer.ok && "pending" in answer
+      ? { ...receiptOf(intent, { ...answer, step }), ...(submittedUnpriced(answer) && job.unpricedMarksLeft !== undefined && job.unpricedMarksLeft > 0 ? { unpricedSubmit: true as const } : {}) }
+      : await reconcile(job, intent);
     // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
     if (receipt.usd === null && settlement) {
       receipt.usd = settlement[1];

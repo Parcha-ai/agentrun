@@ -2,7 +2,7 @@
 
 The image a remote computer with an Archil mount starts from: a small Debian with Git and the GitHub CLI (gh), the archil
 client pinned by version and sha256, the root helper `agentrun-archil`, the tool user `agentrun-tool` (uid and gid
-2510), FUSE and nftables, a desktop with nothing started (Xvfb, xfwm4 and the apps an agent opens), and no sudo. One
+2510), FUSE and nftables, `op` (the 1Password CLI's shim, below), a desktop with nothing started (Xvfb, xfwm4 and the apps an agent opens), and no sudo. One
 image serves a sandbox and a desktop. The Dockerfile's comment says what each part is for.
 The image includes no GitHub account or credentials.
 
@@ -27,8 +27,8 @@ against `AGENTRUN_DAEMON_SHA256` before anything runs, starts `computerd init $A
 environment, and becomes `computerd attach` with `AGENTRUN_ATTACH_URL` and `AGENTRUN_ATTACH_TOKEN` alone in its
 environment. A vendor whose own entrypoint must stay the machine's first process runs `agentrun-dial` from it.
 
-Its tag is the recipe's hash: the first 12 hex of the sha256 of `Dockerfile`, `install.sh` and `agentrun-archil`, the
-files it copies (`recipe.mjs`). A changed recipe is a new image, and the same recipe is the one built before.
+Its tag is the recipe's hash: the first 12 hex of the sha256 of `Dockerfile`, `install.sh`, `agentrun-archil` and `op`,
+the files it copies (`recipe.mjs`). A changed recipe is a new image, and the same recipe is the one built before.
 
 Each release publishes it (`.github/workflows/release.yml`, the `box` job) as `ghcr.io/parcha-ai/agentrun-box:<recipe hash>`
 and `:<release tag>`, for linux/amd64, and builds the public E2B template `agentrun-archil-<recipe hash>` from it in the
@@ -37,3 +37,64 @@ scripts here say how to build it for each provider. `build-daytona.py --document
 on top (`../documents/documents.sh`, the libraries that write Office files, which the Docker box's documents image runs
 too) as a snapshot of its own, `agentrun-documents-<hash>`, the hash covering this recipe and that layer: this recipe's
 hash, and the snapshot named by it, stay as they are.
+
+## The dev box image
+
+`dev/` is a second recipe, built FROM the box image: the same tool user and no sudo, plus the tools a coding agent
+builds and tests with. Those are gcc, g++ and make with the common C headers, Go, pnpm, bun, uv, Node 22 at `/opt/node22`
+(the box image's Node 24 stays `node`), PostgreSQL 17 with pgvector, and Valkey (also `redis-server` and `redis-cli`).
+Tools never get root, so anything a run needs from apt has to be baked in here. The build adds no setuid or setgid file: what
+its packages bring with one (openssh-client's `ssh-keysign` and `ssh-agent`) loses the bit, and the build's checks fail on
+any it adds. `dev/install-dev.sh` is the whole build.
+It pins every release download by version and sha256 (pnpm's npm tarball by sha512) and installs the rest from Debian.
+`dev/licenses.json` lists each tool's license, and `docs/dependencies.md` repeats that list.
+
+Postgres and Valkey are installed with no cluster and nothing running. `agentrun-dev-services start` starts both as
+whoever runs it, listening on 127.0.0.1 only. Their data goes in `$AGENTRUN_DEV_SERVICES_DIR`, which defaults to
+`$HOME/.agentrun-dev-services`. The command then prints `DATABASE_URL`, `REDIS_URL` and the `PG*` variables to eval.
+`stop`, `status` and `env` do what their names say. A port another server already answers on is refused rather than
+shared, and `stop` ends only the servers that folder started: a pid file counts only while its process works in that
+folder's data folder. A home kept across a restart can hold pid files whose pids now belong to other processes, and
+those files are removed without signalling anyone. `env` prints the ports the running servers use. `start` and `stop`
+hold a lock on the folder while they run, so two calls on one folder take turns, and a failed `start` stops whatever
+it started. `stop` stops both servers even when one doesn't end within `AGENTRUN_DEV_STOP_SECONDS` (60), and exits 1
+naming it.
+
+A computer ends everything a command started when that command returns, daemons included, unless the command was
+started to keep them. So an agent runs `agentrun-dev-services start` with its background tool (`bash_background`), or
+from a terminal or coding CLI that stays open. Servers started from a plain `bash` call stop when that call returns.
+
+`op` in the box image (and so in the dev image built FROM it) is a shim, not the 1Password CLI. A run started with
+its own 1Password service account token (`onepassword_token`) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in each command's
+environment, so `op read` and `op run` sign in with it. The shim: `op` is fetched from 1Password on first use and verified, and is
+not redistributed, since 1Password's terms give no right to redistribute the binary. On a user's first `op` call, the
+shim downloads the pinned release from `cache.agilebits.com` and checks three things: the zip's SHA-256, the binary's
+SHA-256, and, with gpgv, the zip's detached signature: a good one by 1Password's code-signing key, whose fingerprint
+the shim pins, from a key that hasn't expired or been revoked. Then it puts the binary and `op.sig` in
+`$HOME/.local/share/agentrun-op`, and after them a stamp that names what was checked: `gpg`, or `sha256` where gpgv
+was missing. Later calls run the binary from there while it is a regular file and the stamp and its size still match.
+A `sha256` stamp is checked against `op.sig` first once gpgv is there: a good signature makes the stamp `gpg`. Anything
+else gpgv reports is a refusal that sets aside the binary, `op.sig` and stamp that call checked (never ones another
+call has put since) and runs nothing. Only a check this machine can't make (no `base64` or `sha256sum`, or no scratch
+folder in `TMPDIR`) leaves the cache as it is and runs the binary, as without gpgv. Where the cache folder is
+read-only, a good signature still runs the binary, and the stamp stays `sha256`. Anything else is downloaded and
+checked again. Each entry is put by renaming a checked copy over its path, so calls racing through a first use each
+run a whole binary, and each call sweeps the staging entries and download folders, named by pid, that killed calls
+left an hour or more ago, never a running or paused call's. A failed check removes the download, and nothing runs. The
+first call needs egress to `cache.agilebits.com`, which is on the server's default box allow-list, as are 1Password's
+account hosts. A server that sets its own `AGENTRUN_BOX_ALLOW` adds them to it. Without egress, `op` exits 1 and says so; it doesn't retry.
+
+The image's tag is the dev recipe's hash (`recipe.mjs` `devRecipeHash`). That hash covers the box recipe's hash and the
+files in `dev/`, so a box change also makes a new dev image. Each release's `box` job publishes it as
+`ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash>` after the box image and its template, passing the box image it
+just published as `BOX_IMAGE`.
+An agent picks it with `computer: { kind: "sandbox", provider: "archil", image: "dev" }`, and its sandbox starts from
+that image (`src/box-image.ts` `boxDevImageRef`). Archil is the one provider with a `dev` configuration; every
+provider with a fixed image list refuses `dev`. Daytona, Modal and E2B take an image the caller names, so on them `dev`
+means a snapshot, image or template called `dev` in that account, never this image. To build it locally from the
+repository's root:
+
+```sh
+box=$(node --input-type=module -e "import { recipeHash } from './packages/computer/box/recipe.mjs'; console.log(recipeHash())")
+docker build --build-arg BOX_IMAGE=ghcr.io/parcha-ai/agentrun-box:$box -t agentrun-box-dev packages/computer/box/dev
+```

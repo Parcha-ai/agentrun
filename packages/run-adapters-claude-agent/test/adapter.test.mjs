@@ -13,6 +13,7 @@ import { transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ClaudeAgentThinkingOff, claudeAgentAdapter, thinkingOf } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
+import { uuidFrom } from '../dist/ids.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
@@ -117,7 +118,7 @@ test("the CLI runs no skill's shell or command hook and reads no file of its hos
     assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
     const [options] = seen;
     assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
-    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
+    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
   }
 });
 
@@ -940,7 +941,6 @@ test("a follow-up's own prompt the host names to the settle (`opening`) is withd
 // sent twice. A stopped drive writes nothing more, so it never happens.
 test("a stop while the CLI's transcript lines are still in their coalesce window, and one after they reached the log: the settle carries the prompt exactly when the history the next CLI restores lacks it, so the model has it once, never twice and never none", async (t) => {
   const { JournalSessionStore } = await import('../dist/store.js');
-  const { uuidFrom } = await import('../dist/ids.js');
   const { NativeJournal } = await import('@parcha/agentrun-kernel/process');
   const outcomes = [];
   for (const [label, settleMs] of [['in the window', 0], ['after it', 500]]) {
@@ -1003,19 +1003,26 @@ test("a prompt a crash left placed and unrecorded, sent again in the recovery me
   assert.equal(seen[1], 'and now?', 'the next message is its own: the prompt is not sent a second time');
 });
 
-test("a second crash in the same open turn: recovery 1 handed over and never recorded, then recovery 2 recorded, then a stop: the settle does not carry the prompt again, and the next message's turn is its own", async (t) => {
+for (const [name, covers, more] of [
+  ['', '00000000-0000-4000-8000-000000000001', undefined],
+  [', a second message placed between them', uuidFrom('note:s1'), 'And a sixth.'],
+]) test(`a second crash in the same open turn: recovery 1 handed over and never recorded, then recovery 2 recorded${name}, then a stop: the settle does not carry what it said again, and the next message's turn is its own`, async (t) => {
   const { placeSubmissions } = await import('@parcha/agentrun-kernel/process');
   let inside;
   const reached = new Promise((resolve) => { inside = resolve; });
   const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', call: (_args, { signal }) => { inside(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true })); } };
-  const spec = { key: 'claude:recovered-twice', label: 'recovered', system: [], tools: [wait], context: 'fresh' };
+  const spec = { key: `claude:recovered-twice${name}`, label: 'recovered', system: [], tools: [wait], context: 'fresh' };
   const store = memorySessionStore();
   const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
   // The first crash: the prompt placed, the CLI never told. The second: recovery 1 covered it and was never recorded.
   const dead = await openDrive({ writer: await store.open(spec.key), signal: new AbortController().signal });
   await dead.submit({ id: 's1', kind: 'prompt', text: 'Write five files.' });
   await placeSubmissions(dead, dead.pending());
-  await dead.effect('covers:00000000-0000-4000-8000-000000000001', { name: 'covers', replay: 'safe', input: { ids: ['s1'] } }, async () => true);
+  await dead.effect(`covers:${covers}`, { name: 'covers', replay: 'safe', input: { ids: ['s1'] } }, async () => true);
+  if (more) {
+    await dead.submit({ id: 's2', kind: 'prompt', text: more });
+    await placeSubmissions(dead, dead.pending());
+  }
   const seen = [];
   const { adapter: claudeAdapter } = await claude(t, { script: ['call wait {}'], sdk: { onMessage: (m) => seen.push(m.text) } });
   const a = await claudeAdapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
@@ -1028,6 +1035,6 @@ test("a second crash in the same open turn: recovery 1 handed over and never rec
   await a.send('and now?');
   await a.turnEnd();
   await a.close();
-  assert.match(seen[0] ?? '', /Write five files\./, 'setup: recovery 2 carried the prompt');
+  assert.ok(['Write five files.', more ?? ''].every((words) => seen[0]?.includes(words)), 'setup: recovery 2 carried what was unread');
   assert.equal(seen.at(-1), 'and now?', `the next message is its own: ${JSON.stringify(seen)}`);
 });

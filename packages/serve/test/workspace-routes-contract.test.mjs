@@ -236,7 +236,7 @@ for (const method of ["PUT", "DELETE"]) {
     const { request, disks } = await fixture(t);
     const path = files + "/repos/item";
     const body = method === "PUT" ? "{" : undefined;
-    await request(method, path, 404, "a06913749819fcfb22800c1ef8091aa70419cf375003e411d7110e0b55710ac7", body);
+    await request(method, path, 404, "d7d47d56336b144d7942595c63816252d87f1fe944641192747d4dcf3880a46a", body);
     const made = await request("POST", disk, 200, diskMade);
     const backend = disks.get(made.json.workspace_disk.disk_id);
     const before = [...backend.files.keys()];

@@ -40,7 +40,7 @@ for paid runs, a model gateway) live outside the repository: in the file `SHIP_P
 | Fact | Value |
 |---|---|
 | Protection | ruleset `main`: pull request, 1 approval, stale approvals dismissed on push, threads resolved, linear history; merge queue, HEADGREEN, up to 5 entries, squash |
-| Required checks | `verify` and `lean`; `gh api repos/{owner}/{repo}/rulesets` is the authority. Every other job in `ci.yml` is a merge condition by this skill, not by the ruleset: a red one is fixed or named with its cause in the batch line |
+| Required checks | `verify` and `lean`; `gh api repos/{owner}/{repo}/rulesets` is the authority. `verify` needs every other job in `ci.yml` but `lean`: a red one fails it. A job that says skipped on a pull request was left to the merge queue, where it must pass |
 | Toolchain | Node 24.24.0 or later (`.nvmrc`); pnpm 12.22.0 (`packageManager`) installs, npm 11 is the package checks' consumer. Change `pnpm-lock.yaml` only through pnpm, never by hand |
 | Changelog | a fragment in `changes/` per pull request with a user-visible change; no pull request edits an `Unreleased` section (`changes/README.md`) |
 | Identity | the machine identity authors, pushes, replies, resolves and arms auto-merge; only the maintainer approves |
@@ -63,9 +63,10 @@ maintainer. Regenerate generated files with their generators, never by hand. Pus
 
 ## Step 2: local checks
 
-Run what the change reaches. CI runs the rest on the pull request: type checks, generated files,
-`verify:packages`, `verify:source`, the stranger specs, real Chrome and Lean. The merge queue runs
-every suite. Do not run those again locally unless you are debugging a failure in one.
+Run the tests near the change, once. CI runs the same ones on the pull request with the type checks
+and generated files, and the merge queue runs every suite, `verify:packages`, `verify:source`, the
+stranger specs, real Chrome and Lean. Do not run those locally unless you are debugging a failure in
+one or the change is to what one of them checks.
 
 ```bash
 umask 022                       # Docker custody checks reject group-writable fixture directories
@@ -113,10 +114,31 @@ equal to the uncut run's, no stop. Cost: $0 (scripted providers).
 The PR body says what changes for a user, the hard blocks (step 6) and the proof from step 3. Keep
 its valid existing content, and do not invent issue links.
 
+Keep the body short. Put a per-file walkthrough, or a proof longer than a screen, in the pull
+request's Artifacts tab, and leave its result and a link in the body:
+
+```bash
+gh api --method PUT "repos/$R/pulls/<n>/artifacts/<name>" -f type=generic -F body=@<file> --jq .number
+```
+
+It prints the number in the artifact's URL, `https://github.com/$R/pull/<n>/artifacts/<number>`.
+Publishing the same name again replaces it.
+
+- **`Proof`:** name the commit it ran on in its first line, and add `-f commit_oid=<that full SHA>`.
+  GitHub then hides it from the default list after a push. When the push did not change what it covers,
+  publish it again with the new head as `commit_oid`, and keep the first line: the proof did not run again.
+- **`Code tour`** (`Code%20tour` in the path): leave `commit_oid` out, or every push hides it. Name the
+  head it was written at in the text.
+
+An artifact here is public, so hard rule 2 covers it. Readers turn the tab on themselves: anything the
+maintainer needs for the decision stays in the body, and so does the whole text when GitHub refuses the
+artifact.
+
 ## Step 5: CI and threads
 
-- Every check run on the head is green. A red non-required job is either fixed, or shown to fail the
-  same way on `origin/main` or on an unrelated head, with its run id and cause in the batch line.
+- `verify` and `lean` are green or, for `lean`, skipped. A red job of another workflow is either
+  fixed, or shown to fail the same way on `origin/main` or on an unrelated head, with its run id and
+  cause in the batch line.
   The machine identity cannot re-run a job; push a new head (only before approval) or name it.
   A pending, missing or unreadable required check is not a pass.
 - Zero unresolved review threads, counted by GraphQL over every page (`--paginate` follows `endCursor`):
@@ -180,8 +202,8 @@ After three failed attempts at one external cause, report the exact blocker and 
 ## Hard rules
 
 1. Nothing here approves: the maintainer does, at the gated SHA.
-2. No secret, credential, machine name, internal host or path in any file, test, fixture, commit or
-   pull request text of this public repository, and nothing from a hosted deployment: no run, agent,
+2. No secret, credential, machine name, internal host or path in any file, test, fixture, commit,
+   artifact or pull request text of this public repository, and nothing from a hosted deployment: no run, agent,
    workspace or account ID, agent or customer name, prompt, tool answer, cost, or internal link
    (AGENTS.md). Read the commit messages and the body for these before the batch line.
 3. Live checks run on a maintainer's machine, never in GitHub Actions.

@@ -188,7 +188,7 @@ Where you open it:
 
 The server's container gets the server's Docker socket, so a run's computer can be a Docker sandbox: a container beside
 it with no socket, every capability dropped, no network but its egress proxy (`AGENTRUN_BOX_ALLOW`, by default the
-package registries and GitHub), and only its run's folder of the data volume. Whatever reaches that socket is root on
+package registries, GitHub and 1Password), and only its run's folder of the data volume. Whatever reaches that socket is root on
 the server, and the AgentRun server reaches it. Keep the server for AgentRun alone, with no other services, keys or
 data on it.
 
@@ -490,7 +490,9 @@ A runner exits with:
 | 1 | Anything else. |
 
 **Upgrading on Postgres.** Deploy the server first: it migrates the store under the running runners, then roll the
-runners. To review and apply migrations as a step of their own, before the new server starts, run the server with
+runners, directly after it. In between, a run on a computer that dials the server waits for the first new runner, 12
+minutes at most, if it is started or sent a message then. One an earlier runner took just before, whose computer is not
+up yet, still fails. To review and apply migrations as a step of their own, before the new server starts, run the server with
 `AGENTRUN_MIGRATE=off` and, with the new release's image and the server's `AGENTRUN_STORE_URL` and
 `AGENTRUN_STORE_SCHEMA`:
 

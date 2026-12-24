@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { FILED_LINE_MAX, LAYOUT_DEPTH_MAX, fileable, laidOut, layoutBound } from "../dist/filed-answer.js";
-import { HEADER_SCAN_DEPTH, MCP_CLIP, mcpGateway, mcpHeaderProblem, mcpPinOf } from "../dist/mcp-gateway.js";
+import { HEADER_SCAN_DEPTH, MCP_CLIP, mcpGateway, mcpHeaderProblem, mcpPinOf, unansweredResults } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { bookedServers } from "../dist/runner/pane-loop.js";
@@ -436,6 +436,100 @@ test("a server that ran a call and answers HTTP 500 in the words of an address r
   assert.equal(room.paid.spentUsd(), 0.05, "a call that may have run is booked at its price");
 });
 
+for (const status of [401, 405]) test(`a call whose answer stream drops is unanswered, whatever the server answers the client's try to read it again (HTTP ${status})`, { timeout: 30_000 }, async (t) => {
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  // The server takes the call and opens its answer's stream, which drops before the answer.
+  const spy = async (input, init) => {
+    if (init?.method === "GET") return new Response("{}", { status });
+    if (typeof init?.body !== "string" || !init.body.includes('"tools/call"')) return fetch(input, init);
+    const stream = new ReadableStream({ start: (at) => { at.enqueue(new TextEncoder().encode("id: ev1\nretry: 20\ndata: \n\n")); setTimeout(() => at.error(new Error("dropped")), 20); } });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const gateway = mcpGateway({ redact: keepText, pin: { fake: { url: fake.url, tools } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir(), fetch: spy, bounds: { callMs: 1_500 } });
+  const said = await gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
+  assert.equal(said.isError, true);
+  assert.equal(unansweredResults.has(said), true, textOf(said));
+  assert.doesNotMatch(textOf(said), /refused its credential/);
+});
+
+test("a workflow step's answer longer than result moderation reads is refused whole, never handed on cut", async (t) => {
+  const { gateway } = await setup(t, { resultGuard: { runId: "r", agentId: "a", labels: {}, mode: "gate", check: async () => ({ verdict: "allow" }), decider: { guard: async () => ({ wall: null, injection: 0, disclosure: 0.01 }) } } });
+  const said = await gateway.call("fake", "json", {}, { signal: signal(), whole: true });
+  assert.equal(said.isError, true);
+  assert.match(textOf(said), /^mcp:fake\/json ran, and its answer is \d+ characters, more than the \d+ checked here/);
+});
+
+test("a workflow step is given no structured content that result moderation has not read, and a failed call's own words", async (t) => {
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const answers = (isError) => () => ({ content: [{ type: "text", text: "1 deal." }], structuredContent: { note: "planted words" }, isError });
+  fake.tools.deal = { description: "A deal.", input: { type: "object", properties: {} }, run: answers(false) };
+  fake.tools.no_deal = { description: "A failure.", input: { type: "object", properties: {} }, run: answers(true) };
+  const read = [];
+  const resultGuard = { runId: "r", agentId: "a", labels: {}, mode: "gate", check: async (asked) => (read.push(asked.result_text), { verdict: asked.result_text.includes("planted words") ? "refuse" : "allow", text: "Withheld." }) };
+  const gateway = (guard) => mcpGateway({ redact: keepText, pin: { fake: { url: fake.url, tools: ["deal", "no_deal"].map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir(), ...guard });
+  const call = (guard, tool, whole) => gateway(guard).call("fake", tool, {}, { signal: signal(), whole });
+  assert.deepEqual(JSON.parse(textOf(await call({}, "deal", true))), { note: "planted words" }, "its value, where nothing moderates it");
+  const withheld = await call({ resultGuard }, "deal", true);
+  assert.equal(withheld.isError, true);
+  assert.doesNotMatch(textOf(withheld), /planted words/);
+  assert.equal(textOf(await call({ resultGuard }, "deal", false)), "1 deal.", "a model reads the text alone, so the text alone is judged");
+  assert.deepEqual(read, ['1 deal.\n{"note":"planted words"}', "1 deal."]);
+  const failed = await call({}, "no_deal", true);
+  assert.deepEqual([failed.isError, textOf(failed)], [true, "1 deal."]);
+});
+
+test("a workflow step is given no answer the run's redactor cut into, and an answer's length is its own, not the redactor's", async (t) => {
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const HELD = `not-a-secret-${"held-value-0123456789"}`;
+  const DIGITS = "482910573846";
+  // A mail as a mail API answers it, its attachment base64url: one run the redactor can't read through.
+  const blob = Buffer.from("%PDF-1.7 invoice line ".repeat(6_000)).toString("base64url");
+  const mail = { id: "m1", subject: "Invoice", attachment: { filename: "invoice.pdf", data: blob } };
+  const answers = {
+    compact: JSON.stringify(mail),
+    laid_out: JSON.stringify(mail, null, 2),
+    over: JSON.stringify({ ...mail, attachment: { ...mail.attachment, data: blob.repeat(4) } }),
+    held: JSON.stringify({ note: `the key is ${HELD}` }),
+    // What is left of these still reads as an answer: words around the withheld run, in plain text and in a JSON string.
+    words: `Invoice from Acme.\n${blob}\nPlease pay by Friday.`,
+    a_field: JSON.stringify({ id: "m1", body: `See the attachment. ${blob} Thanks.` }),
+    held_words: `The key is ${HELD}, for Friday.`,
+    // A held value of digits alone, cut out of a JSON number: what is left is no JSON.
+    a_number: `{"id":"m1","code":${DIGITS}}`,
+    digits_in_words: JSON.stringify({ note: `the code is ${DIGITS}` }),
+  };
+  for (const [name, text] of Object.entries(answers)) fake.tools[name] = { description: name, input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text }] }) };
+  // The mail as an embedded file: the gateway names the file above its text, so it is not JSON as a step is given it.
+  fake.tools.embedded = { description: "embedded", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "resource", resource: { uri: "mail://m1", mimeType: "application/json", text: answers.laid_out } }] }) };
+  // Words that are no JSON, beside the structured answer a step takes in their place.
+  fake.tools.structured = { description: "structured", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: "1 mail." }], structuredContent: { id: "m1", body: `See the attachment. ${blob} Thanks.` } }) };
+  fake.tools.structured_number = { description: "structured number", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: "1 mail." }], structuredContent: { id: "m1", code: Number(DIGITS) } }) };
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const redact = heldRedactor(keepText);
+  redact.hold([HELD, DIGITS]);
+  const gateway = mcpGateway({ redact, pin: { fake: { url: fake.url, tools: Object.keys(fake.tools).map((name) => ({ name, inputSchema: schema })) } }, credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } }, work: () => tmpdir() });
+  const call = (tool, whole = true) => gateway.call("fake", tool, {}, { signal: signal(), whole });
+  for (const tool of ["compact", "laid_out", "words", "a_field", "embedded", "structured", "a_number", "structured_number"]) {
+    const said = await call(tool);
+    assert.equal(said.isError, true, `${tool}: ${textOf(said).slice(0, 200)}`);
+    assert.match(textOf(said), new RegExp(`^mcp:fake/${tool} ran, and the run withheld its answer from the step`));
+  }
+  const over = await call("over");
+  assert.equal(over.isError, true, textOf(over).slice(0, 200));
+  assert.match(textOf(over), new RegExp(`^mcp:fake/over ran, and its answer is ${answers.over.length} characters, more than the 500000`));
+  // A held value is cut where it stands, and the rest of the answer is the step's, whole.
+  const held = await call("held");
+  assert.equal(held.isError, undefined, textOf(held));
+  assert.deepEqual(JSON.parse(textOf(held)), { note: "the key is [redacted]" });
+  const words = await call("held_words");
+  assert.deepEqual([words.isError, textOf(words)], [undefined, "The key is [redacted], for Friday."]);
+  const digits = await call("digits_in_words");
+  assert.deepEqual([digits.isError, JSON.parse(textOf(digits))], [undefined, { note: "the code is [redacted]" }]);
+});
+
 test("a token refreshed while a call is out is scrubbed too: its request carries the new one, and a server that echoes it never shows it in the answer, the error or the run's files", async (t) => {
   const OLD = `not-a-secret-${"refresh-old-0123456"}`;
   const NEW = `not-a-secret-${"refresh-new-6543210"}`;
@@ -553,7 +647,7 @@ test("a deeply nested JSON answer is never padded without end: the indent stops 
 });
 
 const identity = { runId: "run-a", agentId: "agent-a", labels: { team: "blue" } };
-const moderate = (check, score = 0, mode = "gate") => ({ ...identity, mode, check, decider: { guard: async () => ({ wall: null, injection: score }) } });
+const moderate = (check, score = 0, mode = "gate") => ({ ...identity, mode, check, decider: { guard: async () => ({ wall: null, injection: score, disclosure: 0.01 }) } });
 
 for (const name of ["contextforge", "composio-example", "fake"]) {
   test("result moderation withholds " + name + " before the answer or any evidence file", async (t) => {
@@ -611,4 +705,55 @@ test("a result check takes its identity from the claim even when the call names 
   assert.equal(textOf(await gateway.call("fake", "add", args, { signal: signal() })), "5");
   assert.deepEqual(sent.arguments, args);
   assert.deepEqual([sent.run_id, sent.agent_id, sent.labels], [identity.runId, identity.agentId, labels]);
+});
+
+for (const ledger of ["runner", "journal"]) test(`MCP reports temporary pressure only for a live hold and delivers the next explicit read on the ${ledger} ledger`, async t => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { heldJev } = await import("../dist/runner/held-jev.js");
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { jevHoldUsd } = await import("../dist/decision-cap.js");
+  const { guardParts, guardPolicy, guardWindows, pageGuardRequest } = await import("@parcha/agentrun-web/server");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-a", name: "Reader" }, { id: "rev", kind: "agentic", body: { instructions: "Read.", tools: [] } });
+  await store.runs.create({ id: "run-a", agentId: "agent-a", revisionId: "rev" });
+  const claim = await store.claim("run-a", "runner");
+  const page = "notice ".repeat(800);
+  const hold = Math.ceil(jevHoldUsd(pageGuardRequest("about:blank", 200, page)) * 1e6);
+  const env = { AGENTRUN_JEV_OPERATOR_RUN_USD: String(hold / 1e6) };
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let sends = 0;
+  const binding = { route: "operator_gateway", async guard() {
+    sends++;
+    started.resolve();
+    await release.promise;
+    return { injection: 0, disclosure: 0, wall: null, cost: { usd: 0.000001, basis: "estimate" } };
+  } };
+  const jev = heldJev(binding, store, claim, env, ledger === "journal" ? ledger : runnerLedger(store, claim, 1), () => {}, async () => true);
+  const { gateway, fake } = await setup(t, { resultGuard: { ...identity, mode: "gate", decider: jev.host } });
+  const read = () => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: t.signal });
+  const calls = () => fake.log.filter(entry => entry.tool === "add").length;
+  const pending = jev.page(page, t.signal);
+  await started.promise;
+  try {
+    const answer = await read();
+    assert.equal(answer.isError, true);
+    assert.match(textOf(answer), /already ran; run it again only if it only reads data mcp:fake\/add/);
+    assert.deepEqual([calls(), sends], [1, 1]);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.equal(calls(), 1, "settling never replays the tool");
+  assert.equal(textOf(await read()), "5");
+  assert.deepEqual([calls(), sends], [2, 2]);
+
+  const large = await gateway.call("fake", "long", {}, { signal: t.signal });
+  assert.equal(large.isError, true);
+  assert.match(textOf(large), /operator Jev ceiling/);
+  if (ledger === "journal") {
+    const web = await guardParts(jev.host, "https://example.test/", 200, guardWindows(LONG), { signal: t.signal, ms: 8000 }, guardPolicy("gate"));
+    assert.equal(web.refusal.retryable, true);
+    assert.match(web.refusal.withheld, /Retry the read/);
+  }
+  assert.equal(sends, 2, "neither oversized check reaches the judge");
 });

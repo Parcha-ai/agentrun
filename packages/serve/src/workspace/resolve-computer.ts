@@ -40,7 +40,8 @@ import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { within } from "./computer-reconnect.js";
+import { emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
@@ -95,6 +96,8 @@ export type LaunchedComputer = {
   /** A sandbox made at the run's first call of it, not yet made at the claim (ClaimSide.launch's `lazy`): whether it is
    *  made, and its making. Until then it has no id or hello. */
   readonly lazy?: LazySandbox;
+  /** Whether its connection is cut and being made again (computer-for-claim.ts lostAware). */
+  readonly cut?: () => boolean;
   release(): Promise<void>;
 };
 
@@ -407,6 +410,14 @@ export type StartedComputer = {
    *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
    *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
   readonly final?: () => Promise<Result<void>>;
+  /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked while it runs waits for
+   *  it, and fails once it is past that bound (finalGuarded). `final` is still to come. */
+  readonly copy?: () => Promise<Result<void>>;
+  /** Its caller gave the last `copy`, or `final`, up: a `sync` not answered yet, or asked before it answers, fails from
+   *  now (finalGuarded). */
+  readonly copyLeft?: () => void;
+  /** How often the folder's syncs got further so far (HeldFolder.moves), for a caller that waits on `copy` or `final`. */
+  readonly moves?: () => number;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -688,7 +699,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
 
   const ports: readonly Port[] = kind === "sandbox" ? FOLDER_PORTS
     : kind === "desktop" ? [...(mounts ? FOLDER_PORTS : []), "screen", "input"]
-    : kind === "phone" ? ["phone"] : ["browser"];
+    : kind === "phone" ? ["phone"] : kind === "browser" ? ["browser"] : [];
 
   return {
     kind,
@@ -776,12 +787,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
         if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
-        // A provider not reached past the launch's tries (its class down): computer_unavailable, retryable, in the same
+        // A provider not reached past the launch's tries (its class down), or its computer not ready in time (unready): computer_unavailable, retryable, in the same
         // sentence (computer-capacity.ts unreachedEnd), so no reader takes it for the run's own failure.
         // Any other: computer_unavailable too, reason start_refused (computer-capacity.ts startRefusedEnd), in serve's words.
         if (!isOwnWords(error)) {
           const said = providerFailed(error, { provider: entry.label, kind, site: "claim" }, told);
-          return unavailable(said.class === "down" ? unreachedEnd(entry.label, kind, said.words) : startRefusedEnd(entry.label, kind, said.words));
+          return unavailable(said.class === "down" || said.class === "unready" ? unreachedEnd(entry.label, kind, said.words) : startRefusedEnd(entry.label, kind, said.words));
         }
         return unavailable(startRefusedEnd(entry.label, kind, error.message));
       };
@@ -849,11 +860,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
-      // answered fails at once, never queued behind one its hook left at its deadline.
+      // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.
       const guarded = sync ? finalGuarded(sync) : undefined;
       sync = guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
-      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync);
+      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal);
       if (typeof computer === "string") {
         await launched.release();
         throw unavailable(`${entry.label} could not start a ${kind} computer: ${computer}`);
@@ -893,9 +904,16 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         computer,
         sync: guarded.sync,
         final: guarded.final,
+        copy: guarded.copy,
+        copyLeft: guarded.left,
+        moves: () => held.moves ?? 0,
         async release() {
           if (guarded.made()) return launched.release();
-          const synced = await guarded.final();
+          // One still on its way is waited for, while its computer answers: a connection that is cut has the final sync's
+          // bound to come back in, never a call's longer wait.
+          const final = guarded.final();
+          let synced = await within(final, [], FINAL_SYNC_MS);
+          while (synced === undefined) synced = launched.cut?.() ? { ok: false, error: { code: "timeout", message: "the connection to the computer did not come back in time" } } : await within(final, [], FINAL_SYNC_MS);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end is written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone.
@@ -911,14 +929,16 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
 /** The started computer as runTools takes it, or what it lacks, in words. `agent`: a desktop's or a phone's surface and
  *  exec, as its agent's setting says them. `sync`: a synced folder's delta, which lands on the disk after every call
  *  that may change the folder, before it answers (syncingClient); the tools, the attached Workspace and the owner's door
- *  share the one client, and each call's recorded time holds its sync. */
-function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>): RunComputer | string {
+ *  share the one client, and each call's recorded time holds its sync. `stopping`: the claim's signal, fired once the run
+ *  is stopping, from when ending its programs waits for no sync (its last copy comes after them). */
+function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): RunComputer | string {
   // The run's browser tool opens a browser's sessions through its provider.
   if (kind === "browser") return launched.browser ? { kind, browser: launched.browser } : "it gave no CDP connection";
   const { hello } = launched;
   if (!launched.client) return "it gave no computer protocol client";
   // Each call the agent's tools make is recorded on the tool call's row (computer-calls.ts): the run's one client.
-  const client = recordedClient(sync ? syncingClient(launched.client, sync) : launched.client);
+  const client = recordedClient(sync ? syncingClient(launched.client, sync, stopping) : launched.client);
+  if (kind === "embedded") return hello ? { kind, computer: { client }, hello } : "it gave no hello";
   if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
   const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });

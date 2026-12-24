@@ -27,7 +27,8 @@ import { PRIVATE_HOSTS_ENV } from "../mcp-private-hosts.js";
 import { HARNESS_MODULES_SETTING, HARNESS_RECIPES_SETTING } from "../harness-table.js";
 import { GATEWAY_IDS_ENV } from "../model-gateway.js";
 import { HARNESS_MODEL_ENV } from "../harness.js";
-import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
+import { hostModelPrices, MODEL_PRICES_ENV, type PriceNote, priceFingerprint } from "../model-prices.js";
+import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, DOCKER_IMAGES_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, relayKeyWords, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
@@ -83,6 +84,7 @@ const FIXED: ReadonlySet<string> = new Set([
   HARNESS_RECIPES_SETTING,
   // A Docker computer's image, size and egress proxy cap are read where the run's computer starts, on the runner.
   DOCKER_IMAGE_ENV,
+  DOCKER_IMAGES_ENV,
   BOX_CPUS_ENV,
   BOX_MEMORY_ENV,
   BOX_PIDS_ENV,
@@ -98,9 +100,13 @@ export function runFacingNames(read: (name: string) => string | undefined, liste
   return [...names].filter((name) => Boolean(read(name)?.trim())).sort();
 }
 
-/** The server's start: the names of its run-facing environment, replacing the last start's. Names only, never a value. */
-export async function recordRunEnv(store: { settings: Pick<Settings, "put"> }, names: readonly string[]): Promise<void> {
-  await store.settings.put(RUN_ENV_KEY, { v: 1, names: [...names] });
+/** The server's start: the names of its run-facing environment, replacing the last start's, and what it holds of the host's
+ *  model price map (MODEL_PRICES_ENV: how many models and a fingerprint, `null` for none), which is no name in the list: a
+ *  runner of an earlier release refuses to start when it lacks a name its server lists, and reads the list alone, so the
+ *  map's presence is said beside it, where only a runner that prices from the map reads it (priceMapRow). Names and
+ *  fingerprints only, never a value. */
+export async function recordRunEnv(store: { settings: Pick<Settings, "put"> }, names: readonly string[], prices: PriceNote = null): Promise<void> {
+  await store.settings.put(RUN_ENV_KEY, { v: 1, names: [...names], prices });
 }
 
 /** The names the server kept at its last start (recordRunEnv), or undefined when it kept none (a server older than this). */
@@ -108,6 +114,17 @@ export async function serverRunEnv(store: { settings: Pick<Settings, "get"> }): 
   const kept = await store.settings.get(RUN_ENV_KEY);
   const names = typeof kept === "object" && kept !== null ? (kept as { names?: unknown }).names : undefined;
   return Array.isArray(names) ? names.filter((name): name is string => typeof name === "string") : undefined;
+}
+
+/** What the server said of its price map at its last start (recordRunEnv): `undefined` when it said nothing (a server of an
+ *  earlier release, or none started), `null` for no map, else how many models and the fingerprint. */
+export async function serverPriceNote(store: { settings: Pick<Settings, "get"> }): Promise<PriceNote | undefined> {
+  const kept = await store.settings.get(RUN_ENV_KEY);
+  if (typeof kept !== "object" || kept === null || !("prices" in kept)) return undefined;
+  const said = (kept as { prices?: unknown }).prices;
+  if (said === null) return null;
+  const { models, fingerprint } = (typeof said === "object" ? said : {}) as { models?: unknown; fingerprint?: unknown };
+  return typeof models === "number" && typeof fingerprint === "string" ? { models, fingerprint } : undefined;
 }
 
 /** One line of the check: a name (or what it checked, for the heartbeat) and its state, with why. Never a value. */
@@ -229,6 +246,35 @@ function withoutUrl(text: string, url: string | undefined): string {
   return out;
 }
 
+/** The price map's row (MODEL_PRICES_ENV), where the runner or the server holds one: a run is priced, and its cap kept,
+ *  by the runner's own map; the server's map only decides whether the run may start. So two maps that differ can start a run the
+ *  runner then prices otherwise. Said by how many models
+ *  and a fingerprint, never a price, and by which side to fix. A map that does not read is `bad` (the runner cannot price
+ *  from it). Every difference is a `warn`, never a failure: the server's note is written once, at its start, and the map
+ *  changes with every model launch, so a runner that refused a difference would crash-loop whenever it came up before its
+ *  server (a new image rolled out runners first), when an earlier runner is restarted or moved beside a newer server, and
+ *  on a rollback. The warning is said again in the runner's own log at its start (priceMapStartWarning). */
+export function priceMapRow(env: NodeJS.ProcessEnv, said: PriceNote | undefined, serverKnown: boolean): CheckRow | undefined {
+  const held = hostModelPrices(env);
+  if (held !== undefined && "issue" in held) return { state: "bad", name: MODEL_PRICES_ENV, why: held.issue };
+  const mine = held === undefined ? null : { models: held.prices.size, fingerprint: priceFingerprint(held.prices) };
+  const words = (note: PriceNote) => (note === null ? "no map" : `${note.models} models, fingerprint ${note.fingerprint}`);
+  if (!serverKnown) return mine === null ? undefined : { state: "skipped", name: MODEL_PRICES_ENV, why: `${words(mine)} here; the server's store was not read, so it is not compared with the server's` };
+  if (said === undefined) return mine === null ? undefined : { state: "warn", name: MODEL_PRICES_ENV, why: `${words(mine)} here, and the server has not said whether it holds one (a server older than this runner): a run is priced here, and its cap kept, by this map, while the server decides whether it may start without it, until the server is of this release and holds the same map` };
+  if (mine === null && said === null) return undefined;
+  if (mine === null) return { state: "warn", name: MODEL_PRICES_ENV, why: `the server holds a model price map (${words(said)}) and this runner holds none: its runs are priced, and their caps kept, from the catalog while the server lets them start by the map. Hand this runner the server's ${MODEL_PRICES_ENV}, or restart the server if its map is the older one` };
+  if (said === null) return { state: "warn", name: MODEL_PRICES_ENV, why: `this runner holds a model price map (${words(mine)}) and the server's last start held none: a run is priced here, and its cap kept, by prices the server did not hold at its start. Set it on the server and restart it, or take it off this runner` };
+  if (said.fingerprint !== mine.fingerprint) return { state: "warn", name: MODEL_PRICES_ENV, why: `this runner's model price map (${words(mine)}) is not the one the server held at its last start (${words(said)}): a run the server lets start is priced, and its cap kept, by this runner's map until they are the same. Restart the server if this runner's is the newer, or give this runner the server's ${MODEL_PRICES_ENV}` };
+  return { state: "ok", name: MODEL_PRICES_ENV, why: `the server's model price map and this runner's are the same (${words(mine)})` };
+}
+
+/** The words a runner says in its own log at its start about its price map, or undefined when there is nothing to say (no
+ *  map on either side, or the same map): priceMapRow's, for a row that is not ok. Counts and fingerprints, never a price. */
+export async function priceMapStartWarning(store: { settings: Pick<Settings, "get"> }, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const row = priceMapRow({ [MODEL_PRICES_ENV]: env[MODEL_PRICES_ENV] }, await serverPriceNote(store), true);
+  return row && row.state !== "ok" && row.state !== "skipped" ? `${row.name}: ${row.why}` : undefined;
+}
+
 /** The runner's environment checked (the header's contract), one row per name. The store is opened as a runner, with a
  *  pool of one, and closed before this returns. */
 export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<CheckRow[]> {
@@ -281,6 +327,8 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
     if (!store) rows.push({ state: "skipped", name: RUN_ENV_KEY, why: "the server's run-facing names are read from the store, which did not open" });
     else if (names === undefined) rows.push({ state: "skipped", name: RUN_ENV_KEY, why: "the server has not said its run-facing names in this store (a server older than this runner): start the server of this release first" });
     else for (const name of names) rows.push(read(name)?.trim() ? { state: "ok", name, why: "the server holds it, and so does this runner" } : { state: "missing", name, why: "the server holds it and a run's claim reads it here: hand it to this runner too" });
+    const priceRow = priceMapRow({ [MODEL_PRICES_ENV]: read(MODEL_PRICES_ENV) }, store ? await serverPriceNote(store) : undefined, store !== undefined);
+    if (priceRow) rows.push(priceRow);
   } finally {
     await store?.close().catch(() => undefined);
   }

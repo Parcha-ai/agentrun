@@ -15,7 +15,7 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
 import { childEnv, confined, launchCommand, localMachine } from '../dist/host/machine.js';
-import { PARENT_WATCH_SHIM, parentWatched, SETPRIV } from '@parcha/agentrun-kernel/host';
+import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from '@parcha/agentrun-kernel/host';
 import { CLAUDE_BETAS, withWebSearches } from '../dist/host/policy.js';
 import { gatewayHandler, isBrandedMachine } from '../dist/host/process.js';
 import { isResumeDir, spawnProblem } from '../dist/spawn.js';
@@ -181,9 +181,10 @@ test("anthropic-beta: the pinned CLI's values pass; any other refuses the reques
 // A beta can turn on a capability on the provider's side (its files, code execution, the web, an MCP client, computer
 // use, its skills, a tool search, a wider context). The body rules refuse those tools; a beta is no way around them: a
 // request that carries one is refused whole, never forwarded with the value dropped, even beside the CLI's own values.
-/** Every `anthropic-beta` value the pinned CLI (2.1.286) knows, read from its beta table (and two internal markers it
- *  defines beside it): the allowlist's nine, and the ones it would send on another model, sign-in or feature. */
-const CLI_BETAS = ['claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14', 'context-1m-2025-08-07', 'context-management-2025-06-27', 'structured-outputs-2025-12-15', 'web-search-2025-03-05', 'advanced-tool-use-2025-11-20', 'tool-search-tool-2025-10-19', 'effort-2025-11-24', 'task-budgets-2026-03-13', 'prompt-caching-scope-2026-01-05', 'prompt-caching-evict-2026-05-12', 'cache-keepalive-2026-09-03', 'extended-cache-ttl-2025-04-11', 'fast-mode-2026-02-01', 'redact-thinking-2026-02-12', 'thinking-resumption-2026-07-17', 'thinking-token-count-2026-05-13', 'afk-mode-2026-01-31', 'advisor-tool-2026-03-01', 'cache-diagnosis-2026-04-07', 'context-hint-2026-04-09', 'mcp-servers-2025-12-04', 'files-api-2025-04-14', 'environments-2025-11-01', 'ccr-byoc-2025-07-29', 'mid-conversation-system-2026-04-07', 'per-turn-control-2026-07-01', 'timing-2026-09-09', 'mid-conversation-tool-changes-2026-07-01', 'inline-tools-2026-09-15', 'server-side-fallback-2026-06-01', 'server-side-fallback-2026-07-01', 'fallback-credit-2026-06-01', 'x-cc-internal-mid-conv-cache-promotion', 'x-cc-internal-mid-conv-cache-promotion-ok', 'auto-mode-classifier-2026-07-16', 'dangerous-tool-use-2026-09-03', 'thinking-display-updates-2026-08-18', 'thinking-binding-controls-2026-08-01', 'message-threads-2026-08-12', 'mid-conversation-system-clear-at-2026-08-21'];
+/** The `anthropic-beta` values the CLI knows: 2.1.286's beta table (and two internal markers it defines beside it), then
+ *  those the pinned 2.1.355 names as well. The allowlist's, and the ones it would send on another model, sign-in or
+ *  feature. */
+const CLI_BETAS = ['claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14', 'context-1m-2025-08-07', 'context-management-2025-06-27', 'structured-outputs-2025-12-15', 'web-search-2025-03-05', 'advanced-tool-use-2025-11-20', 'tool-search-tool-2025-10-19', 'effort-2025-11-24', 'task-budgets-2026-03-13', 'prompt-caching-scope-2026-01-05', 'prompt-caching-evict-2026-05-12', 'cache-keepalive-2026-09-03', 'extended-cache-ttl-2025-04-11', 'fast-mode-2026-02-01', 'redact-thinking-2026-02-12', 'thinking-resumption-2026-07-17', 'thinking-token-count-2026-05-13', 'afk-mode-2026-01-31', 'advisor-tool-2026-03-01', 'cache-diagnosis-2026-04-07', 'context-hint-2026-04-09', 'mcp-servers-2025-12-04', 'files-api-2025-04-14', 'environments-2025-11-01', 'ccr-byoc-2025-07-29', 'mid-conversation-system-2026-04-07', 'per-turn-control-2026-07-01', 'timing-2026-09-09', 'mid-conversation-tool-changes-2026-07-01', 'inline-tools-2026-09-15', 'server-side-fallback-2026-06-01', 'server-side-fallback-2026-07-01', 'fallback-credit-2026-06-01', 'x-cc-internal-mid-conv-cache-promotion', 'x-cc-internal-mid-conv-cache-promotion-ok', 'auto-mode-classifier-2026-07-16', 'dangerous-tool-use-2026-09-03', 'thinking-display-updates-2026-08-18', 'thinking-binding-controls-2026-08-01', 'message-threads-2026-08-12', 'mid-conversation-system-clear-at-2026-08-21', 'message-threads-2026-12-01', 'claude-code-side-query-2026-09-29', 'request-tags-2026-08-21', 'tool-provenance-2026-10-26', 'cyber-verification-status-2026-10-26', 'dangerous-tool-use-2026-10-15', 'dangerous-tool-use-classifier-tool-calls-2026-11-23', 'evaluate-safeguards-2026-11-21'];
 /** The API's betas for a tool the provider runs (code execution, the web, an MCP client, computer use, skills). */
 const HOSTED_TOOL_BETAS = ['code-execution-2025-05-22', 'code-execution-2025-08-25', 'web-fetch-2025-09-10', 'mcp-client-2025-04-04', 'mcp-client-2025-11-20', 'computer-use-2025-01-24', 'computer-use-2025-11-24', 'skills-2025-10-02'];
 const CAPABILITY_BETAS = [...CLI_BETAS.filter((b) => !CLAUDE_BETAS.has(b)), ...HOSTED_TOOL_BETAS];
@@ -212,7 +213,7 @@ test('a capability beta the allowlist lacks refuses the request through the prox
     assert.equal(sent.length, 0, 'nothing was forwarded');
     // Each request here carries the session's key: a keyless refusal is a local prober's (tool-off.test), not counted.
     assert.equal(logged.filter((l) => /refused/.test(l.message) && l.reason !== "this session's key is required").length, CAPABILITY_BETAS.length * 3);
-    // The CLI's own values, all nine at once, still pass.
+    // The CLI's own values, all at once, still pass.
     const ok = await post([...CLAUDE_BETAS].join(','));
     await ok.text();
     assert.equal(ok.status, 200);
@@ -324,7 +325,7 @@ test('usage that cannot be read stays unknown, never zero: no stop, no usage, a 
 
 test('the spawn hook starts only the pinned binary, with exactly the env the harness gave, and a resume dir that holds only the transcript', () => {
   const given = { HOME: '/s/home', CLAUDE_CONFIG_DIR: '/s/config', ANTHROPIC_AUTH_TOKEN: randomUUID() };
-  const ok = { command: '/pinned/claude', args: ['--x'], env: { ...given, CLAUDE_CODE_ENTRYPOINT: 'sdk-ts', CLAUDE_AGENT_SDK_VERSION: '0.3.286' }, signal: new AbortController().signal };
+  const ok = { command: '/pinned/claude', args: ['--x'], env: { ...given, CLAUDE_CODE_ENTRYPOINT: 'sdk-ts', CLAUDE_AGENT_SDK_VERSION: '0.3.355' }, signal: new AbortController().signal };
   const options = { executable: '/pinned/claude', env: given };
   assert.equal(spawnProblem(ok, options), undefined);
   assert.match(spawnProblem({ ...ok, command: '/usr/bin/node' }, options), /not the pinned binary/);
@@ -333,9 +334,13 @@ test('the spawn hook starts only the pinned binary, with exactly the env the har
   assert.match(spawnProblem({ ...ok, env: { ...ok.env, HOME: undefined } }, options), /HOME is missing/);
   assert.match(spawnProblem({ ...ok, env: { ...ok.env, CLAUDE_CONFIG_DIR: '/nonexistent/operator-home/.claude' } }, options), /neither the session's nor/);
   // A resume dir the SDK made: only projects/** may be in it.
-  const resume = mkdtempSync(join(tmpdir(), 'claude-resume-'));
+  const id = randomUUID();
+  const outer = join(tmpdir(), `claude-resume-${id}`);
+  const resume = join(outer, '.claude', `claude-resume-${id.slice(0, 8)}`);
+  mkdirSync(resume, { recursive: true });
   try {
     assert.ok(isResumeDir(resume));
+    for (const other of [outer, join(outer, '.claude'), join(outer, '.claude', 'claude-resume-00000000'), join(outer, 'x', '.claude', `claude-resume-${id.slice(0, 8)}`), join('/elsewhere', `claude-resume-${id}`, '.claude', `claude-resume-${id.slice(0, 8)}`)]) assert.ok(!isResumeDir(other), other);
     mkdirSync(join(resume, 'projects', 'session'), { recursive: true });
     writeFileSync(join(resume, 'projects', 'session', 'a.jsonl'), '{}\n');
     const resumed = { ...ok, env: { ...ok.env, CLAUDE_CONFIG_DIR: resume } };
@@ -346,7 +351,7 @@ test('the spawn hook starts only the pinned binary, with exactly the env the har
     symlinkSync('/etc/hostname', join(resume, 'projects', 'session', 'link.jsonl'));
     assert.match(spawnProblem(resumed, options), /is a link/);
   } finally {
-    rmSync(resume, { recursive: true, force: true });
+    rmSync(outer, { recursive: true, force: true });
   }
 });
 
@@ -489,6 +494,25 @@ async function machineAt(t, dir, confine) {
   return { machine, run };
 }
 
+// Node's start-up variables a child is given (a proxy's NODE_OPTIONS) are the child's: under the shim, a node, they are
+// moved aside while it starts (watchedEnv) and handed back, so one that would stop a node starting still starts the child.
+for (const how of ['shim', 'pdeathsig']) {
+  test(`under the ${how} watch, a child given NODE_OPTIONS and NODE_PATH that no node could start with still starts, and gets both as given`, { skip: how === 'pdeathsig' && parentWatchHere() !== 'pdeathsig' && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
+    const acquire = localMachine({ dir: scratch(), env: { PATH: process.env.PATH }, parentWatch: how, proxy: { hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, tools: [] } });
+    const machine = await acquire({ ctx: { runId: 'r1' }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+    t.after(() => machine.close());
+    const given = { NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/agentrun-node-path' };
+    const proc = machine.start({ command: '/usr/bin/env', args: [], env: given });
+    let out = '';
+    proc.child.stdout.on('data', (c) => { out += c; });
+    const { code } = await proc.exited;
+    assert.equal(code, 0, `the child did not start: ${proc.stderrTail?.() ?? ''}`);
+    const seen = Object.fromEntries(out.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+    assert.deepEqual({ NODE_OPTIONS: seen.NODE_OPTIONS, NODE_PATH: seen.NODE_PATH }, given);
+    assert.deepEqual(Object.keys(seen).filter((name) => name.startsWith('AGENTRUN_PARENT_WATCH_')), [], 'nothing of the watch\'s own reaches the child');
+  });
+}
+
 test("a session's git never finds a repository above the session, in a parent the model could write", async (t) => {
   const parent = mkdtempSync(join(tmpdir(), 'agentrun-ceiling-'));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -518,9 +542,10 @@ test("the host's confinement wraps a child's command and arguments, never its en
 test("a child is launched with the host's confinement outermost, then the parent watch, then the child: the watch is set after any switch of user", () => {
   const child = { command: '/pinned/claude', args: ['--x', 'y'] };
   const confine = (c) => ({ command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', c.command, ...c.args] });
-  assert.deepEqual(launchCommand(child, confine, 'pdeathsig'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', SETPRIV, '--pdeathsig', 'KILL', '--', '/pinned/claude', '--x', 'y'] });
+  const parentCheck = [PARENT_CHECK_SHELL, '-c', PARENT_CHECK, 'sh', String(process.pid)];
+  assert.deepEqual(launchCommand(child, confine, 'pdeathsig'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', SETPRIV, '--pdeathsig', 'KILL', '--', ...parentCheck, '/pinned/claude', '--x', 'y'] });
   assert.deepEqual(launchCommand(child, confine, 'shim'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', process.execPath, PARENT_WATCH_SHIM, String(process.pid), '--', '/pinned/claude', '--x', 'y'] });
-  assert.deepEqual(launchCommand(child, undefined, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', '/pinned/claude', '--x', 'y'] }, 'with no confinement, still watched');
+  assert.deepEqual(launchCommand(child, undefined, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', ...parentCheck, '/pinned/claude', '--x', 'y'] }, 'with no confinement, still watched');
 });
 
 test('under setpriv --no-new-privs, a child of the session runs with NoNewPrivs set', { skip: !existsSync('/usr/bin/setpriv') && 'no setpriv here' }, async (t) => {
@@ -607,7 +632,7 @@ test("a request on the session's small model is asked about and priced as the sm
 
 // The request the pinned CLI's WebSearch sends, recorded behind a local server with a fake key (its ids zeroed): one user
 // message and the web search server tool, on the session's model, with the CLI's own betas.
-const CLI_SEARCH = JSON.parse(readFileSync(new URL('./fixtures/web-search-request-cli-2.1.286.json', import.meta.url), 'utf8'));
+const CLI_SEARCH = JSON.parse(readFileSync(new URL('./fixtures/web-search-request-cli-2.1.355.json', import.meta.url), 'utf8'));
 
 test("webSearch admits the web search tool exactly as the pinned CLI sends it, and nothing else hosted; off, it is refused as before", () => {
   const recorded = CLI_SEARCH.body;

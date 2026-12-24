@@ -24,7 +24,7 @@ const listed = (vendor, id) => {
 
 test("an agent-model/<id> the catalog lists is priced by its bare id on every harness: never unpriced at launch, and the run's model carries the vendor's catalog price", async () => {
   const env = hosted("http://127.0.0.1:9");
-  for (const [ref, vendor, id] of [["agent-model/claude-sonnet-5-5", "anthropic", "claude-sonnet-5-5"], ["agent-model/gpt-5-mini", "openai", "gpt-5-mini"]]) {
+  for (const [ref, vendor, id] of [["agent-model/claude-sonnet-5-5", "anthropic", "claude-sonnet-5-5"], ["agent-model/gpt-5.4-mini", "openai", "gpt-5.4-mini"]]) {
     for (const harness of HARNESSES) {
       assert.deepEqual(await unpricedModels(env, ref, ["default"], harness), [], `${ref} on ${harness}: priced at launch`);
       const chosen = await chooseModel(env, ref, "default", harness);
@@ -48,7 +48,7 @@ test("an agent-model/<id> the catalog does not list stays unpriced, and launch s
 });
 
 test("max_cost_usd holds a gateway Claude id's model dollars: an answer past the cap stops the run with spend_cap_reached and its cost is a number; a gateway GPT id's run is priced too", { timeout: 120_000 }, async (t) => {
-  // A million tokens each way: far past a $1 cap at Sonnet's price, a few dollars at gpt-5-mini's.
+  // A million tokens each way: far past a $1 cap at Sonnet's price, a few dollars at gpt-5.4-mini's.
   const gw = await startFauxGateway({ usage: { input: 1_000_000, output: 1_000_000 } });
   t.after(() => gw.close());
   withEnv(t, hosted(`${gw.url}/v1`), NAMES);
@@ -65,10 +65,10 @@ test("max_cost_usd holds a gateway Claude id's model dollars: an answer past the
   assert.equal(typeof claude.cost.usd, "number", JSON.stringify(claude.cost));
   const [sIn, sOut] = listed("anthropic", "claude-sonnet-5-5");
   assert.ok(Math.abs(claude.cost.usd - (sIn + sOut)) < 1e-6, `Sonnet's list price for a million tokens each way: ${claude.cost.usd}`);
-  const gpt = await run("gw-gpt", "agent-model/gpt-5-mini", { max_cost_usd: 100 });
+  const gpt = await run("gw-gpt", "agent-model/gpt-5.4-mini", { max_cost_usd: 100 });
   assert.equal(gpt.status, "completed", JSON.stringify(gpt.error));
-  const [gIn, gOut] = listed("openai", "gpt-5-mini");
-  assert.ok(typeof gpt.cost.usd === "number" && Math.abs(gpt.cost.usd - (gIn + gOut)) < 1e-6, `gpt-5-mini's list price: ${JSON.stringify(gpt.cost)}`);
+  const [gIn, gOut] = listed("openai", "gpt-5.4-mini");
+  assert.ok(typeof gpt.cost.usd === "number" && Math.abs(gpt.cost.usd - (gIn + gOut)) < 1e-6, `gpt-5.4-mini's list price: ${JSON.stringify(gpt.cost)}`);
   assert.ok(gw.requests.filter((request) => request.method === "POST").every((request) => !String(request.body?.model ?? "").startsWith("agent-model/")), "the gateway is sent bare ids");
 });
 

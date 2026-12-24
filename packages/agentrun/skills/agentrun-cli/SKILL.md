@@ -87,7 +87,7 @@ agentrun runs message "$run" --content "Europe" --wait > out.json
 # exit 0 completed, as in recipe 2
 ```
 
-`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.
+`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. A Codex or Claude Code terminal attached to a run keeps it open between turns (`working`, `idle`): a wait returns there, exit 0, with the turn's answer as the run's `result`. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.
 
 ### 4. Read what it wrote and what it cost
 
@@ -103,7 +103,7 @@ agentrun runs get "$run" > out.json && node -p 'JSON.stringify(require("./out.js
 
 ### 5. Raise a cap the person set, or approve a call
 
-A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud's `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it.
+A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud's `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it. A start refused for the plan's limit or the balance on AgentRun cloud, during a fan-out or not: follow [references/limits.md](references/limits.md).
 
 When the person set a cap, one too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included. Here, a $0.05 cap the person asked for:
 
@@ -128,11 +128,11 @@ A year of the person's own coding-agent work (tokens, cost, models, harnesses, w
 ## Exit codes
 
 - 0: done; for `runs wait` and `runs start --wait`, the run completed.
-- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed.
+- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed. For `panes ls` and `panes rm`, a proxy 404 (empty or `{"message":"Not Found"}`) is an unexpected response and exits 1.
 - 2: bad usage, nothing sent: a bad flag or argument, or a base URL that is not http or https or has a query, a fragment, a user or a password.
 - 3: the server cannot be reached.
 - 4: no token, the token was refused, or the config file, the local server's record or its token file was refused (open to others, or not what it should hold).
-- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say).
+- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say). `panes ls` and `panes rm` also exit 5 for a 405 or a `no route` 404 from the server.
 - 8: the run waits on a person: a question, its spend cap, a stopped turn, or a paused workflow. stderr says what to run next.
 
 ## A report on a schedule

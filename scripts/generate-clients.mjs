@@ -105,6 +105,12 @@ function bodyProperties(doc, schema) {
     return Object.entries(schema?.properties ?? {}).map(([name, value]) => property(name, value, schema.required?.includes(name) ?? false));
   const variants = schema.oneOf.map(variant => deref(doc, variant));
   if (!variants.length || variants.some(variant => variant?.type !== 'object' || variant.additionalProperties !== false || !variant.properties || variant.oneOf || variant.anyOf || variant.allOf)) return [];
+  // A closed empty alternative permits workflow control without a payload.
+  // Preserve the other form's flags, all optional until a field is supplied.
+  const named = variants.filter(variant => Object.keys(variant.properties).length);
+  if (variants.length === 2 && named.length === 1) {
+    return bodyProperties(doc, named[0]).map(field => ({ ...field, branchRequired: field.required, required: false }));
+  }
   const discriminated = Object.keys(variants[0].properties).some(name => {
     if (!variants.every(variant => variant.required?.includes(name))) return false;
     const seen = new Set();
@@ -351,7 +357,7 @@ export function commandsOf(ops, map) {
     // What a body made of flags alone carries besides them: each required field the document fixes to one value (its
     // const), and what the map fills (an MCP request's id). A whole --body is sent as given.
     const bodyFill = secretBody ? {} : {
-      ...Object.fromEntries((op.body?.properties ?? []).filter((p) => p.required && p.const !== undefined).map((p) => [p.name, p.const])),
+      ...Object.fromEntries((op.body?.properties ?? []).filter((p) => (p.required || p.branchRequired) && p.const !== undefined).map((p) => [p.name, p.const])),
       ...(map.bodyFill?.[op.operationId] ?? {}),
     };
     entries.push({
@@ -377,7 +383,7 @@ export function commandsOf(ops, map) {
 export const consoleTypesText = (doc) => typesText(typesOf(doc));
 
 /** The skill's guides written by hand, by their path under its folder: never generated, and held to the CLI as SKILL.md is. */
-const GUIDES = ['references/scheduled-report.md'];
+const GUIDES = ['references/limits.md', 'references/scheduled-report.md'];
 
 /** The skill's files, by their path under its folder, and what its text and its guides name that the CLI does not have. */
 export function skillFiles(ops, map) {

@@ -389,7 +389,7 @@ person's whole-file edit past it, are refused, nothing dropped.
 | What | Cap |
 | --- | --- |
 | `corrections.md` | 8192 bytes (a run's correction drops the oldest lines to fit) |
-| A draft's `workflow.json` | 16384 bytes |
+| A draft's `workflow.json` | 49152 bytes |
 | A draft's `README.md` | 1024 bytes |
 | Workflow drafts one turn adds or changes | 1 |
 
@@ -404,7 +404,7 @@ person's whole-file edit past it, are refused, nothing dropped.
 | `file_mode` | a link, a folder or anything else that is not a regular file |
 | `encoding` | not UTF-8, in a file or its name |
 | `deleted` | a draft's file that was there, gone |
-| `too_large` | a draft's JSON over 16384 bytes, its README over 1024, or `corrections.md` past 8192 (a person's whole-file edit, or one correction's line alone; an appended correction drops the oldest lines instead) |
+| `too_large` | a draft's JSON over 49152 bytes, its README over 1024, or `corrections.md` past 8192 (a person's whole-file edit, or one correction's line alone; an appended correction drops the oldest lines instead) |
 | `invisible_unicode` | a character a reader does not see, by code point |
 | `secret_shape` | text shaped like a secret, by kind, in a file or its name |
 | `secret_value` | a value the host holds as secret, in a file or its name |
@@ -498,7 +498,12 @@ person's whole-file edit past it, are refused, nothing dropped.
   its body is one agent, decide or extract step with a `state` map and no tools, before the draft is committed
   (`runner/learning-end.ts` `checkDraftOf`; the mechanism is `repick.ts`'s). Its second pass runs a clone of that
   step, `<label>_pages`, that also reads the check's pages, told they are untrusted data. Any other re-pick, or one
-  whose marker names are taken, is committed as compiled and the runner's log says so. Which shape passes: the compact
+  whose marker names are taken, is committed as compiled and the runner's log says so. The clone copies the answer
+  step, so a draft near the workflow.json cap is past it rewritten: the cap bounds what the compile model wrote, and a
+  workflow.json carrying the exact marker is measured without the marker and its clone (`check.ts` `unmarkedBytes`;
+  never past three times the cap in all, `MARKED_CAP`), so a rewrite is never refused for the host's own copy. A rewrite the checks still refuse is committed as compiled,
+  said in the log and on the compile's record: `compiled.repick` is `rewritten`, `unreached` or `refused` with its
+  `rules`. Which shape passes: the compact
   state rule reads only the exact marker `repick.ts` derives, at that loop, at a cap the setting allows, never in a
   child whose node's `input` hands it `repick_next`; with the setting off, a marker is refused as any page read. What is cut: the clone's request state past `repick_max_chars`
   (150000 by default, 1 to 400000), its longest strings first, each marked where it was cut; a state that cannot fit
@@ -593,6 +598,7 @@ diff goes with its save. The next save starts a new history.
 A run on a disk its launch named learns nothing (`learning-of.ts`): its start reads no seed (`other_disk`), the runner
 drops any seed and workflow from its launch, and with no seed it stops before its compile. So the agent's records are
 its own, and every learning read of its runs reads only runs on no named disk (`runs.disk` null).
+The request's own workspace disk is not such a disk: a start that names it is kept as one on the workspace disk, and learns.
 
 A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
 named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with

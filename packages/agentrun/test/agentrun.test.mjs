@@ -1274,7 +1274,7 @@ function ownGroup(child, marker) {
   const pgid = Number(execFileSync("ps", ["-o", "pgid=", "-p", String(child.pid)], { encoding: "utf8" }).trim());
   assert.equal(pgid, child.pid, "the test's process leads a group of its own");
   return () => {
-    const members = execFileSync("ps", ["-ww", "-A", "-o", "pgid=,args="], { encoding: "utf8" }).split("\n").filter((line) => Number(line.trim().split(/\s+/)[0]) === pgid);
+    const members = execFileSync("ps", ["-ww", "-A", "-o", "pgid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\n").filter((line) => Number(line.trim().split(/\s+/)[0]) === pgid);
     if (members.some((line) => line.includes(marker))) try { process.kill(-pgid, "SIGKILL"); } catch {}
   };
 }

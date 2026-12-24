@@ -66,6 +66,12 @@ export type HarnessInstallEntry = {
   finish?(dir: string, pins: HarnessPins): void;
 };
 
+/** The mode of every folder an install makes on the way to its tree (the harnesses folder, the hold's folder, the folder
+ *  a shared install's link sits in): no group or other write, whatever the process's umask (a regular user's 0o002 leaves
+ *  group write on), since each look at an install refuses a folder another user could write (heldWalk, bakeLocation, a
+ *  Codex's walk). A umask only takes bits away, so 0o755 holds under 0o002 and 0o022 alike. */
+export const HELD_FOLDER_MODE = 0o755;
+
 /** The data's harnesses directory, and the one a harness installs into. */
 export const harnessesOf = (data: string): string => join(data, HARNESSES_DIR);
 export const installDirOf = (data: string, harness: string): string => join(harnessesOf(data), harness);
@@ -649,10 +655,11 @@ async function strayProgram(at: string, set: ReadonlySet<string>): Promise<strin
  *  outside that set, so a harness that grows one fails the build until its set names it. */
 const sealExecOnly = (entry: HarnessInstallEntry, at: string, pins: HarnessPins): Promise<Record<string, SealedExecOnly>> => sealPrograms(entry.id, at, entry.execOnly?.(at, pins) ?? []);
 
-/** sealExecOnly for harness `id`'s install at `at`, its exec-only programs `programs` (paths inside it). */
-async function sealPrograms(id: string, at: string, programs: readonly string[]): Promise<Record<string, SealedExecOnly>> {
+/** sealExecOnly for harness `id`'s install at `at`, its exec-only programs `programs` (paths inside it), and the programs
+ *  it holds that stay readable (`readable`: neither made exec-only nor stray). */
+async function sealPrograms(id: string, at: string, programs: readonly string[], readable: readonly string[] = []): Promise<Record<string, SealedExecOnly>> {
   const set = new Set(programs);
-  const stray = await strayProgram(at, set);
+  const stray = await strayProgram(at, new Set([...programs, ...readable]));
   if (stray) throw new Error(`the install of ${id} at ${at} holds a program its exec-only set does not name: ${stray}`);
   const sealed: Record<string, SealedExecOnly> = {};
   for (const rel of [...set].sort()) {
@@ -977,9 +984,11 @@ export async function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins
 /** Seals the install of harness `id` an image's build laid at `at` from its pinned archive (harness-owned.ts bake): its
  *  programs made exec-only (`programs`, by their paths inside it; any other program in it fails the build), the install
  *  held alone, then the seal written beside it, the archive's pinned sha256 standing for the lock an npm install's seal
- *  names. */
-export async function sealArchiveBake(id: string, at: string, programs: readonly string[], archive: string): Promise<void> {
-  const execOnly = await sealPrograms(id, at, programs);
+ *  names. `readable`: its programs left readable, held by the tree's digest alone: Grok Build's, whose agent host opens
+ *  Grok's binary through /proc/<pid>/exe and whose process watch reads the agent host's there. A process started from a
+ *  program its user can't read can't be read there either. */
+export async function sealArchiveBake(id: string, at: string, programs: readonly string[], archive: string, readable: readonly string[] = []): Promise<void> {
+  const execOnly = await sealPrograms(id, at, programs, readable);
   const tree = await heldTreeDigest(at);
   if (tree === undefined) throw new Error(`the install of ${id} at ${at} is not held alone (someone other than root or this user can write to it, or it holds a link out of it)`);
   const seal: BakeSeal = { tree, lock: archive, execOnly };
@@ -1099,7 +1108,7 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   if (!alone(root?.dependencies) || !alone(named)) throw fail(`its lock (${lock}) is not for ${entry.package}@${version} alone`);
   const parent = dirname(dir);
   checkInstallParent(parent);
-  await mkdir(parent, { recursive: true });
+  await mkdir(parent, { recursive: true, mode: HELD_FOLDER_MODE });
   // What an earlier install left part way: never read, removed now if it can be (this install works in a fresh directory
   // of its own, so one that can't be stays for a later sweep: HarnessInstall's look at an installed harness).
   await sweepLeftovers(dir);
@@ -1447,7 +1456,7 @@ async function readHold(at: string, releasing = false): Promise<Partial<Hold> | 
  *  file, so a hold another taker made meanwhile is never removed. */
 export async function takeHold(dir: string, { isAlive = alive, identity = processIdentity, host = hostname(), pidns = pidNamespace(), timeoutMs = INSTALL_TIMEOUT_MS, holdPath = installHoldOf(dir), recoverUnknownOwner = true }: { isAlive?: (pid: number) => boolean; identity?: (pid: number) => string | undefined; host?: string; pidns?: string; timeoutMs?: number; holdPath?: string; recoverUnknownOwner?: boolean } = {}): Promise<string | undefined> {
   const at = holdPath;
-  await mkdir(dirname(at), { recursive: true });
+  await mkdir(dirname(at), { recursive: true, mode: HELD_FOLDER_MODE });
   const token = randomUUID();
   const draft = `${at}.${token}`;
   const own = identity(process.pid);
@@ -1715,7 +1724,7 @@ export function sharedInstaller(root: string, install?: HarnessInstaller): Harne
     await installForClaim(entry, shared, async () => pins, { signal, ...(install ? { install } : {}) });
     // The link made beside `dir`, then renamed over it, so a look at `dir` finds the install or nothing.
     checkInstallParent(dirname(dir));
-    await mkdir(dirname(dir), { recursive: true });
+    await mkdir(dirname(dir), { recursive: true, mode: HELD_FOLDER_MODE });
     const next = `${dir}.link-${randomUUID()}`;
     await symlink(shared, next, "dir");
     await rename(next, dir).catch(async (error: unknown) => {

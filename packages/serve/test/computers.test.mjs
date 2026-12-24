@@ -61,15 +61,21 @@ test("an environment variable with a key's name overrides the saved one: source 
 const kindOf = (view, kind) => view.kinds.find((one) => one.kind === kind);
 const providerOf = (view, kind, id) => kindOf(view, kind).providers.find((one) => one.id === id);
 
+// What a Docker sandbox takes of an agent's own image (the Docker descriptor's `images`): a name from the operator's
+// AGENTRUN_DOCKER_IMAGES, never a build.
+const DOCKER_OWN_IMAGES = { names: "an image this server's operator lists in AGENTRUN_DOCKER_IMAGES (a registry ref or a local tag), sized as the operator lists it", builds: false };
+
 test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a desktop, phone or browser is any provider's, ready once its keys are saved", async (t) => {
   const { routes } = await setup(t);
   const view = await routes.view();
-  assert.deepEqual(view.kinds.map((kind) => kind.kind), ["none", "sandbox", "desktop", "phone", "browser"]);
+  assert.deepEqual(view.kinds.map((kind) => kind.kind), ["none", "sandbox", "desktop", "phone", "browser", "embedded"]);
+  assert.equal(kindOf(view, "embedded").offered, false);
+  assert.deepEqual(kindOf(view, "embedded").groups, ["wasm"]);
   assert.deepEqual([kindOf(view, "none").offered, kindOf(view, "none").providers], [true, []]);
   assert.deepEqual(kindOf(view, "sandbox").groups, ["exec", "files", "processes"]);
   assert.deepEqual(kindOf(view, "desktop").groups, ["screen", "input.pointer", "input.keys", "exec", "files", "processes", "apps", "ui", "stream"], "required, then optional");
   assert.deepEqual(kindOf(view, "desktop").tools, ["computer_observe", "computer_act"], "the kind's tools, from the kernel registry");
-  for (const kind of ["sandbox", "desktop", "phone", "browser"]) {
+  for (const kind of ["sandbox", "desktop", "phone", "browser", "embedded"]) {
     assert.deepEqual(kindOf(view, kind).providers.map((one) => one.id), PROVIDERS.filter((one) => one.kinds.includes(kind)).map((one) => one.id), `${kind}: the providers whose capabilities serve the kind, in the registry's order`);
   }
   assert.ok(kindOf(view, "sandbox").providers.some((one) => one.id === "docker"), "Docker serves the sandbox kind");
@@ -196,7 +202,7 @@ test("each kind says whether its runs can record their screen here: a desktop, p
   const bin = await mkdtemp(join(tmpdir(), "record-path-"));
   t.after(() => rm(bin, { recursive: true, force: true }));
   const noFfmpeg = "ffmpeg isn't installed on this server (no ffmpeg command on PATH)";
-  const never = { none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
+  const never = { embedded: { available: false, why: "an embedded computer has no screen to record (a desktop, a phone or a browser does)" }, none: { available: false, why: "with no computer, there is no screen to record" }, sandbox: { available: false, why: "a sandbox has no screen to record (a desktop, a phone or a browser does)" } };
   assert.deepEqual(records(await viewOn(bin)), { ...never, desktop: { available: false, why: noFfmpeg }, phone: { available: false, why: noFfmpeg }, browser: { available: false, why: noFfmpeg } });
   await writeFile(join(bin, "ffmpeg"), "#!/bin/sh\n");
   await chmod(join(bin, "ffmpeg"), 0o755);
@@ -437,6 +443,15 @@ test("no Docker daemon here: Docker is not ready, in words that name the vendors
   const inDisk = await archil.view();
   assert.match(providerOf(inDisk, "sandbox", "docker").why, /can't mount the owner's disk/);
   assert.equal(providerOf(inDisk, "desktop", "docker").why, NO_DOCKER_DESKTOP);
+});
+
+// The Image field (the console's, for a served own_images) is there only where an image can be named: with no image in
+// AGENTRUN_DOCKER_IMAGES every one would be refused at the run's start, so none is served.
+test("a Docker sandbox takes an agent's own image only where AGENTRUN_DOCKER_IMAGES lists one", async (t) => {
+  for (const [value, served] of [[undefined, undefined], ["", undefined], [" , ", undefined], ["ghcr.io/acme/box:1 cpus=2", DOCKER_OWN_IMAGES]]) {
+    const { routes } = await setup(t, value === undefined ? {} : { env: { AGENTRUN_DOCKER_IMAGES: value } });
+    assert.deepEqual(providerOf(await routes.view(), "sandbox", "docker").own_images, served, JSON.stringify(value));
+  }
 });
 
 test("a Docker daemon that answers: Docker is ready", async (t) => {

@@ -20,6 +20,7 @@ const realpathForm = 'compares realpathSync(argv[1]) with its URL, which is syml
 const reviewed = new Map([
   ['scripts/is-main.mjs', 'compares realpathSync(argv[1]) with its URL, symlink-safe, only where Node has no import.meta.main, to refuse the command rather than exit 0'],
   ['packages/computer/src/entry.ts', realpathForm],
+  ['packages/agentrun/lib/tui-guard.mjs', realpathForm],
   ['packages/computer/test/fake-computerd.mjs', realpathForm],
   ['packages/serve/test/secret-custody.test.mjs', childScript],
   ['packages/computer/test/phone-provider.test.mjs', childScript],
@@ -28,6 +29,7 @@ const reviewed = new Map([
   ['packages/serve/test/opencode-project-root.test.mjs', childScript],
   ['packages/import/test/pool-oom.test.mjs', childScript],
   ['packages/agentrun/test/codex.test.mjs', childScript],
+  ['packages/agentrun/test/claude.test.mjs', childScript],
   ['examples/eve-learning/workflow.test.mjs', childScript],
   ['spec/lean/sweep/capture-dsl.mjs', label],
   ['packages/serve/test/store-target.mjs', label],
@@ -71,6 +73,7 @@ const bare = new Map([
   ['scripts/is-main.mjs', 'reads it, and where Node has none refuses the command'],
   ['scripts/is-main.test.mjs', 'names it in comments and checks that this runtime sets it'],
   ['scripts/check-node.mjs', 'names it in a comment, on why it refuses Node 23 and 24.0-24.1'],
+  ['examples/board/virtual.mjs', copiedOut],
   ['examples/research-eval.mjs', copiedOut],
   ['examples/research-live.mjs', copiedOut],
   ['examples/run-rank-candidates.mjs', copiedOut],

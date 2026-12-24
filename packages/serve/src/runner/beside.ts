@@ -51,8 +51,9 @@ export function besideStopping(server: { runs: number; boundMs: number }, held: 
  *  a remote provider's create takes, so a machine that dials the server lands in this process's hub. Returns the runner
  *  and a close() that stops both and closes its store. `loopsTold`: `loops` was given (besideRunnerOptions), so on uid
  *  isolation a number past the helper's slots is refused rather than cut. `gaugeEveryMs`: how often its gauge line is said
- *  (a test's; RUNNER_GAUGE_EVERY_MS by default). */
-export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory, gaugeEveryMs }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined; gaugeEveryMs?: number } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
+ *  (a test's; RUNNER_GAUGE_EVERY_MS by default). `stdoutReport`: this process's stdout is its caller's report (the template
+ *  eval's), so its close writes no note of its own there (line-out.ts flushLines). */
+export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory, gaugeEveryMs, stdoutReport }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined; gaugeEveryMs?: number; stdoutReport?: boolean } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
   // A paired box in the server's hub is held under a route naming this runner, which the server must know: never one
   // without the other.
   if (hub !== undefined && beside === undefined) throw new Error("a runner beside a server takes the server's hub with the name and incarnation the server gave it (Serve.beside)");
@@ -179,7 +180,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const runner = startRunner({ store, name, usageEnv: runs, ...(beside ? { incarnation: beside.incarnation } : {}), ...(isolation ? { runsAs: isolation.kind } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -226,7 +227,8 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
       // A run's output still being read is written first, within LINES_FLUSH_MS (output-lines.ts outputsWritten).
       await outputsWritten(LINES_FLUSH_MS);
       // Its last lines out before its caller goes on (or exits): within LINES_FLUSH_MS, the rest on the process's exit.
-      await flushLines(LINES_FLUSH_MS);
+      // A stdout that is its caller's report (the template eval's) is never given the close's note.
+      await flushLines(LINES_FLUSH_MS, stdoutReport ? { keepOff: [1] } : {});
     },
   };
 }

@@ -27,7 +27,7 @@ const { providerFor } = registry;
 const { E2B_ENV: ENV, settingsFromEnv, createHost, dialKit } = await import("../dist/conformance/e2b.js");
 const { checkExecStream, formatExecStream } = await import("../dist/conformance/exec-stream.js");
 
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const { DAEMON_VERSION: VERSION } = await import("../dist/daemon-version.js");
 const KEY = "e2b_fake_computer_key_0123456789";
 const COMPUTER = "agentrun.computer";
 const SPEC = { image: "desktop", lifetimeMs: 600_000, network: "none" };
@@ -37,7 +37,7 @@ const LINUX_GROUPS = ["exec", "files", "processes"];
 const BARE = "e2b_bare_key_must_never_be_used";
 /** The public box template release.yml's box job publishes: its E2B team's slug, then agentrun-archil-<box/recipe.mjs's hash>. */
 const BOX_TEMPLATE = `agentrun-oss/agentrun-archil-${createHash("sha256")
-	.update(Buffer.concat(["Dockerfile", "install.sh", "agentrun-archil"].map((name) => readFileSync(new URL(`../box/${name}`, import.meta.url)))))
+	.update(Buffer.concat(["Dockerfile", "install.sh", "agentrun-archil", "op"].map((name) => readFileSync(new URL(`../box/${name}`, import.meta.url)))))
 	.digest("hex")
 	.slice(0, 12)}`;
 const dir = mkdtempSync(join(tmpdir(), "computer-e2b-"));
@@ -821,7 +821,7 @@ const BOOT_NAMES = ["AGENTRUN_ATTACH_TOKEN", "AGENTRUN_ATTACH_URL", "AGENTRUN_DA
  * records each start, answers its start event, and then holds until the client lets go of it; getInfo and list read the
  * sandbox back running with create's metadata; files.write and Sandbox.connect fail the test. Nothing reaches a network.
  */
-function dialSandbox() {
+function dialSandbox({ startFails, killFails } = {}) {
 	const calls = [];
 	let made;
 	let startedAt;
@@ -839,6 +839,7 @@ function dialSandbox() {
 					const started = { request, options };
 					calls.push(["rpc.start", started]);
 					return (async function* () {
+						if (startFails) throw startFails;
 						yield { event: { event: { case: "start", value: { pid: 7 } } } };
 						await new Promise((done) => options.signal.addEventListener("abort", done, { once: true }));
 					})();
@@ -858,6 +859,7 @@ function dialSandbox() {
 		setTimeout: async () => {},
 		kill: async (id) => {
 			calls.push(["Sandbox.kill", id]);
+			if (killFails) throw Object.assign(new Error("kill answered 500"), { name: "SandboxError" });
 			killed = true;
 		},
 		list: () => {
@@ -904,6 +906,29 @@ test("connect dial: create starts agentrun-dial once as root with the boot env, 
 	assert.equal(options.signal.aborted, true, "the stream was let go of once envd started it");
 	assert.equal(dial.tokens.check(request.process.envs.AGENTRUN_ATTACH_TOKEN), undefined, "a machine that never dialed has its token revoked");
 	assert.ok(calls.some(([what, id]) => what === "Sandbox.kill" && id === "sbx-dial"), "and is deleted");
+});
+
+// envd answers a process start it can't make with Connect's code 5 (not_found), the code of a create that made nothing.
+const ENVD_NOT_FOUND = Object.assign(new Error("[not_found] process not found"), { name: "ConnectError", code: 5 });
+
+test("connect dial: a launch envd refuses after the sandbox is made deletes that sandbox by its id before the failure goes up", async () => {
+	const { calls, Sandbox } = dialSandbox({ startFails: ENVD_NOT_FOUND });
+	const provider = new E2BProvider({ apiKey: KEY, Sandbox, kind: "linux", connect: "dial", dial: dialOf(), daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, createMs: 300 } });
+	const made = await provider.create({ ...SPEC, image: BOX_TEMPLATE }, { requestId: "r-dial-envd" });
+	assert.equal(made.ok, false);
+	assert.equal(made.error.code, "not_found", JSON.stringify(made));
+	assert.deepEqual(calls.filter(([what]) => what === "Sandbox.kill").map(([, id]) => id), ["sbx-dial"], "the sandbox it made is deleted");
+	assert.deepEqual(await provider.list({}), { ok: true, value: [] }, "nothing is left under the request");
+});
+
+test("connect dial: where that delete fails too, the failure is the vendor's, so the adapter reads the create as one that may have made a machine and sweeps it by name", async () => {
+	const { calls, Sandbox } = dialSandbox({ startFails: ENVD_NOT_FOUND, killFails: true });
+	const provider = new E2BProvider({ apiKey: KEY, Sandbox, kind: "linux", connect: "dial", dial: dialOf(), daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, createMs: 300 } });
+	const made = await provider.create({ ...SPEC, image: BOX_TEMPLATE }, { requestId: "r-dial-envd-kept" });
+	assert.equal(made.ok, false);
+	assert.notEqual(made.error.code, "not_found", JSON.stringify(made));
+	assert.match(made.error.message, /the sandbox sbx-dial it made could not be deleted/);
+	assert.ok(calls.filter(([what]) => what === "Sandbox.kill").length >= 2, "deleted by its id, then swept by its name");
 });
 
 test("connect dial: a desktop's launch gives agentrun-dial DISPLAY beside the boot env, for init", async () => {

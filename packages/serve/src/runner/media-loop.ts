@@ -1,3 +1,4 @@
+import { turnRate } from "../turn-rates.js";
 import { isDeepStrictEqual } from "node:util";
 // A media run owns a normal claim and tool session. It never starts a model session.
 // Pending jobs return the claim to the runner's ordinary wake_at queue.
@@ -38,13 +39,13 @@ import { withoutAbsorbed } from "./adapter-loop.js";
 import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimModelKey, holdRunKey, layGatewayRunKey } from "./claim-secrets.js";
 import { KINDS, type EndData, type RaiseData } from "./journal-kinds.js";
-import { capOf } from "./runner-ledger.js";
+import { capOf, protectedLedger } from "./runner-ledger.js";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
 import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
 import { mediaEffects, type MediaEntry, type MediaHost, type MediaOutcome } from "./media-effects.js";
 import { MEDIA_BINDING_VERSION, type MediaProgram } from "./media-program.js";
-import { MEDIA_FAILED, MediaProblem } from "./media-failure.js";
+import { MEDIA_FAILED, MediaProblem, mediaFailureCause } from "./media-failure.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { mustHold } from "./redact.js";
 import { journalSessions } from "./sessions.js";
@@ -104,7 +105,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const settings = body.toolSettings?.fal as { models?: unknown; only_listed?: boolean } | undefined;
   const work = await mediaWorkspace(host, deps, claim, launch, run.agentId, holds, signal);
   const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), claim: { runId, runner: claim.runner } });
-  const rateOf = rateOfLimits(launch.limits);
+  const rateOf = launch.features?.turn_budget_v1 ? turnRate(launch.turnRates, claim.runId) : rateOfLimits(launch.limits);
   const allowances = launch.limits?.allowances;
   const absorbed = absorbedProviders(env);
   const cap = runCap({
@@ -137,7 +138,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
         (pending && pending.turn_id !== tools.key.turn_id) || tools.key.run_id !== runId || tools.key.claim_epoch !== claim.epoch ||
         !isDeepStrictEqual(tools.key.host_scope, launch.hostScope)) throw new Error("Protected media route unavailable.");
     const read = tools.read;
-    tools = { ...tools, read: async (tx, id) => {
+    tools = { ...tools, ...(launch.features?.turn_budget_v1 && { runner: protectedLedger(host.store, claim, launch, host.log) }), read: async (tx, id) => {
       if ((await readUsageHead(tx, id))?.turnId !== activeTurn) throw new Error("Media turn binding changed.");
       if (await hasActiveBalanceStop(tx, id)) throw new MediaWait("pause_balance", "Waiting for funding.");
       return read(tx, id);
@@ -212,7 +213,8 @@ async function keyedBudget(error: unknown, tools: NonNullable<MediaHost["tools"]
 const LINE_WORDS = 300;
 /** The runner's log line for media run `runId` ending failed on `error` (cause `cause`): the error's name and words, any URL
  *  taken out, at most LINE_WORDS characters; the host's bounded reasons (MediaProblem detail) for an output left unsaved;
- *  and, for an error of no kind the host names, where it was thrown. */
+ *  which refusal a refused submit was (MediaProblem refusedAs); and, for an error of no kind the host names, where it was
+ *  thrown. */
 export function mediaFailureLine(runId: string, cause: string, error: unknown): string {
   const bounded = (text: string) => {
     const words = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim();
@@ -221,8 +223,10 @@ export function mediaFailureLine(runId: string, cause: string, error: unknown): 
   const name = error instanceof Error ? error.name : typeof error;
   const words = bounded(error instanceof Error ? error.message : String(error));
   const detail = error instanceof MediaProblem && error.detail?.length ? ` unsaved=${JSON.stringify(error.detail)}` : "";
+  // Which refusal of a submit it was (MediaProblem refusedAs): an input refusal's name and model, or our own refusal's words.
+  const refusal = error instanceof MediaProblem && error.refusedAs ? ` refusal=${JSON.stringify(bounded(error.refusedAs))}` : "";
   const at = !(error instanceof MediaProblem) && error instanceof Error ? error.stack?.split("\n").slice(1, 3).map((frame) => bounded(frame)).join(" < ") : undefined;
-  return `media run ${runId} failed: cause=${cause} kind=${error instanceof MediaProblem ? error.reason.kind : "none"} error=${name}: ${words || "(no message)"}${detail}${at ? ` at=${at}` : ""}`;
+  return `media run ${runId} failed: cause=${cause} kind=${error instanceof MediaProblem ? error.reason.kind : "none"} error=${name}: ${words || "(no message)"}${detail}${refusal}${at ? ` at=${at}` : ""}`;
 }
 
 export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { version: number }, host: AdapterSpecDeps): LoopFactory {
@@ -464,11 +468,11 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           ? "Media submit outcome unknown. No job was sent again."
           : "The media program could not complete. Check its calls, file permissions and budget.";
         const problem = error instanceof MediaProblem ? error.reason : undefined;
-        // An output fal made that this host could not save is no fault of the program's or its input: not `refused`.
-        const cause = problem?.kind === "jail" ? "setup"
-          : problem?.kind === "output_unsaved" ? "platform"
-          : problem?.kind === "budget" || message === "Media cap exceeded." ? "limit"
-          : problem || message.startsWith("Media submission refused") ? "refused" : "internal";
+        // A named kind's class is its kind's (mediaFailureCause): the caller's own program or input is `refused`; an output
+        // this host could not save, a catalog that failed or a submit this server or its gateway refused is `platform`.
+        const cause = problem ? mediaFailureCause(problem)
+          : message === "Media cap exceeded." ? "limit"
+          : message.startsWith("Media submission refused") ? "refused" : "internal";
         end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
         // The run's error says only its class and the host's sentence; what failed is said here, on the runner's log, by
         // run id, so a reader of the run's error (and any ref a host shows with it) can find its cause.

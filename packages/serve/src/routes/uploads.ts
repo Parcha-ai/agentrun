@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { send } from "../http-reply.js";
+import type { Making } from "../idempotency.js";
 import { ApiError } from "../errors.js";
 import { isJson } from "../page.js";
 import { logLine } from "../print.js";
@@ -16,7 +17,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 interface UploadRouteDeps {
   uploadsHere(make?: boolean): Promise<UploadStore>;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
+  idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: unknown, making?: Making) => Promise<Answer>): Promise<Answer>;
   readonly log: ((line: string) => void) | undefined;
 }
 
@@ -31,14 +32,14 @@ export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRou
     if (url.searchParams.has("path") || !isJson(req)) {
       const received = await kept.take(url.searchParams, req.headers["content-type"], req);
       try {
-        const answer = await idempotent(req, "/files", received.fingerprint, async () => ({ status: 201, body: await received.commit() }));
+        const answer = await idempotent(req, "/files", received.fingerprint, async (_, making) => ({ status: 201, body: await received.commit(making) }));
         return send(res, answer.status, answer.body, answer.headers);
       } finally {
         await received.discard();
       }
     }
     const body = await bodyOf(req);
-    const answer = await idempotent(req, "/files", body, async () => ({ status: 201, body: await kept.reserve(body) }));
+    const answer = await idempotent(req, "/files", body, async (_, making) => ({ status: 201, body: await kept.reserve(body, making) }));
     return send(res, answer.status, answer.body, answer.headers);
   }
 

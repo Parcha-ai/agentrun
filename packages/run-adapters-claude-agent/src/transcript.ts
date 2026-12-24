@@ -45,6 +45,8 @@ export interface TurnEnd {
    * or `undefined` from a CLI that does not report them.
    */
   consumed?: string[];
+  /** A turn the CLI started itself, for a sub-agent's end or cut, that took none of what was sent. */
+  unasked?: true;
   sessionId?: string;
   /** The turn's final answer was cut at the model's output limit (`stop_reason` max_tokens on its result): the CLI's
    *  own recovery of it was spent. With the turn's output tokens, as its result reports them. */
@@ -180,8 +182,7 @@ export class TranscriptBuilder {
       // sent). Those words are the CLI's, not the model's: they are the turn's error (its `turn` entry, and the run's error
       // row), never a message the model said, live or in the transcript, which would read as the model at work with no
       // request booked. Only that exact echo, held until now, goes; everything else the turn said stays.
-      const last = this.held.at(-1);
-      if (isError && last && echoes(last.text, m.result)) this.held.pop();
+      if (isError) this.dropEcho(m.result);
       this.sayHeld();
       const consumed = Array.isArray(m.user_message_uuids)
         ? (m.user_message_uuids as unknown[]).map(String)
@@ -201,7 +202,7 @@ export class TranscriptBuilder {
         ...(error ? { error } : {}),
         ...cut,
         queued: typeof m.queued_turn_count === 'number' ? m.queued_turn_count : 0,
-        ...(consumed ? { consumed } : {}),
+        ...(consumed ? { consumed } : (m.origin as { kind?: unknown } | undefined)?.kind === 'task-notification' ? { unasked: true as const } : {}),
         ...(typeof m.session_id === 'string' ? { sessionId: m.session_id } : {}),
       };
     }
@@ -244,6 +245,21 @@ export class TranscriptBuilder {
   private say(id: string | undefined, text: string): void {
     this.said = this.said ? `${this.said}\n\n${text}` : text;
     this.sayUnstreamed(id, text);
+  }
+
+  /** Drop the held answer that only echoes `result`, a turn's error. */
+  private dropEcho(result: unknown): void {
+    const last = this.held.at(-1);
+    if (last && echoes(last.text, result)) this.held.pop();
+  }
+
+  /** The CLI's turn ended on `result`, an error the turn goes on from with another CLI: the error is no message of the
+   *  model's, and what the model said since its last call is written, so the resumed turn keeps it. */
+  goOn(result: unknown): void {
+    this.dropEcho(result);
+    this.sayHeld();
+    if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said });
+    this.said = '';
   }
 
   /** The held answers the CLI made itself, said as any other answer, in order. A turn cut before its result (a stop, a

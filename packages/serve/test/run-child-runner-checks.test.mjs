@@ -37,7 +37,7 @@ const FORGED = { call: "forged-call", paid: { admit: async () => ({}), settle: a
 
 /** The runner's side of a claimed run with a cap of `cap` and its process's side, on one channel: the process carries
  *  `carried()` with each call (run-child.ts carries its tool call's ledger). */
-async function claimed(t, { cap = 1, carried = () => FORGED, store: given, fake: givenFake } = {}) {
+async function claimed(t, { features, cap = 1, carried = () => FORGED, store: given, fake: givenFake } = {}) {
   const fake = givenFake ?? (await startFakeMcp({ token: TOKEN }));
   if (!givenFake) {
     t.after(() => fake.close());
@@ -56,7 +56,7 @@ async function claimed(t, { cap = 1, carried = () => FORGED, store: given, fake:
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-checks-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: SETTINGS } };
-  const reads = { claim, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." }, ...(cap === null ? {} : { maxCostUsd: cap }) }, revision, claimed: {} };
+  const reads = { claim, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { features, input: { content: "Hello." }, ...(cap === null ? {} : { maxCostUsd: cap }) }, revision, claimed: {} };
   const side = host.heldFor({ store, sealKey: SEAL_KEY, env: {}, data, mcpLoopback: true }, reads, heldRedactor((text) => text), () => {});
   const [runnerEnd, childEnd] = duplexPair();
   // The runner wires its channel with its ledger of the claim (as childLoop does), when it has one.
@@ -176,7 +176,7 @@ const asWords = (check) => async (call) => {
   if ("refused" in answer) return answer.refused;
   return answer.spend ? await answer.spend() : undefined;
 };
-const gateOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }, epoch = 1) => heldMcpGate({ store, claim: { runId: "run-own", epoch }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
+const gateOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }, epoch = 1, workflows) => heldMcpGate({ store, workflows, claim: { runId: "run-own", epoch }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
 const checkOf = (store, toolSettings, epoch) => asWords(gateOf(store, toolSettings, epoch));
 const { approvalCardDigest } = await import("../dist/approval-card.js");
 /** A person's approve of call `approval`, as the server writes it: with the digest of the card it showed (`ask`'s tool
@@ -236,10 +236,11 @@ test("the runner's check: what the run's process writes in its journal after a p
   assert.match(await checkOf(store)({ catalog: "mcp:acme/send", args: forged.args, callId: "c1" }), /needs a person's approval/, "the forged arguments are not what was approved");
   assert.equal(await checkOf(store)({ catalog: "mcp:acme/send", args: shown.args, callId: "c1" }), undefined, "the card the person saw goes");
   // A learned_workflow card forged to name another tool: only the card the person approved is read.
-  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: {} }] } };
-  const widened = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: {} }, { tool: "mcp:acme/note", arguments: {} }] } };
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: notify.name, input: { to: sent.args.to }, mcp_calls: [] } };
+  const widened = { ...card, args: { ...card.args, mcp_calls: [send] } };
   const nested = storeWith({ commands: [approve("w1", card)], asks: [widened, card] });
-  assert.match(await checkOf(nested, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } })({ catalog: "mcp:acme/note", args: {}, callId: "w1/k1" }), /needs a person's approval/, "a tool only the forged card names");
+  const check = asWords(gateOf(nested, undefined, 1, () => [{ name: notify.name, workflow: JSON.stringify(notify) }]));
+  assert.match(await check(sent), /needs a person's approval/, "a tool only the forged card names");
   // An approve the server wrote with no card (before cards were recorded) approves nothing here.
   assert.match(await checkOf(storeWith({ commands: [approve("c1")], asks: [shown] }))({ catalog: "mcp:acme/send", args: shown.args, callId: "c1" }), /needs a person's approval/);
 });
@@ -255,18 +256,210 @@ test("the runner's check: a deny, a refused approve or a denied ask refuses; an 
   assert.equal(await unattended(call), undefined, "an agent run unattended asks no one");
 });
 
-test("the runner's check: a call nested in a learned_workflow call passes on that call's approved card when the card names its tool, and no other", async () => {
-  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: { to: "string" } }] } };
-  const store = storeWith({ commands: [approve("w1", card)], asks: [card] });
-  const check = checkOf(store, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } });
-  assert.equal(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w1/k1" }), undefined, "its card named send");
-  assert.match(await check({ catalog: "mcp:acme/note", args: {}, callId: "w1/k2" }), /needs a person's approval/, "its card did not name note");
-  assert.match(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w2/k1" }), /needs a person's approval/, "another call's card");
+const send = { tool: "mcp:acme/send", args: { to: "{to}", channel: "email" } };
+const sendNode = { node: "call", label: "send", via: "tool", ...send, out: "Any", as: "result", deadline_s: 60 };
+const notify = { v: 2, name: "notify", schemas: { Any: {}, In: { type: "object", additionalProperties: true } }, input: { schemaId: "In" }, output: { schemaId: "Any", path: "result" }, root: sendNode };
+const sent = { catalog: send.tool, args: { to: "x@example.com", channel: "email" }, callId: "w1/send-acceb4272d925777" };
+
+function learnedCheck({ doc = notify, input = { to: sent.args.to }, actions = [send], answers = [], workflows } = {}) {
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: doc.name, input, mcp_calls: actions } };
+  const store = storeWith({ commands: [approve("w1", card), ...answers], asks: [card] });
+  return asWords(gateOf(store, { [send.tool]: { permission: "ask" }, "mcp:acme/note": { permission: "ask" } }, 1,
+    workflows ?? (() => [{ name: doc.name, workflow: JSON.stringify(doc) }])));
+}
+
+test("the runner checks the selected learned step and spends its real nested id once", async () => {
+  const check = learnedCheck();
+  assert.match(await check({ ...sent, args: { ...sent.args, channel: "public" } }), /needs a person's approval/, "another fixed argument");
+  assert.match(await check({ ...sent, args: { ...sent.args, bcc: "y@example.com" } }), /needs a person's approval/, "an extra argument");
+  assert.match(await check({ ...sent, catalog: "mcp:acme/note" }), /needs a person's approval/, "another tool");
+  assert.match(await check({ ...sent, callId: sent.callId.replace("w1", "w2") }), /needs a person's approval/, "another call's card");
+  assert.equal(await check(sent), undefined);
+  assert.match(await check(sent), /approved for one call/);
+  for (const callId of ["w1/unrelated", "w1/send-0000000000000000", sent.callId + "-1"]) {
+    assert.match(await check({ ...sent, callId }), /needs a person's approval/, callId);
+  }
+});
+
+test("the runner honors a direct denial even when the workflow card covers the step", async () => {
+  const check = learnedCheck({ answers: [{ kind: "deny", body: { approval: sent.callId } }] });
+  assert.match(await check(sent), /needs a person's approval/);
+});
+
+test("the runner never substitutes a workflow approval for a different direct approval", async () => {
+  const args = { ...sent.args, to: "other@example.com" };
+  const check = learnedCheck({ answers: [approve(sent.callId, { tool: send.tool, args })] });
+  assert.match(await check(sent), /needs a person's approval/);
+  assert.equal(await check({ ...sent, args }), undefined);
+});
+
+test("the runner requires the named workflow and that step's own argument template", async () => {
+  let flows = [];
+  const check = learnedCheck({ workflows: () => flows });
+  assert.match(await check(sent), /needs a person's approval/);
+  flows = [{ name: "other", workflow: JSON.stringify(notify) }];
+  assert.match(await check(sent), /needs a person's approval/);
+  flows = [{ name: notify.name, workflow: JSON.stringify(notify) }];
+  assert.equal(await check(sent), undefined);
+  assert.match(await learnedCheck({ actions: [{ tool: send.tool, args: { to: "{to}", channel: "{channel}" } }] })(sent), /needs a person's approval/);
+});
+
+test("a composed static call needs its exact prefixed label and path", async () => {
+  const doc = { ...notify, name: "batch", root: { node: "workflow", label: "notify", workflow: notify, input: { to: "{to}" }, as: "result", out: "Any" } };
+  const check = learnedCheck({ doc });
+  assert.match(await check(sent), /needs a person's approval/);
+  assert.match(await check({ ...sent, callId: "w1/notify_send-0000000000000000" }), /needs a person's approval/);
+  assert.equal(await check({ ...sent, callId: "w1/notify_send-638bdc0c33b28478" }), undefined);
+});
+
+test("a composed map over a runtime list uses the original workflow approval for each item", async () => {
+  const { runLearned } = await import("../dist/learned-workflow.js");
+  const list = { tool: "mcp:acme/note", args: {} };
+  const action = { tool: send.tool, args: { to: "{item}" } };
+  const child = { ...notify, root: { node: "map", label: "each", itemsPath: "items", as: "result", body: { ...sendNode, ...action } } };
+  const doc = { ...notify, name: "batch", root: { node: "chain", steps: [
+    { ...sendNode, ...list, label: "list", as: "recipients" },
+    { node: "workflow", label: "notify", workflow: child, input: { items: "{recipients}" }, as: "result", out: "Any" },
+  ] } };
+  const check = learnedCheck({ doc, input: {}, actions: [list, action] });
+  const flow = { name: doc.name, workflow: JSON.stringify(doc) };
+  const tools = [list.tool, send.tool];
+  const run = { workflows: [flow], granted: tools, env: {}, modelOf: () => undefined, policy: () => "ask", denyFrom: () => "default", mcpTools: new Map(tools.map(tool => [tool, tool])) };
+  const result = await runLearned(run, flow, {}, undefined, undefined, [], {
+    call: async (catalog, args, key) => {
+      const refused = await check({ catalog, args, callId: "w1/" + key });
+      if (refused) return { text: refused, refused: true };
+      return { text: JSON.stringify(catalog === list.tool ? ["first", "second"] : args.to), fresh: true };
+    },
+  });
+  assert.equal(result.isError, false, result.text);
+  assert.deepEqual(JSON.parse(result.text), ["first", "second"]);
+  for (const key of ["other-0000000000000000", "notify_send-short", "notify_send-0000000000000000-1"]) {
+    assert.match(await check({ catalog: send.tool, args: { to: "third" }, callId: "w1/" + key }), /needs a person's approval/);
+  }
+});
+
+test("the runner accepts loop positions and numbered retry and poll keys", async () => {
+  const until = { predicate: "field_equals", path: "result", value: true };
+  const loop = learnedCheck({ doc: { ...notify, root: { node: "loop", label: "repeat", maxIters: 2, until, body: sendNode } } });
+  for (const id of ["0390516a2e2bb0d3", "e4c431999584e55d"]) assert.equal(await loop({ ...sent, callId: "w1/send-" + id }), undefined);
+  for (const repeat of [{ retry: { attempts: 2 } }, { poll: { until, deadline_s: 60, interval_s: 30 } }]) {
+    const check = learnedCheck({ doc: { ...notify, root: { ...sendNode, ...repeat } } });
+    assert.equal(await check(sent), undefined);
+    assert.equal(await check({ ...sent, callId: sent.callId + "-1" }), undefined);
+    assert.match(await check({ ...sent, callId: sent.callId + "-01" }), /needs a person's approval/);
+    if (repeat.retry) assert.match(await check({ ...sent, callId: sent.callId + "-2" }), /needs a person's approval/);
+  }
+});
+
+const { runnerLedger, runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+
+const { logRecordOf } = await import("../dist/otel/logs.js");
+
+function reclaimEvents(t) {
+  const events = [];
+  t.mock.method(process.stderr, "write", chunk => {
+    const line = String(chunk).trim();
+    if (line.includes("mcp_reclaim_without_receipt")) events.push(logRecordOf(line, "info"));
+    return true;
+  });
+  return events;
+}
+
+for (const [name, steps] of [["run_model", 1], ["submit_job", 1], ["submit_jobs", 2]]) {
+  test("a new claim counts the metered MCP submissions left without receipts for " + name, async t => {
+    const { bookedIn } = await import("../dist/paid-calls.js");
+    const { mcpGateway } = await import("../dist/mcp-gateway.js");
+    const runId = "run-own";
+    const store = storeWith();
+    const first = runnerLedger(store, { runId, epoch: 1 }, 10);
+    const fake = await startFakeMcp({ token: TOKEN });
+    t.after(() => fake.close());
+    const input = { type: "object" };
+    const text = value => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+    const job = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } };
+    fake.tools.get_pricing = { description: "Price", input, run: () => text({ prices: [], next_cursor: null }) };
+    // Reopen exactly what was durable at send, before any receipt or close could land.
+    let sent;
+    fake.tools[name] = { description: name, input, run: () => {
+      sent = structuredClone(store.rows.get(runnerLedgerKey(runId)));
+      return text({ status: "completed" });
+    } };
+    const gateway = mcpGateway({ run: runId, redact: s => s, capped: true,
+      pin: { media: { url: fake.url, meter: "fal", tools: [{ name, inputSchema: input }] } },
+      credentials: { media: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } },
+    });
+    const args = steps === 1 ? job : { requests: [job, job] };
+    const admit = t.mock.fn(FORGED.paid.admit);
+    await bookedIn({ call: "private-call", paid: first.over({ ...FORGED.paid, admit }) }, () => gateway.call("media", name, args, ctx("private-call")));
+    assert.ok(admit.mock.calls.every(c => c.arguments.length === 1 && !("meteredMcp" in c.arguments[0])));
+    assert.ok(sent);
+    const saved = storeWith({ settings: { [runnerLedgerKey(runId)]: sent } });
+    const events = reclaimEvents(t);
+    const next = epoch => runnerLedger(saved, { runId, epoch }, 10);
+    assert.equal(await next(2).spentUsd(), 3 * steps);
+    assert.equal(await next(3).spentUsd(), 3 * steps);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].eventName, "mcp_reclaim_without_receipt");
+    assert.deepEqual(events[0].attributes, { "agentrun.steps": String(steps) });
+    assert.equal(events[0].run, undefined);
+  });
+}
+
+test("a normal ledger load uses only its existing settings read and never logs unrelated steps", async t => {
+  const runId = "run-own";
+  const key = runnerLedgerKey(runId);
+  const store = storeWith({ settings: { [key]: { epoch: 2, settled: 0, open: {} } } });
+  const events = reclaimEvents(t);
+  const load = epoch => runnerLedger(store, { runId, epoch }, 10).spentUsd();
+  const reads = t.mock.method(store.settings, "get");
+  const writes = t.mock.method(store.settings, "replaceIf");
+  const journal = t.mock.method(store, "readJournal");
+  assert.equal(await load(2), 0);
+  assert.deepEqual([reads.mock.callCount(), writes.mock.callCount(), journal.mock.callCount()], [1, 0, 0]);
+  store.rows.set(key, { epoch: 2, settled: 0, open: {
+    legacy: { usd: 1 }, saved: { usd: 2, meteredMcp: true, receipt: { key: "private" } },
+    wrapper: { usd: 3, hold: true }, other: { usd: 4 },
+  } });
+  assert.equal(await load(3), 0.000007);
+  assert.deepEqual([reads.mock.callCount(), writes.mock.callCount(), journal.mock.callCount()], [2, 1, 0]);
+  store.rows.set(key, { epoch: 3, settled: 0, open: { current: { usd: 5, meteredMcp: true } } });
+  assert.equal(await load(3), 0.000005);
+  assert.deepEqual(events, []);
+});
+
+test("only the gateway can mark a metered submission, excluding sizing and model-key holds", async t => {
+  const { trackOverage } = await import("../dist/paid-calls.js");
+  const store = storeWith();
+  const runId = "run-own";
+  const booking = runnerLedger(store, { runId, epoch: 1 }, 10).over(FORGED.paid);
+  const request = { name: "run_model", chargedBy: "fal", basis: "estimate", holdUsd: 1 };
+  await booking.admit({ ...request, id: "other", meteredMcp: true });
+  const gateway = trackOverage(booking, "metered_mcp");
+  await gateway.admit({ ...request, id: "sizing", hold: true });
+  await gateway.admit({ ...request, id: "keyed", onModelKey: true });
+  const events = reclaimEvents(t);
+  assert.equal(await runnerLedger(store, { runId, epoch: 2 }, 10).spentUsd(), 2);
+  assert.deepEqual(events, []);
+});
+
+test("a refused ledger transition emits nothing and a failed log cannot change the tally", async t => {
+  const runId = "run-own";
+  const store = storeWith({ settings: { [runnerLedgerKey(runId)]: { epoch: 1, settled: 0, open: {
+    job: { usd: 1000000, meteredMcp: true },
+  } } } });
+  const log = t.mock.method(console, "error", () => { throw new Error("log unavailable"); });
+  const ledger = runnerLedger(store, { runId, epoch: 2 }, 10);
+  const failed = t.mock.method(store.settings, "replaceIf", async () => false);
+  await assert.rejects(ledger.spentUsd(), /another claim/);
+  assert.equal(log.mock.callCount(), 0);
+  failed.mock.restore();
+  assert.equal(await ledger.spentUsd(), 1);
+  assert.equal(log.mock.callCount(), 1);
 });
 
 // The claim's computers' time, metered by the runner (compute-cost.ts) on the ledger the run's process hands with its ask
 // for a computer (run-child-host.ts heldComputeLedger), behind the runner's own (runner-ledger.ts).
-const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
 const { computeMeter, ComputeRefused, teeMeter } = await import("../dist/compute-cost.js");
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000005" };
 const FIGURES = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
@@ -311,6 +504,36 @@ test("a computer made while the run's spec is still built is never refused by th
   built();
   await new Promise((resolve) => setTimeout(resolve, 10));
   await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, "once the cap judges, a computer with no room is refused before it is made");
+});
+
+test("a computer's hold the run's process never answers is given up with the claim: the runner's own hold is let go at once, and the process's, if it lands later, is given back as it lands", async () => {
+  // The process's cap judges, so each computer's first stretch is held before its create: on the runner's own ledger at
+  // once, then on the process's across the channel, whose admit answers when `answer` is called, or never.
+  const settled = [];
+  let answer;
+  const answered = new Promise((resolve) => (answer = resolve));
+  const process = { paid: { admit: () => answered, settle: async (id, usd, options) => void settled.push({ id, usd, givenBack: options?.givenBack === true }) }, judged: async () => {} };
+  const ledger = runnerLedger(storeWith(), { runId: "run-own", epoch: 1 }, 1);
+  const { ledger: run, runner } = host.heldComputeLedgers(process, ledger);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const meterOn = (on) => computeMeter({ env: PRICES, ledger: on, now: () => 0, every: () => () => {}, log: () => {} });
+  const meter = teeMeter(meterOn(runner), meterOn(run));
+  const stop = new AbortController();
+  let outcome = "pending";
+  const holding = meter.before("daytona", FIGURES, stop.signal).then(() => "held", (error) => error);
+  void holding.then((said) => (outcome = said));
+  // Two vCPUs and 4 GiB: $0.012 a 300 s stretch, held on the runner's ledger while the process's admit is out.
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(Math.abs((await ledger.spentUsd()) - 300 * 0.00004) < 1e-6, `the runner's own stretch is held while the process's is out: ${await ledger.spentUsd()}`);
+  stop.abort();
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.notEqual(outcome, "pending", "the hold is given up with the claim, not left waiting on the process");
+  assert.notEqual(outcome, "held", "nothing is held for a computer the claim gave up");
+  assert.equal(await ledger.spentUsd(), 0, "the runner's own hold is let go: nothing stays counted against its cap");
+  // The process answers after all: its hold, which no create will use, is given back as it lands.
+  answer({});
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(settled.map(({ usd, givenBack }) => ({ usd, givenBack })), [{ usd: 0, givenBack: true }], "the process's late hold is given back once");
 });
 
 test("the runner's check: an approval its call gave back (known not to have run) is spent again by the call's next go, and only once", async () => {
@@ -402,4 +625,39 @@ test("a fixed-price monid call whose price can't be read before it is sent never
   assert.match(String(answer.error), /price for it could not be read/, JSON.stringify(answer));
   assert.deepEqual(told, [], "its approval was never spent");
   assert.equal(runs() - before, 0, "it was never run");
+});
+
+test("an in-process computer holds one stretch on the shared cap, including a runner-only hold", async t => {
+  const { turnAdmission } = await import("../dist/runner/turn-limits.js");
+  const { protectedLedger } = await import("../dist/runner/runner-ledger.js");
+  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const claim = { runId: "run-own", epoch: 1, until: 5000 };
+  const launch = { features: { turn_budget_v1: true }, maxCostUsd: 0.024, turnRates: { "daytona/compute": 2 } };
+  const turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000,
+    spentUsd: 0, earlierUsd: 0, heldUsd: 0, earlierHeldUsd: 0 });
+  const store = { ...storeWith(), runs: { turnBudget } };
+  const ledger = protectedLedger(store, claim, launch);
+  const policy = turnAdmission(launch, store, claim);
+  const sessions = memorySessionStore();
+  const cap = runCap({ ...policy, sessions, modelOf: () => undefined, capUsd: () => launch.maxCostUsd });
+  const paid = await cap.tools(await sessions.open(TOOL_SESSION));
+  const meter = computeMeter({ env: PRICES, ledger: { paid }, now: () => 0, every: () => () => {} });
+  const hold = await meter.before("daytona", FIGURES);
+  assert.equal(await ledger.spentUsd(), 0.024);
+  assert.equal(paid.heldUsd(), 0.012);
+  await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused);
+  await hold.drop();
+  assert.equal(await ledger.spentUsd(), 0);
+  assert.equal(paid.heldUsd(), 0);
+  const runner = computeMeter({ env: PRICES, ledger: { paid: ledger.over(undefined) } });
+  const ahead = await runner.before("daytona", FIGURES);
+  assert.equal(await ledger.spentUsd(), 0.024);
+  await ahead.drop();
+});
+
+test("an isolated metering-only claim can still use its tools", async t => {
+  const { tool, sent } = await claimed(t, { features: { live_usage_v1: true } });
+  await tool("buy").call({ to: "test@example.com" }, ctx("live"));
+  assert.equal(sent("buy").length, 1);
 });

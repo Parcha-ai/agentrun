@@ -10,6 +10,7 @@ import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
 import { type AgenticBody, type NewRevision, type RevisionRow, type TriggerRow, UPLOAD_PREFIX } from "../store/index.js";
+import type { MutationKey } from "../store/mutation-receipt.js";
 import type { templateApply } from "../template-apply.js";
 import type { importTemplate } from "../template-import.js";
 import { unpinnedWarnings } from "../template-prepare.js";
@@ -41,8 +42,10 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 
 interface TemplateCatalogDeps {
   bodyOf(req: IncomingMessage): Promise<Json>;
-  idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
-  applyTemplate: ReturnType<typeof templateApply>;
+  keyedMake(req: IncomingMessage, path: string, body: Json, make: (receipt?: MutationKey) => Promise<Answer>, again: (id: string) => Promise<Answer | undefined>): Promise<Answer>;
+  agentNamed(id: string): Promise<AgentEntry | null>;
+  applyTemplate: ReturnType<typeof templateApply>["applyTemplate"];
+  resumeApply: ReturnType<typeof templateApply>["resumeApply"];
   mayHoldSecrets(req: IncomingMessage): boolean;
   uploadBody(req: IncomingMessage): Promise<Json>;
   importPackage(body: Json, signal: AbortSignal): ReturnType<typeof importTemplate>;
@@ -65,7 +68,7 @@ interface TemplateCatalogDeps {
 }
 
 export function templateCatalogRoutes({
-  bodyOf, idempotent, applyTemplate, mayHoldSecrets,
+  bodyOf, keyedMake, agentNamed, applyTemplate, resumeApply, mayHoldSecrets,
   uploadBody, importPackage, deletePackage,
   registry, marketplace, harnesses, shellHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
   updateDefinition, agentWorkspace, saveWarnings, triggerUnavailable,
@@ -248,15 +251,22 @@ export function templateCatalogRoutes({
     // The Idempotency-Key's record keeps the agent and triggers, so a retry under the key gets the same apply; it never
     // keeps a webhook trigger's secret (below).
     let minted = new Map<string, string>();
-    const answer = await idempotent(req, `/templates/${encodeURIComponent(pkg.id)}/apply`, body, async () => {
-      const made = await applyTemplate(pkg, body);
+    const answered = (made: Awaited<ReturnType<typeof applyTemplate>>): Answer => {
       minted = made.minted;
       // 200 for an update of the agent agent_id named, 201 for an agent made.
       return { status: made.updated ? 200 : 201, body: made.applied, headers: { location: `/v2/agents/${made.applied.agent_id}` } };
-    });
+    };
+    const answer = await keyedMake(req, `/templates/${encodeURIComponent(pkg.id)}/apply`, body,
+      async (receipt) => answered(await applyTemplate(pkg, body, receipt)),
+      // The agent of an apply that was refused part way is archived: the key makes another.
+      async (made) => {
+        const entry = await agentNamed(made);
+        return entry && !entry.agent.archivedAt ? answered(await resumeApply(pkg, body, entry)) : undefined;
+      });
     // Each webhook trigger's secret, to the owner's session in this first answer alone (trigger-secrets-shown.ts
     // templateApplied): the record above never held it, so a replay under the key shows none.
-    const replayed = answer.headers?.["idempotent-replayed"] === "true";
+    // One that finished another's apply shows those it made itself, no answer having shown them.
+    const replayed = answer.headers?.["idempotent-replayed"] === "true" && !minted.size;
     const shown = replayed ? "replay" : mayHoldSecrets(req) ? "first" : "token";
     return send(res, answer.status, answer.status === 201 || answer.status === 200 ? templateApplied(answer.body as Json, minted, shown) : answer.body, answer.headers);
   }

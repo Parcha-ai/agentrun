@@ -38,6 +38,7 @@ import { VaultLease } from "./onepassword/lease.js";
 import { holdsRef, resolveSlots } from "./onepassword/resolve.js";
 import { isObject, unknownFields } from "./validate.js";
 import { MCP_ALLOW_LOOPBACK_ENV, restartToAllow } from "./start-switches.js";
+import type { StoreTurn } from "./store-turn.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
 /** Stamped on each account row checkAccount writes: the row was read for the server's Composio user alone. A row without
@@ -176,7 +177,7 @@ export class McpServersOverStore {
    *  taken, for a fake the eval made to stand in for a package's need. Every other server records what made it. */
   standIns = false;
 
-  constructor(private readonly store: McpServersStore, private readonly env: NodeJS.ProcessEnv, private readonly version: string, private readonly network: OAuthNetwork = systemNetwork) {
+  constructor(private readonly store: McpServersStore, private readonly env: NodeJS.ProcessEnv, private readonly version: string, private readonly network: OAuthNetwork = systemNetwork, private readonly onStore?: StoreTurn) {
     // The server never starts without a seal key (seal-key.ts bootSealKey), so there is no keyless registry: every
     // credential is kept sealed under it.
     const sealKey = sealKeyIn(env[SEAL_KEY_ENV], "MCP servers' credentials");
@@ -555,11 +556,11 @@ export class McpServersOverStore {
   /** `work` in the turn of the saved server `name`, after every save of that name already in it: a save over a saved row
    *  writes the row and then its source record (mcp-sources.ts), so a token's mark it keeps never lands on a row an owner's
    *  save wrote between the two. The token's first save of the name writes its row and marked record in one transaction
-   *  (McpTokensMark made), with no moment between them. One server holds a store (StoreOwned), so the turn is this
-   *  process's. A delete takes none: its statement compares the mark itself (Mcp.removeIfCredential), and it drops a
+   *  (McpTokensMark made), with no moment between them. This server's saves first go one after another here, then each takes
+   *  the name's turn on the store (`onStore`), so another server's wait too; without it, this server's alone. A delete takes none: its statement compares the mark itself (Mcp.removeIfCredential), and it drops a
    *  record only while it is the one it read (Settings.removeIf). */
   private async nameTurn<T>(name: string, work: () => Promise<T>): Promise<T> {
-    const mine = (this.nameTurns.get(name) ?? Promise.resolve()).then(work);
+    const mine = (this.nameTurns.get(name) ?? Promise.resolve()).then(() => (this.onStore ? this.onStore(name, work) : work()));
     const held = mine.then(() => undefined, () => undefined);
     this.nameTurns.set(name, held);
     try {
@@ -843,7 +844,7 @@ export class McpServersOverStore {
    *  is done: the values go to this listing alone, and the row keeps the references. Only the owner's credential holds
    *  one (vaultRefIssues refuses it anywhere else). A reference refused is the save's or preview's 422, by header name. */
   private async vaultHeaders(headers: HeaderMap): Promise<{ sent: HeaderMap; values: string[] }> {
-    const lease = new VaultLease({ store: { sealedKeys: this.store.sealedKeys ?? { get: async () => undefined } }, sealKey: this.sealKey, env: this.env });
+    const lease = new VaultLease({ store: { sealedKeys: this.store.sealedKeys ?? { get: async () => undefined }, settings: this.store.settings }, sealKey: this.sealKey, env: this.env });
     try {
       const values: string[] = [];
       const got = await resolveSlots(headers, { lease, carry: (resolved) => values.push(...resolved), to: "listing" });
@@ -1201,8 +1202,8 @@ export const loopbackWords = (host: string) => `${host} is this machine; ${resta
 
 /** The owner's MCP registry over the one store. No load() is needed: every read goes to the store (the runner also writes
  *  the OAuth state), so a read is always current. */
-export function mcpServersOverStore(store: McpServersStore, env: NodeJS.ProcessEnv, version: string, network?: OAuthNetwork): McpServersOverStore {
-  return new McpServersOverStore(store, env, version, network);
+export function mcpServersOverStore(store: McpServersStore, env: NodeJS.ProcessEnv, version: string, network?: OAuthNetwork, onStore?: StoreTurn): McpServersOverStore {
+  return new McpServersOverStore(store, env, version, network, onStore);
 }
 
 /** The server's credential as every secret is read (SECRETS-PLAN.md): set or not, how it came ("console": pasted, a

@@ -103,14 +103,28 @@ const runNode = createHarnessRunner(
   the Claude adapter's check: a lowercase name, a `SKILL.md` whose front matter names it and describes it, plain
   relative paths, 1 MiB in all. Codex itself skips a skill with no front matter or no description and lists one under
   its front matter's name, so each of those is refused here instead.
-- **Durable.** A session's records are in the store the host lends (Codex's rollout mirrored line by line, every tool
-  call an effect recorded before it runs). A session a process died inside resumes from its records: a `safe` tool runs
-  again, a `never` tool's cut-off call is reported to the model as interrupted and never repeated.
+- **Clients on the live session (`attach`).** `codexAdapter({ attach: { graceMs } })` gives each session
+  `attach(client, door)`: a client (a person's Codex TUI, on the host's socket) joins the session's live app-server.
+  The session keeps one Codex thread, and a client never gets its own connection. Its `turn/start` and `turn/steer`
+  go through the host's `door.submit(text, id)` (the run's own message queue), under the client's message id. The
+  drive places each one and starts the Codex turn itself, so a client's turn is journaled, recovered and booked like
+  any other. A message mid-turn is the run's steer (`AdapterSession.steer`): the session writes it to its log, and the
+  turn in flight places it once its tool calls in flight are in and sends Codex `turn/steer` before their results go
+  back, so the model has it at its next step, in the same turn (in code mode, at the script's yield). One Codex refuses
+  because its turn had just ended runs before the session's turn ends; one that comes between turns is a turn of its
+  own; a stop drops one still unplaced. `turn/interrupt` is `door.interrupt()`. `thread/start` and `thread/fork` are refused. `thread/resume`,
+  `thread/read` and `thread/list` name the run's thread (a list of sub-agents is empty), so `codex resume --last`
+  finds it. `hooks/list` and `plugin/installed` are answered with none: the run's hooks and plugins are the
+  session's. A few read-only methods pass, and every other method is refused. A client that has resumed the thread
+  (or started a turn) gets every app-server notification, and app-server's requests stay the harness's to answer.
+  While a client is attached, and for `graceMs` (default 30 s) after the last one leaves, the session holds
+  app-server between turns. A client that attaches to an idle session starts a drive with no turn: the drive rebuilds
+  the thread from the session's records and holds (`test/attach.test.mjs`; design in `docs/codex-attach.md`).
 
 **Tool schemas.** Codex sanitizes the schema its model is given (measured on the pinned binary, recorded in `test/fixtures/schema-column.json`). The adapter refuses, when a session is checked, the shapes Codex drops or retypes (a tuple `items`, `prefixItems`, `patternProperties`, `if`/`then`/`else`, `not`, a non-scalar or untyped non-string `enum`/`const`, a boolean `items`, constraints inside `allOf`), naming the tool, the JSON pointer and the keyword. The keywords Codex only strips (bounds, patterns, formats, titles, defaults, examples) are listed in the tool's description, so the model still reads them; the tool's own server checks its arguments, as on any harness. `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` Codex drops whole, keeping the node's type: they are listed in the description with their value written out, and the adapter checks each call to such a tool against the original schema before it runs, so a call that breaks one is answered with an error and never run. Two shapes Codex would change, it is offered in a form of the same meaning that it carries unchanged: an array with no `items` (which Codex makes an array of strings) is given `items: {}`, and a position with no `type` and none of `anyOf`, `oneOf`, `allOf`, `$ref`, `enum` or `const` (which Codex forwards as `{}`, losing its description, or types from its keywords: `maximum` a number, `format` a string, `properties` an object) is given every JSON type. Only Codex's copy changes; the check and each call use the host's schema. A schema object reused in two places is described at its first path.
 
-The adapter is pinned to Codex 0.174.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
-here (`npm install --save-exact @openai/codex@0.174.0`). `codexAdapter()` checks the binary against the pins when it is
+The adapter is pinned to Codex 0.179.0. `@openai/codex` is the host's: an exact optional peer dependency, never shipped
+here (`npm install --save-exact @openai/codex@0.179.0`). `codexAdapter()` checks the binary against the pins when it is
 made and throws `CodexNotInstalled` or `CodexPinMismatch` before any run starts. `CODEX_BIN` names another path to the
 same build.
 

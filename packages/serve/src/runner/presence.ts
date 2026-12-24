@@ -12,9 +12,11 @@
 // it refuses nothing: runs queue for the runner to come, as before.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { ApiError } from "../errors.js";
+import { ApiError, invalid } from "../errors.js";
+import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
+import { LOGIN_EGRESS_ENV, loginEgressOf, loginEgressProblem, missetEgress } from "./login-egress.js";
 
 /** How often a runner says again that it is there. */
 export const PRESENCE_RENEW_MS = 10_000;
@@ -63,11 +65,12 @@ export interface Presence {
  *  runs it holds at once (none for a refusing runner), renewed every `renewMs`; put
  *  again when it went (a row pruned, a store restored), never over a later process's of the same name while that one is
  *  live; its relay's place is written on its own row only. A write that
- *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `incarnation` is the
+ *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `isolation` is how its
+ *  runs are kept apart, said beside the row (runnersIsolation reads it). `incarnation` is the
  *  runner process's one (runner/main.ts hands its relay the same), a new one by default. */
 export function keepPresence(runners: Runners, runner: string, refused: string | null, {
-  renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null, settings, env = process.env,
-}: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null; settings?: Settings | undefined; env?: NodeJS.ProcessEnv } = {}): Presence {
+  renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null, settings, isolation, env = process.env,
+}: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null; settings?: Settings | undefined; isolation?: "uid" | "process" | undefined; env?: NodeJS.ProcessEnv } = {}): Presence {
   let warned = false;
   const failed = (error: unknown) => {
     if (warned) return;
@@ -82,7 +85,16 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   // name is live (Runners.put unlessLiveMs): an older process overlapping a restart never takes the later one's row back,
   // nor clears its relay.
   const again = async () => {
-    if (await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS })) announce(true);
+    if (!(await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS }))) return;
+    announce(true);
+    await sayIsolation(true);
+  };
+  // After the row, since a mark with no row is reaped (announceMark). Until it lands, each renewal tries it again.
+  let isolationSaid = false;
+  const sayIsolation = async (replaced: boolean) => {
+    if (!settings || isolation === undefined || (isolationSaid && !replaced)) return;
+    isolationSaid = false;
+    await announceMark(runners, settings, ISOLATION_PREFIX, incarnation, isolation).then(() => { isolationSaid = true; }, failed);
   };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
@@ -94,29 +106,43 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   };
   const renew = async () => {
     if (unsaid) return void (await sayRefusal());
-    if (!(await runners.renew(runner, incarnation, at))) await again();
-    else announce(false);
+    if (!(await runners.renew(runner, incarnation, at))) return void (await again());
+    announce(false);
+    await sayIsolation(false);
   };
   // The probe must never delay claims, the relay, or renewal of an ordinary runner.
   const media = new AbortController();
-  let probe: Promise<boolean> | undefined;
+  let probe: Promise<[boolean, string | false]> | undefined;
   let announcing: Promise<void> | undefined;
   let published = false;
   const announce = (replaced: boolean) => {
     if (!settings || said !== null || media.signal.aborted || announcing || (published && !replaced)) return;
-    if (env.AGENTRUN_SCRIPT_JAIL?.trim() !== "required") return;
+    const scripts = env.AGENTRUN_SCRIPT_JAIL?.trim() === "required";
+    const logins = loginEgressOf(env).mode !== "off";
+    if (!scripts && !logins) return;
     // Probe once per process. Retry a failed store write at the next renewal.
-    probe ??= checkMediaHost(env, media.signal).catch(() => {
-      if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
-      return false;
-    });
+    probe ??= Promise.all([
+      scripts && checkMediaHost(env, media.signal).catch(() => {
+        if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
+        return false;
+      }),
+      logins && loginEgressProblem(env).then((problem) => {
+        if (problem !== undefined) warn(`Runs on a model login their host supplies are refused here: ${problem}.`);
+        return problem === undefined ? EGRESS_HELD : EGRESS_CANNOT;
+      }),
+    ]);
     published = false;
-    announcing = probe.then(async ready => {
-      if (ready && !media.signal.aborted) await announceMedia(runners, settings, runner, incarnation);
+    announcing = probe.then(async ([ready, egress]) => {
+      if (ready && !media.signal.aborted) await announceMark(runners, settings, MEDIA_PREFIX, incarnation, runner);
+      if (egress && !media.signal.aborted) await announceMark(runners, settings, EGRESS_PREFIX, incarnation, egress);
       published = true;
     }).catch(failed).finally(() => { announcing = undefined; });
   };
-  let writing: Promise<unknown> = runners.put(row()).then(written => { if (written) announce(true); }).catch(failed);
+  let writing: Promise<unknown> = runners.put(row()).then(async (written) => {
+    if (!written) return;
+    announce(true);
+    await sayIsolation(true);
+  }).catch(failed);
   const timer = setInterval(() => {
     writing = writing.then(renew).catch(failed);
   }, renewMs);
@@ -150,9 +176,10 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       media.abort();
       await writing;
       await runners.remove(runner, incarnation).catch(() => undefined);
+      if (settings && isolation) await settings.removeIf(ISOLATION_PREFIX + incarnation, isolation).catch(() => undefined);
       if (probe && settings) {
         await announcing;
-        await settings.removeIf(MEDIA_PREFIX + incarnation, runner).catch(() => undefined);
+        for (const [prefix, value] of [[MEDIA_PREFIX, runner], [EGRESS_PREFIX, EGRESS_HELD], [EGRESS_PREFIX, EGRESS_CANNOT]] as const) await settings.removeIf(prefix + incarnation, value).catch(() => undefined);
       }
     },
     stop() {
@@ -305,6 +332,14 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
 
 // One private setting per process. A restart under the same runner name must prove readiness again.
 const MEDIA_PREFIX = "runner.media.v1.";
+/** How a runner keeps its runs apart, in its own words (`uid` or `process`): a server with no runner of its own has no
+ *  other way to know. */
+const ISOLATION_PREFIX = "runner.run_isolation.v1.";
+/** What a runner set to hold a login's CLI to its provider (login-egress.ts) found: its jail holds it, or it can't. A
+ *  runner that is not set so, or of a build before the setting, says nothing. */
+const EGRESS_PREFIX = "runner.login_egress.v1.";
+const EGRESS_HELD = "held";
+const EGRESS_CANNOT = "cannot";
 
 async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
   const { scriptChild, scriptJailOf } = await import("./script-jail.js");
@@ -316,12 +351,12 @@ async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
   return true;
 }
 
-async function announceMedia(runners: Runners, settings: Settings, runner: string, incarnation: string) {
-  await settings.put(MEDIA_PREFIX + incarnation, runner);
+async function announceMark(runners: Runners, settings: Settings, prefix: string, incarnation: string, value: string) {
+  await settings.put(prefix + incarnation, value);
   // Reap markers left by crashes. Read markers first so a concurrent join cannot be
   // mistaken for a dead process. Keep even stale rows until the store prunes them.
-  const marks = await settings.all({ prefix: MEDIA_PREFIX });
-  const known = new Set((await runners.list()).map(row => MEDIA_PREFIX + row.incarnation));
+  const marks = await settings.all({ prefix });
+  const known = new Set((await runners.list()).map(row => prefix + row.incarnation));
   for (const mark of marks) {
     if (!known.has(mark.key)) await settings.removeIf(mark.key, mark.value);
   }
@@ -341,6 +376,137 @@ export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: 
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
 }
 
+/** The first release that knows a run's own 1Password token (runonepassword/1, onepassword/run-token.ts): its runner
+ *  opens the token from the run's launch at each claim, hands it to the run's commands and reads the run's 1Password
+ *  references with it. A runner before it ignores the sealed token: its commands get none, and on a server where the
+ *  runner holds a token of its own it would read the run's references with that one. By RUN_TOOL_DENIES_FLOOR's rule:
+ *  at least two past the newest release tag when the change lands (v0.1.0-beta.1086 when this was written), so no
+ *  release cut before it lands counts as knowing it; once it has shipped, the floor moves down to the first release tag
+ *  that carries it. A floor too high only makes runners that know the token wait as if earlier. */
+export const RUN_ONEPASSWORD_FLOOR = "0.1.0-beta.1089";
+
+/** Whether a runner whose row says `version` knows a run's own 1Password token (RUN_ONEPASSWORD_FLOOR), by knowsLearn's
+ *  rule. */
+export function knowsRunOnePassword(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(RUN_ONEPASSWORD_FLOOR, version, server);
+}
+
+/** Refuses a start or a message that hands `onepassword_token` while a runner that does not know it (knowsRunOnePassword)
+ *  is there, by refuseRunToolDeniesWhileEarlierRunner's rule: such a runner could claim the run, hand its commands no
+ *  token and read its 1Password references with its own. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseRunOnePasswordWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRunOnePassword, "onepassword_token", RUN_ONEPASSWORD_FLOOR, "it could claim this run and read its 1Password references with its own token, never the run's");
+}
+
+/** features.run_onepassword (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS knows a run's own 1Password token (knowsRunOnePassword), or while none is, by runToolDeniesKnown's
+ *  rule. */
+export async function runOnePasswordKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunOnePassword(row.version, build));
+}
+
+/** The first release that checks a person's Codex turn with the launch hook's host (messagecheck/1,
+ *  codex-run-front.ts attachMessage): a runner before it writes each turn a client sends with no check. By
+ *  RUN_TOOL_DENIES_FLOOR's rule: two past the newest release tag when the change lands (v0.1.0-beta.1093 when this was
+ *  written); once it has shipped, the floor moves down to the first release tag that carries it. */
+export const MESSAGE_CHECK_FLOOR = "0.1.0-beta.1095";
+
+/** Whether a runner whose row says `version` checks a person's Codex turn (MESSAGE_CHECK_FLOOR), by knowsLearn's rule. */
+export function knowsMessageCheck(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MESSAGE_CHECK_FLOOR, version, server);
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS checks a person's Codex turn (knowsMessageCheck): a run is claimed
+ *  by whichever live runner takes it (a parked one by whichever wakes it), so a turn is checked only while each would. */
+export async function messageCheckKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsMessageCheck(row.version, build));
+}
+
+/** The first release whose runners run a run on a model login its host supplies (modellogin/1, model-access.ts): its
+ *  runner reads the launch's `model_access`, checks it again at each claim (claimRefusal), and asks the launch hook's
+ *  host for the login (the `model_login` kind, runner/host-model-login.ts). A runner before the field reads the launch
+ *  without it and would run the run on a key; one with the field but before the ask refuses every such claim
+ *  (harness_signin). Even with the ask, a runner must expect the pinned SDK's OAuth refresh marker or it refuses
+ *  to start the CLI, and must keep `billing: "plan"` on the run's usage lines (run-usage.ts) or its host reads plan
+ *  tokens as key-paid ones. v0.1.0-beta.1127 is the first release tag that carries all of it: v0.1.0-beta.1126 was
+ *  cut before the last two landed. */
+export const MODEL_LOGIN_FLOOR = "0.1.0-beta.1127";
+
+/** Whether a runner whose row says `version` knows `model_access` (MODEL_LOGIN_FLOOR), by knowsLearn's rule. */
+export function knowsModelLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(MODEL_LOGIN_FLOOR, version, server);
+}
+
+/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin) is there: such a runner
+ *  could claim the run and run it on a key. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
+}
+
+/** Refuses a run's move from its host's login to a model key (model-access-move.ts) while such a runner is there: what the
+ *  login's turns used is on their journal entries as the plan's, which it does not read, so it could count it as paid. */
+export async function refuseLoginMoveWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and count what its login used as paid for");
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of
+ *  features.model_login. */
+export async function modelLoginKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsModelLogin(row.version, build));
+}
+
+/** How the runners that can claim here keep their runs apart, by their own word: `uid` when every one says so; `process`
+ *  when one says it runs them as one user; `unsaid` when one has said neither (one of a build before it said so, or one
+ *  that is starting); `none` when none is there. `named`: the runners it rests on. */
+export type RunnersIsolation = { readonly kind: "uid" | "none" } | { readonly kind: "process" | "unsaid"; readonly named: string };
+export async function runnersIsolation(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">): Promise<RunnersIsolation> {
+  const live = (await runners.live(RUNNER_STALE_MS)).filter((row) => row.refused === null);
+  if (live.length === 0) return { kind: "none" };
+  const marks = new Map((await settings.all({ prefix: ISOLATION_PREFIX })).map((row) => [row.key, row.value]));
+  const saying = (keep: (said: unknown) => boolean) => live.filter((row) => keep(marks.get(ISOLATION_PREFIX + row.incarnation))).map((row) => row.runner).join(", ");
+  const shared = saying((said) => said === "process");
+  if (shared) return { kind: "process", named: shared };
+  const unsaid = saying((said) => said !== "uid");
+  return unsaid ? { kind: "unsaid", named: unsaid } : { kind: "uid" };
+}
+
+/** Refuses a start with `model_access` on a server with no runner of its own while a runner here does not keep each run
+ *  as a user of its own (runnersIsolation): 422 where one says it doesn't, as a server beside such a runner answers; 503,
+ *  retryable, where one has not said. With none there it refuses nothing, as for every other field: the run queues, and
+ *  the runner that claims it checks its own isolation first (model-access.ts claimRefusal). */
+export async function refuseModelLoginWhileShared(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">): Promise<void> {
+  const kept = await runnersIsolation(runners, settings);
+  if (kept.kind === "process") throw invalid([isolationIssue(`a runner here (${kept.named}) runs every run as one user`)]);
+  if (kept.kind === "unsaid") {
+    throw new ApiError("unavailable", `model_access needs each run to run as a user of its own, and a runner here has not said that its runs do (${kept.named}): one that is starting says so within seconds, one of an earlier build never does. Send it again once every runner runs this server's build.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.isolation, field: "model_access" } });
+  }
+}
+
+/** Why a run on its host's model login would not have its CLI's network held here as it is set to be (login-egress.ts), or
+ *  undefined: a runner that claims says it can't hold it, or this server is set to `required` and a runner has not said
+ *  that it does, one of a build before the setting among them, which would run the CLI on its open network. Half of
+ *  features.model_login. */
+export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const asked = loginEgressOf(env);
+  if (asked.mode === "misset") return missetEgress(asked.value);
+  const live = (await runners.live(RUNNER_STALE_MS)).filter((row) => row.refused === null);
+  if (live.length === 0) return undefined;
+  const marks = new Map((await settings.all({ prefix: EGRESS_PREFIX })).map((row) => [row.key, row.value]));
+  const named = (rows: typeof live) => rows.map((row) => row.runner).join(", ");
+  const cannot = live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) === EGRESS_CANNOT);
+  if (cannot.length > 0) return `a runner's jail can't hold its network (${named(cannot)}; its log says why)`;
+  const silent = asked.mode === "required" ? live.filter((row) => marks.get(EGRESS_PREFIX + row.incarnation) !== EGRESS_HELD) : [];
+  if (silent.length > 0) return `${LOGIN_EGRESS_ENV} is required here and a runner has not said that it holds it (${named(silent)}): one that is starting says so within seconds, one of an earlier build or without the setting never does`;
+  return undefined;
+}
+
+/** Refuses a start with `model_access` while its CLI's network would not be held as set (loginEgressUnkept). 503
+ *  `unavailable`, retryable: nothing is written. */
+export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv): Promise<void> {
+  const why = await loginEgressUnkept(runners, settings, env);
+  if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs its Claude CLI only where its network is held to Anthropic alone, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {
@@ -356,7 +522,7 @@ export async function operatorSystemKnown(runners: Pick<Runners, "live">, build:
 }
 
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
-function knowsSince(floor: string, version: string | null, server: string): boolean {
+export function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;
   const parsed = VERSION.exec(version);
   if (parsed === null) return false;
@@ -408,11 +574,17 @@ export async function refuseSaidWhileEarlierRunner(runners: Pick<Runners, "live"
 }
 
 /** The first release whose runners run each harness added since runners said their build (runners.version), by the id
- *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604). A runner of an earlier build
+ *  its entry registers: agy from 0.1.0-beta.105, the first image it is baked into (#4604); Muse from
+ *  0.1.0-beta.1180, a few releases past the latest as it was added, so none without it counts; Grok
+ *  Build from the release that carries it. A runner of an earlier build
  *  refuses its claim of one, and the run fails for good (harness_not_allowed): in a deploy that rolls the server before
  *  its runners, the server offers the harness while they cannot run it. A harness added later is named here, by the
  *  release that carries it, before that release is tagged. A harness not named here runs on every runner. */
-export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([["agy", "0.1.0-beta.105"]]);
+export const HARNESS_FLOORS: ReadonlyMap<string, string> = new Map([
+  ["agy", "0.1.0-beta.105"],
+  ["muse", "0.1.0-beta.1180"],
+  ["grok", "0.1.0-beta.1200"],
+]);
 
 /** Whether a runner whose row says `version` runs `harness` on a server of build `server` (RUNNER_VERSION): one with no
  *  floor (HARNESS_FLOORS), on any runner; else on a runner of the server's own build, or one that knows the floor by

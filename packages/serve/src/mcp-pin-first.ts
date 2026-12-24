@@ -19,6 +19,7 @@ import { type McpServersOverStore, mcpServersOverStore } from "./mcp-servers-sto
 import { FAKE_ENV, TOKEN_ENV } from "./onepassword/vault.js";
 import { SEAL_KEY_ENV } from "./tool-keys.js";
 import { mcpServerOf } from "./tool-names.js";
+import { grantedOf } from "./tools.js";
 import { type GithubAppAccess, GITHUB_UNUSABLE } from "./runner/mcp-github.js";
 import { serveFile } from "./serve-file.js";
 
@@ -52,9 +53,8 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   // Their runnable guards must refuse managed execution without listing or pinning those names first.
   if (nativeOf(revision.body) || sdkOf(revision.body) || cliLearningOf(revision.body)) return undefined;
   if (revision.mcpPin !== undefined && revision.mcpPin !== null) return revision.mcpPin as McpPin;
-  if (revision.kind !== "agentic") return undefined;
   const granted: string[] = [];
-  for (const tool of (revision.body as { tools?: readonly string[] }).tools ?? []) {
+  for (const tool of await grantedOf(revision)) {
     const server = mcpServerOf(tool);
     if (server === undefined) continue;
     if (!(await deps.saved(server))) return undefined;

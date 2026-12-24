@@ -25,11 +25,12 @@ export const mediaCallId = (step: string): string => `media-${step}`;
 
 // The refusals a job can meet after its intent is journaled (media-job.ts persists the intent before its paid admission and
 // its submit): the cap's room (budget), the refusal of its input (submission; prompt_empty, a prompt its model requires
-// left empty), and the gateway's answer that fal does not serve the model (model_unserved). Each says no job was made.
-const REFUSED_AFTER_INTENT: ReadonlySet<string> = new Set(["budget", "submission", "prompt_empty", "model_unserved"]);
-// The failures a job with a receipt can meet while it is collected: fal's refusal of its input (422), and an output fal
-// made that could not be saved to the run's files (output_unsaved, media-effects.ts).
-const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input", "output_unsaved"]);
+// left empty; model_not_listed, a model the agent does not list; input_fields, fields its schema does not take), and the
+// gateway's answer that fal does not serve the model (model_unserved). Each says no job was made.
+const REFUSED_AFTER_INTENT: ReadonlySet<string> = new Set(["budget", "submission", "prompt_empty", "model_not_listed", "input_fields", "model_unserved"]);
+// The failures a job with a receipt can meet while it is collected: fal's refusal of its input (422), its provider's
+// content policy's refusal of it (422, content_policy), and an output fal made that could not be saved to the run's files (output_unsaved, media-effects.ts).
+const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input", "content_policy", "output_unsaved"]);
 
 const STEP = /^[a-f0-9]{64}$/;
 const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
@@ -116,8 +117,9 @@ function endOf(end: EndData | undefined, job: Job, cancelled: boolean): Pick<Med
   const kind = end.mediaFailure?.kind;
   if (!job.requestId) {
     if (kind !== undefined && REFUSED_AFTER_INTENT.has(kind)) return { status: "refused", reason: kind };
-    // The runner's own sentence for a submission the gateway refused (media-loop.ts): `refused`, with no named kind.
-    if (kind === undefined && end.cause === "refused") return { status: "refused" };
+    // A submission this server or its gateway refused (gateway_refused): refused, by no kind of the caller's. An end kept
+    // before that kind was named says it by the runner's own sentence: `refused`, with no named kind.
+    if (kind === "gateway_refused" || (kind === undefined && end.cause === "refused")) return { status: "refused" };
     return { status: "unknown" };
   }
   if (kind !== undefined && FAILED_AFTER_RECEIPT.has(kind)) return { status: "failed", reason: kind };

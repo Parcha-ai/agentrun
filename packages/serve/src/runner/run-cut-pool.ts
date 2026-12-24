@@ -76,6 +76,11 @@ const poolOf = () =>
     },
   }));
 
+/** Start imports while a computer boots. No journal text or redactor is handed to the worker here. */
+export function warmRunCuts(): void {
+  poolOf().warm();
+}
+
 /** `make(cuts)` with `uses`' redactors, its texts cut off the event loop when they are more than INLINE_CUT_CHARS in all
  *  and every use can be made again; else here, as before. `make` must ask for the same texts whatever its redactors
  *  answer (cutCarriedWrites and stagedCut do: what they cut is read from the write, never from a cut). */
@@ -105,6 +110,34 @@ export async function cutOffLoop<T>(uses: readonly CutUse[], make: (cuts: readon
     if (typeof answer !== "string") throw new RunCutUnserved("a text of the write was not among those cut");
     return answer;
   })));
+}
+
+/** How many times cutAhead makes an answer again before it is refused: each time adds the cut of what the last one asked. */
+const AHEAD_ROUNDS = 8;
+
+/** `make(redact)` with `redact` the cut of every one of `layers` in turn, its texts cut off the event loop (cutOffLoop):
+ *  `make` runs with the cuts made so far, and again with those of the texts it asked for beside them, until it asks for
+ *  none that is not among them. Only that last answer is given, so nothing uncut is ever in it. `make` must be pure; what
+ *  it asks for may depend on a cut, as cutOffLoop's may not. */
+export async function cutAhead<T>(layers: readonly HeldRedact[], make: (redact: Redact) => T): Promise<T> {
+  const cuts = new Map<string, string>();
+  for (let round = 0; round < AHEAD_ROUNDS; round += 1) {
+    const asked = new Set<string>();
+    const made = make((text) => {
+      const cut = cuts.get(text);
+      if (cut === undefined && text) asked.add(text);
+      return cut ?? text;
+    });
+    if (!asked.size) return made;
+    const texts = [...asked];
+    let cut: readonly string[] = texts;
+    for (const layer of layers) {
+      const from = cut;
+      cut = await cutOffLoop([heldUse(layer)], ([held]) => from.map((text) => held!(text)));
+    }
+    texts.forEach((text, at) => cuts.set(text, cut[at]!));
+  }
+  throw new RunCutUnserved("the texts to cut did not settle");
 }
 
 /** `cut` answering as `like` does to heldValues (what cutDeep reads a number by), not enumerable. */

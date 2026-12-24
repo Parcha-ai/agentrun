@@ -2,14 +2,15 @@
 // failed. scripts/ci-plan.mjs names the shards (`<pool>-<k>`, the pools in scripts/ci-shards.json) and assigns each suite's
 // files to them by time; every shard job plans every shard and fails unless they cover every test file once, so a new
 // package or test file is tested without editing this file. `node scripts/ci-shard.mjs --list` prints each shard's
-// commands. --matrix writes the test job's shard names and the any pool's plan to GITHUB_OUTPUT.
+// commands. --matrix writes what the plan job hands on to GITHUB_OUTPUT: the test job's shard names, the any pool's plan, its
+// shards that need the PDF and video tools, and the Postgres job's shares with the files they share (`all`, or a pull request's picks).
 //
 // A pull request's run sets CI_AFFECTED_BASE to a commit (ci.yml: HEAD^1, the merge commit's first parent). A pool
-// scripts/ci-shards.json marks `"affected": true` then runs only the tests the changes since it reach, shared out by time
-// (scripts/ci-affected.mjs), or every test where that cannot be trusted, and a shard of it with nothing to run passes. The
-// merge queue and main set none and run every test.
+// scripts/ci-shards.json marks `"affected": true` then runs only the tests nearest the changes since it, shared out by time
+// (scripts/ci-affected.mjs), or every test where the changes cannot be read, and a shard of it with nothing to run passes. The
+// merge queue sets none and runs every test.
 //
-// Two limits make a stall fail by name, its log kept, before the test job's 30 minutes (ci.yml) cancel it:
+// Two limits make a stall fail by name, its log kept, before the test job's 36 minutes (ci.yml) cancel it:
 // - A `node --test` a shard runs gets --test-timeout, 3 min (CI_SHARD_TEST_TIMEOUT_MS), unless its script sets its own.
 //   Node 24 applies it to each test, not to a suite or a file: a test still running then fails, named. A test that hangs
 //   (a child process that never exits) cost 10 min a shard at the old limit, and a rerun. Without their own `timeout` the
@@ -18,13 +19,14 @@
 //   22 nothing.
 // - A shard's suites get 24 min in all (CI_SHARD_TIMEOUT_MS): the suite still running then is killed with every process it
 //   started, those after it are not run, and an ::error:: line names each. This catches a suite whose tests all end but
-//   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3.
+//   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3, and two tries at setting
+//   Node up, up to 6 more.
 import { spawnArgv } from './npm-command.mjs';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { appendFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { commandsOf, readConfig, testMatrix, testShards, timingDrift } from './ci-plan.mjs';
+import { commandsOf, pgShares, pgTests, readConfig, testMatrix, testShards, timingDrift } from './ci-plan.mjs';
 
 const limit = (name, fallback) => {
   const value = process.env[name] ?? String(fallback);
@@ -61,7 +63,23 @@ const fingerprint = any[0]?.affected
   : 'full';
 if (matrix) {
   if (affected?.full) console.log(`ci-shard: every test runs: ${affected.full}`);
-  const output = `test_shards=${JSON.stringify(testMatrix(shards))}\nany_plan=${fingerprint}\n`;
+  // The package consumers (the packages and source shards) run on a pull request that reaches them, and always in the queue.
+  let consumers, pg = { shares: pgShares(), files: 'all' };
+  if (affected && !affected.full) {
+    const [{ affectedPg }, { jobsFor }] = await Promise.all([import('./ci-affected.mjs'), import('./ci-changes.mjs')]);
+    const { jobs } = jobsFor({ event: 'pull_request', changed: affected.changed });
+    consumers = ['packages', 'source'].filter((name) => jobs[name]);
+    const every = await pgTests(root), picked = affectedPg(affected, every);
+    if (picked.length < every.length) pg = { shares: pgShares({ picked, timings }), files: picked.map((file) => file.replace('packages/serve/', '')).join(' ') };
+  }
+  // The any pool's shards that get the PDF and video tools: in the queue every one, on a pull request one with a test its
+  // changes picked that names them (a suite run whole is not read, so it counts as naming them). The tests every change
+  // runs need none: a few mention ffmpeg, and skip the one check that plays a file with it. ci-affected.mjs is read only for a
+  // pull request's picks, as it needs TypeScript, which the queue's plan job does not install.
+  const reads = affected && !affected.full ? (await import('./ci-affected.mjs')).namesDocumentTools : undefined;
+  const needsTools = (unit) => unit.kind !== 'file' || (affected.near.has(unit.path) && reads(root, unit.path));
+  const toolShards = Object.entries(shards).filter(([, shard]) => shard.pool === 'any' && (!reads || !shard.affected || shard.units.some(needsTools))).map(([name]) => name);
+  const output = `test_shards=${JSON.stringify(testMatrix(shards, consumers))}\nany_plan=${fingerprint}\ntool_shards=${JSON.stringify(toolShards)}\npg_shards=${JSON.stringify(pg.shares)}\npg_files=${pg.files}\n`;
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);
   process.stdout.write(output);
   process.exit(0);
@@ -84,14 +102,15 @@ if (affected?.full) console.log(`ci-shard: every test runs: ${affected.full}`);
 else if (shard.affected) {
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   console.log(`::group::ci-shard: what the ${count(affected.changed.length, 'path', 'paths')} changed since ${base} reach`);
-  for (const { path, kinds, note, widened } of affected.paths) {
-    const parts = [...Object.entries(kinds).map(([kind, n]) => `${n} by ${kind}`), ...(widened ? [widened] : note ? [note] : [])];
+  for (const { path, kinds, note } of affected.paths) {
+    const parts = [...Object.entries(kinds).map(([kind, n]) => `${n} by ${kind}`), ...(note ? [note] : [])];
     console.log(`  ${path}: ${parts.join('; ')}`);
   }
+  if (affected.slow.length) console.log(`  left to the merge queue for their length: ${affected.slow.join(', ')}`);
   console.log('::endgroup::');
   for (const warning of affected.warnings) console.log(`::warning::ci-shard: ${warning}`);
   const picked = Object.values(shards).filter((other) => other.pool === shard.pool).reduce((sum, other) => sum + other.units.length, 0);
-  console.log(`ci-shard: the ${shard.pool} pool runs the ${count(picked, 'test file or suite', 'test files and suites')} these changes reach, not every one; the merge queue runs every test`);
+  console.log(`ci-shard: the ${shard.pool} pool runs the ${count(picked, 'test file or suite', 'test files and suites')} nearest these changes, not every one; the merge queue runs every test`);
 }
 if (!commands(shard).length) {
   if (shard.affected) { console.log(`ci-shard: ${wanted} has nothing to run: the plan gave it none of the tests these changes reach`); process.exit(0); }

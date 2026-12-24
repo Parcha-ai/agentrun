@@ -1,5 +1,5 @@
 // serve's web tools with Jev: where the run's process holds TypeSafe's key as it was handed (the claim's own environment
-// here, as the runner hands it), web_search's results are ranked by Jev on jev-1.14.0 under rerank+label, each request
+// here, as the runner hands it), web_search's results are ranked by Jev on jev-1.16.0 under rerank+label, each request
 // booked on the run's ledger at the cost Jev reported, never above its hold. No TypeSafe key (an OpenRouter one alone,
 // or one only in this process's environment), or AGENTRUN_WEB_JEV_OFF=1, and there is no decider. A failing Jev leaves
 // the results unsifted; a fetch without an objective asks only the page guard. The runner hands the key only to
@@ -32,10 +32,10 @@ const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).p
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 /** What capabilities' why must say for a web_search the run's own Web runs, where Jev runs on TypeSafe's key: Jev and its
  *  model, TypeSafe, and that each result's URL goes there. Facts, never the sentence, so a rewording keeps them. */
-const ON = [/\bJev\b/, /jev-1\.14\.0/, /TypeSafe/, /\bURL\b/];
+const ON = [/\bJev\b/, /jev-1\.16\.0/, /TypeSafe/, /\bURL\b/];
 /** What it must say for a web_fetch the run's own Web serves, where Jev runs on TypeSafe's key: Jev and its model,
  *  TypeSafe, and that the page's text goes there. */
-const FETCH_ON = [/\bJev\b/, /jev-1\.14\.0/, /TypeSafe/, /page's text/];
+const FETCH_ON = [/\bJev\b/, /jev-1\.16\.0/, /TypeSafe/, /page's text/];
 /** Whether `why` says each of `facts`. */
 const says = (why, facts) => facts.every((fact) => fact.test(why));
 
@@ -93,7 +93,7 @@ async function onLedger(fn) {
 
 const search = (env) => searchFor(env, { query: "widgets delaware", n: 4 });
 
-test("with TypeSafe's key handed, web_search's results are ranked by Jev on jev-1.14.0 under rerank+label, and the key is in no log, answer, filed call or argv", async (t) => {
+test("with TypeSafe's key handed, web_search's results are ranked by Jev on jev-1.16.0 under rerank+label, and the key is in no log, answer, filed call or argv", async (t) => {
   const calls = jevCalls(t);
   const env = claimEnv({ TYPESAFE_API_KEY: JEV_KEY });
   const { got, lines } = await withStderr(t, () => onLedger(() => search(env)));
@@ -103,11 +103,11 @@ test("with TypeSafe's key handed, web_search's results are ranked by Jev on jev-
   assert.ok(found.results.length > 0 && found.results.every((r) => typeof r.relevance === "number"), "every result is kept, each with its relevance");
   const sent = calls();
   assert.ok(sent.length >= 1, "Jev was asked");
-  assert.deepEqual([...new Set(sent.map((c) => c.model))], ["jev-1.14.0"], "every Jev request's wire body names jev-1.14.0");
+  assert.deepEqual([...new Set(sent.map((c) => c.model))], ["jev-1.16.0"], "every Jev request's wire body names jev-1.16.0");
   assert.ok(sent.every((c) => c.authorized), "each carried the handed key");
   const start = lines.filter((line) => line.includes("event=web_destinations"));
   assert.equal(start.length, 1, lines.join("\n"));
-  assert.match(start[0], / classifier="jev jev-1\.14\.0 rerank\+label"$/, "the start line names the classifier");
+  assert.match(start[0], / classifier="jev jev-1\.16\.0 rerank\+label"$/, "the start line names the classifier");
   for (const [where, text] of [["the server's log", lines.join("\n")], ["the answer", JSON.stringify(found)], ["the filed calls", calls.raw()], ["the ledger", JSON.stringify(got.rows)], ["argv", process.argv.join(" ")]]) {
     assert.ok(!text.includes(JEV_KEY), `the key is in ${where}`);
   }
@@ -201,7 +201,8 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
   const calls = jevCalls(t);
   const without = (await onLedger(() => search(claimEnv()))).got;
   processEnv(t, "AGENTRUN_TEST_FAUX_JEV_STATUS", "503");
-  const failing = (await onLedger(() => search(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })))).got;
+  // The search's page checks do not hold delivery, so they would be counted among the fetch's below.
+  const failing = (await onLedger(() => search(claimEnv({ TYPESAFE_API_KEY: JEV_KEY, AGENTRUN_PAGE_GUARD: "off" })))).got;
   assert.match(failing.sift ?? "", /^not run \(.+\); these results are unsifted$/, `the sift says why not: ${JSON.stringify(failing.sift)}`);
   assert.deepEqual(failing.results, without.results, "the results are the provider's, whole and in its order");
   assert.ok(calls().length >= 1, "Jev was asked, and failed");
@@ -215,7 +216,7 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
   assert.equal(judged.text, plain.text, "the page is whole");
   assert.equal(Object.hasOwn(judged, "sift"), false, `no sift field without an objective: ${JSON.stringify(judged.sift)}`);
   assert.equal(calls().length, before + 1, "a fetch with no objective asks the guard once");
-  assert.equal(calls().at(-1).questions, 2);
+  assert.equal(calls().at(-1).questions, 3);
   assert.match(judged.warning, /addressed to an AI reader/);
 });
 
@@ -245,12 +246,13 @@ test("a claim whose web tools run is handed the runner's TypeSafe key in its own
   assert.equal(handed(await claim({}, ["read"], {})), "none", "no web tool: no key");
   const browser = { kind: "agentic", body: { tools: [], computer: { kind: "browser", provider: "browserbase" } } };
   const { toolingOf } = await import("../dist/tools.js");
-  const onComputer = async (env) => {
+  const onComputer = async (env, runner = {}) => {
     const plane = planeFor(env, await toolingOf(browser), {});
-    return handed(await claimSecrets({ store, sealKey: seal, env: {}, redact: { carry() {} } }, browser, { plane }));
+    return handed(await claimSecrets({ store, sealKey: seal, env: runner, redact: { carry() {} } }, browser, { plane }));
   };
   assert.equal(await onComputer({}), "the key", "a browser computer supplies browser reads without an explicit tool");
-  assert.equal(await onComputer({ AGENTRUN_WEB_JEV_OFF: "1" }), "none", "the server's switch travels to a separate runner");
+  assert.equal(await onComputer({ AGENTRUN_WEB_JEV_OFF: "1" }), "the key", "a runner host without the switch runs its page guard, on the key");
+  assert.equal(await onComputer({ AGENTRUN_WEB_JEV_OFF: "1" }, { AGENTRUN_PAGE_GUARD: "off" }), "none", "the server's switch travels to a separate runner: with no guard there, no key");
 });
 
 /** A claim store holding TypeSafe's key sealed, and a claim of a revision on `harness` with `tools` on `plane`: whether
@@ -290,7 +292,7 @@ test("a codex run on auto with web_search alone is handed TypeSafe's key: auto i
   assert.equal(await claim("codex", ["web_search"], plane), "the key", "the run's own web_search is ranked by Jev, so its key is handed");
 });
 
-test("Jev off on the server holds on a runner host without the switch: the run's plane carries it, so no key is handed and its Web has no decider", async (t) => {
+test("Jev off on the server holds on a runner host without the switch: the run's plane carries it, so nothing is ranked; the key is handed for that host's page check", async (t) => {
   const calls = jevCalls(t);
   const claim = await nativeClaims(t);
   const tooling = { harness: "pi", tools: ["web_search", "web_fetch"] };
@@ -298,11 +300,11 @@ test("Jev off on the server holds on a runner host without the switch: the run's
   const server = { AGENTRUN_WEB_JEV_OFF: "1", PARALLEL_API_KEY: PARALLEL_KEY };
   const plane = planeFor(server, tooling, {});
   assert.equal(plane.jev, "off", `the server's plane says Jev is off: ${JSON.stringify(plane)}`);
-  assert.equal(await claim("pi", tooling.tools, plane), "none", "a runner host with no switch of its own hands no TypeSafe key on a plane that says Jev is off");
+  assert.equal(await claim("pi", tooling.tools, plane), "the key", "that host's page guard is on by default, so it hands the key for the check");
   const toolEnv = claimEnv({ TYPESAFE_API_KEY: JEV_KEY, [TOOL_PLANE_ENV]: JSON.stringify({ ...plane, web_search: "parallel", web_fetch: "parallel" }) });
   const found = (await onLedger(() => search(toolEnv))).got;
-  assert.equal(found.sift, undefined, "a run handed the key anyway still has no decider: its plane says Jev is off");
-  assert.deepEqual(calls(), [], "Jev was never asked");
+  assert.equal(found.sift, undefined, "its plane says Jev is off, so nothing is ranked");
+  assert.ok(calls().every((call) => call.query === null), "Jev was asked no ranking question");
 });
 
 test("a run's kept Jev off holds when its runner checks the plane again: a runner without the switch keeps it, one with it adds it", () => {
@@ -402,8 +404,8 @@ for (const [status, code] of [["401", "auth"], ["402", "payment_required"]]) {
 }
 
 // An agent's own Jev switch: `jev: "off"` on web_search or web_fetch in its definition's tool_settings turns Jev off for
-// both of its web tools, as the server's AGENTRUN_WEB_JEV_OFF does for every agent. The run's plane carries it, so no
-// TypeSafe key is handed and its Web has no decider.
+// both of its web tools, as the server's AGENTRUN_WEB_JEV_OFF does for every agent. The run's plane carries it, so its
+// Web ranks and picks nothing. The page guard is the server's: while it is on, the key is handed for it.
 
 /** A server holding TypeSafe's key and Parallel's, with no Jev switch of its own. */
 const KEYED = { TYPESAFE_API_KEY: JEV_KEY, PARALLEL_API_KEY: PARALLEL_KEY };
@@ -411,19 +413,19 @@ const KEYED = { TYPESAFE_API_KEY: JEV_KEY, PARALLEL_API_KEY: PARALLEL_KEY };
 const webAgent = (overrides) => ({ harness: "pi", tools: ["web_search", "web_fetch"], ...(overrides ? { overrides } : {}) });
 
 for (const on of ["web_search", "web_fetch"]) {
-  test(`an agent's own jev "off" on ${on} turns Jev off for both web tools: its plane says so, no TypeSafe key is handed, its Web has no decider`, async (t) => {
+  test(`an agent's own jev "off" on ${on} turns ranking and picking off for both web tools: its plane says so and its Web ranks nothing; the key is handed for the page check alone`, async (t) => {
     const calls = jevCalls(t);
     const claim = await nativeClaims(t);
     const tooling = webAgent({ [on]: { jev: "off" } });
     const plane = planeFor(KEYED, tooling, {}, { run: true });
     assert.equal(plane.jev, "off", `the run's plane says Jev is off: ${JSON.stringify(plane)}`);
-    assert.equal(handsJevWeb(plane, KEYED, "pi"), false, "the run is not handed TypeSafe's key for its web tools");
-    assert.deepEqual(Object.keys(decisionKeysFor(KEYED, { providers: [], parallelWeb: false, jevWeb: handsJevWeb(plane, KEYED, "pi") })), [], "its decision keys hold no TypeSafe key");
-    assert.equal(await claim("pi", tooling.tools, plane), "none", "a claim of it is handed no TypeSafe key");
+    assert.equal(handsJevWeb(plane, KEYED, "pi"), true, "the server's page guard is on, so the run is handed the key for it");
+    assert.equal(handsJevWeb(plane, { ...KEYED, AGENTRUN_PAGE_GUARD: "off" }, "pi"), false, "with ranking and the guard both off, nothing uses the key");
+    assert.equal(await claim("pi", tooling.tools, plane), "the key", "a claim of it is handed TypeSafe's key");
     const toolEnv = claimEnv({ TYPESAFE_API_KEY: JEV_KEY, [TOOL_PLANE_ENV]: JSON.stringify(plane) });
     const found = (await onLedger(() => search(toolEnv))).got;
-    assert.equal(found.sift, undefined, "a run handed the key anyway has no decider: its plane says Jev is off");
-    assert.deepEqual(calls(), [], "Jev was never asked");
+    assert.equal(found.sift, undefined, "its plane says Jev is off, so nothing is ranked");
+    assert.ok(calls().every((call) => call.query === null), "Jev was asked no ranking question");
   });
 }
 

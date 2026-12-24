@@ -1,0 +1,178 @@
+#!/bin/sh
+# The dev box image's build, as POSIX shell run as root on the box image (this folder's Dockerfile copies it and
+# agentrun-dev-services into one folder and runs it). The Dockerfile's comment says what each part is for.
+#
+#   sh install-dev.sh            the whole build
+#   sh install-dev.sh checked    the checks alone
+#   sh install-dev.sh tool_uid   the tool user's ids alone
+#
+# It reads the network through apt (the base's Debian mirrors), and for Go, Node 22, bun, uv and pnpm through their
+# release downloads over https alone, each checked against the sum pinned here before it is unpacked. A sum is the
+# vendor's own published one: go.dev/dl's JSON, Node's SHASUMS256.txt, bun's SHASUMS256.txt, uv's .sha256 files, and the
+# npm registry's integrity for pnpm. Run twice on one machine it ends the same: each step looks for what it makes first.
+set -eu
+
+# Go: the current stable release, newer than the go.mod files of this repository need.
+GO_VERSION=1.27.5
+GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+# Node 22, for projects that still pin it. The box image's Node 24 stays node on PATH; this one is /opt/node22.
+NODE22_VERSION=22.24.0
+NODE22_SHA256_AMD64=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+NODE22_SHA256_ARM64=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+# bun at the repository's .bun-version. On amd64 the baseline build, which needs no AVX2: a vendor's CPU is unknown here.
+BUN_VERSION=1.3.14
+BUN_SHA256_AMD64=a063908ae08b7852ca10939bbdc6ceed3ddabce8fb9402dce83d65d73b36e6c7
+BUN_SHA256_ARM64=a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b
+UV_VERSION=0.13.17
+UV_SHA256_AMD64=aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+UV_SHA256_ARM64=2eefc2d3869caf3d37b709ac7c06b5edf41fedae286a0c0d98f62ee20f8980b4
+# pnpm at the repository's packageManager, its npm tarball by the registry's sha512. Not corepack's: corepack keeps what
+# it prepares under the user's home, and a box's commands get only PATH and HOME (/tmp for the tool user), so a build-time
+# prepare is never seen by the tool user and every first pnpm would download it. pnpm itself still switches to a
+# project's packageManager version when one names another.
+PNPM_VERSION=12.22.0
+PNPM_SHA512=894940a3d9a57dfa6fd373990fb4e41e09c2f2d76d982ed1d75275d39267f988fb4e2d40900cbe9921c68d97c67aa1a1096d276633db248f7b34927ac9ddb7a4
+PG_MAJOR=17
+SERVICES=/usr/local/bin/agentrun-dev-services
+# The 1Password CLI's shim, installed by the box image this one is built FROM (../install.sh): checked here alone.
+OP_SHIM=/usr/local/bin/op
+# The setuid and setgid files the box image had before this build: the dev image adds none (openssh-client's
+# ssh-keysign and ssh-agent come with them, and lose them here; a tool runs with no_new_privs anyway).
+SETID_BASE=/usr/local/share/agentrun-box-dev/base-setid
+
+here=$(dirname "$0")
+
+# fetch URL FILE SUM TOOL: the download over https alone, checked by TOOL (sha256sum or sha512sum) before anything reads it.
+fetch() {
+	curl -fsSL --proto =https -o "$2" "$1"
+	echo "$3  $2" | "$4" -c -
+}
+
+# Every setuid or setgid file on the image's own filesystem, sorted.
+setid() { find / -xdev -type f -perm /6000 2>/dev/null | LC_ALL=C sort; }
+
+arch="$(dpkg --print-architecture)"
+case "$arch" in
+amd64) go_arch=amd64; go_sum=$GO_SHA256_AMD64; node_arch=x64; node_sum=$NODE22_SHA256_AMD64; bun_arch=x64-baseline; bun_sum=$BUN_SHA256_AMD64; uv_arch=x86_64; uv_sum=$UV_SHA256_AMD64 ;;
+arm64) go_arch=arm64; go_sum=$GO_SHA256_ARM64; node_arch=arm64; node_sum=$NODE22_SHA256_ARM64; bun_arch=aarch64; bun_sum=$BUN_SHA256_ARM64; uv_arch=aarch64; uv_sum=$UV_SHA256_ARM64 ;;
+*) echo "no dev image for $arch" >&2; exit 1 ;;
+esac
+
+# Debian's: the compilers and headers, PostgreSQL with pgvector, Valkey, and the day-to-day tools. postgresql-common goes
+# first, so its createcluster.conf says no main cluster before postgresql-17 would make one (and start nothing): every
+# cluster is the tool user's own (agentrun-dev-services). postgresql-common's ssl-cert makes a snakeoil key at install,
+# the same in every copy of a published image: no cluster here uses it, so it is removed.
+packages() {
+	if [ ! -f "$SETID_BASE" ]; then mkdir -p "${SETID_BASE%/*}" && setid >"$SETID_BASE"; fi
+	apt-get update -qq
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends postgresql-common >/dev/null
+	sed -i -E 's/^#? *create_main_cluster *=.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf
+	grep -q '^create_main_cluster = false$' /etc/postgresql-common/createcluster.conf
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+		build-essential pkg-config libpq-dev libffi-dev libssl-dev \
+		"postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-pgvector" valkey-server \
+		jq zip unzip openssh-client procps lsof less gpgv >/dev/null
+	rm -rf /var/lib/apt/lists/*
+	rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem
+	# The server's own programs, which Debian keeps off PATH (psql and pg_isready are on it already).
+	for x in initdb pg_ctl postgres; do ln -sf "/usr/lib/postgresql/$PG_MAJOR/bin/$x" "/usr/local/bin/$x"; done
+	# Valkey by Redis's names too, for scripts and test helpers that look for redis-server and redis-cli.
+	ln -sf /usr/bin/valkey-server /usr/local/bin/redis-server
+	ln -sf /usr/bin/valkey-cli /usr/local/bin/redis-cli
+}
+
+go_release() {
+	if [ "$(/usr/local/go/bin/go env GOVERSION 2>/dev/null)" != "go$GO_VERSION" ]; then
+		fetch "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz" /tmp/go.tar.gz "$go_sum" sha256sum
+		rm -rf /usr/local/go
+		tar -xzf /tmp/go.tar.gz -C /usr/local --no-same-owner
+		rm -f /tmp/go.tar.gz
+	fi
+	for x in go gofmt; do ln -sf "/usr/local/go/bin/$x" "/usr/local/bin/$x"; done
+}
+
+node22_release() {
+	if [ "$(/opt/node22/bin/node --version 2>/dev/null)" != "v$NODE22_VERSION" ]; then
+		fetch "https://nodejs.org/dist/v${NODE22_VERSION}/node-v${NODE22_VERSION}-linux-${node_arch}.tar.xz" /tmp/node22.tar.xz "$node_sum" sha256sum
+		rm -rf /opt/node22
+		mkdir -p /opt/node22
+		tar -xJf /tmp/node22.tar.xz -C /opt/node22 --strip-components=1 --no-same-owner
+		rm -f /tmp/node22.tar.xz
+	fi
+	# node22 by name; a project that wants its npm too puts /opt/node22/bin first on PATH.
+	ln -sf /opt/node22/bin/node /usr/local/bin/node22
+}
+
+bun_release() {
+	if [ "$(/usr/local/bin/bun --version 2>/dev/null)" != "$BUN_VERSION" ]; then
+		fetch "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${bun_arch}.zip" /tmp/bun.zip "$bun_sum" sha256sum
+		rm -rf /tmp/bun
+		unzip -q /tmp/bun.zip -d /tmp/bun
+		install -m 0755 -o root -g root "/tmp/bun/bun-linux-${bun_arch}/bun" /usr/local/bin/bun
+		rm -rf /tmp/bun /tmp/bun.zip
+	fi
+	ln -sf bun /usr/local/bin/bunx
+}
+
+uv_release() {
+	if [ "$(/usr/local/bin/uv --version 2>/dev/null | cut -d' ' -f2)" != "$UV_VERSION" ]; then
+		fetch "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-gnu.tar.gz" /tmp/uv.tar.gz "$uv_sum" sha256sum
+		rm -rf /tmp/uv
+		mkdir -p /tmp/uv
+		tar -xzf /tmp/uv.tar.gz -C /tmp/uv --strip-components=1 --no-same-owner
+		for x in uv uvx; do install -m 0755 -o root -g root "/tmp/uv/$x" "/usr/local/bin/$x"; done
+		rm -rf /tmp/uv /tmp/uv.tar.gz
+	fi
+}
+
+pnpm_release() {
+	if [ "$(/usr/local/bin/pnpm --version 2>/dev/null)" != "$PNPM_VERSION" ]; then
+		fetch "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz" /tmp/pnpm.tgz "$PNPM_SHA512" sha512sum
+		npm install --global --ignore-scripts --no-audit --no-fund --no-update-notifier /tmp/pnpm.tgz >/dev/null
+		rm -rf /tmp/pnpm.tgz /root/.npm
+	fi
+}
+
+# What this build brought with a setuid or setgid bit loses it.
+setid_stripped() {
+	setid | LC_ALL=C comm -13 "$SETID_BASE" - | while IFS= read -r file; do chmod ug-s "$file"; done
+}
+
+services() {
+	install -m 0755 -o root -g root "$here/agentrun-dev-services" "$SERVICES"
+}
+
+# Each tool at its pinned version, where the tool user's PATH finds it, the box image's Node still the default, and
+# still no way to root: Debian's packages here bring no sudo, and a build that finds one fails.
+# The tool user is the box image's 2510:2510 (its own step, so a test can run it against a passwd of its own).
+tool_uid() {
+	[ "$(id -u agentrun-tool):$(id -g agentrun-tool)" = "2510:2510" ] || { echo "agentrun-tool is not 2510:2510" >&2; exit 1; }
+}
+
+checked() {
+	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }
+	[ ! -e /etc/sudoers ] && [ ! -e /etc/sudoers.d ] || { echo "the image has a sudoers file" >&2; exit 1; }
+	tool_uid
+	added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)
+	[ -z "$added" ] || { echo "the dev image adds setuid or setgid files: $added" >&2; exit 1; }
+	for x in gcc g++ make pkg-config jq zip unzip gpgv ssh ps lsof less flock timeout psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
+		command -v "$x" >/dev/null || { echo "the image has no $x" >&2; exit 1; }
+	done
+	[ "$(go env GOVERSION)" = "go$GO_VERSION" ] || { echo "the image's go is not $GO_VERSION" >&2; exit 1; }
+	[ "$(node22 --version)" = "v$NODE22_VERSION" ] || { echo "the image's node22 is not $NODE22_VERSION" >&2; exit 1; }
+	case "$(node --version)" in v24.*) ;; *) echo "the image's node is not the box image's 24" >&2; exit 1 ;; esac
+	[ "$(bun --version)" = "$BUN_VERSION" ] || { echo "the image's bun is not $BUN_VERSION" >&2; exit 1; }
+	[ "$(uv --version | cut -d' ' -f2)" = "$UV_VERSION" ] || { echo "the image's uv is not $UV_VERSION" >&2; exit 1; }
+	[ "$(pnpm --version)" = "$PNPM_VERSION" ] || { echo "the image's pnpm is not $PNPM_VERSION" >&2; exit 1; }
+	postgres --version | grep -q " $PG_MAJOR\." || { echo "the image's postgres is not $PG_MAJOR" >&2; exit 1; }
+	[ -f "/usr/share/postgresql/$PG_MAJOR/extension/vector.control" ] || { echo "the image has no pgvector for postgres $PG_MAJOR" >&2; exit 1; }
+	[ ! -d "/var/lib/postgresql/$PG_MAJOR/main" ] || { echo "the image has a system cluster" >&2; exit 1; }
+	head -1 "$OP_SHIM" | grep -qx '#!/bin/sh' || { echo "$OP_SHIM is not the shim: the image must not carry the 1Password CLI itself" >&2; exit 1; }
+}
+
+case "$*" in
+"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; setid_stripped; checked ;;
+checked | tool_uid) "$1" ;;
+*) echo "usage: sh install-dev.sh [checked|tool_uid]" >&2; exit 2 ;;
+esac

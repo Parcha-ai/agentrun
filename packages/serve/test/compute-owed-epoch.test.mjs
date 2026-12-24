@@ -226,3 +226,46 @@ test("a claim whose run is a process of its own books the owed time once its spe
   assert.deepEqual(next.admitted.map((step) => step.tag).sort(), ["memory", "vcpu"], "booked once the spec is built");
   assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
 });
+
+test("an end with no loop books what the run's computers are owed, once, and settles the computer steps its process left open: a hold given back, a stretch begun at its figure; another paid call it left open stays open", async (t) => {
+  const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { paidCalls, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { bookOwedComputers, unclosed } = await import("../dist/runner/book-cut.js");
+  const { journalSessions } = await import("../dist/runner/sessions.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const { runCostOf } = await import("../dist/runner/metrics.js");
+  const store = await computerOf(t);
+  const claim = await store.claim("run-1", "runner-a");
+  const journal = store.journal(claim);
+  const flush = () => store.flush();
+  const to = T0 + 12_000;
+
+  // The run's process: its next stretch held, a tool call out, and the memory of its last stretch begun when it was killed.
+  const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  const paid = await paidCalls(await journalSessions(harness, ctx, { flush }).open(TOOL_SESSION), async () => ({ holdUsd: 0.00024 }), { flush });
+  await paid.admit({ id: "hold", name: "daytona's computer time", holdUsd: 0.00024, basis: "ahead", chargedBy: "daytona", tool: "compute", hold: true });
+  await paid.admit({ id: "call", name: "a tool", holdUsd: 0.00024, basis: "a call", call: "c1", chargedBy: "someone", tool: "someone" });
+  await paid.admit({ id: "memory", name: "daytona's computer time (memory)", holdUsd: 0.00024, basis: "12 s", chargedBy: "daytona", tool: "compute", tag: "memory", owed: true, ref: ref("memory", T0, to) });
+  await harness.close(ctx);
+  const priced = [{ resource: "vcpu", gpuType: null, perSecond: 2, rate: 0.00001 }, { resource: "memory", gpuType: null, perSecond: 4, rate: 0.000005 }];
+  assert.equal(await store.computerIntervals.owe("daytona", "sb-1", T0, to, priced), true);
+
+  for (let end = 0; end < 2; end++) {
+    await bookOwedComputers(store.journal(claim), ctx, flush, { intervals: store.computerIntervals, runId: "run-1" });
+    const entries = await journalEntries(store.journal(claim), ctx);
+    const requests = entries.filter((entry) => entry.kind === "runner.request").map((entry) => entry.data);
+    const turns = entries.filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data);
+    const turnsOf = (matches) => requests.flatMap((request, n) => (matches(request) ? turns.filter((turn) => turn.turn === (request.turn ?? n + 1)) : []));
+    assert.equal(requests.length, 4, "the vCPUs' time is the one step opened");
+    assert.deepEqual(turnsOf((request) => request.hold === true).map(({ usd, givenBack }) => [usd, givenBack]), [[0, true]], "the hold is given back");
+    assert.deepEqual(turnsOf((request) => request.tag === "memory").map(({ usd }) => usd), [0.00024], "the stretch begun is booked at its figure, once");
+    assert.equal(turnsOf((request) => request.tag === "vcpu").length, 1);
+    assert.ok(Math.abs(turnsOf((request) => request.tag === "vcpu")[0].usd - 2 * 12 * 0.00001) < 1e-12);
+    assert.deepEqual(turnsOf((request) => request.tool === "someone"), [], "what the other call cost stays unknown");
+    assert.equal(runCostOf(entries).unpriced, 1);
+    assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
+    assert.equal((await rowOf(store)).bookedMs, 12_000);
+  }
+});

@@ -7,7 +7,7 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, failureText, journalTurn, Mutex, NativeJournal, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, toolKey, transcriptOf,
+  boundKey, boundResult, BuiltinCalls, failureText, journalTurn, Mutex, NativeJournal, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, toolKey, transcriptOf, unstartedCalls,
 } from "@parcha/agentrun-kernel/process";
 export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry } from "@parcha/agentrun-kernel/process";
 
@@ -78,6 +78,10 @@ export interface MachineSpawn {
   cwd?: string;
   signal?: AbortSignal;
   isolatedCommands?: boolean;
+  /** The child is not ended by the stop signals a platform sends every process of a container it stops (TERM, INT, HUP):
+   *  they are blocked as it starts, where this machine can (GNU env), and its kill() sends SIGKILL. For a child whose
+   *  turn goes on while its host drains. */
+  holdStops?: boolean;
 }
 
 /** A line-complete tail of a file in one of the machine's directories. */
@@ -105,7 +109,10 @@ export interface SessionMachine {
     upload(dir: CacheDir, files: readonly CacheFile[]): Promise<void>;
     wipe(): Promise<void>;
   };
-  tail(dir: CacheDir, path: string, options?: { offset?: number }): Promise<MachineTail>;
+  /** `thread`: the sub-agent's thread the file is the rollout of; absent, the main one's. */
+  tail(dir: CacheDir, path: string, options?: { offset?: number; thread?: string }): Promise<MachineTail>;
+  /** This machine as a sub-agent's thread `id` reads it: its own announced scripts, answers and rollout lines. */
+  thread?(id: string): SessionMachine;
   /** Per acquire: a machine re-attached for a later drive announces nothing until its proxy has seen an answer.
    *  The code-mode `exec` call the model proxy's latest answer carried, read before Codex could act on it (none when that
    *  answer held none): what a nested call of a script is tied to, even before the `exec`'s line is in the rollout. */

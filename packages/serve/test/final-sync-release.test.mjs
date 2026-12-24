@@ -2,14 +2,21 @@
 // claim): runner/final-sync.ts. What it answered is said on the run's root when it failed or ran out of time, and on
 // the runner's log as one alertable line; the run goes on to its end whatever it answered.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import * as durable from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { FINAL_SYNC_MS, finalSyncRelease, registerComputerRelease } from "../dist/runner/final-sync.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncRelease, keepOf, registerComputerRelease } from "../dist/runner/final-sync.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import { computerHere } from "../dist/runner/run-child-deps.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { hostLifecycle } from "../dist/runner/adapter-loop.js";
+import { computeMeter } from "../dist/compute-cost.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { folderSyncFailedOf } from "../dist/run-view.js";
 import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
 
 /** A run's root over an in-memory journal, its entries read back in order. */
@@ -59,6 +66,23 @@ test("a final sync that fails is said once on the run's root, under the claim, a
   const rows = timelineOf(await root.entries(), { settled: true }).filter((row) => row.origin === "server");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].text, said[0].data.words);
+});
+
+test("the run's view names the newest final sync that did not land by its reason, in the words its root says: out of time, its computer gone, or any other failure", async (t) => {
+  const root = await runRoot(t);
+  const release = (answer, deadlineMs) => finalSyncRelease(computer(answer).finalSync, { ...told([]), ...(deadlineMs ? { deadlineMs } : {}) })(root.harness);
+  const viewed = async () => folderSyncFailedOf(await root.entries());
+  await release(() => ({ ok: true, value: undefined }));
+  assert.equal(await viewed(), undefined, "one that lands is not named");
+  await release(() => new Promise(() => {}), 50);
+  assert.equal((await viewed()).reason, "timeout");
+  await release(() => ({ ok: false, error: { code: "gone", message: PROVIDER_WORDS } }));
+  assert.equal((await viewed()).reason, "computer_gone");
+  await release(() => ({ ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } }));
+  assert.deepEqual(await viewed(), { reason: "failed", message: (await root.said()).at(-1).data.words, at: new Date((await root.said()).at(-1).data.at).toISOString() });
+  assert.ok(Math.abs(Date.parse((await viewed()).at) - Date.now()) < 60_000, "the time it failed");
+  await release(() => ({ ok: true, value: undefined }));
+  assert.equal((await viewed()).reason, "failed", "a later one that lands takes none back");
 });
 
 test("a final sync that throws is said as a failure, never thrown on to the run's release", async (t) => {
@@ -157,6 +181,25 @@ test("every run with a synced folder registers its final sync and then its booki
   assert.deepEqual(order, ["sync", "settle"]);
 });
 
+test("a park's keep whose own copy of the folder failed or ran out of time is said on the run's root, and keeps nothing; one refused for any other reason, or one that keeps, says nothing", async (t) => {
+  const kept = async (keepRow, lostAtKeep) => {
+    const root = await runRoot(t);
+    const asked = [];
+    const keep = keepOf({ keeps: "sandbox", keepRow: async (deadline) => (asked.push(deadline), keepRow), finalSync: { provider: "daytona", lostAtKeep: async () => lostAtKeep } });
+    assert.equal(await keep(1_234, root.harness), keepRow);
+    assert.deepEqual(asked, [1_234], "asked once, with the deadline");
+    return (await root.said()).map(({ data }) => ({ code: data.code, timed_out: data.timed_out, deadline_ms: data.deadline_ms, provider: data.provider, at: typeof data.at }));
+  };
+  assert.deepEqual(await kept(false, { code: "unavailable" }), [{ code: "unavailable", timed_out: false, deadline_ms: FINAL_SYNC_MS, provider: "daytona", at: "number" }]);
+  assert.deepEqual(await kept(false, { code: "timeout", late: true }), [{ code: "timeout", timed_out: true, deadline_ms: FINAL_SYNC_MS, provider: "daytona", at: "number" }]);
+  assert.deepEqual(await kept(false, undefined), [], "refused for another reason");
+  assert.deepEqual(await kept(true, undefined), [], "kept");
+  const root = await runRoot(t);
+  assert.equal(await keepOf({ keeps: "desktop", keepRow: async () => false })(undefined, root.harness), false, "a computer with no synced folder");
+  assert.deepEqual(await root.said(), []);
+  assert.equal(keepOf({ keepRow: async () => true }), undefined, "a computer that keeps nothing has no keep");
+});
+
 /** A spec's lifecycle as the loop makes it (adapter-loop.ts hostLifecycle), for registerComputerRelease to fill. */
 const registered = () => hostLifecycle();
 
@@ -173,4 +216,299 @@ test("the release's phases: a park's runs the settle where it was registered, be
   assert.deepEqual(order.splice(0), ["ending", "host"], "the run's end: the meters stop, the settle is left for after the capture");
   await window().hooksFor(root.harness, "settle")();
   assert.deepEqual(order.splice(0), ["settle"], "after the capture: the settle alone");
+});
+
+/** A copy that moves every `everyMs` until `forMs`, then lands (or, with `forMs` never, goes on), as a folder's sync does. */
+const moving = (t, { everyMs, forMs = Infinity, movesFor = forMs }) => {
+  let moves = 0;
+  const began = Date.now();
+  const ticking = setInterval(() => void (Date.now() - began < movesFor && moves++), everyMs);
+  t.after(() => clearInterval(ticking));
+  const done = new Promise((resolve) => {
+    if (forMs === Infinity) return;
+    const landing = setTimeout(() => resolve({ ok: true, value: undefined }), forMs);
+    t.after(() => clearTimeout(landing));
+  });
+  return { provider: "daytona", sync: () => done, copy: () => done, moves: () => moves };
+};
+const roomOf = (leaving) => {
+  const room = { ms: 0, extend: (ms) => void (room.ms += ms), ...(leaving ? { leaving } : {}) };
+  return room;
+};
+
+test("a copy that still moves at its deadline is let finish: it lands, nothing is said, and the bound it ran under moved by what it took past the deadline", async (t) => {
+  const root = await runRoot(t);
+  const [lines, room] = [[], roomOf()];
+  await finalSyncRelease(moving(t, { everyMs: 20, forMs: 600 }), { ...told(lines), deadlineMs: 200 }, { ms: 5_000 })(root.harness, room);
+  assert.deepEqual([await root.said(), lines], [[], []]);
+  assert.ok(room.ms > 100 && room.ms < 1_500, `the bound moved by ${room.ms} ms`);
+});
+
+test("a copy that moved past its deadline and then stands still is given up a deadline after it last moved, with all it was given left unused", async (t) => {
+  const root = await runRoot(t);
+  const [lines, room, spare] = [[], roomOf(), { ms: 60_000 }];
+  const began = Date.now();
+  await finalSyncRelease(moving(t, { everyMs: 20, movesFor: 400 }), { ...told(lines), deadlineMs: 200 }, spare)(root.harness, room);
+  assert.ok(Date.now() - began < 5_000, "given up, not held");
+  assert.ok(spare.ms > 50_000);
+  assert.equal((await root.said())[0].data.code, "timeout");
+  assert.equal(lines.filter((line) => line.includes("event=final_sync_failed") && line.includes(" code=timeout ")).length, 1);
+});
+
+test("a copy that itself answered `timeout` before its deadline failed: it is not said as one that did not finish in time", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  await finalSyncRelease(computer(() => ({ ok: false, error: { code: "timeout", message: PROVIDER_WORDS } })).finalSync, told(lines))(root.harness);
+  const [{ data }] = await root.said();
+  assert.deepEqual([data.code, data.timed_out, data.deadline_ms], ["timeout", false, FINAL_SYNC_MS]);
+  assert.match(data.words, /final sync failed, so .* may be missing/);
+  assert.doesNotMatch(data.words, /did not finish within/);
+  assert.equal(folderSyncFailedOf(await root.said()).reason, "failed");
+});
+
+test("a copy that never stops moving is given up at the hard limit, and says the time it had", async (t) => {
+  const root = await runRoot(t);
+  const [lines, room, spare] = [[], roomOf(), { ms: 1_500 }];
+  const began = Date.now();
+  await finalSyncRelease(moving(t, { everyMs: 20 }), { ...told(lines), deadlineMs: 200 }, spare)(root.harness, room);
+  const took = Date.now() - began;
+  assert.ok(took >= 1_600 && took < 5_000, `cut after ${took} ms`);
+  assert.equal(spare.ms, 0);
+  assert.ok(Math.abs(room.ms - 1_500) < 1, "the bound never moved past the limit");
+  const [{ data }] = await root.said();
+  assert.equal(data.timed_out, true);
+  assert.ok(data.deadline_ms >= 1_600, "the time it was waited for, not the first deadline");
+});
+
+test("a copy that never stops moving ends 45 s after it began, said as files that may be missing, and its computer's time up to then is booked once", async (t) => {
+  const root = await runRoot(t);
+  const [lines, booked, spent] = [[], [], []];
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  t.mock.method(performance, "now", () => Date.now());
+  const paid = { admit: async () => ({}), settle: async (id, usd) => void (usd > 0 && spent.push(id)) };
+  const meter = computeMeter({ env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.0001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.00005" }, ledger: { paid, judges: () => true }, now: () => Date.now(), every: () => () => {}, booked: async (provider, id, ms) => void booked.push([provider, id, ms]), log: () => {} });
+  meter.start("daytona", "sb-1", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+  const life = registered();
+  const finalSync = { provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves: () => Math.floor(Date.now() / 1_000) };
+  registerComputerRelease(life.register, { finalSync, ending: () => meter.ending(), settle: () => meter.stopAll() }, told(lines));
+  const window = createReleaseWindow({ releaseBoundMs: 35_000 }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+  const began = Date.now();
+  let took;
+  const end = window.hooksFor(root.harness, "end")().then(() => void (took = Date.now() - began));
+  for (let step = 0; step < 240 && took === undefined; step += 1) {
+    for (let turn = 0; turn < 10; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    if (took === undefined) t.mock.timers.tick(250);
+  }
+  await end;
+  await window.hooksFor(root.harness, "settle")();
+  await meter.stopAll();
+  assert.ok(took >= 45_000 && took <= 45_500, `ended after ${took} ms`);
+  const said = await root.said();
+  assert.equal(said.length, 1);
+  assert.match(said[0].data.words, /did not finish within 45 s, so files .* may be missing/);
+  assert.equal(lines.filter((line) => line.includes("event=final_sync_failed") && line.includes(" code=timeout ")).length, 1);
+  assert.equal((await root.entries()).filter((entry) => entry.kind === KINDS.releaseCut).length, 0, "the release was not cut");
+  assert.deepEqual(booked, [["daytona", "sb-1", took]], "the whole wait, booked once");
+  assert.equal(spent.length, new Set(spent).size);
+  assert.equal(spent.length, 2, "its CPU and its memory, once each");
+});
+
+/** `finalSync` as a run in a process of its own holds it: the runner's, handed over their channel (run-child-deps.ts
+ *  computerHere), where every function answers with a promise of its own. */
+async function overChannel(t, finalSync) {
+  const [left, right] = duplexPair();
+  const [runner, child] = [new Channel(left), new Channel(right)];
+  t.after(() => (child.close(), runner.close()));
+  runner.expose("held", async () => ({ finalSync }));
+  const here = await computerHere(await child.call("held", "computer", []));
+  assert.equal(typeof here.finalSync.moves().then, "function", "read across the channel");
+  return here.finalSync;
+}
+
+test("a copy read over the run's channel that stands still is given up at its deadline, with nothing of the allowance used; one whose count is never answered too", async (t) => {
+  for (const moves of [() => 7, () => new Promise(() => {}), () => { throw new Error("gone"); }]) {
+    const root = await runRoot(t);
+    const [lines, room, spare] = [[], roomOf(), { ms: 20_000 }];
+    const still = await overChannel(t, { provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves });
+    const began = Date.now();
+    await finalSyncRelease(still, { ...told(lines), deadlineMs: 400 }, spare)(root.harness, room);
+    assert.ok(Date.now() - began < 10_000, "given up, not held");
+    assert.deepEqual([spare.ms, room.ms], [20_000, 0]);
+    const [{ data }] = await root.said();
+    assert.deepEqual([data.code, data.timed_out], ["timeout", true]);
+  }
+});
+
+test("a copy read over the run's channel that still moves at its deadline is let finish", async (t) => {
+  const root = await runRoot(t);
+  const [lines, room] = [[], roomOf()];
+  await finalSyncRelease(await overChannel(t, moving(t, { everyMs: 20, forMs: 1_500 })), { ...told(lines), deadlineMs: 500 }, { ms: 20_000 })(root.harness, room);
+  assert.deepEqual([await root.said(), lines], [[], []]);
+  assert.ok(room.ms > 0);
+});
+
+test("a wait on a copy holds no process open once its release has left it", async () => {
+  const module = JSON.stringify(new URL("../dist/runner/final-sync.js", import.meta.url).href);
+  const script = `const { finalSyncRelease } = await import(${module});
+let moves = 0;
+void finalSyncRelease({ provider: "daytona", sync: () => new Promise(() => {}), moves: () => (moves += 1) }, { runId: "r", log: () => {}, deadlineMs: 50_000 })({ commit: async () => {} }, { extend: () => {} });
+setTimeout(() => console.log("moves", moves > 0), 1_200);`;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 40_000 });
+  assert.equal(stdout.trim(), "moves true", "the wait was under way");
+});
+
+test("one limit a claim: what the copy before a look-back used past its deadline is gone for the final one", async (t) => {
+  const root = await runRoot(t);
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: moving(t, { everyMs: 20 }) }, { ...told([]), deadlineMs: 100 });
+  assert.equal(life.beforeJobEnd.length, 1);
+  assert.ok(FINAL_SYNC_MAX_MS > FINAL_SYNC_MS && FINAL_SYNC_MAX_MS <= 45_000);
+  // The same allowance, small enough to use up here: two hooks made on one.
+  const spare = { ms: 300 };
+  const [first, second] = [roomOf(), roomOf()];
+  await finalSyncRelease(moving(t, { everyMs: 20 }), { ...told([]), deadlineMs: 100 }, spare)(root.harness, first);
+  await finalSyncRelease(moving(t, { everyMs: 20 }), { ...told([]), deadlineMs: 100 }, spare)(root.harness, second);
+  assert.ok(Math.abs(first.ms - 300) < 1);
+  assert.equal(second.ms, 0);
+});
+
+test("the two copies a claim registers share its one allowance: the first uses it up, and the second ends at its own deadline though it moves", async (t) => {
+  const root = await runRoot(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  t.mock.method(performance, "now", () => Date.now());
+  const life = registered();
+  const finalSync = { provider: "daytona", sync: () => new Promise(() => {}), copy: () => new Promise(() => {}), moves: () => Math.floor(Date.now() / 1_000) };
+  registerComputerRelease(life.register, { finalSync }, told([]));
+  const waited = async (hook) => {
+    const [room, began] = [roomOf(), Date.now()];
+    let took;
+    const over = hook(root.harness, room).then(() => void (took = Date.now() - began));
+    for (let step = 0; step < 240 && took === undefined; step += 1) {
+      for (let turn = 0; turn < 10; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+      if (took === undefined) t.mock.timers.tick(250);
+    }
+    await over;
+    return { room: room.ms, took };
+  };
+  const first = await waited(life.beforeJobEnd[0]);
+  assert.ok(first.took >= FINAL_SYNC_MAX_MS && first.took <= FINAL_SYNC_MAX_MS + 500, `${first.took} ms`);
+  const second = await waited(life.beforeRelease[0]);
+  assert.ok(second.took >= FINAL_SYNC_MS && second.took <= FINAL_SYNC_MS + 500, `${second.took} ms`);
+  assert.deepEqual([first.room, second.room], [FINAL_SYNC_MAX_MS - FINAL_SYNC_MS, 0]);
+});
+
+test("a copy before the look-back that still moves when a stop comes is left to the release's own, and says nothing", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: moving(t, { everyMs: 20 }) }, { ...told(lines), deadlineMs: 100 });
+  const began = Date.now();
+  await life.beforeJobEnd[0](root.harness, roomOf(() => Date.now() - began > 300));
+  assert.ok(Date.now() - began < 3_000);
+  assert.deepEqual([await root.said(), lines], [[], []]);
+});
+
+test("the release's bound moves with a copy that still moves, so the hooks after it run; a close's cut does not move; a hook that stands still is cut at the bound as before", async (t) => {
+  const root = await runRoot(t);
+  const run = async ({ finalSync, releaseBy }) => {
+    const [ran, held] = [[], []];
+    const life = registered();
+    registerComputerRelease(life.register, { finalSync }, { ...told([]), deadlineMs: 100 });
+    life.register.beforeRelease(() => void ran.push("next"));
+    const window = createReleaseWindow({ releaseBoundMs: 300, releaseMarginMs: 50, releaseHeld: (ms) => void held.push(ms), ...(releaseBy ? { releaseBy } : {}) }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+    const before = (await root.entries()).filter((entry) => entry.kind === KINDS.releaseCut).length;
+    const began = Date.now();
+    await window.hooksFor(root.harness)();
+    const cuts = (await root.entries()).filter((entry) => entry.kind === KINDS.releaseCut).length - before;
+    return { ran, cuts, took: Date.now() - began, held: held.reduce((sum, ms) => sum + ms, 0) };
+  };
+  const finished = await run({ finalSync: moving(t, { everyMs: 20, forMs: 900 }) });
+  assert.deepEqual([finished.ran, finished.cuts], [["next"], 0], "past the bound of 300 ms, and not cut");
+  assert.ok(finished.held > 300, "what waits on the process is told");
+  const by = Date.now() + 500;
+  const closed = await run({ finalSync: moving(t, { everyMs: 20 }), releaseBy: () => by });
+  assert.deepEqual([closed.ran, closed.cuts], [[], 1], "the close's window cuts it");
+  assert.ok(closed.took < 2_000);
+  const stuck = await run({ finalSync: { provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves: () => 0 } });
+  assert.deepEqual([stuck.ran, stuck.cuts, stuck.held], [["next"], 0, 0], "given up at its deadline, the bound where it was");
+});
+
+/** One claim's release on a mock clock, its real limits and a close whose cut comes at `closeMs`. `finalSync(at)` makes the
+ *  computer's sync, `at(ms, answer)` a promise settled then; `over` hands it on (a channel). Runs on to `untilMs`. */
+async function closedRelease(t, { finalSync, closeMs, untilMs = closeMs + 60_000, over = async (one) => one, after }) {
+  const root = await runRoot(t);
+  const [lines, held] = [[], []];
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  t.mock.method(performance, "now", () => Date.now());
+  const began = Date.now();
+  const due = [];
+  const at = (ms, answer) => new Promise((resolve, reject) => void due.push({ ms, run: () => (answer instanceof Error ? reject(answer) : resolve(answer)) }));
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: await over(finalSync(at)) }, told(lines));
+  if (after) life.register.beforeRelease(() => after(at));
+  const window = createReleaseWindow({ releaseBoundMs: 35_000, releaseBy: () => began + closeMs, releaseHeld: (ms) => void held.push([Date.now() - began, ms]) }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+  let took;
+  let notesAtEnd;
+  const end = window.hooksFor(root.harness)().then(async () => {
+    took = Date.now() - began;
+    notesAtEnd = (await root.said()).length;
+  });
+  while (Date.now() - began < untilMs) {
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(250);
+    for (const one of due.splice(0)) one.ms <= Date.now() - began ? one.run() : due.push(one);
+  }
+  await end;
+  const entries = await root.entries();
+  t.mock.timers.reset();
+  t.mock.restoreAll();
+  return { took, notesAtEnd, held, notes: await root.said(), lines: lines.filter((line) => line.includes("event=final_sync_failed")), kinds: entries.map((entry) => entry.kind).filter((kind) => kind === FOLDER_SYNC_FAILED || kind === KINDS.releaseCut) };
+}
+const counting = () => Math.floor(Date.now() / 1_000);
+const LANDED = { ok: true, value: undefined };
+const REFUSED = { ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } };
+
+test("a close that cuts the release while the last copy still moves says on the run, once and before the cut is written, that files may be missing; what the copy answers after is not said", async (t) => {
+  for (const over of [undefined, (one) => overChannel(t, one)]) {
+    for (const answer of [undefined, LANDED, REFUSED, new Error(PROVIDER_WORDS)]) {
+      const name = `${over ? "over the channel" : "in the runner"}, then ${answer === undefined ? "nothing" : answer === LANDED ? "landed" : "failed"}`;
+      const run = await closedRelease(t, { closeMs: 20_000, over, finalSync: (at) => ({ provider: "daytona", sync: () => (answer === undefined ? new Promise(() => {}) : at(20_500, answer)), copy: async () => undefined, moves: counting }) });
+      assert.deepEqual(run.kinds, [FOLDER_SYNC_FAILED, KINDS.releaseCut], name);
+      assert.deepEqual([run.notesAtEnd, run.lines.length], [1, 1], name);
+      assert.ok(run.took >= 20_000 && run.took <= 21_000, `${name}: the close is not held, ${run.took} ms`);
+      assert.match(run.notes[0].data.words, /did not finish within 20 s, so files .* may be missing/, name);
+      assert.deepEqual([run.notes[0].data.code, run.notes[0].data.timed_out], ["timeout", true], name);
+      assert.deepEqual(run.held.filter(([ms]) => ms > 21_500), [], `${name}: nothing more is asked for once cut`);
+    }
+  }
+});
+
+test("a close shorter than the copy's own deadline says it too, moving or not", async (t) => {
+  for (const moves of [counting, () => 0]) {
+    const run = await closedRelease(t, { closeMs: 8_000, finalSync: () => ({ provider: "daytona", sync: () => new Promise(() => {}), copy: async () => undefined, moves }) });
+    assert.deepEqual([run.kinds, run.lines.length], [[FOLDER_SYNC_FAILED, KINDS.releaseCut], 1]);
+    assert.match(run.notes[0].data.words, /did not finish within 8 s/);
+  }
+});
+
+test("a copy that landed, or was said, before a close's cut is not said at it", async (t) => {
+  const hangs = () => new Promise(() => {});
+  const landed = await closedRelease(t, { closeMs: 20_000, after: hangs, finalSync: (at) => ({ provider: "daytona", sync: () => at(17_000, LANDED), copy: async () => undefined, moves: counting }) });
+  assert.deepEqual([landed.kinds, landed.lines], [[KINDS.releaseCut], []]);
+  const failed = await closedRelease(t, { closeMs: 20_000, after: hangs, finalSync: (at) => ({ provider: "daytona", sync: () => at(17_000, REFUSED), copy: async () => undefined, moves: counting }) });
+  assert.deepEqual([failed.kinds, failed.lines.length, failed.notes[0].data.code], [[FOLDER_SYNC_FAILED, KINDS.releaseCut], 1, "unavailable"]);
+});
+
+test("a close that comes during the copy before a look-back leaves it to the final one, whose cut says it once", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const life = registered();
+  registerComputerRelease(life.register, { finalSync: moving(t, { everyMs: 20 }) }, { ...told(lines), deadlineMs: 5_000 });
+  const began = Date.now();
+  await life.beforeJobEnd[0](root.harness, roomOf(() => Date.now() - began > 200));
+  assert.equal((await root.said()).length, 0, "left, and not said");
+  const by = Date.now() + 500;
+  const window = createReleaseWindow({ releaseBoundMs: 5_000, releaseBy: () => by }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+  await window.hooksFor(root.harness)();
+  assert.deepEqual([(await root.said()).length, lines.length], [1, 1]);
 });

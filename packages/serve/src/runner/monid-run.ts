@@ -22,6 +22,13 @@
 // to monid alone: never in the tool's input, its answer, or the run's computer. A run in a process of its own is never
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
+import type { McpGatewayOptions } from "../mcp-gateway.js";
+import { checkedArguments } from "../tool-quotas.js";
+import { guardBeforeCall, type SetUpGuard } from "./result-guard-setup.js";
+import { guardResult, RESULT_CHECK_MS, type ResultGuardMode } from "../result-guard.js";
+import { errLine } from "../line-out.js";
+import { logLine } from "../print.js";
+import { Fenced } from "../store/index.js";
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
@@ -34,6 +41,8 @@ import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
+import { type MonidFile, type MonidSave, withMonidFiles } from "./monid-files.js";
+import { answersCutOf, cutDeep, type Redact } from "./redact.js";
 import { permissionKeys } from "../tool-gate.js";
 import { withUnshapedInput } from "./unshaped-input.js";
 
@@ -85,10 +94,11 @@ export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly 
  *  answer too long for the model filed in `work()`; undefined when the pin holds none. `runId` names the run in the log;
  *  `capped`, whether the run has a spend cap now (its launch's, read at each call). `fake`: a template eval case's monid
  *  fake (AdapterSpecDeps.evalFakes), `unavailable`: each call goes as it does with monid unreachable, its price read
- *  first and failing, so it is never sent, and nothing is held or booked. */
-export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): ClaimMonid | undefined {
-  const call = monidCaller(pin, env, runId, capped, fake);
-  return call && monidTools(pin, work, false, call);
+ *  first and failing, so it is never sent, and nothing is held or booked. `save`: the files an answer names are saved
+ *  into `work()` (monid-files.ts); without it, only their links are answered. */
+export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake, check?: MonidCheck, save?: MonidSave): ClaimMonid | undefined {
+  const call = monidCaller(pin, env, runId, capped, fake, check);
+  return call && monidTools(pin, work, false, call, save, check?.redact);
 }
 
 /** One call of a pinned endpoint, by its catalog name, with the tool's input, inside the tool call `context` names (its
@@ -103,9 +113,9 @@ export type MonidCall = (name: string, input: unknown, context: { readonly signa
 /** The claim's monid tools in the run's own process (run-child.ts): each call made by its runner, which holds the monid
  *  key and its own read of the pin (held.ts monidCall), and its answer filed here, in the run's own files, as
  *  monidForClaim files it. With a seal key (a runner, a test's in-process runner) or no runner seam, monidForClaim. */
-export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake }): ClaimMonid | undefined {
+export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake; readonly check?: MonidCheck; readonly save?: MonidSave }): ClaimMonid | undefined {
   const seam = options.sealKey ? undefined : held();
-  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake);
+  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake, options.check, options.save);
   // Its shapeless fields go to the runner as the model wrote them, read back there after its approval check.
   return monidTools(pin, work, true, async (name, input, context) => {
     const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
@@ -114,12 +124,18 @@ export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.Proces
     let text = "";
     for (let index = 0; index < given.parts; index++) text += await given.part(index);
     return JSON.parse(text) as MonidAnswer;
-  });
+  }, options.save);
 }
 
+/** The tool results of withheld answers: nothing is added to them, since advice to call again would be to pay again. */
+const WITHHELD = new WeakSet<object>();
+/** As much of a call's arguments as a result check is sent (result-guard.ts questionOf). */
+const ARGUMENTS_VIEW = 4_000;
+
 /** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
- *  too long for the model filed in `work()`); undefined when the pin holds none. */
-function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: boolean, call: MonidCall): ClaimMonid | undefined {
+ *  too long for the model filed in `work()`); undefined when the pin holds none. `redact`: the run's redactor, where
+ *  `call`'s answers have not passed it. */
+function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: boolean, call: MonidCall, save?: MonidSave, redact?: Redact): ClaimMonid | undefined {
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
   const catalog = new Map<string, string>();
@@ -140,19 +156,34 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, held: 
       // Never sent twice: a call a crash cut off is answered interrupted, never run again.
       replay: "never" as const,
       call: async (args, context) => {
-        const answer = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
+        const got = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
+        // The mark of a withheld answer (checkedAnswers), which crosses to a run's own process with it.
+        const { result_withheld: mark, ...unmarked } = got;
+        const withheld = mark === true && got.error !== undefined;
+        const { files_to_save: named, ...plain } = got;
+        // The files the runner named for this process to save (monid-files.ts handedMonid), which no model reads.
+        const handed = held && named !== undefined ? (named as unknown as readonly MonidFile[]) : undefined;
+        const said: MonidAnswer = withheld ? unmarked : handed ? plain : got;
+        // The files a checked, paid answer names, kept before their links expire.
+        const kept = save && said.error === undefined ? await withMonidFiles(said, work, save, context.signal, undefined, handed) : said;
+        // An answer too long for the model is filed, and its head cut, here: no value the runner holds goes in either.
+        const answer = redact && JSON.stringify(kept).length > CLIP ? cutDeep(kept, answersCutOf(redact)) : kept;
         const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;
         if (until > Date.now()) off.set(name, until);
         // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
         const whole = JSON.stringify(answer);
         const text = whole.length <= CLIP ? whole : await monidText(answer, work(), at.provider);
-        if (answer.error !== undefined) return { text, isError: true };
+        if (answer.error !== undefined) {
+          const result = { text, isError: true };
+          if (withheld) WITHHELD.add(result);
+          return result;
+        }
         // A script's call (codemode, tools_call) reads the answer's value (meta-tools.ts scriptValue), never its text: a
         // cut text ends in a "[cut at ...]" note, parses as no JSON, and would reach the script as a string, so the same
         // call answered an object or a string by its length. Held to SCRIPT_VALUE_MAX, since the value is recorded.
         return { text, ...(whole.length <= SCRIPT_VALUE_MAX ? { structured: answer as JsonValue } : {}) };
       },
-    } satisfies HostTool, { asGiven: held })];
+    } satisfies HostTool, { asGiven: held, asIs: (result) => WITHHELD.has(result) })];
   });
   return {
     tools,
@@ -182,13 +213,16 @@ export function monidSchemaOf(pin: MonidPinBody | undefined, name: string): unkn
 
 /** The calls of `pin`'s endpoints on the claim's environment `env` (its key, and the tests' fake under faux), each a paid
  *  step on the run's one ledger (above); undefined when the pin holds none. A name `pin` does not hold is refused unsent. */
-export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): MonidCall | undefined {
+export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, runId?: string, capped: () => boolean = () => false, fake?: MonidFake, check?: MonidCheck): MonidCall | undefined {
   if (!pin || !Object.keys(pin).length) return undefined;
   const clientOf = async () => {
     if (fake === "unavailable") return monidClient({ key: "", fetch: UNREACHABLE });
     const faux = await fauxFetch(env, FAUX_MONID_ENV);
     return monidClient({ key: env[MONID_KEY_ENV] ?? "", ...(faux ? { fetch: faux } : {}) });
   };
+  /** A run sent to monid, its answer noted in SENT. */
+  const run = async (args: Parameters<ReturnType<typeof monidClient>["run"]>[0], signal: AbortSignal): Promise<MonidAnswer> =>
+    noted(await (await clientOf()).run(args, signal));
   /** Logs a charge monid made for `name`'s call above the `heldUsd` it was held at: maxCost checks only monid's estimate,
    *  so such a charge is booked as charged (by its paid step), and the run's cap decides whether the run goes on
    *  (adapter-loop.ts paidUnder: it stops once its charges pass the cap). */
@@ -207,7 +241,13 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const client = await clientOf();
     const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
       const refused = await going();
-      return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
+      if (refused !== undefined) return uncharged({ error: refused });
+      const answer = await run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal);
+      if (signal.aborted || estimateOf(answer) !== undefined || chargeOf(answer) !== null || !capped() ||
+          typeof answer.runId !== "string" || !answer.runId) return answer;
+      // Still inside the original step. Keep its answer (including any error) and settle once.
+      const cost = await client.receiptCost(answer.runId, signal);
+      return cost ? noted({ ...answer, cost }) : answer;
     }, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
@@ -245,7 +285,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     if (micro(now.usd) > micro(pin)) return uncharged({ error: abovePinWords(name, now.usd, pin) });
     const refused = await going();
     if (refused !== undefined) return uncharged({ error: refused });
-    return (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: now.usd }, signal);
+    return run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: now.usd }, signal);
   };
   /** What the call `callId` of the endpoint `at` (`name`) priced by usage with `input` is held at, and why: monid's
    *  estimate for its input. Or the call's answer when it is not sent again: its estimate could not be read, monid refused
@@ -270,7 +310,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     overHold(name, chargeOf(paid.result), held.usd);
     return paid;
   };
-  return offPastLongWait(runId, async (name, args, context) => {
+  const call = offPastLongWait(runId, async (name, args, context) => {
     const at = Object.hasOwn(pin, name) ? monidNameOf(name) : undefined;
     if (!at) return uncharged({ error: `${name} is not a monid endpoint this run was granted; nothing was sent.` });
     const pinned = pin[name]!;
@@ -305,7 +345,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const send = async () => {
       const refused = await going();
       if (refused !== undefined) return uncharged({ error: refused });
-      return (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: hold.usd }, signal);
+      return run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: hold.usd }, signal);
     };
     const paid = await paidCall(ledger, callId, name, hold, send);
     if ("refused" in paid) {
@@ -316,6 +356,56 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     }
     return paid.result;
   });
+  return check ? checkedAnswers(call, check, runId, pin) : call;
+}
+
+/** The answers to runs sent to monid, the only kind that carries a provider's words: a refusal of ours, never sent, has
+ *  none. Kept beside the answer, never on it, since a script reads the answer's value. */
+const SENT = new WeakSet<MonidAnswer>();
+const noted = (answer: MonidAnswer): MonidAnswer => (SENT.add(answer), answer);
+
+/** What a claim's monid answers are checked with, as its MCP results are: `guard` the claim's result moderation
+ *  (mcp-run.ts resultGuardForClaim; undefined when off), `mode` its mode, known before it is set up, `redact` the run's
+ *  redactor, so the check reads no held value. */
+export type MonidCheck = { readonly mode: ResultGuardMode; readonly guard: () => Promise<SetUpGuard | undefined>; readonly redact: (text: string) => string };
+
+/** `call`, with each sent answer, an error too, through result moderation before anything reads or files it. A withheld
+ *  one is answered as an error holding the notice alone. The call is paid and never sent twice: with no verdict the held
+ *  answer is checked once more (unless the first check waited its whole time), and a notice then says not to call again. A
+ *  refusal is final, one marked retryable too. A delivered answer is left whole, so the part past what the check reads is
+ *  filed as any long answer is. The check reads the arguments' encoded bytes as a quota check does, by the endpoint's
+ *  schema in `pin`. */
+function checkedAnswers(call: MonidCall, check: MonidCheck, runId: string | undefined, pin: MonidPinBody): MonidCall {
+  const setUp = guardBeforeCall(check.mode, check.guard, runId);
+  return async (name, args, context) => {
+    // Before the call, so in gate a check that can't be set up sends and charges nothing.
+    const guard = await setUp(MONID_PROVIDER, name);
+    const answer = await call(name, args, context);
+    if (!guard || !SENT.has(answer)) return answer;
+    // Shaped first, so bytes a field encodes are redacted as the text they hold.
+    const shaped = checkedArguments(args ?? {}, monidSchemaOf(pin, name), ARGUMENTS_VIEW);
+    const json = JSON.stringify(shaped);
+    const redacted = check.redact(json);
+    const ask = { surface: "mcp" as const, server: MONID_PROVIDER, tool: name, arguments: redacted === json ? shaped : redacted, text: check.redact(JSON.stringify(answer)), runId: guard.runId, agentId: guard.agentId, labels: guard.labels };
+    const deps = { ...guard, ...(guard.mode === "gate" && context.signal ? { signal: context.signal } : {}) };
+    const started = Date.now();
+    let checked = await guardResult(ask, deps);
+    const noVerdict = () => checked.action === "withhold" && checked.retryable && checked.harm?.verdict !== "refuse";
+    // A check that waited its whole time (a full pool, a host that does not answer) is not waited for twice.
+    if (noVerdict() && Date.now() - started < RESULT_CHECK_MS - 5_000) checked = await guardResult(ask, deps);
+    // Shadow answers "deliver" at once, so it never gets further.
+    if (checked.action !== "withhold") return answer;
+    const charge = chargeOf(answer);
+    const paid = charge === undefined ? "already ran" : charge === null ? "already ran and may have been charged" : "already ran and was charged";
+    const final = `The call itself ${paid}. It is not retryable: do not call it again for this result ${name}`;
+    const error = noVerdict()
+      ? `this tool result was withheld: result moderation gave no verdict on it. ${final}`
+      // A refusal marked retryable is worded by the host, or by guardResult, as one to try again: not said of a paid call.
+      : checked.retryable ? `this tool result was withheld by result moderation. ${final}` : checked.text;
+    // Written again from the date it names, so no other text of the answer's passes in it.
+    const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;
+    return { error, result_withheld: true, ...(Number.isNaN(until) ? {} : { unavailable_until: isoSecond(until) }) };
+  };
 }
 
 /** The longest wait a 429 (monid's, or a provider's it passes through: monid.ts rateWaitOf) may name and leave its

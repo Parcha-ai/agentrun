@@ -15,7 +15,7 @@
 //  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it. It
 //    checks that the session's key comes from a process this machine spawned, not from one of its children
 //    (ModelProxyOptions.peers).
-import { spawn as spawnChild } from "node:child_process";
+import { spawn as spawnChild, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
@@ -23,9 +23,9 @@ import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
 import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { parentWatched, peerModeOf, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
+import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
-import { codexPolicy, withWebSearches } from "./policy.js";
+import { type Announce, codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
 import { UNWATCHED } from "../scripts.js";
 import { type CodexCommand, MODEL_CATALOG_FILE, patchlessCatalog } from "../catalog.js";
@@ -74,6 +74,8 @@ export interface LocalMachineOptions {
   confine?: ConfineChild;
   /** How a child is tied to this process (default what the machine supports; tests force the shim). */
   parentWatch?: ParentWatch;
+  /** Codex's own sub-agents: each one's thread is read apart (SessionMachine.thread), its requests told by it. Default off. */
+  subagents?: boolean;
   /** Codex's own web search, live: Codex's config says `web_search = "live"` (`configure`), and the proxy admits the tool
    *  Codex then sends and adds each search to the price. Default off. */
   webSearch?: "live";
@@ -160,14 +162,22 @@ function inside(base: string, rel: string): string {
   return path;
 }
 
+/** In front of a child that holds the platform's stop signals (MachineSpawn.holdStops): env blocks them and execs the
+ *  child in place, the same pid. A command Codex starts itself has them blocked too, so this is for one that starts none. */
+const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
+let canHoldStops: boolean | undefined;
+const holdsStops = () => (canHoldStops ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: {} }).status === 0);
+
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
 function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
-  const run = confined(parentWatched({ command: options.command, args: options.args ?? [] }, watch), confine);
+  const held = Boolean(options.holdStops) && holdsStops();
+  const own = { command: options.command, args: options.args ?? [] };
+  const run = confined(parentWatched(held ? { command: HOLD_STOPS[0], args: [HOLD_STOPS[1], own.command, ...own.args] } : own, watch), confine);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: { ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling },
+    env: watchedEnv({ ...childEnv(from, options.env), GIT_CEILING_DIRECTORIES: ceiling }, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -195,10 +205,12 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
   });
   const kill = (signal: KillSignal = "SIGTERM") => {
     if (done || child.pid === undefined) return;
+    // A held stop would stay pending for ever: the child is ended outright.
+    const sent = held && (signal === "SIGTERM" || signal === "SIGINT") ? "SIGKILL" : signal;
     try {
-      process.kill(-child.pid, signal);
+      process.kill(-child.pid, sent);
     } catch {
-      try { child.kill(signal); } catch { /* gone */ }
+      try { child.kill(sent); } catch { /* gone */ }
     }
   };
   if (options.signal) {
@@ -374,6 +386,47 @@ async function lease(base: string, signal: AbortSignal, waitMs: number): Promise
   }
 }
 
+/** What the model proxy's answers and the rollout's lines say of one thread, as code mode reads it. */
+function threadView() {
+  // The code-mode `exec` the model proxy's latest answer carried: set while the answer passes, before Codex has it.
+  let announced: string | undefined;
+  // The script of the last `exec` announced, by its call id: what the host's record of that exec shows.
+  let script: { callId: string; input: string } | undefined;
+  let open = 0;
+  const rolloutListeners: ((line: string) => void)[] = [];
+  const answerListeners: ((exec?: string) => void)[] = [];
+  const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
+  const announce: Announce = {
+    // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
+    // next wait or exec gives.
+    // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
+    // ended: which of them carried which exec cannot be told. A failed watch, likewise, stands for an exec not seen.
+    response: () => {
+      open += 1;
+      announced = open > 1 ? UNWATCHED : undefined;
+      for (const listener of answerListeners) listener();
+    },
+    exec: (callId, input) => {
+      script = { callId, input: input ?? "" };
+      announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
+      for (const listener of answerListeners) listener(callId);
+    },
+    failed: () => void (announced = UNWATCHED),
+    end: () => void (open = Math.max(0, open - 1)),
+    answered: (callIds) => {
+      for (const listener of answeredListeners) listener(callIds);
+    },
+  };
+  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onAnswered"> = {
+    announcedExec: () => announced,
+    announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
+    onRolloutLine: (listener) => void rolloutListeners.push(listener),
+    onAnswer: (listener) => void answerListeners.push(listener),
+    onAnswered: (listener) => void answeredListeners.push(listener),
+  };
+  return { announce, reads, line: (line: string) => rolloutListeners.forEach((listener) => listener(line)) };
+}
+
 /** A machine factory for sessions under `options.dir`: each acquire makes the directories fresh and starts a proxy. */
 export function localMachine(options: LocalMachineOptions): AcquireMachine {
   const from = options.env ?? process.env;
@@ -441,15 +494,15 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
 
     const key = randomBytes(32).toString("base64url");
     const route = model.options;
-    // The code-mode `exec` the model proxy's latest answer carried: set while the answer passes, before Codex has it.
-    let announced: string | undefined;
-    // The script of the last `exec` announced, by its call id: what the host's record of that exec shows.
-    let script: { callId: string; input: string } | undefined;
-    let open = 0;
-    const rolloutListeners: ((line: string) => void)[] = [];
+    const main = threadView();
+    // Each sub-agent's thread by its id: made the first time the proxy or the harness names it.
+    const threads = new Map<string, ReturnType<typeof threadView>>();
+    const threadOf = (id: string) => {
+      let view = threads.get(id);
+      if (!view) threads.set(id, (view = threadView()));
+      return view;
+    };
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
-    const answerListeners: ((exec?: string) => void)[] = [];
-    const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
     const inflightListeners: ((open: number) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
@@ -463,27 +516,8 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
           ...(options.proxy.plan ? { plan: true } : {}),
           ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
-          announce: {
-            // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
-            // next wait or exec gives.
-            // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
-            // ended: which of them carried which exec cannot be told. A failed watch, likewise, stands for an exec not seen.
-            response: () => {
-              open += 1;
-              announced = open > 1 ? UNWATCHED : undefined;
-              for (const listener of answerListeners) listener();
-            },
-            exec: (callId, input) => {
-              script = { callId, input: input ?? "" };
-              announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
-              for (const listener of answerListeners) listener(callId);
-            },
-            failed: () => void (announced = UNWATCHED),
-            end: () => void (open = Math.max(0, open - 1)),
-            answered: (callIds) => {
-              for (const listener of answeredListeners) listener(callIds);
-            },
-          },
+          announce: main.announce,
+          ...(options.subagents ? { subagents: true, announceIn: (id: string) => threadOf(id).announce } : {}),
         }),
         hooks: options.proxy.hooks,
         ...(options.proxy.turn ? { turn: options.proxy.turn } : {}),
@@ -542,12 +576,9 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       signal: lost.signal,
       modelUrl: proxy.url,
       modelKey: key,
-      announcedExec: () => announced,
-      announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
-      onRolloutLine: (listener) => void rolloutListeners.push(listener),
+      ...main.reads,
+      ...(options.subagents ? { thread: (id: string) => ({ ...machine, ...threadOf(id).reads }) } : {}),
       onCut: (listener) => void cutListeners.push(listener),
-      onAnswer: (listener) => void answerListeners.push(listener),
-      onAnswered: (listener) => void answeredListeners.push(listener),
       onModelInflight: (listener) => void inflightListeners.push(listener),
       openTurn: () => proxy.openTurn(),
       ...(search || catalog ? {
@@ -590,7 +621,8 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
               if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
             }
             const fresh = tail.read();
-            for (const line of fresh) for (const listener of rolloutListeners) listener(line);
+            const view = tailOptions.thread === undefined ? main : threadOf(tailOptions.thread);
+            for (const line of fresh) view.line(line);
             return fresh;
           },
           // A local file is read to its end on every read.

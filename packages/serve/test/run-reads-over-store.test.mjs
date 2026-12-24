@@ -502,3 +502,15 @@ test("a final run's page waits on nothing, and is not read for it", async () => 
   assert.deepEqual(page.in_flight, []);
   assert.equal(asked, 0);
 });
+
+test("a working run that starts to hold its turn's answer after the last row is a change: a long poll returns on it, and a read after it is unchanged", async () => {
+  const state = { rows: [row("e1", "a")], view: { ...working, state: "idle", result: null } };
+  const tl = timeline(state);
+  const first = await tl.page({}, "run-1", 0, 0, 100);
+  setTimeout(() => (state.view = { ...state.view, result: { output: null, final_answer: "a" } }), 30);
+  const started = Date.now();
+  const woke = await tl.page({}, "run-1", first.next_after, 5_000, 100);
+  assert.equal(woke.unchanged, false, "the page says it changed");
+  assert.ok(Date.now() - started < 2_000, `woke at the change, not at the bound: ${Date.now() - started} ms`);
+  assert.equal((await tl.page({}, "run-1", woke.next_after, 0, 100)).unchanged, true);
+});

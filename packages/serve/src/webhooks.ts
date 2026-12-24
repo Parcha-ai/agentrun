@@ -20,6 +20,7 @@
 // the console alike: the webhook is changed where the server starts. A webhook a PUT saved before stays in the store as
 // it was, unread, and is the webhook again once the server starts without the variables. A 410 turns the environment's
 // webhook off until the server starts again.
+import { isDeepStrictEqual } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
@@ -34,6 +35,7 @@ import { restartToAllow, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js
 import { isObject, unknownFields } from "./validate.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import type { ChannelOutcome } from "./store/store.js";
+import { isPersonShellRow } from "./timeline/origin.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
@@ -146,10 +148,14 @@ export function shownUrl(url: string): string {
  *  private network or this machine (the operator's AGENTRUN_WEBHOOK_PRIVATE_TARGETS, never the API's); `lookup`, every
  *  address a name resolves to (the system resolver by default); `storeRetryMs`, the wait before a try the store failed is
  *  tried again (STORE_RETRY_MS by default); `timeoutMs`, the bound on one try (TIMEOUT_MS by default), under the claim a
- *  try holds its message by (CLAIM_MS), so no try outlives its claim. */
-export type WebhooksOptions = { retryMs?: readonly number[]; privateTargets?: boolean; lookup?: (host: string) => Promise<string[]>; storeRetryMs?: number; timeoutMs?: number; fromEnv?: EnvWebhook };
+ *  try holds its message by (CLAIM_MS), so no try outlives its claim; `rescanMs`, how often it looks for messages no timer
+ *  here holds (RESCAN_MS by default). */
+export type WebhooksOptions = { rescanMs?: number; retryMs?: readonly number[]; privateTargets?: boolean; lookup?: (host: string) => Promise<string[]>; storeRetryMs?: number; timeoutMs?: number; fromEnv?: EnvWebhook };
 /** How soon a try the store failed (its read or its claim threw) is tried again. */
 const STORE_RETRY_MS = 5_000;
+/** How often the outbox is read again for messages no timer here holds: one another server on the store queued, or was
+ *  sending, when it went down. */
+const RESCAN_MS = 60_000;
 /** The least wait before a queued message whose claim was refused is tried again. */
 const RE_ARM_MS = 20;
 
@@ -166,7 +172,7 @@ const WAITS_KEPT = 20;
 export type Emitted = "queued" | "unsaved" | "off" | "closed";
 /** What a notice says of its run: never its tools' arguments, its output or its input, which a receiver reads through the API.
  *  `agent_name`: its agent's name as the notice is built (server.ts agentNameOf), its id when the agent has no name. */
-export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "budget" | "browser" | "computer" } };
+export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "budget" | "browser" | "computer"; reason?: string } };
 /** The webhook as the store keeps it, but its secret: `secret_at`, when the secret was made (the same URL keeps it);
  *  `secret_scope`, the scope its secret is sealed under in trigger_settings, one of its own for each secret made, so the
  *  setting names the one secret that signs for its URL, and the two go live in the setting's one write. */
@@ -202,12 +208,13 @@ export { signatureOf } from "./standard-webhooks.js";
  *  row for an ask: a run read between the person's answer and its runner's take of it shows the answer last, and a
  *  marker from that row would tell the same ask twice, under two ids. Undefined when there is none. */
 export function waitMarkerOf(
-  rows: readonly { id: string; kind: string; agent_label?: string | null }[],
+  rows: readonly { id: string; kind: string; agent_label?: string | null; source?: string }[],
   pending: { kind?: unknown; id?: unknown; at?: unknown; asked_at?: unknown; cap_usd?: unknown } | null | undefined,
   waiting: boolean,
   learningLabel: string,
 ): string | undefined {
-  const last = () => rows.findLast((r) => r.kind !== "usage" && r.kind !== "phase" && r.agent_label !== learningLabel)?.id;
+  // A person's own command's rows (isPersonShellRow) are no step of the run's: a stop's mark never moves for them.
+  const last = () => rows.findLast((r) => r.kind !== "usage" && r.kind !== "phase" && r.agent_label !== learningLabel && !isPersonShellRow(r))?.id;
   if (!waiting) return last();
   const kind = pending?.kind;
   if (kind === "approval" && typeof pending?.id === "string") return `approval:${pending.id}`;
@@ -259,6 +266,10 @@ export class Webhooks {
   /** The message writes in flight (posted), each settled or not: a DELETE, and a 410's turn-off, waits for them before its drop. */
   private readonly posting = new Set<Promise<void>>();
 
+  /** The claims of the tries this server's stop cut, let go once they have ended (close). */
+  private readonly cut = new Set<string>();
+  private rescan?: NodeJS.Timeout;
+  private readonly rescanMs: number;
   private readonly retryMs: readonly number[];
   private readonly privateTargets: boolean;
   private readonly lookup: (host: string) => Promise<string[]>;
@@ -281,6 +292,7 @@ export class Webhooks {
     if (!(Number.isInteger(this.timeoutMs) && this.timeoutMs > 0 && this.timeoutMs < CLAIM_MS)) throw new RangeError(`a webhook try's bound is whole milliseconds between 0 and ${CLAIM_MS} (its claim), not ${this.timeoutMs}`);
     this.secrets = sealedSettingsOverStore(store, outbound.channel, outbound.spec, key, say);
     this.retryMs = options.retryMs ?? RETRY_MS;
+    this.rescanMs = options.rescanMs ?? RESCAN_MS;
     this.storeRetryMs = options.storeRetryMs ?? STORE_RETRY_MS;
     this.privateTargets = options.privateTargets ?? false;
     this.lookup = options.lookup ?? (async (host) => (await dns.lookup(host, { all: true })).map((a) => a.address));
@@ -305,7 +317,7 @@ export class Webhooks {
   }
 
   /** Reads the webhook, its secret and its ledger once, and goes on with the messages an earlier server left queued, each
-   *  at its next try's time; a test send is tried once, so one left queued failed. Awaited once at start. */
+   *  at its next try's time, then looks for more every RESCAN_MS. Awaited once at start. */
   async load(): Promise<void> {
     await this.secrets.load();
     if (this.fromEnv) {
@@ -314,8 +326,7 @@ export class Webhooks {
       const since = await this.envSince(this.fromEnv.url);
       this.config = { url: this.fromEnv.url, secret_at: since, secret_scope: ENV_SCOPE, updated_at: since };
     } else {
-      const kept = await this.store.settings.get(this.outbound.setting);
-      this.config = isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
+      this.config = await this.stored();
       // A secret no setting names (one made by a PUT whose setting never landed, or the one a later PUT replaced and could
       // not remove) signs nothing: it goes, retired, still cut from what runs say.
       for (const scope of this.secrets.scopes()) {
@@ -329,12 +340,52 @@ export class Webhooks {
       else if (row.marker.startsWith("computer.")) (noticed.computer ??= new Set()).add(row.marker);
       this.notices.set(row.runId, noticed);
     }
-    // The store's one server (its lock): a claim an earlier server held is that server's try, cut by its stop.
-    await this.store.channels.release(this.outbound.channel);
+    if (this.config && !this.config.disabled) await this.adopt();
+    this.rescanLater();
+  }
+
+  /** The webhook's setting as the store holds it, or undefined when none is set. */
+  private async stored(): Promise<Config | undefined> {
+    const kept = await this.store.settings.get(this.outbound.setting);
+    return isObject(kept) && typeof kept.url === "string" && typeof kept.secret_scope === "string" && typeof kept.updated_at === "string" ? (kept as unknown as Config) : undefined;
+  }
+
+  /** The webhook held here brought in step with the store's: another server on the store may have set, changed or removed
+   *  it since, and a message sent on the old one would go to a receiver it is no longer for. Among this server's own
+   *  changes, so it never reads one half made. */
+  private refresh(): Promise<void> {
+    if (this.fromEnv) return Promise.resolve();
+    return this.change(async () => {
+      const kept = await this.stored();
+      const held = this.config;
+      if (isDeepStrictEqual(kept, held)) return;
+      // One a 410 turned off here, which the store would not write, stays off until it is set again.
+      if (held?.disabled && kept && !kept.disabled && kept.url === held.url && kept.updated_at === held.updated_at) return;
+      if (kept && kept.secret_scope !== held?.secret_scope) await this.secrets.load();
+      this.config = kept;
+    });
+  }
+
+  /** Arms every message still to send that no timer or try here holds. One claimed is armed for when its claim runs out,
+   *  never before: another server may still be sending it. A test send is tried once, so one left untried failed. */
+  private async adopt(): Promise<void> {
     for (const post of await this.store.channels.queued(this.outbound.channel)) {
-      if (post.moment === this.outbound.testType) await this.store.channels.settle(post.id, { state: "dropped", reason: "a test send is tried once" });
-      else this.schedule(post.id, Math.max(0, post.nextAt - Date.now()));
+      if (this.closed) return;
+      if (this.timers.has(post.id) || this.sending.has(post.id)) continue;
+      const claimed = post.state === "sending" ? post.claimedUntil ?? 0 : 0;
+      if (post.moment !== this.outbound.testType) this.schedule(post.id, Math.max(0, (claimed ? claimed + RE_ARM_MS : post.nextAt) - Date.now()));
+      else if (claimed < Date.now()) await this.store.channels.settle(post.id, { state: "dropped", reason: "a test send is tried once" });
     }
+  }
+
+  private rescanLater(): void {
+    if (this.closed) return;
+    this.rescan = setTimeout(() => {
+      // Off or unset, nothing is taken up: a try would drop it.
+      const reading = this.refresh().then(() => (this.config && !this.config.disabled ? this.adopt() : undefined));
+      reading.catch((error: Error) => this.say({ condition: "outbox_unread", error: error.message, level: "error" })).finally(() => this.rescanLater());
+    }, this.rescanMs);
+    this.rescan.unref();
   }
 
   /** When this server first used the environment's webhook at `url`: the time the store keeps for that URL, else now,
@@ -403,13 +454,22 @@ export class Webhooks {
     } catch (error) {
       // A secret made here and never shown signs nothing: removed (retired, still cut), so the next PUT that needs one makes
       // one and shows it, and no one keeps a secret no one was given.
-      if (secret) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
+      await this.putBack(was, secret ? scope : undefined);
       throw error;
     }
     // The secret it replaces goes, retired: a run that echoes it is still cut. One not removed now is removed at the next
     // start (load).
     if (rotates && was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
     return { created: !was, view: this.view(), ...(secret ? { secret } : {}) };
+  }
+
+  /** After a change whose write failed. The store may hold the new setting all the same (a put that landed, its flush
+   *  failed), and every server on the store would take it up (refresh). The old one, or none, goes back first, and only
+   *  once it is durable does the new secret (`scope`) go: the store never names a secret that is gone. If it can't go
+   *  back, the new secret stays, and the next start removes whichever secret the setting does not name (load). */
+  private async putBack(was: Config | undefined, scope: string | undefined): Promise<void> {
+    const restored = await (was ? this.write(was) : this.unwrite()).then(() => true, () => false);
+    if (restored && scope) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
   }
 
   /** POST .../secret: a new secret for the URL set now, answered once; the webhook is otherwise as it was (its URL, when
@@ -428,12 +488,7 @@ export class Webhooks {
       try {
         await this.write({ ...was, secret_at: new Date().toISOString(), secret_scope: scope });
       } catch (error) {
-        // The store may hold the setting that names the new secret (a put that landed, its flush failed). The old setting
-        // goes back first, and only once it is durable does the new secret go: the store never names a secret that is gone.
-        // If it can't go back, the new secret stays, and the next start removes whichever secret the setting does not name
-        // (load).
-        const restored = await this.write(was).then(() => true, () => false);
-        if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
+        await this.putBack(was, scope);
         throw error;
       }
       await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "secret_unremoved", error: removal.message, level: "error" }));
@@ -650,10 +705,11 @@ export class Webhooks {
 
   /** Stops: no try starts, those in flight are cut and waited for, and nothing more is written but the tries' writes the
    *  store refused before (resettle), each written now and waited for, so a try's known outcome (a delivered message, a
-   *  410's turn-off) lands before the store closes. A message cut here is still queued in the store, for the next server
-   *  (its receiver may get it twice, under the same webhook-id). */
+   *  410's turn-off) lands before the store closes. A message cut here goes back to the queue, for the next server (its
+   *  receiver may get it twice, under the same webhook-id). */
   async close(): Promise<void> {
     this.closed = true;
+    clearTimeout(this.rescan);
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     const waiting = [...this.rewriting];
@@ -662,6 +718,10 @@ export class Webhooks {
     this.stop.abort();
     await Promise.allSettled([...this.trying]);
     await Promise.allSettled([...this.rewrites]);
+    const cut = [...this.cut];
+    this.cut.clear();
+    // Refused, the next server takes them once their claims run out.
+    await this.store.channels.release(this.outbound.channel, cut).catch((error: Error) => this.say({ condition: "claims_unreleased", error: error.message, level: "warn" }));
   }
 
   /** Why `url` may not be sent to (a private address, by name or by what the name resolves to now), or undefined. A name
@@ -793,10 +853,16 @@ export class Webhooks {
    *  next wait (`retry`), else dropped, and the log says so. A 410 turns the webhook off. A redelivery is a try of its
    *  own: it marks a message sent when it lands, and never drops one. */
   private async tryOnce(id: string, how: { retry: boolean; redelivery: boolean }): Promise<Attempt> {
-    const now = Date.now();
+    let now = Date.now();
     const post = await this.store.channels.get(id);
     const attempt: Attempt = { webhook_id: id, type: (post?.moment ?? this.outbound.testType) as MessageType, at: iso(now), status_code: null, latency_ms: 0, error: null, retry_at: null, redelivery: how.redelivery };
     if (this.closed || !post) return attempt;
+    // Before the claim: a store that fails this read leaves the message as it was, tried again by its timer.
+    await this.refresh();
+    if (this.closed) return attempt;
+    // Read again: the claim runs from now, and a wait above behind a change being made would shorten it.
+    now = Date.now();
+    attempt.at = iso(now);
     // The try's own id: its claim's token, which fences its outcome's write (settleTry), and its row in the log, once.
     const tryId = randomBytes(12).toString("hex");
     // A message's own try claims it first (compare-and-set): a try already out, or one that settled it, holds it. The
@@ -851,7 +917,10 @@ export class Webhooks {
     if (failure !== undefined && secret) failure = failure.split(secret).join("…");
     // In its words, written or not: a try the server's stop cut short still says why it ended.
     attempt.error = failure ?? null;
-    if (this.closed) return attempt;
+    if (this.closed) {
+      if (claimed) this.cut.add(tryId);
+      return attempt;
+    }
     // What the try found is settled against the webhook as it stands once every change asked for before it (a PUT, a
     // DELETE, another try's 410) has landed: a 410 never turns off a webhook a PUT is setting again meanwhile.
     return this.change(() => this.settleTry(id, how, now, tryId, claimed, config, failure, attempt, gone));
@@ -880,7 +949,10 @@ export class Webhooks {
    *  claimed it or a DELETE dropped it, changes nothing and arms nothing. A redelivery claims nothing: a landed one writes
    *  sent, which no try's write undoes (sent is final), and a failed one writes no state at all, only its try. */
   private async settleTry(id: string, how: { retry: boolean; redelivery: boolean }, now: number, tryId: string, claimed: ChannelPostRow | undefined, config: Config | undefined, failure: string | undefined, attempt: Attempt, goneBy?: Gone): Promise<Attempt> {
-    if (this.closed) return attempt;
+    if (this.closed) {
+      if (claimed) this.cut.add(tryId);
+      return attempt;
+    }
     // The schedule counts the message's own tries, from the count its claim took it at; a redelivery counts none.
     const attempts = claimed ? claimed.attempts + 1 : undefined;
     // A 410 turns off the webhook as this try found it: one set again or removed while the try waited is not its to turn

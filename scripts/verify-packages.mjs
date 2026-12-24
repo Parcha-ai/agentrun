@@ -15,7 +15,8 @@ import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { checkPiFamily, developedVersions, laggingWorkspaces, listCopies } from './consumer-pi.mjs';
 import { importsOf } from './package-imports.mjs';
 import { npmTree } from './pnpm-lock.mjs';
-import { RECORD as DAEMON_RECORD, sourceDigest as daemonSourceDigest } from '../packages/computer/scripts/daemon-source.mjs';
+import { RECORD as DAEMON_RECORD, sha256Of, sourceDigest as daemonSourceDigest } from '../packages/computer/scripts/daemon-source.mjs';
+import { DAEMON_SHA256, DAEMON_SOURCE, DAEMON_VERSION } from '../packages/computer/src/daemon-version.ts';
 import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
 import { npmExecutableMode } from './npm-executable-mode.mjs';
@@ -111,7 +112,7 @@ const allowedExtraFiles = {
   // The ACP adapter reads Goose's and Cursor's recipes from its own folder (src/goose.ts recipeFile) and starts its stdio MCP
   // bridge by path (src/harness.ts STDIO_BRIDGE). Its ./testing export starts the fake ACP agent by path (src/testing.ts
   // FAKE_ACP_AGENT). The recipes it ships by name are files too (src/bundled.ts bundledRecipePath).
-  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/muse.json', 'package/recipes/grok.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
   // The server's bin is its launcher, which hands the server its secrets over a pipe (launcher/agentrun-serve).
   // And the locks the CLI harnesses' first use installs by (src/harness-install.ts): each the package.json it locks and
   // npm's lock, metadata naming the package at its pin and every package of its tree by sha512, never the CLI itself.
@@ -132,8 +133,9 @@ const allowedExtraFiles = {
   // the published image by it, which Agent37 registers as a template). And the media image's recipe (media/Dockerfile),
   // which an operator builds for a Docker box that renders video, and the documents image's (documents/Dockerfile and its
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
-  computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
-  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
+  // And the dev box image's recipe (box/dev), whose hash names the dev image an Archil sandbox with image "dev" starts from.
+  computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md', 'package/box/dev/Dockerfile', 'package/box/dev/install-dev.sh', 'package/box/dev/agentrun-dev-services', 'package/box/dev/licenses.json', 'package/box/op'],
+  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-gap.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pin.mjs', 'package/lib/claude.mjs', 'package/lib/claude-shim.mjs', 'package/lib/pane.mjs', 'package/lib/pi-tui.mjs', 'package/lib/pi.mjs', 'package/lib/grok.mjs', 'package/lib/grok-leader.mjs', 'package/lib/muse.mjs', 'package/lib/muse-host.mjs', 'package/lib/tui-guard.mjs', 'package/lib/run-line.mjs', 'package/lib/run-tui.mjs', 'package/lib/slack.mjs', 'package/lib/pty-pane.mjs', 'package/lib/panes.mjs', 'package/install.sh'],
 };
 /** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
  *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
@@ -190,6 +192,15 @@ const allowedEndpoints = {
     // agy's recipe does the same.
     ['recipes/agy.json',
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Muse Code's recipe does the same.
+    ['recipes/muse.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Grok Build's recipe does the same.
+    ['recipes/grok.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // Grok Build's installer runs the binary once to unpack its runtime, its proxy variables at the same closed port.
+    ['dist/grok-install.js',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so the unpack reaches no network
   ],
   agentrun: [
     // The native harnesses send explicitly configured telemetry only to their local Collector.
@@ -203,6 +214,12 @@ const allowedEndpoints = {
     // agentrun doctor's fix for a loopback server seen from a remote session: an SSH tunnel, then this address on the
     // person's own computer, its port the server's.
     ['lib/doctor.mjs', 'http://localhost:${port}/'],
+    // agentrun claude's proxy for the Claude Code TUI: on the loopback interface, on the free port it chose, behind a
+    // password made at each start.
+    ['lib/claude-shim.mjs', 'http://127.0.0.1:${port}'],
+    // agentrun grok and agentrun muse give the TUI a closed loopback port as its proxy, so a request of its own fails at once.
+    ['lib/run-tui.mjs',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request of the TUI's own goes nowhere
     // The --vps installer reads the server it started where its port is published, the server loopback, and the compose
     // file it writes checks the health of that server inside its own container.
     ['install.sh',
@@ -239,9 +256,10 @@ const usedEndpoints = new Set();
 // dist/computerd-linux-<arch> into each computer, Daytona and Modal upload it. `pnpm --filter @parcha/agentrun-computer run build:daemon`
 // (Go, after `npm run build`) writes both, and the check below requires each, executable by everyone (every computer drops
 // every capability, so its root runs the mounted binary only if everyone may), an ELF for its architecture, stamped with the
-// package's version, the one its hello reports, beside dist/computerd.json, the record of the daemon source they were built
-// from (packages/computer/scripts/daemon-source.mjs), which must be this tree's: a checkout without Go takes the binaries
-// from the published package by that record. Its ./mount subpath is what a host reads the mount rule from. The Docker
+// daemon's own version, the one its hello reports, and the very bytes packages/computer/src/daemon-version.ts records for it,
+// so two releases of one daemon version ship one file. Beside them dist/computerd.json, the record of the daemon source they
+// were built from (packages/computer/scripts/daemon-source.mjs), which must be this tree's: a checkout without Go takes the
+// binaries from a published package by that record. Its ./mount subpath is what a host reads the mount rule from. The Docker
 // provider binds dist/docker and package.json into each egress proxy container, which runs the egress files with Node alone.
 // dist/box-image.js imports box/recipe.mjs at run time, to name the published box image Agent37 registers.
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
@@ -264,7 +282,7 @@ const requiredFiles = {
   // bridge an agent's MCP client starts by path (STDIO_BRIDGE), which no import reaches, so the import smoke alone misses it.
   // And the fake ACP agent a harness module's author tests on, which ./testing starts by path. And each recipe it ships by
   // name, which serve resolves to its file (bundledRecipePath) when an owner passes the name.
-  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/muse.json', 'package/recipes/grok.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
   eve: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.mjs', 'package/dist/index.d.ts', 'package/dist/tools/index.mjs', 'package/dist/tools/index.d.ts', 'package/dist/extension/_manifest.json', 'package/dist/extension/extension.mjs', 'package/dist/extension/hooks/learning.mjs', 'package/dist/extension/instructions.mjs', 'package/dist/extension/tools/learned_workflow.mjs'],
 };
 
@@ -316,11 +334,13 @@ async function packAndInspect() {
         assert.ok(listing.some(line => line.startsWith('-rwxr-xr-x') && line.endsWith(` ${name}`)), `${name} is packed executable by everyone (0755)`);
         const bytes = await readFile(join(extracted, name));
         assert.ok(bytes.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) && bytes.readUInt16LE(18) === machine, `${name} is a Linux ${arch} ELF`);
-        assert.ok(bytes.includes(Buffer.from(manifest.version)), `${name} is stamped with ${manifest.version}: build the daemon again after the version changes`);
+        assert.ok(bytes.includes(Buffer.from(DAEMON_VERSION)), `${name} is stamped with ${DAEMON_VERSION}, the daemon's version: build the daemon again after it changes`);
+        assert.equal(sha256Of(join(extracted, name)), DAEMON_SHA256[arch], `${name} is the build packages/computer/src/daemon-version.ts records for ${DAEMON_VERSION}: a change to the daemon, its Go version or its build raises that version and records the new sha256`);
       }
       const record = JSON.parse(await readFile(join(extracted, 'package', 'dist', DAEMON_RECORD), 'utf8'));
-      assert.deepEqual(record, { version: manifest.version, source: daemonSourceDigest(join(cwd, 'daemon')) }, `dist/${DAEMON_RECORD} names this version and this tree's daemon source: build the daemon again after either changes`);
-      receipt.checks.push(`${manifest.name} holds LICENSE, NOTICE, its ./mount subpath, the egress proxy's code, and the daemon for linux ${Object.keys(daemonMachines).join(' and ')}, each an executable ELF stamped ${manifest.version}, and the record of the daemon source they were built from.`);
+      assert.equal(daemonSourceDigest(join(cwd, 'daemon')), DAEMON_SOURCE, `packages/computer/src/daemon-version.ts records this tree's daemon source: raise the daemon's version with a change to it`);
+      assert.deepEqual(record, { version: DAEMON_VERSION, source: DAEMON_SOURCE }, `dist/${DAEMON_RECORD} names the daemon's version and this tree's daemon source: build the daemon again after either changes`);
+      receipt.checks.push(`${manifest.name} holds LICENSE, NOTICE, its ./mount subpath, the egress proxy's code, and the daemon for linux ${Object.keys(daemonMachines).join(' and ')}, each an executable ELF stamped ${DAEMON_VERSION} with the sha256 recorded for it, and the record of the daemon source they were built from.`);
     }
     for (const name of names.filter(n => !n.endsWith('/'))) {
       const content = await readFile(join(extracted, name), 'utf8');
@@ -556,8 +576,8 @@ syncBuiltinESMExports();
   assert.ok((await lstat(join(harnessModule, 'node_modules/@parcha/agentrun-harness-acp'))).isDirectory(), 'The harness module must install the ACP adapter package, not a workspace symlink');
   const harnessModuleOutput = await harnessModuleCommand(['test']);
   assert.match(harnessModuleOutput, /ℹ fail 0/);
-  // 27: the goose facts no longer rule out replay-safe-rerun and fault-restarts-bounded (a CLI reruns a replay-safe cut call).
-  assert.match(harnessModuleOutput, /ℹ pass 27/);
+  // 28: the goose facts rule out four of the suite's 32 cases (three need a message taken mid-turn, one a cut answer the run goes on from).
+  assert.match(harnessModuleOutput, /ℹ pass 28/);
   receipt.harnessModule.status = 'passed';
   receipt.checks.push('The harness module example installed from the tarballs, typechecked against the installed harness and conformance types, and passed the conformance suite on the installed fake ACP agent.');
   console.log('Harness module example: installed packages, typecheck and the conformance suite on the fake ACP agent passed.');
@@ -796,7 +816,7 @@ void typedConsumer;
   await writeFile(join(consumer, 'jev-consumer.ts'), `import { createJevRunner, type JevJudge, type JevImage } from '@parcha/agentrun-jev';
 import type { WorkflowDeps } from '@parcha/agentrun-dsl';
 const image: JevImage = { bytes: new Uint8Array([0x89]), mime: 'image/png' };
-const judge: JevJudge = createJevRunner({ model: 'jev-1.14.0' });
+const judge: JevJudge = createJevRunner({ model: 'jev-1.16.0' });
 const asDep: NonNullable<WorkflowDeps['runJudge']> = judge;
 const call = (): ReturnType<JevJudge> => judge({ label: 'door', kind: 'judge', state: '<photo>', questions: { door: { type: 'box', instructions: 'the door in <photo>' } }, assets: { '<photo>': image } });
 void [asDep, call];

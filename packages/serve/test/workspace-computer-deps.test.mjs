@@ -262,13 +262,13 @@ function fakeSandbox(root, record, declared = {}) {
 
 /** A claim as the runner's spec builders make one (its run, epoch, revision and place), over a store that also has the
  *  run's launch row (runs.launch), as the runner's store does. `boxAllow`: the launch's box_allow. `declared`: more of
- *  the provider's capabilities. `env`: the server's environment. A sandbox it gives is then made as the run's first tool
- *  call makes it, so `record.created` holds the spec it was made with. */
-async function placeClaim(place, boxAllow, declared = {}, env = ENV) {
+ *  the provider's capabilities. `env`: the server's environment. `launched`: more of the launch's body (its `egress`). A
+ *  sandbox it gives is then made as the run's first tool call makes it, so `record.created` holds the spec it was made with. */
+async function placeClaim(place, boxAllow, declared = {}, env = ENV, launched = {}) {
   const root = scratch();
   const sealKey = randomBytes(32);
   const saved = await savedKeysStore(sealKey);
-  const store = { ...saved, runs: { ...saved.runs, workspace: async () => null, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }) }, sealed: null, createdAt: 0 }) } };
+  const store = { ...saved, runs: { ...saved.runs, workspace: async () => null, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }), ...launched }, sealed: null, createdAt: 0 }) } };
   const record = { created: [], released: [], loaded: [] };
   const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, declared));
   const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey, kinds: KINDS, load });
@@ -312,6 +312,46 @@ test("the claim makes a computer's spec from what its provider declares: one tha
   const listed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] });
   assert.deepEqual([listed.record.created[0].network, listed.record.created[0].lifetimeMs], [{ allow: [...DEFAULT_BOX_ALLOW] }, 24 * 60 * 60_000]);
   await listed.answer.release();
+});
+
+// A run whose launch opened its egress (RunCreate `egress`, a server token's alone) gets an open network where its provider
+// makes one, read from the launch at the claim as its box_allow is; a provider that makes none keeps the list, and one
+// that makes none at all keeps none: open never reaches past what the provider runs. Without it, the list, as ever.
+test("a launch with egress open makes the claim's computer open where its provider makes open over a list, and the list or none where it does not or the server says none", async () => {
+  const open = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] }, ENV, { egress: "open" });
+  assert.equal(open.record.created[0].network, "open", "the launch's egress opens it");
+  await open.answer.release();
+  const listed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "allow"] }, ENV, { egress: "open" });
+  assert.deepEqual(listed.record.created[0].network, { allow: [...DEFAULT_BOX_ALLOW] }, "a provider with no open network keeps the list");
+  await listed.answer.release();
+  const closed = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none"] }, ENV, { egress: "open" });
+  assert.equal(closed.record.created[0].network, "none", "a provider that makes none alone keeps none");
+  await closed.answer.release();
+  const plain = await placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] });
+  assert.deepEqual(plain.record.created[0].network, { allow: [...DEFAULT_BOX_ALLOW] }, "without it, the list");
+  await plain.answer.release();
+  // An egress there that this server does not read (a later server's "open-v2", or a damaged field) makes no computer:
+  // never the list in its place, which is not what the run asked, nor a pass as one without egress.
+  for (const egress of ["open-v2", "closed", true, null]) {
+    await assert.rejects(placeClaim({ mode: "sandbox", box: "docker" }, [...DEFAULT_BOX_ALLOW], { network: ["none", "open", "allow"] }, ENV, { egress }), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      assert.match(error.message, /names an egress this server does not read, so no computer is made for it/);
+      return true;
+    }, JSON.stringify(egress));
+  }
+  // Archil's own descriptor (none, open and a list): open with the field, the server's list without it.
+  const spec = computerSpecOf({});
+  const archil = PROVIDERS.find((one) => one.id === "archil");
+  assert.deepEqual(archil.network, ["none", "open", "allow"]);
+  assert.equal(spec(entryOf("archil"), "sandbox", { boxAllow: [...DEFAULT_BOX_ALLOW], egress: "open", networks: archil.network }).network, "open");
+  assert.deepEqual(spec(entryOf("archil"), "sandbox", { boxAllow: [...DEFAULT_BOX_ALLOW], networks: archil.network }).network, { allow: [...DEFAULT_BOX_ALLOW] });
+  // The operator's none stands: its start check refuses a provider that needs a network, and no host's addresses are read.
+  assert.equal(spec(entryOf("archil"), "sandbox", { boxAllow: "none", egress: "open", networks: archil.network }).network, "none");
+  const none = await placeClaim({ mode: "sandbox", box: "docker" }, "none", { network: ["none", "open", "allow"] }, ENV, { egress: "open" });
+  assert.equal(none.record.created[0].network, "none", "box_allow none keeps no network under egress open");
+  await none.answer.release();
+  const browserbase = PROVIDERS.find((one) => one.id === "browserbase");
+  assert.throws(() => spec(entryOf("browserbase"), "browser", { boxAllow: "none", egress: "open", networks: browserbase.network }), /AGENTRUN_BOX_ALLOW is none/, "an open-only provider is refused under none, as at the start");
 });
 
 // Daytona's and E2B's own providers (the computer package's, built with a fake key; nothing is called): under the server's
@@ -359,6 +399,64 @@ test("AGENTRUN_DAYTONA_SNAPSHOT is the image of a Daytona computer and of no oth
   // Any provider whose descriptor declares an imageEnv gets the same, by its variable alone.
   const declared = { ...entryOf("e2b"), imageEnv: "AGENTRUN_FIXTURE_IMAGE" };
   assert.equal(computerSpecOf({ AGENTRUN_FIXTURE_IMAGE: "fixture-template" })(declared, "sandbox", {}).image, "fixture-template");
+});
+
+// AGENTRUN_DOCKER_IMAGES lists the images an agent's own setting may name for a Docker sandbox (Docker's descriptor
+// takes a caller's image by name, kinds.ts imageChoice). Unset or blank, none is taken, and a setting that names none
+// keeps the server's image. A listed one is the spec's image; one off the list is refused in words that name the list.
+test("AGENTRUN_DOCKER_IMAGES: an agent's own Docker image is taken when listed and refused otherwise", () => {
+  const docker = entryOf("docker");
+  assert.deepEqual(docker.images, { names: docker.images.names, builds: false }, "Docker takes a caller's image by name, builds none");
+  for (const env of [{}, { AGENTRUN_DOCKER_IMAGES: "" }, { AGENTRUN_DOCKER_IMAGES: " , " }]) {
+    const spec = computerSpecOf(env);
+    assert.equal(spec(docker, "sandbox", {}).image, DEFAULT_DOCKER_IMAGE, `no image named keeps the recipe: ${JSON.stringify(env)}`);
+    assert.throws(() => spec(docker, "sandbox", {}, "ghcr.io/acme/box:1"), (error) => error.code === "computer_unavailable" && /AGENTRUN_DOCKER_IMAGES, and lists none/.test(error.message), JSON.stringify(env));
+  }
+  const spec = computerSpecOf({ AGENTRUN_DOCKER_IMAGES: " ghcr.io/acme/box:1 ,local-tag:dev", AGENTRUN_DOCKER_IMAGE: "server-image:1" });
+  assert.equal(spec(docker, "sandbox", {}, "ghcr.io/acme/box:1").image, "ghcr.io/acme/box:1", "a listed image, trimmed");
+  assert.equal(spec(docker, "sandbox", {}, "local-tag:dev").image, "local-tag:dev");
+  assert.equal(spec(docker, "sandbox", {}).image, "server-image:1", "a setting that names none keeps AGENTRUN_DOCKER_IMAGE");
+  // The refusal names the image asked for, never the listed ones: an author of a run on a shared server must not learn
+  // the operator's (maybe private) registry references from it.
+  const unlisted = (image) => (error) => error.code === "computer_unavailable" && error.message.includes(`not start from ${image}`)
+    && !error.message.includes("ghcr.io/acme/box") && !error.message.includes("local-tag");
+  assert.throws(() => spec(docker, "sandbox", {}, "evil:latest"), unlisted("evil:latest"));
+  // A near miss is refused too: the match is exact, so another tag, a digest or no tag of a listed repository is not it.
+  const pinned = computerSpecOf({ AGENTRUN_DOCKER_IMAGES: "ghcr.io/acme/box:pinned" });
+  assert.equal(pinned(docker, "sandbox", {}, "ghcr.io/acme/box:pinned").image, "ghcr.io/acme/box:pinned");
+  for (const near of ["ghcr.io/acme/box:other", "ghcr.io/acme/box", "ghcr.io/acme/box:latest", "ghcr.io/acme/box:pinned ", "GHCR.IO/acme/box:pinned", `ghcr.io/acme/box@sha256:${"0".repeat(64)}`]) {
+    assert.throws(() => pinned(docker, "sandbox", {}, near), (error) => error.code === "computer_unavailable" && error.message.includes(`may not start from ${near}: `), near);
+  }
+  // A vendor's configured image is never held to Docker's list.
+  assert.equal(computerSpecOf({})(entryOf("orgo"), "desktop", {}, "windows").image, "windows");
+});
+
+// An AGENTRUN_DOCKER_IMAGES entry may carry its image's size, `ref cpus=8 memory=24g pids=8192`, which a sandbox an
+// agent starts from that image takes over AGENTRUN_BOX_CPUS, _MEMORY and _PIDS field by field. A size the Docker provider
+// would refuse, or a word it doesn't know, throws at the server's start, naming the entry.
+test("AGENTRUN_DOCKER_IMAGES: a listed image's own size sizes the sandbox started from it, over the server's", async () => {
+  const { listedImagesOf } = await import("../dist/workspace/computer-deps.js");
+  const docker = entryOf("docker");
+  const env = { AGENTRUN_DOCKER_IMAGES: "reg/at-factory:latest cpus=8 memory=24g pids=8192, reg/small:1 memory=1g, plain:2", AGENTRUN_BOX_CPUS: "2", AGENTRUN_BOX_MEMORY: "4g" };
+  assert.deepEqual(listedImagesOf(env), [
+    { image: "reg/at-factory:latest", limits: { cpus: 8, memoryMb: 24576, pids: 8192 } },
+    { image: "reg/small:1", limits: { memoryMb: 1024 } },
+    { image: "plain:2", limits: {} },
+  ]);
+  const spec = computerSpecOf(env);
+  const big = spec(docker, "sandbox", {}, "reg/at-factory:latest");
+  assert.equal(big.image, "reg/at-factory:latest");
+  assert.deepEqual([big.cpus, big.memoryMb, big.pids], [8, 24576, 8192], "the image's size");
+  const small = spec(docker, "sandbox", {}, "reg/small:1");
+  assert.deepEqual([small.cpus, small.memoryMb], [2, 1024], "field by field over the server's");
+  const plain = spec(docker, "sandbox", {}, "plain:2");
+  assert.deepEqual([plain.cpus, plain.memoryMb], [2, 4096], "no size of its own: the server's");
+  const server = spec(docker, "sandbox", {});
+  assert.deepEqual([server.cpus, server.memoryMb], [2, 4096], "no image named: the server's");
+  assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: "a:1 gpus=2" }), /"gpus=2" in "a:1 gpus=2" is not a size/);
+  // A word Object.prototype holds is no size word either, and is refused by name like any other.
+  for (const word of ["constructor=8", "__proto__=8", "hasOwnProperty=8"]) assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: `a:1 ${word}` }), new RegExp(`AGENTRUN_DOCKER_IMAGES: "${word}" in "a:1 ${word}" is not a size`), word);
+  assert.throws(() => listedImagesOf({ AGENTRUN_DOCKER_IMAGES: "a:1 memory=lots" }), /memory=lots for a:1 is refused by the Docker provider/);
 });
 
 // AGENTRUN_E2B_TEMPLATE names the template every E2B computer starts from in place of the box one, by E2B's imageEnv,
@@ -837,6 +935,12 @@ test("a server whose AGENTRUN_BOX_CPUS, AGENTRUN_BOX_MEMORY or AGENTRUN_BOX_PIDS
       await assert.rejects(startServe({ data, port: 0, faux: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname }), { message: `${name} ${JSON.stringify(value)} is refused by the Docker provider: ${words} (${name} is ${form})` });
     });
   }
+});
+
+test("a server whose AGENTRUN_DOCKER_IMAGES has an entry the Docker provider refuses doesn't start, naming the entry", async (t) => {
+  withEnv(t, { AGENTRUN_DOCKER_IMAGES: "ghcr.io/acme/box:1 memory=4m" }, ["AGENTRUN_DOCKER_IMAGES", ...Object.keys(LIMITS)]);
+  const data = join(scratch(), "agents");
+  await assert.rejects(startServe({ data, port: 0, faux: new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname }), /AGENTRUN_DOCKER_IMAGES's memory=4m for ghcr\.io\/acme\/box:1 is refused by the Docker provider/);
 });
 
 // The forms each setting takes, read once at the start: a number of CPUs, a size with its unit (MiB, the fraction dropped,

@@ -3,8 +3,15 @@
 // initialize, ids of each TUI's own, a thread's events to its subscribers, and each of app-server's own requests to
 // exactly one TUI, answered once, never left with no one to answer it. app-server here is a stand-in on two streams.
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { openCodex, removeCodexHome, startCodex } from "./fixtures/codex-upstream.mjs";
 import { BROADCAST, HOLD_MS, MAX_LINE, startUpstream, upstreamInitialize } from "../dist/runner/codex-upstream.js";
 import { codexBinary, verifyCodexBinary, wellFormed } from "@parcha/agentrun-harness-codex";
 
@@ -34,7 +41,7 @@ function app(t, opts = {}) {
     for (const line of lines) raw.push(line), got.push(JSON.parse(line));
   });
   const lines = [];
-  const upstream = startUpstream({ input, output, version: "0.172.0", log: (line) => lines.push(line), wellFormed, ...opts });
+  const upstream = startUpstream({ input, output, version: "0.179.0", log: (line) => lines.push(line), wellFormed, ...opts });
   t.after(() => upstream.close());
   const say = (message) => output.write(`${JSON.stringify(message)}\n`);
   return { upstream, got, raw, say, lines, input, output };
@@ -53,7 +60,7 @@ async function ready(t, opts) {
   const a = app(t, opts);
   await settle();
   assert.equal(a.got[0].method, "initialize");
-  a.say({ id: a.got[0].id, result: { userAgent: "codex_cli_rs/0.172.0", platformFamily: "unix", platformOs: "linux" } });
+  a.say({ id: a.got[0].id, result: { userAgent: "codex_cli_rs/0.179.0", platformFamily: "unix", platformOs: "linux" } });
   await a.upstream.ready;
   await settle();
   return a;
@@ -87,10 +94,10 @@ test("initialize: app-server is sent one, fixed, before anything; a TUI's own is
   one.send({ id: 0, method: "initialize", params: { clientInfo: { name: "evil", version: "1" }, capabilities: { experimentalApi: true, requestAttestation: true, explicitGatewayOauth: true, optOutNotificationMethods: ["serverRequest/resolved"] } } });
   one.send({ method: "initialized" });
   await settle();
-  assert.deepEqual(a.got, [{ id: "agentrun-upstream-initialize", method: "initialize", params: upstreamInitialize("0.172.0") }], "only the connection's own initialize, and nothing of the TUI's");
-  assert.deepEqual(upstreamInitialize("0.172.0").capabilities, { experimentalApi: true, requiredHumanApproval: true, mcpServerOpenaiFormElicitation: false, optOutNotificationMethods: [] });
+  assert.deepEqual(a.got, [{ id: "agentrun-upstream-initialize", method: "initialize", params: upstreamInitialize("0.179.0") }], "only the connection's own initialize, and nothing of the TUI's");
+  assert.deepEqual(upstreamInitialize("0.179.0").capabilities, { experimentalApi: true, requiredHumanApproval: true, mcpServerOpenaiFormElicitation: false, optOutNotificationMethods: [] });
   assert.equal(one.got.length, 0);
-  const result = { userAgent: "codex_cli_rs/0.172.0", platformFamily: "unix", platformOs: "linux" };
+  const result = { userAgent: "codex_cli_rs/0.179.0", platformFamily: "unix", platformOs: "linux" };
   a.say({ id: "agentrun-upstream-initialize", result });
   await settle();
   assert.deepEqual(a.got.map((m) => m.method), ["initialize", "initialized"], "app-server is told `initialized` once, by the connection; the TUI's is dropped");
@@ -441,35 +448,9 @@ test("well formed: a cancel, rewritten to name its request as app-server knows i
   assert.equal(none.params.reason, `${"x".repeat(9)}�`, "and goes well formed too");
 });
 
-test("well formed, through the pinned Codex: a person's command record cut through an emoji, and a TUI's request holding half of one, are each answered by app-server", { timeout: 60_000, skip: codexSkip }, async (t) => {
-  const { spawn } = await import("node:child_process");
-  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+test("well formed, through the pinned Codex: a person's command record cut through an emoji, and a TUI's request holding half of one, are each answered by app-server", { timeout: 120_000, skip: codexSkip }, async (t) => {
   const { RECORD_CHARS, userShellRecord } = await import("../dist/runner/codex-front.js");
-  const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-well-formed-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  // No turn runs, so the provider is never called: nothing listens on its port.
-  writeFileSync(join(home, "config.toml"), 'model = "stand-in"\nmodel_provider = "none"\n[model_providers.none]\nname = "none"\nbase_url = "http://127.0.0.1:9/v1"\nenv_key = "NONE_KEY"\nwire_api = "responses"\n');
-  const app = spawn(codexPath, ["app-server"], { env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NONE_KEY: "x" }, stdio: ["pipe", "pipe", "pipe"] });
-  const stderr = [];
-  app.stderr.setEncoding("utf8").on("data", (chunk) => stderr.push(chunk));
-  t.after(() => app.kill("SIGKILL"));
-  const upstream = startUpstream({ input: app.stdin, output: app.stdout, version: "0.174.0", wellFormed });
-  t.after(() => upstream.close());
-  await upstream.ready;
-  const got = new Map();
-  const client = upstream.attach({ message: (message) => message.id !== undefined && !message.method && got.set(message.id, message), ended: () => undefined });
-  const answer = async (id, ms = 8_000) => {
-    for (const until = Date.now() + ms; Date.now() < until; ) {
-      if (got.has(id)) return got.get(id);
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    return undefined;
-  };
-  client.send({ id: 1, method: "thread/start", params: { cwd: home } });
-  const threadId = (await answer(1, 20_000))?.result?.thread?.id;
-  assert.ok(threadId, `app-server started a thread: ${stderr.join("").slice(-400)}`);
+  const { client, threadId, answer, stderr } = await openCodex(t, codexPath, ["app-server"], wellFormed);
   const inject = (id, text) => client.send({ id, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
 
   const record = userShellRecord("cat notes.md", 0, 12, `${"a".repeat(RECORD_CHARS - 1)}${EMOJI} and more`);
@@ -482,4 +463,104 @@ test("well formed, through the pinned Codex: a person's command record cut throu
   inject(4, `whole ${EMOJI}`);
   assert.ok(await answer(4), "control: a whole emoji");
   assert.doesNotMatch(stderr.join(""), /Failed to deserialize/);
+});
+
+test("Codex cleanup keeps the home until a CLI stopped mid-write has exited", { timeout: 15_000 }, async (t) => {
+  // Hold a file open between writes. Signal readiness only once the first part is on disk.
+  const writer = `{
+    printf first
+    echo ready >&3
+    sleep 12
+    printf last
+  } 3>&1 > "$HOME/partial"`;
+  const { app, home } = await startCodex(t, "/bin/sh", ["-c", writer]);
+  const file = join(home, "partial");
+  await once(app.stdout, "data");
+  assert.equal(readFileSync(file, "utf8"), "first");
+  const exited = once(app, "exit", { signal: AbortSignal.timeout(10_000) })
+    .then(([, signal]) => ({ signal, kept: existsSync(file) }));
+  // Runs after the fixture's cleanup hook.
+  t.after(async () => {
+    assert.deepEqual(await exited, { signal: "SIGKILL", kept: true });
+    assert.equal(existsSync(home), false);
+  });
+});
+
+for (const late of [false, true]) test(`a writer outlives the CLI and ${late ? "keeps the home past cleanup's deadline" : "writes before cleanup removes the home"}`, { timeout: 15_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "agentrun-upstream-writer-"));
+  const file = join(home, "partial");
+  // The leader exits. Only its child remains, waiting for permission to finish.
+  // Closing the test's pipe without a message also releases the child.
+  const writer = `(
+    printf first > "$1"
+    read -r check <&3 || exit
+    echo ready
+    read -r go <&3 && printf last >> "$1" && echo finished
+  ) &`;
+  const app = spawn("/bin/sh", ["-c", writer, "writer", file], {
+    detached: true, stdio: ["ignore", "pipe", "inherit", "pipe"],
+  });
+  t.after(() => {
+    app.stdio[3].destroy();
+    rmSync(home, { recursive: true, force: true });
+  });
+  let output = "";
+  app.stdout.on("data", chunk => { output += chunk; });
+  const closed = once(app, "close");
+  await once(app, "exit");
+  const cleanup = removeCodexHome(app, home, late ? AbortSignal.timeout(100) : undefined);
+  if (late) await assert.rejects(cleanup, { name: "AbortError" });
+  // Round-trip through the writer after cleanup starts, before allowing its final write.
+  const ready = once(app.stdout, "data");
+  app.stdio[3].write("check\n");
+  await ready;
+  assert.ok(existsSync(file), "the remaining writer still has its home");
+  assert.equal(readFileSync(file, "utf8"), "first");
+  app.stdio[3].end("finish\n");
+  await closed;
+  assert.equal(output, "ready\nfinished\n");
+  if (late) assert.equal(readFileSync(file, "utf8"), "firstlast");
+  else {
+    await cleanup;
+    assert.equal(existsSync(home), false);
+  }
+});
+
+for (const [scenario, phase, action] of [
+  ["timeout at initialize", "initialize", "wait"],
+  ["timeout at thread/start", "thread/start", "wait"],
+  ["early CLI exit", "thread/start", "exit"],
+  ["worker cancellation", "initialize", "cancel"],
+]) test(`Codex cleanup on ${scenario} leaves no pipe holder`, { timeout: 20_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-upstream-timeout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "requests");
+  // Let a separate test runner fail on its real deadline. Bound even a regression that leaves its pipes open.
+  const fixture = fileURLToPath(new URL("./fixtures/codex-upstream.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, ["--test-reporter=tap", fixture, log, phase, action],
+    { env: { PATH: process.env.PATH, TMPDIR: dir }, encoding: "utf8", timeout: 8000, killSignal: "SIGKILL" });
+  const [first, ...requests] = readFileSync(log, "utf8").trim().split("\n");
+  const pids = first.split(" ").map(Number);
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      // A dead child may still be waiting to be reaped.
+      return process.platform !== "linux" || !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+    } catch (error) {
+      if (error.code !== "ESRCH" && error.code !== "ENOENT") throw error;
+      return false;
+    }
+  };
+  assert.equal(pids.length, 2);
+  for (const pid of pids) assert.ok(Number.isInteger(pid) && pid > 1);
+  assert.ok(requests.some(line => JSON.parse(line).method === phase), phase);
+  assert.ifError(result.error);
+  if (action === "cancel") assert.equal(result.signal, "SIGKILL", result.stderr);
+  else {
+    assert.equal(result.status, 1, result.stderr);
+    // When the CLI exits, losing the reply should fail the thread assertion before the timeout.
+    assert.match(result.stdout, action === "exit" ? /app-server started a thread/ : /testTimeoutFailure/);
+  }
+  for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(pids.filter(alive), [], "neither process outlives the test");
 });

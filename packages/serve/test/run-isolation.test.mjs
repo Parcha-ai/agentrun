@@ -18,7 +18,7 @@ import { shadowRunId } from "../dist/learn/audit.js";
 import { Channel, ChannelClosed, FrameTooLarge, MAX_FRAME } from "../dist/runner/run-channel.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
-import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
+import { FIRST_RUN_ID, heldFor, reapSlot, RUN_SLOTS, RunIsolationRefused, runIsolationOf, runsAsOwnUser, SlotHold, slotId, Slots, storeCall, takePaneSlot } from "../dist/runner/run-child-host.js";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -155,6 +155,26 @@ test("a slot's reap sweeps every folder of the host its uid can leave a file in 
   assert.deepEqual(own, ["own", "runner", top, scratch]);
 });
 
+test("uid isolation checks IPC support and a failed IPC check blocks reuse while folders still go back", async (t) => {
+  const helper = join(scratchDir(t, "runas-"), "helper");
+  writeFileSync(helper, `#!/bin/sh
+echo "$1 $2" >> "$0.calls"
+case "$1" in
+  check) [ "$2" = --check-ipc ] ;;
+  reap) if [ "$3" = --check-ipc ]; then echo "SysV IPC still present" >&2; exit 3; fi ;;
+esac
+`, { mode: 0o755 });
+  const said = [];
+  const log = (line) => said.push(line);
+  const isolation = await runIsolationOf({}, 1, log, helper);
+  assert.equal(await reapSlot(isolation, 0, [scratchDir(t, "top-")], log), false);
+  const slots = new Slots(0, 1);
+  assert.equal(await takePaneSlot(isolation, slots, log), undefined);
+  assert.deepEqual(slots.retired, [0]);
+  assert.match(said.join("\n"), /SysV IPC still present/);
+  assert.deepEqual(readFileSync(`${helper}.calls`, "utf8").trim().split("\n"), ["check --check-ipc", "reap 0", "own runner", "reap 0"]);
+});
+
 test("a reap whose give-back fails does not hold: the slot is retired, never run on again with its last run's folders still its own", async (t) => {
   const file = join(scratchDir(t, "runas-"), "agentrun-runas");
   writeFileSync(file, `#!/bin/sh\n[ "$1" = own ] && { echo "own /x: operation not permitted" >&2; exit 1; }\nexit 0\n`);
@@ -204,6 +224,32 @@ const helperOf = (t, code, said = "") => {
   chmodSync(file, 0o755);
   return file;
 };
+
+test("a runner with per-run users refuses an old helper or missing IPC tables before claiming work", async (t) => {
+  for (const code of [2, 3]) {
+    const helper = helperOf(t, code);
+    await assert.rejects(runIsolationOf({}, 1, () => {}, helper), (error) =>
+      error instanceof RunIsolationRefused && /matching agentrun-runas helper/.test(error.message) && /proc\/sysvipc/.test(error.message));
+    assert.equal((await runIsolationOf({ AGENTRUN_RUN_USER: "same" }, 1, () => {}, helper)).kind, "process");
+  }
+});
+
+test("the image requires its account helper by default, while a local install and explicit same-user runs can start without it", async (t) => {
+  const missing = join(scratchDir(t, "none-"), "agentrun-runas");
+  const image = { AGENTRUN_IN_IMAGE: "1" };
+  const log = () => {};
+  for (const env of [image, { ...image, AGENTRUN_RUN_USER: "" }]) {
+    await assert.rejects(runIsolationOf(env, 1, log, missing), (error) => error instanceof RunIsolationRefused && error.message.includes(missing));
+    assert.equal(runsAsOwnUser(env, missing), false);
+  }
+  for (const env of [{}, { ...image, AGENTRUN_RUN_USER: "same" }]) {
+    assert.equal(runsAsOwnUser(env, missing), true);
+    assert.equal((await runIsolationOf(env, 1, log, missing)).kind, "process");
+  }
+  const helper = helperOf(t, 0);
+  assert.equal(runsAsOwnUser(image, helper), false);
+  assert.equal((await runIsolationOf(image, 1, log, helper)).kind, "uid");
+});
 
 test("a host gives uid isolation when the helper can switch, process isolation when it has none or is told same, and refuses in words naming the setting otherwise", async (t) => {
   const lines = [];

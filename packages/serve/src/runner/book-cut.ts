@@ -5,8 +5,10 @@
 import type { Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
-import { modelPortFor } from "@parcha/agentrun-kernel";
-import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { bookPendingReceipts, modelPortFor } from "@parcha/agentrun-kernel";
+import { DECISION_SESSION, paidCalls, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { COMPUTE_TOOL } from "../cap.js";
+import { bookOwed, type OwedIntervals } from "../compute-cost.js";
 import type { Journal } from "./loop-contract.js";
 import { journalSessions } from "./sessions.js";
 
@@ -21,6 +23,28 @@ export function unclosed<T extends object>(journal: T): T {
   });
 }
 
+/** Deliver committed prices without starting the agent or cutting any unrelated request. */
+export async function bookToolReceipts(journal: Journal, context: Context, flush: () => Promise<void>, reports: readonly { key: string; usd: number }[], { pending }: { pending: boolean }): Promise<void> {
+  const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
+  try {
+    const sessions = journalSessions(harness, context, { flush });
+    if (!(await sessions.keys()).includes(TOOL_SESSION)) return;
+    const writer = await sessions.open(TOOL_SESSION);
+    if (pending) await bookPendingReceipts(writer);
+    if (!reports.length) return;
+    // Amend only the matching receipt. A price already delivered wins.
+    const booking = await modelPortFor(writer, { key: TOOL_SESSION });
+    for (const { key, usd } of reports) {
+      // Outside the live stop retry, only lower an existing price. A report
+      // cannot supply a first price after the journal refused that charge.
+      await booking.amend(key, (_unit, _receipt, ceiling) =>
+        pending || (ceiling !== undefined && usd < ceiling) ? usd : undefined);
+    }
+  } finally {
+    await harness.close(context).catch(() => undefined);
+  }
+}
+
 /** Books, under the claim that holds `journal`, every model request of the run's sessions that an earlier claim left
  *  open (bookCut: at its hold, else at an unknown price). The paid-tools and decisions sessions are not model requests'
  *  and stay as they are. Idempotent: a booked request is answered. */
@@ -33,6 +57,26 @@ export async function bookCutRequests(journal: Journal, context: Context, flush:
       const writer = await sessions.open(key);
       await (await modelPortFor(writer, { key })).bookCut();
     }
+    await flush();
+  } finally {
+    await harness.close(context).catch(() => undefined);
+  }
+}
+
+/** Books, for an end written with no loop, the time of the run's computers that its process went without booking (store
+ *  ComputerIntervals.owedForRun; bookOwed: each stretch once, at the prices it was held at), and settles the computer
+ *  steps that process left open: a hold is given back, time already owed is booked at its figure. Every other paid step
+ *  stays as it is. A run whose computers are owed nothing opens no session. */
+export async function bookOwedComputers(journal: Journal, context: Context, flush: () => Promise<void>, { intervals, runId }: { readonly intervals: OwedIntervals | undefined; readonly runId: string }): Promise<void> {
+  // A store that keeps no owed time (an older test's) owes none.
+  if (typeof intervals?.owedForRun !== "function" || (await intervals.owedForRun(runId)).length === 0) return;
+  const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
+  try {
+    const writer = await journalSessions(harness, context, { flush }).open(TOOL_SESSION);
+    const ours = (request: unknown) => (request as { tool?: unknown } | undefined)?.tool === COMPUTE_TOOL;
+    // Its provider is owed it: no cap is asked.
+    const paid = await paidCalls(writer, async () => undefined, { flush, cutOnly: ours });
+    await bookOwed({ ledger: { paid }, intervals, runId });
     await flush();
   } finally {
     await harness.close(context).catch(() => undefined);

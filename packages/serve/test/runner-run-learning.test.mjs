@@ -111,8 +111,8 @@ async function world(t, { prior = 0, promoted = false } = {}) {
   if (promoted) await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
   /** Run `id` on `question` as the server's start makes one that asked to learn with `settings`: handed RUN_KEY, capped at
    *  `capUsd`, its learning start at the agent's newest save with the run's settings on it. */
-  const asked = async (id, question, capUsd, settings, operatorSystem) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
-    body: launchOf(question, { operator_system: operatorSystem, learning: { ...startAt((await seedOf(dir, server, "agent-1")).sha), settings }, max_cost_usd: capUsd }),
+  const asked = async (id, question, capUsd, settings, operatorSystem, extra = {}) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
+    body: launchOf(question, { operator_system: operatorSystem, learning: { ...startAt((await seedOf(dir, server, "agent-1")).sha), settings }, max_cost_usd: capUsd, ...extra }),
     sealed: sealRunLaunch(SEAL_KEY, id, { model: { key: RUN_KEY, origin: new URL(gw.url).origin } }),
   });
   const children = async (field) => {
@@ -125,7 +125,7 @@ async function world(t, { prior = 0, promoted = false } = {}) {
     const one = (await view(id)).learning_work;
     return one.state !== "running" && one;
   }, `run ${id}'s learning work settles`);
-  return { dir, server, gw, logs, ended, asked, children, view, settled };
+  return { dir, server, store, gw, logs, ended, asked, children, view, settled };
 }
 
 // A run's cap bounds its job; its learning is bounded by the cap and learning's runaway bound past it
@@ -154,6 +154,24 @@ test("a run that asked to learn with compile_after 3, on a revision with no lear
   assert.ok(booked.reduce((sum, usd) => sum + micro(usd), 0) <= micro(BOUND), `the run and its replays book at most its learning bound: ${booked}`);
   assert.ok(micro(parent.costUsd) <= micro(CAP), `the job alone books at most its cap: ${parent.costUsd}`);
   assert.deepEqual([...new Set(w.gw.requests.filter((request) => request.method === "POST").map(keyOf))].filter((key) => key !== "not-a-secret-pi"), [RUN_KEY], "the run's learning work spent the run's own key alone");
+});
+
+test("a protected run's check, started at its end, caps each replay at its share of the room its turn's ledger also reads: $0.50 settled there comes off what the bound leaves", { timeout: 240_000 }, async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const w = await world(t, { prior: 6 });
+  // An earlier claim's protected tool call, settled on the turn's ledger at the host's rating: the journal never books it.
+  await w.store.settings.put(runnerLedgerKey("guarded-1"), { epoch: 0, settled: 500_000, open: {} });
+  // The turn's counter, as a usage cut would read it: nothing spent of its guard. This store keeps no cut to read.
+  w.store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, turnId: "turn-1", baselineSequence: 0 });
+  await w.asked("guarded-1", "What is six times seven", 1, { compile_after: 3 }, undefined, { features: { turn_budget_v1: true }, turn_rates: { "*": 1 }, host_scope: { source: "example", kind: "session", id: "one", version: "1" } });
+  const parent = await w.ended("guarded-1");
+  assert.equal(parent.state, "ended", JSON.stringify(parent));
+  const ids = await until(async () => {
+    const rows = await w.children("replay");
+    return rows.length === 3 && rows.map((row) => row.id);
+  }, "the check's 3 replay runs");
+  const each = Math.floor(((3 - parent.costUsd - 0.5) / 3) * 1e6 + 1e-6) / 1e6;
+  for (const id of ids) assert.equal(readLaunchBody((await w.server.runs.launch(id)).body).maxCostUsd, each, `the $3.00 bound less the $${parent.costUsd} booked and the $0.50 settled, in 3`);
 });
 
 test("a run that asked to learn whose cap leaves too little for its check still checks it, within learning's bound past the cap: replays made, nothing dropped on its learning_work or its timeline", { timeout: 240_000 }, async (t) => {

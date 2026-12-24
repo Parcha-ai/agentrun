@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claudeOf, codexOf, priceOf, startedByNpx, startReason } from "../dist/adapters.js";
+import { withClaudeLogin } from "../dist/claude-login.js";
 import { linkHarnesses } from "./support.mjs";
 import * as adapters from "../dist/adapters.js";
 import * as files from "../dist/files.js";
@@ -187,9 +188,14 @@ test("claude-agent's adapter is handed the SDK, its CLI and the MCP library as t
   const load = async () => ({ ...real, claudeAgentAdapter: (options) => (given.push(options), { id: "claude-agent" }) });
   const needs = { model: { provider: "anthropic", modelId: "claude-haiku-5-5" }, models: { getModel: () => undefined } };
   const env = { ANTHROPIC_API_KEY: `not-a-secret-${"k"}`, AGENTRUN_SERVE_DATA: "/d" };
-  const sdk = await loadedSdk("0.3.286");
+  const sdk = await loadedSdk("0.3.355");
   await claudeOf(env, needs, load, async () => sdk);
-  assert.deepEqual([given[0].sdk, given[0].sdkVersion, given[0].cliPath, given[0].mcp], [sdk.sdk, "0.3.286", "/nowhere/claude", sdk.mcp]);
+  assert.deepEqual([given[0].sdk, given[0].sdkVersion, given[0].cliPath, given[0].mcp], [sdk.sdk, "0.3.355", "/nowhere/claude", sdk.mcp]);
+  // Sub-agents on the host's model route alone: the plan's login books none of their requests, so a run on it has none.
+  const subagents = { maxThreads: 2, maxDepth: 1 };
+  await claudeOf(env, { ...needs, subagents }, load, async () => sdk);
+  await claudeOf(withClaudeLogin(env, { dir: "/d/login", profiles: "/d/login/anthropic" }), { ...needs, subagents }, load, async () => sdk);
+  assert.deepEqual(given.slice(1).map((one) => [one.login !== undefined, one.subagents]), [[false, subagents], [true, undefined]]);
   // The adapter's refusal names a project's install line; serve's names the data's harnesses directory instead.
   const unpinned = async () => ({ ...real, claudeAgentAdapter: () => { throw new real.ClaudeAgentPinMismatch("cli_version", real.CLAUDE_AGENT_CLI_VERSION, "0.0.1", "/nowhere/claude"); } });
   const pinned = async () => ({ ...real, claudeAgentAdapter: () => { throw new real.ClaudeAgentNotInstalled("no CLI here", real.CLAUDE_AGENT_SDK_INSTALL); } });
@@ -274,7 +280,7 @@ test("codex with Codex not installed in the data, or not its pinned build: the r
   assert.match(line, / npm ci --prefix \S+ --ignore-scripts --include=optional && /);
   const reason = (load) => codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: `not-a-secret-${"k"}` }, needs, load).then(() => assert.fail("refused"), (error) => (assert.ok(error instanceof HarnessUnavailable, String(error)), error.message));
   const missing = await reason(async () => codex);
-  assert.match(missing, /^Codex \(@openai\/codex@0\.174\.0\) is not installed in /);
+  assert.match(missing, /^Codex \(@openai\/codex@0\.179\.0\) is not installed in /);
   assert.ok(missing.includes(line), missing);
   assert.doesNotMatch(missing, /npx -p|npm install /);
   // Installed, but not the pinned build: the adapter's own words, with the line that installs it into the data.

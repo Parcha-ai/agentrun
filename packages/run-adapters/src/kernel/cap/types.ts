@@ -143,6 +143,9 @@ export interface RefusalFigures {
   /** A refusal under a run's allowances (allowanceRefusal): what the step could draw, which its words say in place of
    *  the cap's alone. */
   readonly allowance?: AllowanceRoom;
+  /** A refusal under a ceiling of a request the cap or the key would cut (or refuse at its least), for the least cap
+   *  that sends it whole: the raise a park offers is at least that cap, so the host that takes it is not parked again. */
+  readonly wholeAsk?: true;
 }
 
 /** What a step may draw on a run with allowances: what is left of the allowance of the provider its charge names (null:

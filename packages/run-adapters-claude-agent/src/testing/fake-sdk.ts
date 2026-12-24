@@ -30,6 +30,9 @@ import type { ClaudeAgentSdk } from '../harness.js';
  * - A message sent at priority `next` while a call runs is folded into that
  *   turn (one result consumes both), as Claude Code does with a steer, and
  *   mirrored as the CLI does: a `queued_command` attachment naming its uuid.
+ * - Messages that wait when a turn starts are that turn's, joined as the CLI
+ *   joins them: one user entry with their words on a line each, under the last
+ *   one's uuid, the others' in `mergedSendUuids`.
  * - With `remoteModel`, what it says is a model request, as the CLI's is: a
  *   streamed Messages API POST, made by the "CLI" child itself (the runner),
  *   so the relay's model port sees the process the attach spawned as its
@@ -99,7 +102,8 @@ export interface FakeSdkOptions {
    * What the "model" says after a `call` returns, in place of `<tool> returned: <result>`: given the tool, its result and
    * the steers folded into the turn. Said as text events too (as with `remoteModel`), so a host's record of what the
    * model said carries it. Also the first reply of a resumed session whose transcript ends on a result the host wrote
-   * there (a call that ran on the resume): the model reads that result on its next turn, as the CLI's does.
+   * there (a call that ran on the resume): the model reads that result on its next turn, as the CLI's does, with the
+   * message the resume was handed as its steer.
    */
   reply?: (call: { name: string; result: string; steers: readonly string[] }) => string;
   /** Each `PreToolUse` decision a built-in got (with the input the hook rewrote, if it did). */
@@ -213,7 +217,7 @@ async function sessionTools(instance: any, listed: FakeSdk['listed']): Promise<M
 const recordedPrompts = new Map<string, string>();
 
 /**
- * The system prompt a launch sends, by the CLI's snapshot rule (measured on the real CLI, Agent SDK 0.3.286, in five
+ * The system prompt a launch sends, by the CLI's snapshot rule (measured on the real CLI, Agent SDK 0.3.355, in five
  * cases: a later launch's own append dropped under a record; sent fresh with `snapshot: false`; a first or resumed
  * launch with snapshot on recording its prompt when the session has none; a `false` launch recording nothing): with
  * snapshot on (or omitted), the session's record, made from this launch's prompt if there is none yet; with it off,
@@ -417,13 +421,16 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           }
         }
         for (;;) {
-          const m = await nextMessage();
-          if (!m || signal?.aborted) return;
-          const consumed = [m.uuid];
-          const text = typeof m.message.content === 'string' ? m.message.content : '';
-          fake.onMessage?.({ uuid: m.uuid, text, ...(m.priority ? { priority: m.priority } : {}) });
+          const first = await nextMessage();
+          if (!first || signal?.aborted) return;
+          const waiting = [first, ...inbox.splice(0)];
+          const m = waiting.at(-1);
+          const consumed: string[] = waiting.map((one) => one.uuid);
+          const words = waiting.map((one) => (typeof one.message.content === 'string' ? one.message.content : ''));
+          const text = words.join('\n');
+          waiting.forEach((one, i) => fake.onMessage?.({ uuid: one.uuid, text: words[i]!, ...(one.priority ? { priority: one.priority } : {}) }));
           parent = undefined;
-          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: text } };
+          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: text }, ...(waiting.length > 1 ? { mergedSendUuids: consumed.slice(0, -1) } : {}) };
           parent = u.uuid;
           await mirror([{ type: 'queue-operation', operation: 'enqueue' }, u]);
           // A note the harness put before the message (the sandbox's: a lost Drive) is not part of the command.
@@ -662,7 +669,8 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           } else {
             const read = readBack;
             readBack = undefined;
-            const reply = read && fake.reply ? fake.reply({ ...read, steers: [] }) : text.startsWith('[Recovery]') ? 'Recovered from the log.' : `echo: ${text}`;
+            // The message the resume is handed (a steer placed again) is folded into the turn that reads the result.
+            const reply = read && fake.reply ? fake.reply({ ...read, steers: [text] }) : text.startsWith('[Recovery]') ? 'Recovered from the log.' : `echo: ${text}`;
             yield* speak(reply);
             const b = entry('assistant', { message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
             await mirror([b]);

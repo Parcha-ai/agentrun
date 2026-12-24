@@ -32,6 +32,7 @@ const { composioServerId } = await import("../dist/composio-preset.js");
 const { storedMade } = await import("../dist/composio-made.js");
 const { storedSource } = await import("../dist/mcp-sources.js");
 const { sealRunMcpAuth } = await import("../dist/store/index.js");
+const { sealHandedLaunch } = await import("../dist/store/seal.js");
 const { holdApiOnlyMcpOrigins } = await import("../dist/mcp-api-only-origins.js");
 const { mcpClaim } = await import("../dist/runner/mcp-claim.js");
 
@@ -522,7 +523,7 @@ const PER_RUN = { api_key_env: KEY_ENV, toolkit: "gmail", tools: ["add"], user_i
 /** An API-only server beside a fake Composio whose key is the install's (COMPOSIO_API_KEY), the scoped token's
  *  `w1`/`w2` senders, and a Composio user of each with an account (u_1, u_2) and the owner's (OWNER). `configs`: the
  *  toolkit's auth configs Composio has before any save (none: the first save makes the managed one). */
-async function composioSetup(t, { configs = [{ id: MANAGED, is_composio_managed: true, status: "ENABLED" }] } = {}) {
+async function composioSetup(t, { runner = true, configs = [{ id: MANAGED, is_composio_managed: true, status: "ENABLED" }] } = {}) {
   withEnv(t, { [KEY_ENV]: COMPOSIO_KEY });
   const composio = await startFakeComposio({
     apiKey: COMPOSIO_KEY,
@@ -532,7 +533,7 @@ async function composioSetup(t, { configs = [{ id: MANAGED, is_composio_managed:
     mcpAccounts: { u_1: ["ca_u1_gmail"], u_2: ["ca_u2_gmail"], [OWNER]: ["ca_owner_gmail"] },
   });
   t.after(() => composio.close());
-  const server = await serve(t, { faux: FAUX_MCP, apiOnly: true, composioControl: { baseUrl: composio.baseUrl }, composioMcpOrigin: composio.mcpOrigin, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"] });
+  const server = await serve(t, { runner, faux: FAUX_MCP, apiOnly: true, composioControl: { baseUrl: composio.baseUrl }, composioMcpOrigin: composio.mcpOrigin, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"] });
   const as = (workspace) => (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace });
   return { composio, server, w1: as(W1), w2: as(W2) };
 }
@@ -549,6 +550,54 @@ async function ownersServer(s, name, config) {
 
 const agentMail = (send, id) => send("POST", "/agents", { definition: { version: 1, name: `Mail ${id}`, instructions: "Answer.", skills: [], tools: ["mcp:mail/add"], tool_settings: { "mcp:mail/add": { permission: "allow" } }, harness: "pi" } });
 const startMail = (send, agent, binding) => send("POST", `/agents/${agent}/runs`, { input: { content: 'Call mcp__mail__add with {"a":2,"b":3}' }, mcp_auth: { mail: binding } });
+
+for (const [change, from, to, replaceServer] of [
+  ["changing workspace on a shared server", W1, W2],
+  ["moving an unscoped run into a workspace", null, W1],
+  ["switching servers on the same origin after a message", W1, W1, true],
+]) {
+  test(`a copied Composio binding refuses ${change}`, async (t) => {
+    withEnv(t, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") });
+    const { server, composio, w1 } = await composioSetup(t, { runner: false });
+    const { store } = server;
+    const ops = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${OPERATOR}` });
+    assert.equal((await ops("PUT", "/settings/mcp-servers/mail/composio", PER_RUN)).status, 200);
+    const binding = { composio_user_id: "u_1", connected_account_id: "ca_u1_gmail" };
+    // Even when the operator starts or messages the run, its agent determines the workspace.
+    const initial = replaceServer ? { composio_user_id: "u_2" } : binding;
+    const run = from
+      ? await startMail(ops, (await agentMail(w1, "shared")).body.agent_id, initial)
+      : await ops("POST", "/runs", {
+        external: { source: "backend", kind: "expert", id: "shared", version: 1 },
+        definition: { name: "Mail", instructions: "Answer.", skills: [], tools: ["mcp:mail/add"], harness: "pi" },
+        input: { content: "Go" }, mcp_auth: { mail: initial },
+      });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const source = run.body.run_id;
+    if (replaceServer) {
+      const message = await ops("POST", `/runs/${source}/messages`, { content: "Continue", mcp_auth: { mail: binding } });
+      assert.equal(message.status, 202, JSON.stringify(message.body));
+    }
+    const { body, sealed } = await store.runs.launch(source);
+    const copy = async (id, workspace, { url }) => {
+      // Pin the destination's current URL so the ordinary revision pin check passes.
+      await store.agents.create({ id, name: id, workspace }, { id, kind: "agentic", body: {}, mcpPin: { mail: { url, tools: [ADD_TOOL] } } });
+      await store.runs.create({ id, agentId: id, revisionId: id }, { body, sealed: sealHandedLaunch(SEAL_KEY, source, sealed, id, false) });
+      const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+      const step = await mcpClaim({ loopback: true, store, claim, grants: ["mcp:mail/add"], sealKey: SEAL_KEY, signal: new AbortController().signal, composioMcpOrigin: composio.mcpOrigin });
+      t.after(() => step.release());
+      return step.credentials.mail;
+    };
+    const shared = await store.mcp.server("mail");
+    const allowed = await copy("same", from, shared);
+    assert.deepEqual(allowed.query, { user_id: "u_1", connected_account_id: "ca_u1_gmail" });
+    if (replaceServer) assert.equal((await w1("PUT", "/settings/mcp-servers/mail/composio", PER_RUN)).status, 200);
+    const refused = await copy("changed", to, replaceServer ? await store.mcp.server(mcpRowKey("mail", W1)) : shared);
+    assert.equal(refused.query, undefined);
+    assert.equal(refused.headers, undefined);
+    assert.match(refused.unopened, /different workspace or server/);
+  });
+}
 
 test("a workspace's Composio save is its own server, its key the install's (api_key_env, never sealed), its record the workspace's: another workspace reads it as a name never saved, and its own save of the name makes its own; each workspace's run calls its own", async (t) => {
   const s = await composioSetup(t);

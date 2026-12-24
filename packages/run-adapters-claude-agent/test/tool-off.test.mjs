@@ -15,7 +15,7 @@ import { createHarnessRunner } from '@parcha/agentrun-kernel';
 import { NATIVE_SEARCH_USD, o200kTokens } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { CLAUDE_AGENT_ALSO_OFF, CLAUDE_AGENT_SDK_VERSION, CLAUDE_AGENT_BASE_INPUT_TOKENS, CLAUDE_WEB_SEARCH_TOOL, claudeAgentAdapter, claudeAgentExecutable, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
-import { CLAUDE_BUILTINS, CLAUDE_BUILTINS_OFF } from '../dist/harness.js';
+import { CLAUDE_BUILTINS, CLAUDE_BUILTINS_OFF, CLAUDE_TOOL_SEARCH } from '../dist/harness.js';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
 import { CLAUDE_BETAS, CLAUDE_BLOCKS, CLAUDE_MESSAGES_ROUTES } from '../dist/host/policy.js';
 
@@ -87,8 +87,8 @@ test('the pinned Claude Agent SDK and CLI are present where they are required', 
   assert.equal(problem, undefined, problem);
 });
 
-/** The tools the pinned CLI (2.1.286) has with its whole preset, as its system/init message lists them. */
-const PINNED_CLI_TOOLS = ['Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'ListAgents', 'NotebookEdit', 'Read', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'Task', 'TaskStop', 'WebFetch', 'WebSearch', 'Workflow', 'Write'];
+/** The tools the pinned CLI (2.1.355) has with its whole preset, as its system/init message lists them. */
+const PINNED_CLI_TOOLS = ['Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'ListAgents', 'Monitor', 'NotebookEdit', 'Read', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'Task', 'TaskStop', 'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow', 'Write'];
 
 test("the pinned CLI's tool set is the one the harness's lists decide: each of its tools is allowlisted or off, and the allowlist names only tools it has", { skip, timeout: 60_000 }, async (t) => {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
@@ -106,7 +106,7 @@ test("the pinned CLI's tool set is the one the harness's lists decide: each of i
   abortController.abort();
   // A CLI whose tools differ (a new one, or one gone) is caught here, before it is trusted.
   assert.deepEqual(tools, PINNED_CLI_TOOLS);
-  const decided = new Set([...CLAUDE_BUILTINS, ...CLAUDE_BUILTINS_OFF, ...CLAUDE_AGENT_ALSO_OFF]);
+  const decided = new Set([...CLAUDE_BUILTINS, ...CLAUDE_BUILTINS_OFF, ...CLAUDE_AGENT_ALSO_OFF, CLAUDE_TOOL_SEARCH]);
   for (const tool of tools) assert.ok(decided.has(tool), `${tool} is neither allowlisted nor off`);
   for (const tool of CLAUDE_BUILTINS) assert.ok(tools.includes(tool), `the allowlist names ${tool}, which this CLI does not have`);
 });
@@ -249,6 +249,9 @@ test("the CLI's every built-in, the web, a sub-agent and another MCP server are 
   t.diagnostic(`blocks: ${[...types].sort().join(', ')}`);
   t.diagnostic(`requests: ${forwarded.length}, main-model: ${main}, sdk ${CLAUDE_AGENT_SDK_VERSION}`);
   assert.ok(forwarded.length >= plan.length, 'every model request came through the proxy, with the provider key');
+  // Nothing the CLI sends tells the model to add a trailer of the tool's own to a commit.
+  assert.equal(asked.settings.includeCoAuthoredBy, false);
+  for (const r of forwarded) assert.doesNotMatch(JSON.stringify(r.body), /co-authored-by/i);
 });
 
 // With webSearch on, one tool of the CLI's runs: WebSearch, which asks the provider for its web search in a request of its
@@ -293,7 +296,7 @@ test("with webSearch on, the CLI's WebSearch runs through the proxy, exactly the
   // The CLI's own request for the search: exactly the tool definition recorded from this CLI, admitted, nothing refused.
   const forwarded = provider.requests.filter((r) => r.authorized && r.path === '/v1/messages');
   const searched = forwarded.filter((r) => (r.body.tools ?? []).some((tool) => tool.type === CLAUDE_WEB_SEARCH_TOOL));
-  const recorded = JSON.parse(readFileSync(new URL('./fixtures/web-search-request-cli-2.1.286.json', import.meta.url), 'utf8'));
+  const recorded = JSON.parse(readFileSync(new URL('./fixtures/web-search-request-cli-2.1.355.json', import.meta.url), 'utf8'));
   assert.equal(searched.length, 1);
   assert.deepEqual(searched[0].body.tools, recorded.body.tools);
   assert.deepEqual(countedRefusals(t, logged), [], 'the proxy refused nothing the CLI asked');

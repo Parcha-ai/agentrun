@@ -4,7 +4,11 @@ export { codexPolicy, planLimitOf, webSearchUsd, withWebSearches } from "./host/
 /** The check the adapter runs on the host's skills when it is made: @parcha/agentrun-kernel' own, as the Claude adapter's. */
 export { skillProblems } from "@parcha/agentrun-kernel";
 export type { HostSkill } from "@parcha/agentrun-kernel";
-export type { CodexAdapterOptions, CodexProvider, CodexWebSearch } from "./adapter.js";
+export type { CodexAdapterOptions, CodexAttachSession, CodexProvider, CodexWebSearch } from "./adapter.js";
+export type { SubagentsOption } from "./config.js";
+/** Clients on a session's live app-server (attach.ts, docs/codex-attach.md). */
+export { ATTACH_GRACE_MS, CLIENT_METHODS, NEW_RUN } from "./attach.js";
+export type { Attached, AttachClient, AttachDoor } from "./attach.js";
 export type { ChildCommand, ConfineChild } from "./host/machine.js";
 export { CODEX_VERSION, codexBinary, codexTarget } from "./binary.js";
 export { codexRunsCodeMode } from "./catalog.js";

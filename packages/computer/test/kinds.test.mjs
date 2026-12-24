@@ -57,7 +57,7 @@ import { SmolcloudProvider } from "../dist/smolcloud.js";
 import { fakePhoneHarness, KEY as PHONE_KEY } from "./fake-phone-harness.mjs";
 
 const caps = (fields) => ({ kind: "linux", groups: ["exec", "files", "processes"], ...fields });
-const SETTINGS = ["none", "sandbox", "desktop", "phone", "browser"];
+const SETTINGS = ["none", "sandbox", "desktop", "phone", "browser", "embedded"];
 
 test("the protocol: browser is a machine kind (os linux, daemon none), and the groups gain cdp, stream and downloads", () => {
 	assert.deepEqual(KIND_SHAPES.browser, { os: ["linux"], daemon: ["none"] });
@@ -72,6 +72,7 @@ test("SETTING_KINDS is the agreed table: machine kinds, required and optional gr
 		sandbox: { machineKinds: ["linux"], required: ["exec", "files", "processes"], optional: [] },
 		desktop: { machineKinds: ["desktop"], required: ["screen", "input.pointer", "input.keys"], optional: ["exec", "files", "processes", "apps", "ui", "stream"] },
 		phone: { machineKinds: ["android", "ios"], required: ["screen", "input.touch", "apps"], optional: ["input.keys", "apps.install", "ui", "stream"] },
+		embedded: { machineKinds: ["embedded"], required: ["wasm"], optional: [] },
 		browser: { machineKinds: ["browser"], required: ["cdp"], optional: ["stream", "downloads"] },
 	});
 	for (const kind of SETTINGS) {
@@ -164,8 +165,9 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(declaring("parked"), ["orgo"]);
 	// The browsers that keep profiles (a server's saved sign-ins), with the settle window each declares.
 	assert.deepEqual(PROVIDERS.filter((entry) => entry.profiles).map((entry) => [entry.id, entry.profiles.settleMs]), [["browserbase", 10_000], ["kernel", 0]]);
-	// Kinds are derived by serves() (the test below); every kind but none has a provider that serves it.
-	for (const kind of SETTINGS.filter((kind) => kind !== "none")) {
+	// Only paired devices serve embedded. Every other computer kind has a built-in provider.
+	assert.ok(PROVIDERS.every((entry) => !entry.kinds.includes("embedded")));
+	for (const kind of SETTINGS.filter((kind) => kind !== "none" && kind !== "embedded")) {
 		assert.ok(PROVIDERS.some((entry) => entry.kinds.includes(kind)), `some provider serves ${kind}`);
 	}
 	assert.deepEqual(PROVIDERS.find((entry) => entry.id === "docker").kinds, ["sandbox", "desktop"]);
@@ -282,7 +284,7 @@ test("a descriptor is checked when it is defined: its id, keys, settings and con
 		[{ unmounted: { archil: "it hangs" }, mountsWith: { nfs: "ACME_KEY" } }, /mountsWith maps mount kinds/],
 		[{ unmounted: { archil: "it hangs" }, mountsWith: ["archil"] }, /mountsWith maps mount kinds/],
 		[{ keys: [{ name: "ACME_KEY", option: "apiKey", required: true }, { name: "ACME_RELAY", option: "relay", required: false }], mountsWith: { archil: "ACME_RELAY" } }, /each kind of mountsWith is in unmounted too/],
-		[{ unserved: { desktop: " " } }, /unserved maps setting kinds \(sandbox, desktop, phone, browser\) to why, in words/],
+		[{ unserved: { desktop: " " } }, /unserved maps setting kinds \(sandbox, desktop, phone, browser, embedded\) to why, in words/],
 		[{ unserved: { none: "nothing to serve" } }, /unserved maps setting kinds/],
 		[{ unserved: { desktp: "a misspelt kind" } }, /unserved maps setting kinds/],
 		[{ unserved: { linux: "a machine kind, not a setting kind" } }, /unserved maps setting kinds/],
@@ -319,6 +321,14 @@ test("a kind's images, and the configuration a setting selects: by its image; no
 	assert.equal(configurationOf([windows, linux], undefined, "linux"), linux, "the default's");
 	assert.equal(configurationOf([windows, plain], undefined, "linux"), plain, "else one with no image");
 	assert.equal(configurationOf([windows], undefined, undefined), windows, "else the first");
+});
+
+test("image dev names a configuration on Archil alone: on every other descriptor it selects none, so it is never another provider's first", () => {
+	for (const { id, capabilities, defaultImage } of DESCRIPTORS) {
+		const dev = configurationOf(capabilities, "dev", defaultImage?.sandbox);
+		if (id === "archil") assert.deepEqual([dev?.image, dev?.options], ["dev", { box: "dev" }], id);
+		else assert.equal(dev, undefined, `${id} has no dev configuration`);
+	}
 });
 
 /** The E2B SDK's Sandbox slice, never called: these build a provider only to read what it declares. */
@@ -377,7 +387,8 @@ const BUILT = {
 	maritime: [() => new MaritimeProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	freestyle: [() => new FreestyleProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	tensorlake: [() => new TensorlakeProvider({ apiKey: "fake-test-key", ssh2: AGENT37_SSH2, fetch: async () => new Response(null, { status: 500 }) })],
-	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil })],
+	// The box image's sandbox, and the dev box image's (box "dev").
+	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil }), () => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil, box: "dev" })],
 	orgo: PROVIDERS.find((one) => one.id === "orgo").capabilities.map(({ options }) => () => createOrgo({ ...options, apiKey: "fake-test-key", workspaceId: "ws-test", fetch: async () => new Response(null, { status: 500 }) })),
 	cloudflare: PROVIDERS.find((one) => one.id === "cloudflare").capabilities.map(({ options }) => () => new CloudflareProvider({ ...options, relayUrl: "https://agentrun-relay.example.workers.dev", relayToken: "fake-test-key-relay-not-a-secret", fetch: async () => new Response(null, { status: 500 }) })),
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),

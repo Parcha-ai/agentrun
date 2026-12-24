@@ -873,6 +873,28 @@ const CASES: readonly Case[] = [
     },
   },
   {
+    id: "messages-waiting-together",
+    title: "two messages that wait together when a runner takes the run: each is on the record once, and each one's row is taken",
+    async body(subject, t) {
+      const w = await world(subject, t);
+      const { tools } = suiteTools();
+      const texts = ["check the totals", "and the dates"];
+      // Sent before any runner has the run: both wait while its first turn starts, which makes no call to take them after.
+      // A harness may hand them to the model in that turn, each in a turn of its own, or as one message (Claude Code).
+      const rows: { id: number }[] = [];
+      for (const text of texts) rows.push(await sendCommand(w.server, RUN, { kind: "steer", body: { text } }));
+      await w.start("runner-a", { script: [{ say: "ready" }, { sayLastSteer: true }, { sayLastSteer: true }], tools, hooks: quiet });
+      await w.ended("ended");
+      const { messages } = await w.read();
+      const why = `on the record: ${JSON.stringify(messages)}`;
+      assert.deepEqual(messages.filter((message) => message.role !== "model" && texts.includes(message.text)).map((message) => message.text), texts, why);
+      for (const row of rows) {
+        const taken = await w.commandRow(row.id);
+        assert.ok(taken.takenAt !== null && taken.refused === null, `its row is taken, so no later runner sends it again: ${JSON.stringify(taken)}; ${why}`);
+      }
+    },
+  },
+  {
     id: "message-resent-after-crash",
     title: "a message sent as its own turn by a runner lost before its row was taken is sent again by the next, and the timeline says so",
     async body(subject, t) {
@@ -1422,7 +1444,7 @@ export function registerHarnessConformance(given: ConformanceSubject, { test, st
     // only a CLI's record, written once its model took the steer, leaves a runner to lose between the two.
     const byFacts = ruledOut[entry.id]
       ?? (entry.id === "message-resent-after-crash" && subject.facts?.steer !== false ? STEERS_IN_TURN : undefined)
-      ?? (entry.id === "steer-placed-crash" && subject.facts?.rerunsStarted !== false ? STEER_TAKEN_WITH_PLACEMENT : undefined);
+      ?? (entry.id === "steer-placed-crash" && subject.facts?.rerunsStarted !== false && subject.cliRecord !== true ? STEER_TAKEN_WITH_PLACEMENT : undefined);
     const notYet = subject.unsupported?.[entry.id] ?? (processCase && !subject.process ? "it names no module a runner process can load (subject.process)" : undefined) ?? (subject.metaTools === false && META_CASES.has(entry.id) ? "its loop gives its sessions no tools_search, tools_call or codemode (they are the adapter loop's: runner/meta-tools.ts)" : undefined);
     const onPostgres = storeUrl ? POSTGRES_PENDING[entry.id] : undefined;
     const skip = byFacts ? `${subject.name} does not do this by design: ${byFacts}` : notYet ? `${subject.name} cannot model this yet: ${notYet}` : onPostgres ? `on Postgres, ${onPostgres}` : undefined;

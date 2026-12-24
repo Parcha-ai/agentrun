@@ -20,6 +20,7 @@ const b64 = (bytes) => Buffer.from(bytes).toString("base64");
  * options.page: the most entries one files.list returns. options.chunk: the most bytes one files.read returns.
  * options.exec: (params) => the exec.run value with stdout and stderr as bytes, default an exit 0 with no output.
  * options.onRead: called after each files.read (a test replaces the file between chunks there).
+ * options.deep: files.list gives the whole tree below a folder.
  * options.onMove: called with each files.move's params before it moves (a test lands a file at its target there).
  */
 export function fakeComputer(root, options = {}) {
@@ -61,8 +62,9 @@ export function fakeComputer(root, options = {}) {
       }
       return { size: lstatSync(host(path)).size };
     },
+    // One level, or with options.deep every entry below `path`, as computerd's lists them (a synced folder's sync needs it).
     "files.list": ({ path, offset = 0 }) => {
-      const names = readdirSync(host(path)).sort();
+      const names = readdirSync(host(path), { recursive: Boolean(options.deep) }).sort();
       const page = options.page ?? names.length;
       // A link's target, as computerd's listing gives it (entry.go), never followed.
       const entries = names.slice(offset, offset + page).map((name) => {
@@ -105,7 +107,10 @@ export function fakeComputer(root, options = {}) {
       if (extracted.status !== 0) throw new Error(`the fake computer's tar refused the push: ${extracted.stderr}`);
       return { entries: untar(tar).length };
     },
+    ping: () => ({}),
     "exec.run": (params) => {
+      // The claim's own question after a dead connection: when the machine's first program and one now started, in ticks.
+      if (params.argv?.[2]?.includes("/proc/1/stat")) return { exitCode: 0, stdout: b64(Buffer.from(`100 ${100 + Math.round(computer.upMs / 10)}\n`)), stderr: "", timedOut: false, truncated: false };
       const ran = options.exec?.(params) ?? { exitCode: 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0), timedOut: false, truncated: false };
       return { ...ran, stdout: b64(ran.stdout), stderr: b64(ran.stderr) };
     },
@@ -132,6 +137,8 @@ export function fakeComputer(root, options = {}) {
       },
       close() {},
     },
+    /** How long the machine has been up, in ms: a test sets a small one for a machine that started again. */
+    upMs: 86_400_000,
     /** A test's answers in place of a method's: overrides[method] = (params) => value, or { result } to answer as is. */
     overrides: {},
     async readBack() {

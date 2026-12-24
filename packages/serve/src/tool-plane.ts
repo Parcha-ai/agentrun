@@ -28,6 +28,7 @@ import { blurbOf, isAskable, isTableTool, tableTools } from "./tool-list.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { decisionKeysOf, jevWebWhy, PARALLEL_KEY_ENV } from "./decisions.js";
 import { pageGuardFrom, webJevOff } from "./env-switch.js";
+import type { RunLaunch } from "./run-launch.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import type { InputIssue } from "./errors.js";
 import type { Settings } from "./store/index.js";
@@ -106,9 +107,9 @@ const withoutOwnPermission = (name: string, settings: ToolSettingsMap): ToolSett
  *  `tools_search`, `tools_call` and `codemode` (runner/meta-tools.ts): set to deny, one is not offered to a run. */
 export const SERVE_OWN_TOOLS: readonly string[] = ["learned_workflow", ...META_TOOLS];
 /** A computer kind's tools, one settings key per kind, as `browser` holds the browser's family: every desktop tool is
- *  held to `desktop`, every phone tool to `phone` (the kernel registry's definitions name the key; tool-gate.ts
+ *  held to `desktop`, phone tools to `phone`, Wasm to `embedded` (the kernel registry's definitions name the key; tool-gate.ts
  *  settingsKeyOf reads it there). Allowed by default like a table tool; allow or deny. */
-export const KIND_KEYS: readonly string[] = ["desktop", "phone"];
+export const KIND_KEYS: readonly string[] = ["desktop", "phone", "embedded"];
 /** A decision provider's settings key, its bare id (decisions.ts' providers: Jev, Parallel, OpenRouter's Decisions
  *  models): what an agent's learned workflow's decision nodes may ask (learned-workflow.ts, LS-07), and whose keys the
  *  runner hands its claim. Allowed by default; allow or deny. A workflow agent's own decisions read no setting of it. */
@@ -543,8 +544,9 @@ export const TOOL_PLANE_ENV = "AGENTRUN_SERVE_TOOL_PLANE";
 
 /** The Plane of a run of `tooling`, in the server's `env` (with its secrets) under its `settings`. `run`: the Plane a
  *  run's process is handed, where a capability set to deny resolves as under ask (the provider a held call would use),
- *  since the gate refuses its calls while it is denied; else the one shown and checked, where it resolves denied. */
-export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: ToolSettingsMap, { capped = false, run = false }: { capped?: boolean; run?: boolean } = {}): Plane {
+ *  since the gate refuses its calls while it is denied; else the one shown and checked, where it resolves denied.
+ *  `hostLogin`: a run on a model login its host supplies (model-access.ts), whose web tools never have Jev rank or pick. */
+export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: ToolSettingsMap, { capped = false, run = false, hostLogin = false }: { capped?: boolean; run?: boolean; hostLogin?: boolean } = {}): Plane {
   const harness = tooling.harness ?? DEFAULT_HARNESS;
   // A workflow's model nodes may each run on another tier's model, and a native search asks one model's provider: a
   // workflow's search resolves with no model (keyless Firecrawl, or Parallel where picked), never on a model a node may not use.
@@ -562,9 +564,16 @@ export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: Too
   // another harness, whose agent searches with its own tool, a learned workflow's call node (learned-workflow.ts).
   if (plane.web_search === "native" && model) plane.model = model;
   // Browser computers supply reads even on a plane with no explicit browser tool.
-  const off = agentJevOff(tooling.overrides) || webJevOff(env);
+  const off = hostLogin || agentJevOff(tooling.overrides) || webJevOff(env);
   return withJevSwitch(plane, env, off && (tooling.browserComputer === true || hasPageTools(plane)));
 }
+
+/** Why Jev ranks and picks nothing for the web tools of the run `launch` started, where it is the run's model login that
+ *  says so (a run read's `web_ranking`); undefined for any other run, whose agent's `jev` or whose server says it. */
+export const webRankingOf = (launch: Pick<RunLaunch, "modelAccess" | "plane"> | undefined): { enabled: false; reason: "host_login"; message: string } | undefined =>
+  launch?.modelAccess && launch.plane && hasPageTools(launch.plane)
+    ? { enabled: false, reason: "host_login", message: "This run is on a model login its host supplies, so no model on this server's key ranks its search results or picks passages of its pages, whatever its agent's tool settings say. The page safety check still runs where this server has it on." }
+    : undefined;
 
 const hasPageTools = (plane: Plane) => plane.web_search !== undefined || plane.web_fetch !== undefined || plane.browser !== undefined;
 
@@ -692,14 +701,15 @@ export const fetchChainOf = (resolved: string | undefined): readonly FetchProvid
 /** The resolutions of each web tool its run's Web runs, where Jev ranks a search's results: the chains' own. */
 const WEB_RUNS: Readonly<Record<"web_search" | "web_fetch", readonly string[]>> = { web_search: Object.keys(SEARCH_CHAINS), web_fetch: Object.keys(FETCH_CHAINS) };
 /** Whether a run on `harness` is handed TypeSafe's key for its web tools (decisions.ts DecisionNeeds.jevWeb): one of
- *  them is served by its own Web (web-run.ts webOf), and Jev is turned off neither by the plane (the server's switch at
- *  launch, planeFor) nor in `env` (AGENTRUN_WEB_JEV_OFF: a runner's own switch adds "off", never removes it).
+ *  them is served by its own Web (web-run.ts webOf). A plane with Jev off is handed it too, for the page check: it
+ *  ranks nothing (web-run.ts jevWebOf). With Jev off, by the plane or by AGENTRUN_WEB_JEV_OFF, it is handed only while the
+ *  page guard runs.
  *  web_fetch always is where it runs; web_search is where it resolves to Parallel or a keyless provider, or to native
  *  where that is the model provider's hosted search (pi's), never a harness's own search inside its CLI (codex's,
  *  claude-agent's: its facts' webSearch), where no Jev call can happen. Browser tools and browser computers also
  *  use the run's Web when the page guard is enabled. */
 export const handsJevWeb = (plane: Plane, env: NodeJS.ProcessEnv, harness: string | undefined, browserComputer = false): boolean =>
-  plane.jev !== "off" && !webJevOff(env) && (searchesOwn(plane.web_search ?? "", tableFactsOf(env, harness)) || WEB_RUNS.web_fetch.includes(plane.web_fetch ?? "")
+  ((plane.jev !== "off" && !webJevOff(env)) || pageGuardFrom(env).mode !== "off") && (searchesOwn(plane.web_search ?? "", tableFactsOf(env, harness)) || WEB_RUNS.web_fetch.includes(plane.web_fetch ?? "")
     || ((browserComputer || isVendor(plane.browser)) && pageGuardFrom(env).mode !== "off"));
 
 /** The issues of `value` as a settings map, its fields under `at` (none: a body's own): each settings key (a tool of the

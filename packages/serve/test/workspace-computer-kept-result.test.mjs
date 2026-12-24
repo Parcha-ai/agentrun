@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
+import { KEPT_METHODS } from "../dist/workspace/computer-kept.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { leaveComputer } from "../dist/workspace/computer-left.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -137,7 +138,7 @@ for (const [name, owner, rejectRestore, reason] of [
 }
 
 for (const [name, options, replaced] of [
-  ["clock fails before taking", { row: other, clockFails: true }, plain],
+  ["clock fails before taking", { row: other, clockFails: true, unswept: true }, plain],
   ["clock fails on an ending row", { row: { ending: true }, clockFails: true }, { ...plain, lapsed: true }],
   ["time is up", { row: { until: now } }, { ...plain, lapsed: true }],
   ["time alone does not prove replacement", { row: { until: now }, journal: false }, undefined],
@@ -145,7 +146,8 @@ for (const [name, options, replaced] of [
   test(name, async (t) => {
     const { result, events, row } = await resume(t, options);
     const phase = replaced ? { ...ready, replaced } : ready;
-    assert.deepEqual(events, ["list", "connect new", JSON.stringify(phase)]);
+    // A row never marked taking may still be taken by a later claim, so nothing older is listed to delete.
+    assert.deepEqual(events, [...(options.unswept ? [] : ["list"]), "connect new", JSON.stringify(phase)]);
     assert.equal(row(), JSON.stringify({ ...kept, ...options.row }));
     assert.deepEqual(result.replaced, replaced);
     await result.release();
@@ -173,7 +175,7 @@ test("a failed local return falls back to the parked computer with its epoch and
   assert.equal(result.replaced, undefined);
   assert.equal(row(), undefined);
   assert.equal(await result.park("answer"), true);
-  assert.equal(row(), JSON.stringify({ ...kept, until: now + 600_000, disk }));
+  assert.equal(row(), JSON.stringify({ ...kept, until: now + 600_000, disk, daemon: "0", methods: KEPT_METHODS }));
 });
 
 // No journal or listing corroborates a previous launch. The receipt drives

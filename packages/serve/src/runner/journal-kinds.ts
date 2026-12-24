@@ -8,13 +8,32 @@
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
 import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
 
 /** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
  *  person's command), `{busy: false}` once nothing has worked for the pane's settle time. The run's view reads the newest
  *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
 export const PANE_TURN = "agentrun.pane.turn";
+
+/** A CLI run's turn is over and the run holds for a client attached to its session (adapter-loop.ts holdForClients): written
+ *  once as the hold starts, on the root, never for a run no client holds, and never before a client's first message. The run's
+ *  view serves the turn's answer as its result while no turn started and no end came since (store-view.ts). Data only
+ *  (`{at}`): neither a call nor a message, so readers pass over it. */
+export const HOLD_TURN = "agentrun.turn.held";
+
+/** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
+ *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
+ *  is told these, never the disk's files again, so nothing written there after its start reaches it. */
+export const PANE_LAYERS = "agentrun.pane.layers";
+
+/** A claim of an open-egress pane whose start could not read a workspace disk instruction layer, or not in time, or
+ *  could not read a key granted to its agent to cut from them (pane-loop.ts): `{unread, keys?}`, the folders and the keys
+ *  it missed. The pane keeps no layers and starts no CLI on that claim; its count bounds the claims handed back so
+ *  (LAYER_READ_RETRIES). */
+export const PANE_LAYERS_UNREAD = "agentrun.pane.layers_unread";
 
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
@@ -57,6 +76,10 @@ export const KINDS = {
   answer: "agentrun.answer",
   /** On the root conversation: a CLI adapter's session key and the conversation that holds its resume log. */
   sessionKey: "agentrun.session.key",
+  /** On the root conversation: a sub-agent a CLI harness started itself (ChildData), as it started and at each change of
+   *  its state, its newest entry standing. Its own messages and calls are entries of its own conversation, which this
+   *  names, so nothing it says or does reads as the run's own. Neither a call nor a message: the reader passes over it. */
+  child: "agentrun.child",
   /** The loop's end commit: how the run ended (ended, stopped, failed). Its commit carries the run row's patch and any
    *  command it takes; neither a call nor a message, so the reader passes over it. */
   end: "agentrun.end",
@@ -254,12 +277,19 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number } };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
    *  run's pause. */
   readonly node?: string | null;
+}
+
+/** A sub-agent of a CLI harness's own on the run's record (KINDS.child): the harness's id for it, the run's conversation
+ *  that holds what it said and did, and what the harness said of it (ChildEvent). */
+export interface ChildData extends Omit<ChildEvent, "type"> {
+  readonly conversation: number;
+  readonly at?: number;
 }
 
 export interface CallStartData {
@@ -347,7 +377,14 @@ export interface TurnRecordData {
    *  them. Absent otherwise. */
   readonly outputTokens?: number;
   readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
+  /** Where the plan the turn's model requests ran on stands, when its adapter's turn_end said (a run on its host's model
+   *  login): what the run's read serves as `plan_limit`. */
+  readonly planLimit?: PlanLimit;
 }
+
+/** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */
+export const planLimitNowOf = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): PlanLimit | undefined =>
+  (entries.findLast((entry) => entry.kind === KINDS.turnEnd && (entry.data as TurnRecordData | undefined)?.planLimit !== undefined)?.data as TurnRecordData | undefined)?.planLimit;
 
 export interface MessageData {
   readonly role: MessageRole;
@@ -373,6 +410,8 @@ export type ApprovalPrice = number | "not metered" | "priced by usage";
 export interface AskData {
   readonly callId: string;
   readonly tool: string;
+  /** The sub-agent whose call it is, by its harness's id for it; absent, the run's own. */
+  readonly conversation?: string;
   /** The call's input as the gate saw it; null when it had none. */
   readonly args?: unknown;
   /** Why a call its setting allows asks a person anyway (a tool's own ask, tools.ts ToolEntry.asks): the gate's alone,
@@ -569,3 +608,7 @@ export interface SessionKeyData {
 
 /** The session a workflow's model requests are booked under, in its run's journal. */
 export const WORKFLOW_SESSION = "workflow";
+
+/** The phase row (HOST_PHASE) a run's loop writes, just before the end of a turn that ended interrupted, when its attached
+ *  clients hold it (an Esc): until the next turn starts the run reads between turns (store-view heldForClients). */
+export const HELD_FOR_CLIENTS = "Held for its terminal: the turn was stopped";

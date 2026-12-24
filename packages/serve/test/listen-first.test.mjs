@@ -140,6 +140,94 @@ test("GET /v2/health's spec takes the warming answer: status warming, the store 
   assert.ok(schema.properties.checks.properties.store.enum.includes("opening"), JSON.stringify(schema));
 });
 
+test("after a standby takes over, a held read keeps its place until its answer ends, one still queued at its bound is answered 503 to send again, and health is answered at once, never queued behind held requests", async (t) => {
+  const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
+  const data = mkdtempSync(join(tmpdir(), "serve-hold-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+  // One read answered at a time, each keeping its place until its answer ends (2.5 s here): the second and third are
+  // still queued at their 1.5 s bound.
+  const server = await listenFirst({ host: "127.0.0.1", port, data, env: {}, hold: { ms: 1_500, max: 10, release: 1 } });
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  standBy(server);
+  const order = [];
+  const get = (path) => fetch(`http://127.0.0.1:${port}${path}`).then(async (res) => {
+    order.push(`${path} ${res.status}`);
+    return { status: res.status, retryAfter: res.headers.get("retry-after"), body: await res.json() };
+  });
+  const held = [1, 2, 3].map((n) => get(`/v2/agents?n=${n}`));
+  for (let connections = 0; connections < 3; await new Promise((resolve) => setTimeout(resolve, 20))) connections = await new Promise((resolve) => server.getConnections((_, n) => resolve(n)));
+  takeOver(server, (req, res) => {
+    const answer = () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ path: req.url })); };
+    // Health at once; a read takes 2.5 s, past the others' bound.
+    if (req.url === "/v2/health") return answer();
+    setTimeout(answer, 2_500);
+  }, () => {});
+  const health = await get("/v2/health");
+  const answers = await Promise.all(held);
+  assert.equal(health.status, 200);
+  assert.equal(order[0], "/v2/health 200", `health is answered before any held request: ${order.join(", ")}`);
+  assert.deepEqual(answers.map((a) => a.status), [200, 503, 503], "the first read holds its place until it is answered; the others reach their bound queued");
+  assert.equal(answers[2].retryAfter, "1");
+  assert.equal(answers[2].body.error.code, "unavailable");
+  assert.equal(answers[2].body.error.retryable, true);
+});
+
+test("a request held behind another caller's is served as its own at the takeover: never in that caller's workspace or account, which it would read, write and keep its idempotent answer in", async (t) => {
+  const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
+  const { accountNow, inWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
+  const data = mkdtempSync(join(tmpdir(), "serve-hold-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+  // One place: each request is handed over by the end of the read before it, whose answer was written in its workspace.
+  const server = await listenFirst({ host: "127.0.0.1", port, data, env: {}, hold: { ms: 20_000, max: 10, release: 1 } });
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  standBy(server);
+  const answers = [];
+  for (const [path, method, workspace] of [["/v2/agents", "GET", "one"], ["/v2/files", "POST"], ["/v2/runs", "GET", "two"], ["/v2/agents", "GET"]]) {
+    const held = new Promise((resolve) => server.once("request", () => resolve()));
+    const headers = workspace ? { "agentrun-workspace": workspace, "agentrun-account": `${workspace}-account` } : {};
+    answers.push(fetch(`http://127.0.0.1:${port}${path}`, { method, headers }).then((res) => res.json()));
+    await held;
+  }
+  takeOver(server, (req, res) => {
+    // As the server's own listener does: a request that names no workspace enters none.
+    const seen = () => ({ workspace: workspaceNow() ?? null, account: accountNow() ?? null });
+    void inWorkspace(req.headers["agentrun-workspace"], async () => {
+      const before = seen();
+      await new Promise((resolve) => setImmediate(resolve));
+      res.end(JSON.stringify(before));
+    }, req.headers["agentrun-account"]);
+  }, () => {});
+  assert.deepEqual(await Promise.all(answers), [
+    { workspace: "one", account: "one-account" },
+    { workspace: null, account: null },
+    { workspace: "two", account: "two-account" },
+    { workspace: null, account: null },
+  ]);
+});
+
+test("a held request whose target is no URL (GET //[) goes to the server's handler at the takeover, as the requests held beside it do: it never ends the start", async (t) => {
+  const { listenFirst, standBy, takeOver } = await import("../dist/listen-first.js");
+  const data = mkdtempSync(join(tmpdir(), "serve-hold-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const port = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+  const server = await listenFirst({ host: "127.0.0.1", port, data, env: {}, hold: { ms: 20_000, max: 10, release: 1 } });
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  standBy(server);
+  // fetch sends no such target: each request is written to a socket of its own, held before the next is sent.
+  const answers = [];
+  for (const target of ["//[", "/v2/agents", "//[", "/v2/runs"]) {
+    const held = new Promise((resolve) => server.once("request", () => resolve()));
+    const socket = connect(port, "127.0.0.1");
+    answers.push(new Promise((resolve, reject) => { let text = ""; socket.on("data", (chunk) => (text += chunk)).on("end", () => resolve(text.split("\r\n")[0])).on("error", reject); }));
+    socket.write(`GET ${target} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n`);
+    await held;
+  }
+  takeOver(server, (req, res) => { res.writeHead(req.url === "//[" ? 400 : 200); res.end(); }, () => {});
+  assert.deepEqual(await Promise.all(answers), ["HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK"]);
+});
+
 test("a server on every address is reached from another machine at this machine's IPv4 addresses: not loopback, link-local, IPv6 or a container bridge, not in a container, not on one address", async () => {
   const { elsewhereOf } = await import("../dist/listen-first.js");
   const interfaces = {

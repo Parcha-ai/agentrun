@@ -12,9 +12,8 @@
 //   - signals: to its own processes alone, held by the kernel: a uid of its own (tier A) or Landlock's signal scope (tier
 //     B, Linux 6.12). The jail refuses to start a CLI where neither holds.
 //
-// Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where the host can't give it (no Landlock, or
-// neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root, or root's group) the CLI runs
-// without it, keeping its assigned account if any, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
+// Shared runners require a working tier for this CLI. Only an owner-only server may run without it when the host
+// lacks support, keeping its assigned account if any and logging `pane_isolation: none` with the jail's words. Any other failure
 // of the jail fails the pane. What holds either way: the CLI's environment is the driver's names alone, with none of the
 // runner's keys in it, its stdio three pipes, and every method a client sends screened before the CLI sees it. Without
 // the jail that is all: as the runner's user, the CLI can still read the runner's keys (its /proc environ, its files).
@@ -27,6 +26,7 @@
 // listening on loopback (agy's language server) names how many sockets it listens on (`listens`): the jail
 // makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
 // pane_listen.go).
+import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
@@ -48,6 +48,16 @@ export type PaneIsolation =
   | { readonly tier: "A" | "A+B"; readonly uid: number }
   | { readonly tier: "B"; readonly uid?: never }
   | { readonly tier: "none"; readonly uid?: never; readonly why: string; readonly network?: PaneNetwork };
+
+/** Check the tier the CLI can actually use. A dedicated account or a network rule alone does not confine files.
+ *  Read the server's current facts on every start, including later terminals of an existing pane. */
+export async function checkPaneFiles(isolation: PaneIsolation, serverFacts: (() => ServesOthersFacts) | undefined): Promise<void> {
+  if (isolation.tier !== "none") return;
+  const facts = serverFacts?.();
+  if (!facts || await servesOthers(facts)) {
+    throw new Error("This pane needs filesystem isolation. Use a runner with a working agentrun-jail for this CLI.");
+  }
+}
 
 /** The line a runner logs for a pane's isolation. */
 export const paneIsolationLine = (isolation: PaneIsolation): string => {

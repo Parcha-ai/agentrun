@@ -33,7 +33,7 @@ import { cost, runEnded, soFar, when, runTitle } from "@/lib/format";
 import { isPersonWaitStatus, isQueuedOrWorking } from "@/lib/run-status";
 import { waitingOf } from "@/lib/learning";
 import { appendRuns } from "@/lib/idempotency";
-import { freeRequestsNote, harnessDefault, type HarnessInfo, modelLabel, NO_MODEL_YET } from "@/lib/models";
+import { freeRequestsNote, harnessDefault, nativeEffortChoices, type HarnessInfo, modelLabel, NO_MODEL_YET } from "@/lib/models";
 import { RunBar } from "@/components/RunBar";
 import { runsHere } from "@/lib/runHere";
 import { placeLabel, type Places } from "@/lib/place";
@@ -167,6 +167,7 @@ function AgentDetail({ agent, onAgent, onSignInsAgent, reread, onChanged, poll, 
   const { native, refresh: refreshNative } = useNativeReadiness(agent, v2);
   const workflow = agent.kind === "workflow";
   // A workflow revision has no harness, model or thinking of its own (the server refuses them beside a workflow).
+  const runEfforts = workflow ? efforts : nativeEffortChoices(harnesses, d.harness, d.model, efforts);
   // The model as a person reads it (the gateway's routing prefix off, the full id in a title): its own, else the default
   // the server names for this harness (capabilities' harnesses[].default_model), else none yet.
   const fallback = harnessDefault(d.harness ?? "pi", harnesses);
@@ -298,7 +299,7 @@ function AgentDetail({ agent, onAgent, onSignInsAgent, reread, onChanged, poll, 
         <section ref={workspaceScroll} className={editing ? "flex min-h-0 flex-1 flex-col" : "scroll-quiet min-w-0 lg:-ml-1 lg:-mr-4 lg:min-h-0 lg:overflow-y-auto lg:overflow-x-hidden lg:pb-6 lg:pl-1 lg:pr-2.5"} aria-label="Agent workspace">
           {/* Run it here: type, Run, and the run's page opens. Handing it to a coding agent and the API playground are the
               run box's second line. */}
-          {!editing && runHere && <div className="mb-6" data-run-here><RunBar className="border-b-0 px-0 py-0 max-sm:py-0 md:px-0" agent={agent} efforts={efforts} v2={v2} go={go} blocked={offText} limits={limits} {...(upload ? { upload } : {})}
+          {!editing && runHere && <div className="mb-6" data-run-here><RunBar className="border-b-0 px-0 py-0 max-sm:py-0 md:px-0" agent={agent} efforts={runEfforts} v2={v2} go={go} blocked={offText} limits={limits} {...(upload ? { upload } : {})}
             freeNote={workflow ? null : freeRequestsNote(d.model ?? fallback, d.harness ?? "pi", harnesses, limits?.free_model_requests)} playgroundHref={`#/playground?agent=${encodeURIComponent(agent.agent_id)}`} /></div>}
           {!editing && <Tabs id="agent-views" label="Agent views" value={at.id} onChange={(value) => go(agentHash(agent.agent_id, value))} tabs={tabs.map((t) => ({ id: t.id, label: <>{t.label}{t.id === "learning" && <WaitingCount n={itemsWaiting} className="ml-1.5" />}</> }))} className="mb-5 overflow-x-auto px-0 md:px-0" />}
           <div {...(editing ? { role: "region", "aria-label": "Agent settings" } : { ...tabPanelProps("agent-views", at.id), "aria-label": waiting ? undefined : at.label })} className={editing ? "min-h-0 flex-1" : undefined}>
@@ -374,9 +375,13 @@ type RunHistory = {
   refresh: () => void; loadMore: () => void; reloadLatest: (() => void) | null;
 };
 
+/** The most pages one refresh reads. */
+const REFRESH_READS = 100;
+
 /** Refresh through the oldest loaded run or past its start time if it was archived. Both current and legacy servers
  * order by start time descending, but use different tie-breakers; don't infer equal-time order from run ids. Bound
- * ambiguous refreshes to the loaded pages plus one shift page, preserving the snapshot until explicit recovery. */
+ * ambiguous refreshes to the loaded runs plus one shift page, counted in runs since a page can hold fewer than its limit
+ * while more follow (and in reads, should they come back empty), preserving the snapshot until explicit recovery. */
 function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>, poll: () => Promise<unknown>): RunHistory {
   const [runs, setRuns] = useState<Run[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -386,7 +391,6 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
   const [limited, setLimited] = useState(false);
   const asked = useRef(0);
   const shown = useRef<Run[]>([]);
-  const pages = useRef(0);
   const busy = useRef(false);
   const read = async (after: string | null, metadata = false, reset = false, background = false) => {
     if (busy.current) return;
@@ -399,11 +403,11 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
       let loaded: Run[] = [];
       const boundary = after || reset ? undefined : shown.current.at(-1);
       const oldestAt = boundary ? Date.parse(boundary.created_at) : NaN;
-      const budget = pages.current + 1;
+      let widest = 0;
       let reached = false;
       const visited = new Set<string | null>();
       do {
-        if (visited.size >= budget) {
+        if (visited.size && (loaded.length >= shown.current.length + widest || visited.size >= REFRESH_READS)) {
           setLimited(true);
           setError({ title: "Run history could not be refreshed.", why: "Previous runs are still shown. The run list changed too much to refresh them safely.", next: "Try again, or reload the latest runs to reset the loaded history." });
           return;
@@ -412,12 +416,12 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
         visited.add(next);
         const page = await v2.listAgentRuns(agent.agent_id, 50, next, !!agent.archived_at);
         if (n !== asked.current) return;
+        widest = Math.max(widest, page.runs.length);
         loaded = appendRuns(loaded, page.runs); next = page.next_cursor;
         reached ||= page.runs.some((run) => run.run_id === boundary?.run_id || Date.parse(run.created_at) < oldestAt);
       } while (!after && next && boundary && !reached);
       if (n === asked.current) {
         shown.current = after ? appendRuns(shown.current, loaded) : loaded;
-        pages.current = after ? pages.current + 1 : visited.size;
         setRuns(shown.current); setCursor(next); setError(null); setLimited(false);
       }
     } catch (e) { if (n === asked.current) setError(problem(e, after ? "more runs" : "the runs")); }
@@ -427,7 +431,7 @@ function useRunHistory(agent: Agent, v2: Client, reread: () => Promise<unknown>,
     }
   };
   useEffect(() => {
-    busy.current = false; shown.current = []; pages.current = 0; setRuns(null); setCursor(null); setError(null); setLimited(false);
+    busy.current = false; shown.current = []; setRuns(null); setCursor(null); setError(null); setLimited(false);
     void read(null);
     const refreshVisible = () => { if (!document.hidden) void read(null, true, false, true); };
     window.addEventListener("focus", refreshVisible);

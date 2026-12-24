@@ -227,26 +227,29 @@ test("pane waits watch socket close then end before lookup and also stop at shut
   const waits = [];
   const atLookup = [];
   const { paneUpgrade } = attachUpgradeRoutes({
-    stopping, bearer: () => true, workspaceRequired: () => false,
+    stopping, bearer: () => true, serverToken: () => true, workspaceRequired: () => false,
+    panes: () => true, harnessOff: async () => undefined, callerRefused: () => false, member: () => false, messageGate: async () => undefined,
     pane(_id, _cli, signal) {
       atLookup.push(sockets[waits.length].eventNames());
       waits.push(signal);
       return Promise.resolve(undefined);
     },
   });
-  const path = "/v2/runs/desk/attach/pi";
+  const path = "/v2/runs/desk/attach/codex";
   const refused = new EventEmitter();
-  paneUpgrade({ headers: {} }, refused, Buffer.alloc(0), path, [path, "", "pi"], (status) => {
+  paneUpgrade({ headers: {} }, refused, Buffer.alloc(0), path, [path, "", "codex"], (status) => {
     assert.equal(status, "404 Not Found");
   });
   assert.deepEqual(refused.eventNames(), []);
   const answers = sockets.map((socket) => {
     const req = Object.assign(new EventEmitter(), { headers: {} });
     const denied = Promise.withResolvers();
-    paneUpgrade(req, socket, Buffer.alloc(0), path, [path, "desk", "pi"], denied.resolve);
+    paneUpgrade(req, socket, Buffer.alloc(0), path, [path, "desk", "codex"], denied.resolve);
     req.emit("close");
     return denied.promise;
   });
+  // Past the route's checks, the harnesses offered among them (an await), to the lookup.
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(atLookup, sockets.map(() => ["close", "end"]));
   assert.deepEqual(waits.map((s) => s.aborted), [false, false, false]);
   sockets[0].emit("close");

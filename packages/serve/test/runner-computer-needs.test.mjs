@@ -221,7 +221,8 @@ for (const [computer, what] of [[{ kind: "none", needs: MEDIA }, "none"], [{ kin
     const served = await run.served();
     assert.equal(served.error.code, "run_failed", JSON.stringify(served.error));
     assert.equal(served.error.message.startsWith(`This agent needs chrome, ffmpeg, ffprobe, and hyperframes in a sandbox (computer.needs), and its computer is ${what}, which is not checked for them, so nothing ran. `), true, served.error.message);
-    assert.match(served.error.message, /AGENTRUN_DOCKER_IMAGE/);
+    assert.match(served.error.message, /so nothing ran\. Make its computer a sandbox that has them, or take them out of computer\.needs\./);
+    assert.doesNotMatch(served.error.message, /AGENTRUN_/, "no server setting");
     assert.deepEqual(run.docker.made, [], "nothing was started");
   });
 }

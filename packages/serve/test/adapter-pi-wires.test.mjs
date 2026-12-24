@@ -225,3 +225,22 @@ test("particle-1 through serve's gateway takes its tools as text, so a tool's sh
   assert.match(JSON.stringify(after.requests[1].body), /<function_results>[\s\S]*image made/, "the tool's result went back as text");
   assert.ok((await bookedUsd(after.store)) > 0, "booked on the run's ledger");
 });
+
+test("a bounded catalog cursor reaches the gateway through pi without the conflicting pattern", async (t) => {
+  const gateway = await startFauxGateway({ usage: { input: 10, output: 2 } });
+  t.after(() => gateway.close());
+  const route = await routeOf(undefined, SOURCES.gateway.env(gateway.url), "default", PI_WIRES);
+  const name = "monid__example__videos__search";
+  const cursor = { type: "string", pattern: "^ct2_[A-Za-z0-9_-]{100,}$", minLength: 1, maxLength: 32768 };
+  const specOf = () => (claim, run) => {
+    const spec = specOn(route)(claim, run);
+    spec.session.tools.push({ name, description: "Search", replay: "never", call: assert.fail,
+      inputSchema: { type: "object", properties: { page_token: cursor } } });
+    return spec;
+  };
+  const { row } = await capRun(t, { specOf, runCap: { capUsd: () => undefined, modelOf: () => undefined } });
+  assert.equal(row.state, "ended");
+  const tool = gateway.requests[0].body.tools.find((one) => one.name === name);
+  assert.deepEqual(tool.parameters.properties.page_token, { type: "string", minLength: 1, maxLength: 32768 });
+  assert.equal(cursor.pattern, "^ct2_[A-Za-z0-9_-]{100,}$");
+});

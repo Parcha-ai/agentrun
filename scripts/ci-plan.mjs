@@ -17,6 +17,7 @@
 //   node scripts/ci-plan.mjs [--pool <name>]   prints the test shards and their modelled seconds
 import { existsSync, globSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { npmSpawnSync } from './npm-command.mjs';
 
@@ -272,7 +273,8 @@ export function testShards(root, { config, timings, affected } = {}) {
   const pinned = new Set();
   for (const [pool, { suites }] of Object.entries(byPool)) if (config.pools[pool].suites) for (const suite of suites) for (const file of suite.files) pinned.add(pathOf(suite, file));
   for (const [pool, entry] of Object.entries(byPool)) {
-    if (config.pools[pool].suites) continue;
+    // A pull request rarely starts the lean pool, so its affected pool runs a picked file that pool pins.
+    if (config.pools[pool].suites || (affected && config.pools[pool].affected)) continue;
     entry.suites = entry.suites.map((suite) => (suite.whole ? suite : { ...suite, files: suite.files.filter((file) => !pinned.has(pathOf(suite, file))) })).filter((suite) => suite.whole || suite.files.length);
   }
   const shards = {};
@@ -288,9 +290,31 @@ export function testShards(root, { config, timings, affected } = {}) {
   return shards;
 }
 
-/** The test job's matrix before release-only exclusions. The lean pool runs in test-lean. */
-export function testMatrix(shards) {
-  return ['checks', 'packages', 'source', ...Object.keys(shards).filter((name) => shards[name].pool !== 'lean')];
+/** The test job's matrix before release-only exclusions: the checks, the package `consumers`, and every shard but the lean
+ *  pool's, which run in test-lean. */
+export function testMatrix(shards, consumers = ['packages', 'source']) {
+  return ['checks', ...consumers, ...Object.keys(shards).filter((name) => shards[name].pool !== 'lean')];
+}
+
+/** The Postgres job's jobs when it runs every file, and the most it is given. */
+export const PG_SHARDS = 6;
+
+/** Every serve test file that opens the store (packages/serve/scripts/test-pg-files.mjs), from the root; none without serve. */
+export async function pgTests(root) {
+  if (!existsSync(join(root, 'packages', 'serve', 'scripts', 'test-pg-files.mjs'))) return [];
+  const { pgTestFiles } = await import(pathToFileURL(join(root, 'packages', 'serve', 'scripts', 'test-pg-files.mjs')));
+  return pgTestFiles(join(root, 'packages', 'serve')).map((file) => `packages/serve/${file}`);
+}
+
+/** The Postgres job's matrix, `<k>/<n>` per job: PG_SHARDS shares of every file, or enough for `picked` at about a minute of
+ *  tests each (four files at once, about 2.7 of them on the runner's 4 CPUs), and none for no file. */
+export function pgShares({ picked, timings } = {}) {
+  let n = PG_SHARDS;
+  if (picked) {
+    const total = picked.reduce((sum, file) => sum + (timings.files[file] ?? DEFAULT_FILE_SECONDS), 0);
+    n = Math.min(PG_SHARDS, picked.length, Math.max(1, Math.round(total / 2.7 / 60)));
+  }
+  return Array.from({ length: n }, (_, index) => `${index + 1}/${n}`);
 }
 
 /** The commands that run `units` of `suites`: one per suite, its files together, in suite order; type-checks first. */

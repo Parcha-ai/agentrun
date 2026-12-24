@@ -109,14 +109,14 @@ export function mcpServerName(announces: AcpAnnounces | undefined, tie?: string)
   return namedPerStart(announces, tie) ? `ar${randomBytes(3).toString("hex")}` : MCP_SERVER;
 }
 
-/** Whether a recipe gives our MCP server a name of each start's own (mcpServerName): one that declares the title tie
- *  (`tie`, quirks.permissionTie: the tie answers a request for one of our tools' calls without the host's gate, so
- *  another server must never pass for ours), whose prefix joins by one character (joinsByOne) or that reads the
- *  server's name from a field (namesServer). A title an earlier start's agent wrote names the server that start was
- *  given, which this one's may not be: a run keeps one name only under a recipe that lists mcpConfigs, and even then a
- *  name a config declared is refused and minted afresh (server-name.ts). */
+/** Whether a recipe gives our MCP server a name of each start's own (mcpServerName): one that declares a tie (`tie`,
+ *  quirks.permissionTie, by title or by toolCallId: the tie answers a request for one of our tools' calls without the
+ *  host's gate, so another server must never pass for ours), whose prefix joins by one character (joinsByOne) or that
+ *  reads the server's name from a field (namesServer). A title an earlier start's agent wrote names the server that
+ *  start was given, which this one's may not be: a run keeps one name only under a recipe that lists mcpConfigs, and
+ *  even then a name a config declared is refused and minted afresh (server-name.ts). */
 export function namedPerStart(announces: AcpAnnounces | undefined, tie?: string): boolean {
-  return tie === "title" || joinsByOne(announces) || namesServer(announces);
+  return tie !== undefined || joinsByOne(announces) || namesServer(announces);
 }
 
 /** The most characters a tool's name may hold where the agent names it (agy's, as the model APIs' tool names: 64). */
@@ -192,9 +192,9 @@ export function declaresProperty(schema: unknown, name: string): boolean {
  *  - `server`: the MCP server's name, which must be ours: the name of each start's own (mcpServerName), never
  *    `agentrun`, which a second server could be named too.
  *  - `prefix`: without `server`, what comes before our tool's name in `tool` (default `agentrun__`; agy's
- *    `mcp_agentrun_`). It names our server (ANNOUNCES_PREFIX), so a name without it is never ours. One that joins our
- *    server's name to the tool's with one `_` or `-` gives the server a name of each start's own (mcpServerName), which
- *    the prefix then reads (announcesAt).
+ *    `mcp_agentrun_`; Muse's `mcp__agentrun__`). It names our server (ANNOUNCES_PREFIX), so a name without it is never
+ *    ours. One that joins our server's name to the tool's with one `_` or `-` gives the server a name of each start's
+ *    own (mcpServerName), which the prefix then reads (announcesAt).
  *  - `args`: the call's arguments (default `rawInput`).
  *  - `extras`: fields the agent writes beside the call's arguments that the MCP call never carries (agy's
  *    `toolSummary`, its model's line about the call), left out before the arguments are matched when they hold text,
@@ -212,9 +212,9 @@ export interface AcpAnnounces {
  *  any key but those of AcpAnnounces). */
 export type StartAnnounces = AcpAnnounces & { readonly named?: string };
 
-/** The prefix a recipe's announces.prefix may be: our server's name, with at most one word and a `_` or `-` before it,
- *  and one or two `_` or `-` after it (`agentrun__`, `mcp_agentrun_`). */
-export const ANNOUNCES_PREFIX = new RegExp(`^(?:[A-Za-z0-9]+[_-])?${MCP_SERVER}[_-]{1,2}$`);
+/** The prefix a recipe's announces.prefix may be: our server's name, with at most one word and one or two `_` or `-`
+ *  before it, and one or two `_` or `-` after it (`agentrun__`, `mcp_agentrun_`, Muse's `mcp__agentrun__`). */
+export const ANNOUNCES_PREFIX = new RegExp(`^(?:[A-Za-z0-9]+[_-]{1,2})?${MCP_SERVER}[_-]{1,2}$`);
 
 /** A field name announces.extras may list. */
 export const ANNOUNCES_EXTRA = /^[A-Za-z_$][\w$-]*$/;
@@ -302,14 +302,16 @@ export interface AcpCallUpdate {
 const hasEffects = (kind: unknown): boolean => typeof kind === "string" && NATIVE_EFFECT_KINDS.has(kind);
 
 /** The agent's tool_call `update`, kept for the MCP call it may be: a call whose kind has effects of its own never is
- *  (a shell named as our tool never takes an MCP call's id); one the recipe's field names as another tool is the agent's
- *  own; one it names as ours is kept as that tool; one it names nothing for is matched by its arguments alone, except
- *  one with no arguments on a recipe whose field names calls, which waits for the update that names it. On a recipe
- *  without the field, one reporting no input at all is kept as a call that names nothing (CallIds.add). `declared`: for
- *  each tool, the recipe's extras its input schema declares (declaresProperty), matched with and without (addAnnounced). */
-export function announceCall(calls: CallIds, update: AcpCallUpdate, announces: StartAnnounces | undefined, tools: ReadonlySet<string>, declared?: ReadonlyMap<string, ReadonlySet<string>>): void {
-  if (hasEffects(update.kind)) return;
+ *  (a shell named as our tool never takes an MCP call's id), but one the recipe's field names as one of ours, given the
+ *  one kind `tieKinds` names for that tool (the recipe's quirks.tieKinds: Muse names our `write` "edit" by its name);
+ *  one the field names as another tool is the agent's own; one it names as ours is kept as that tool; one it names
+ *  nothing for is matched by its arguments alone, except one with no arguments on a recipe whose field names calls,
+ *  which waits for the update that names it. On a recipe without the field, one reporting no input at all is kept as a
+ *  call that names nothing (CallIds.add). `declared`: for each tool, the recipe's extras its input schema declares
+ *  (declaresProperty), matched with and without (addAnnounced). */
+export function announceCall(calls: CallIds, update: AcpCallUpdate, announces: StartAnnounces | undefined, tools: ReadonlySet<string>, declared?: ReadonlyMap<string, ReadonlySet<string>>, tieKinds?: Readonly<Record<string, string>>): void {
   const tool = announcedTool(update, announces, tools);
+  if (hasEffects(update.kind) && !(typeof tool === "string" && tieKinds !== undefined && Object.hasOwn(tieKinds, tool) && tieKinds[tool] === update.kind)) return;
   if (tool === null) return;
   // Named by nothing and reporting no arguments, on a recipe that declares the field (Cursor's untitled `MCP: tool`,
   // rawInput {}, before its late update names it): {} would tie it to any call with no arguments, of any tool, so it

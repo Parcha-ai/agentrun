@@ -38,7 +38,7 @@ const DYNAMIC = {
   "serve/src/decisions.ts pathToFileURL(env[name]).href": "a faux decision provider's module, a test's",
   "serve/src/tools.ts pathToFileURL(faux).href": "a faux tool's module, a test's",
   "serve/src/web-run.ts pathToFileURL(faux).href": "the faux web's module, a test's",
-  "serve/src/runner/meta-tools.ts new URL(\"./search.js\", import.meta.resolve(\"@earendil-works/pi-durable\")).href": "pi-durable's search module, an npm package",
+  "serve/src/runner/meta-tools.ts new URL(\"./ranking.js\", import.meta.resolve(\"@earendil-works/pi-codemode\")).href": "pi-codemode's ranking module, an npm package",
 };
 
 /** Each workspace package's name, to its folder and exports. */
@@ -183,11 +183,17 @@ for (const [file, names] of COMPUTED_READS) {
 
 /** Variables the code a run's process loads reads by name that no run's process is started with, each with why. */
 const NOT_FOR_RUN = {
+  AGENTRUN_JEV_ROUTE: "the runner binds the judge at startup and passes its methods over the run channel",
+  AGENTRUN_JEV_OPERATOR_RUN_USD: "the host alone sets and enforces the operator Jev ceiling before sending a request",
   GIT_CONFIG_COUNT: "a shell command's own git config count, read from the environment the command is about to be handed (runner/operator-github.ts githubCommandEnv appends after it), never from the run's process's",
+  AGENTRUN_EMBEDDED_GRANT: "the installation's device reservation, read at API and runner startup and withheld by RUNNER_ONLY",
+  AGENTRUN_EMBEDDED_GRANTS: "the installation's list of device reservations, withheld by RUNNER_ONLY like the single grant",
   AGENTRUN_SECRETS_FD: "where a run's keys come from: childEnv sets it for the run, never from the runner's",
   AGENTRUN_SECRETS_LEN: "how long a run's keys are: childEnv sets it for the run, never from the runner's",
   AGENTRUN_CODE_MODE_HOST_JAIL: "the jail Codex's code-mode host wrapper runs its host under: the Codex adapter sets it for Codex's app-server alone (host-jail.ts), from AGENTRUN_SCRIPT_JAIL, never from the runner's",
   AGENTRUN_CODE_MODE_HOST_PATH: "the real host's path the Codex adapter checked, which the code-mode host wrapper runs under the jail: set for Codex's app-server alone (host-jail.ts), never from the runner's",
+  AGENTRUN_PROXY_URL: "the model proxy's address that Grok's model table reads: the ACP adapter sets it for Grok's own process (grok-proxy.ts GROK_PROXY_ENV), never from the runner's",
+  GROK_AGENT_HOST_SOCKET: "the socket Grok's agent host listens on: the ACP adapter sets it for Grok's own process (grok-proxy.ts GROK_PROXY_ENV), never from the runner's",
   DOCKER_HOST: "the docker daemon the runner's computers start on: a run's process starts no container (its computer is the runner's, run-child-deps.ts computerForClaim), and the daemon is root's",
   DOCKER_CONTEXT: "the docker CLI's context, as DOCKER_HOST",
   DOCKER_CONFIG: "the docker CLI's config folder, which holds its registry credentials: as DOCKER_HOST",
@@ -209,12 +215,15 @@ const NOT_FOR_RUN = {
   OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "as OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT",
   SENTRY_ENVIRONMENT: "the runner's own error reporting: run-env.ts RUNNER_ONLY keeps every SENTRY_* to the runner",
   AGENTRUN_CARRIED_KEYS: "which keys a run carries: childEnv sets it for the run (redact.ts CARRIED_NAMES_ENV), never from the runner's",
+  AGENTRUN_JEV_SERVER_PAYS: "whether the server pays for the run's Jev: childEnv sets it for the run (absorbed.ts SERVER_PAYS_JEV_ENV), never from the runner's",
   AGENTRUN_VIEWER_FD: "the live viewer's descriptor: childEnv sets it for the run (browser-live.ts VIEWER_FD_ENV), never from the runner's",
+  AGENTRUN_CODEX_ATTACH_FD: "a Codex session's front's descriptor: childEnv sets it for the run (runner/codex-run-front.ts ATTACH_FD_ENV), never from the runner's",
   AGENTRUN_RUN_OOM_SCORE_ADJ: "the score a run's process raises itself to for the OOM kill: childEnv sets it for the run (oom-score.ts RUN_OOM_SCORE_ENV), never from the runner's",
   AGENTRUN_PANE_BRIDGE: "a pane's tool bridge: its driver sets it for the pane's own process (pane-bridge.ts), never from the runner's",
   AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
   AGENTRUN_WEBHOOK_URL: "the server's own outbound webhook (webhooks.ts webhookFromEnv), read by the CLI's start alone: a run sends no message",
   AGENTRUN_EMAIL_HOOK_URL: "the server's own email hook (email-hook.ts emailHookFrom), read by the CLI's start alone: a run's sends go to the server, which posts them",
+  AGENTRUN_MESSAGE_CHECK: "the server's switch for its message check (message-check.ts messageCheckFrom), read by the CLI's start alone: a runner reads whether messages are checked from the server's settings row, never its environment",
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
   AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",
   AGENTRUN_STORE_SCHEMA: "as AGENTRUN_STORE_POOL_SIZE",
@@ -225,6 +234,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_STORE_MIGRATION_BACKOFF_MS: "as AGENTRUN_STORE_MIGRATION_LOCK_MS",
   AGENTRUN_MIGRATE: "whether the server migrates its Postgres store at its start (migrate.ts migrateMode), read where a store is opened: a run's process opens none",
   AGENTRUN_EXPERIMENTAL_CODEX_TUI: "the server opt-in to a terminal attach, read by attach-clis.ts",
+  AGENTRUN_PANES_PER_AGENT: "how many of an agent's panes may be live at once, read by the server at its start and at a pane's start (pane-names.ts), never by a run's process",
   AGENTRUN_SERVE_HARNESS_RECIPES: "the host's recipe file list, read at bootstrap before a run starts",
   AGENTRUN_SERVE_HARNESS_MODULES: "the host's module file list, read at bootstrap before a run starts",
   AGENTRUN_OTLP_LOGS_ENDPOINT: "the runner's second collector address, withheld by RUNNER_ONLY",

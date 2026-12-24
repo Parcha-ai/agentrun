@@ -218,3 +218,58 @@ test("runs message --wait retried under its Idempotency-Key: the replayed messag
   assert.equal(found.code, 0, found.err);
   assert.equal(printed(found).result.final_answer, "New answer.");
 });
+
+/** A run a terminal keeps open between turns: it reads working and idle with the turn's answer as its result, takes a
+ *  follow-up, works, and holds again with the new answer. With `quiet`, a server that serves no result between turns. */
+function attached(newId, { quiet = false } = {}) {
+  const old = [row("0:e1", 1, "user_message", "You: What is the answer?"), row("0:e2", 2, "final_answer", "Old answer.")].map((r) => ({ ...r, at: 5 }));
+  const theirs = { ...row(newId, 3, "user_message", "You: And again?"), at: 15 };
+  const idle = { status: "working", state: "idle" };
+  return [
+    view(10, old, { ...idle, answer: quiet ? null : "Old answer." }),
+    view(20, [...old, theirs], { status: "working", state: "working" }),
+    view(30, [...old, theirs, { ...row("0:e10", 4, "final_answer", "New answer."), at: 25 }], { ...idle, answer: quiet ? null : "New answer." }),
+  ];
+}
+
+test("runs wait returns 0 with the answer of a turn that ended on a run a terminal keeps open, and says on stderr that the run stays open", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, attached("0:e9"));
+  const waited = await run(server.base, "runs", "wait", "r1", "--timeout", "10");
+  assert.equal(waited.code, 0, waited.err);
+  const got = printed(waited);
+  assert.deepEqual([got.status, got.state, got.result.final_answer], ["working", "idle", "Old answer."]);
+  assert.match(waited.err, /ended its turn and stays open for its attached terminal/);
+});
+
+test("runs message --wait on a run a terminal keeps open waits for its own message's turn, never the held answer before it", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, attached("0:e9"));
+  const waited = await run(server.base, "runs", "message", "r1", "--content", "And again?", "--wait", "--timeout", "10");
+  assert.equal(waited.code, 0, waited.err);
+  const got = printed(waited);
+  assert.deepEqual([got.status, got.result.final_answer], ["working", "New answer."]);
+  assert.match(waited.err, /stays open for its attached terminal/);
+});
+
+test("runs wait --message after that message's turn ended on a run a terminal keeps open returns its answer at once, though no row names the message", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, attached("0:e9"), { stale: -5 });
+  assert.equal((await run(server.base, "runs", "message", "r1", "--content", "And again?")).code, 0);
+  const waited = await run(server.base, "runs", "wait", "r1", "--message", MESSAGE_ID, "--timeout", "5");
+  assert.equal(waited.code, 0, waited.err);
+  assert.equal(printed(waited).result.final_answer, "New answer.");
+});
+
+test("a run that reads working and idle with a null result goes on waiting to the timeout, as it did", { timeout: 60_000 }, async (t) => {
+  const server = await hosted(t, attached("0:e9", { quiet: true }));
+  const waited = await run(server.base, "runs", "wait", "r1", "--timeout", "2");
+  assert.equal(waited.code, 1, waited.err);
+  assert.match(waited.err, /still working after 2 s/);
+});
+
+test("runs wait started while the run works on a client's new turn does not return the held answer before it", { timeout: 60_000 }, async (t) => {
+  // The server's view once the next turn started: working and working, the result null again.
+  const [, working] = attached("0:e9");
+  const server = await hosted(t, [working, working, working], { stale: -5 });
+  const waited = await run(server.base, "runs", "wait", "r1", "--timeout", "2");
+  assert.equal(waited.code, 1, waited.err);
+  assert.equal(waited.out.includes("Old answer."), false);
+});

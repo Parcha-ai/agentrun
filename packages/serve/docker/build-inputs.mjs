@@ -14,8 +14,8 @@
 //   `#!` is copied whole. The build stage copies packages/ over these, and the image takes none of them. With them, each
 //   patch file pnpm-workspace.yaml's `patchedDependencies` names: the install applies it to the package it patches.
 // <out>/console: apps/console's package.json, pnpm-lock.yaml and pnpm-workspace.yaml (the console has its own lockfile).
-// <out>/computer/package.json: the computer package's name and version alone. The daemon's and phoned's builds stamp the
-//   version and read nothing else of the manifest, so a change to its scripts or dependencies rebuilds neither.
+// <out>/computer/package.json: the computer package's name and version alone. phoned's build stamps the version
+//   and reads nothing else of the manifest, so a change to its scripts or dependencies does not rebuild it.
 // It stops with one sentence and exit 1 when a file is missing or holds something it does not read.
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
@@ -125,8 +125,8 @@ if (pinned === null) fail(`package.json's packageManager is ${JSON.stringify(pac
 writeFileSync(join(out, "pnpm-version"), `${pinned[1]}\n`);
 
 const manifest = "packages/computer/package.json";
-if (!existsSync(join(checkout, manifest))) fail(`${manifest} is not in the build context, and the daemon's and phoned's builds stamp its version`);
+if (!existsSync(join(checkout, manifest))) fail(`${manifest} is not in the build context, and phoned's build stamps its version`);
 const computer = JSON.parse(readFileSync(join(checkout, manifest), "utf8"));
-if (typeof computer.version !== "string" || computer.version === "") fail(`${manifest} has no version, and the daemon's and phoned's builds stamp it`);
+if (typeof computer.version !== "string" || computer.version === "") fail(`${manifest} has no version, and phoned's build stamps it`);
 mkdirSync(join(out, "computer"), { recursive: true });
 writeFileSync(join(out, "computer", "package.json"), `${JSON.stringify({ name: computer.name, version: computer.version }, null, 2)}\n`);

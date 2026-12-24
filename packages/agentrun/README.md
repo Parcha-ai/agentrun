@@ -69,7 +69,7 @@ model needs nothing here: the server lists the models of the Ollama on this mach
 `--tailscale`), or more than one API token, lists Ollama only where `OLLAMA_HOST` names it, the default address too. For
 that, or an Ollama off its default address, `agentrun service install --env OLLAMA_HOST=<host:port>` writes it into the
 service and restarts it, and `--env OLLAMA_CONTEXT_LENGTH=<tokens>` does the same for a lower context than
-65,536; a model gateway's variables (`AGENT_MODEL_BASE_URL`, `AGENT_MODEL_GATEWAY_IDS`, `AGENT_MODEL`, `AGENT_MODEL_PRICE`) go in
+65,536; a model gateway's variables (`AGENT_MODEL_BASE_URL`, `AGENT_MODEL_GATEWAY_IDS`, `AGENT_MODEL`, `AGENT_MODEL_PRICE`, and `AGENT_MODEL_PRICES`, a JSON object of each gateway model's id to its price) go in
 the same way, its key in the console. They stay through restarts, upgrades and later installs, and `--env KEY=` removes one. A service that reached Ollama through a model gateway (`AGENT_MODEL_BASE_URL` with `AGENT_MODEL_API_KEY=none`) takes the gateway off with `agentrun service install --env AGENT_MODEL_BASE_URL= --env AGENT_MODEL_GATEWAY_IDS= --env AGENT_MODEL= --env AGENT_MODEL_PRICE=` and picks the model as `ollama/<tag>`; `--env` takes no `AGENT_MODEL_API_KEY`. On a machine
 you alone use, `--env AGENTRUN_MCP_ALLOW_LOOPBACK=1 --env AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` turns on the two start-time
 switches the same way (a switch takes `1` alone). `--env` takes the names `agentrun service install --help` lists, and
@@ -209,6 +209,21 @@ reached, 4 for a missing or refused token and 5 when the server does not offer t
 `unsupported_here`, its error saying why). The token is never a flag and never printed. A list command (`agents list`,
 `runs list` and every other that takes `--cursor`) prints one page; `--all` follows `next_cursor` and prints every page
 as one list.
+
+`agentrun codex` starts a new run of the agent bound to the checkout's GitHub repo, on Codex's harness, and puts your
+own Codex TUI on its session; each start is a new run, and `--run RUN_ID` attaches to one still going. The run holds
+while the TUI is attached and ends a short while after it leaves; a message (`agentrun runs message`, the console)
+continues it. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
+agent with `--agent`.
+
+If the run's session goes away while the TUI is open (its runner handing the run over, a server restart), the terminal
+says it is reconnecting and comes back by itself, your draft kept. A message sent meanwhile goes back into the box: press
+Enter again once it is back.
+
+A pane is an earlier kind of Codex run, a live session of its own. `agentrun panes ls` lists the agent's panes (name,
+run, CLI, state, folder), and `agentrun panes rm NAME` removes an ended pane and its folder. The server refuses that
+while the pane is live, for `main`, and for a name it doesn't have. Both commands take `--agent AGENT_ID` to name
+another agent.
 
 Any other word runs `agentrun-NAME` from an absolute folder of your `PATH`, as git does, when it comes first:
 `agentrun NAME [args]` passes the rest as given, with no shell, on this terminal, and exits with its code. A tool adds a

@@ -72,7 +72,7 @@ test("a refusal is in words, and neither the key nor the token is in it, the env
     assert.match(minting.message, /Archil refused to mint the run's mount credential \(500\)/);
     const removing = await removeMountToken(options, "tok-1", { token: TOKEN }).then(() => undefined, (error) => error);
     assert.match(removing.message, /Archil refused to remove the run's mount credential \(500\)/);
-    // A failed mint has no token of the run's to leak: its key is scrubbed. A remove knows the run's token: both are.
+    // A failed mint has no token of the run's to scrub: its key is scrubbed. A remove knows the run's token: both are.
     assert.ok(!minting.message.includes(KEY) && !String(minting.stack).includes(KEY), `scrubbed: ${minting.message}`);
     assert.ok(!removing.message.includes(KEY) && !removing.message.includes(TOKEN), `scrubbed: ${removing.message}`);
     assert.ok(!String(removing.stack).includes(KEY) && !String(removing.stack).includes(TOKEN));
@@ -114,4 +114,16 @@ test("the run's users removed by name: one remove that fails (a network blip) le
   });
   assert.deepEqual([...fake.users.keys()].sort(), ["a", "d", "e"], "b and c removed after a's failed; the later epoch's and another run's stay");
   assert.equal(fake.requests.filter((one) => one.method === "DELETE").length, 3, "each of the three tried once");
+});
+
+test("a key Archil's refusal echoes across the cut at 300 characters is redacted before the cut: no 8 characters of it reach the error", async (t) => {
+  // Archil's words are cut at their 300th character: start the key 10 before it.
+  const said = `${"m".repeat(290)}${KEY} was refused`;
+  const { options } = await control(t, { answer: () => ({ status: 500, body: { error: said } }) });
+  const minting = await mintMountToken(options, { nickname: "agentrun run-1", ttlMs: 60_000 }).then(() => undefined, (error) => error);
+  const removing = await removeMountToken(options, "tok-1", {}).then(() => undefined, (error) => error);
+  for (const error of [minting, removing]) {
+    assert.match(error.message, /Archil refused to (?:mint|remove) the run's mount credential \(500\): m+/);
+    for (let at = 0; at + 8 <= KEY.length; at++) assert.ok(!error.message.includes(KEY.slice(at, at + 8)), `"${KEY.slice(at, at + 8)}" (key characters ${at}-${at + 8}) reached the error: ${error.message}`);
+  }
 });

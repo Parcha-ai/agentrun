@@ -10,7 +10,7 @@ Your agent gets its own browser, and you can take over and hand it back.
 
 If the process dies, a pi-durable host recovers the session and does not repeat an action. See [For hosts](#for-hosts).
 
-Part of [AgentRun](https://github.com/Parcha-ai/agentrun). Node `>=24.24.0`, pi 1.8.0 exactly (its
+Part of [AgentRun](https://github.com/Parcha-ai/agentrun). Node `>=24.24.0`, pi 1.11.0 exactly (its
 pi-durable and chord peers). ESM only: the
 package has `import` entries and no `require` entry.
 
@@ -18,7 +18,7 @@ package has `import` entries and no `require` entry.
 
 ```sh
 npm install @parcha/pi-browser@latest       # the library: providers, driver, durable adapter
-npm install @parcha/pi-browser@latest @earendil-works/pi-durable@1.8.0 @earendil-works/chord@1.8.0 @earendil-works/pi-ai@1.8.0   # a pi-durable host: its peers, pinned to 1.8.0
+npm install @parcha/pi-browser@latest @earendil-works/pi-durable@1.11.0 @earendil-works/chord@1.11.0 @earendil-works/pi-ai@1.11.0   # a pi-durable host: its peers, pinned to 1.11.0
 ```
 
 ## Quick start
@@ -102,6 +102,26 @@ The local Chrome's options, in `cdpProvider({ chrome: { ... } })`:
 | `headless` | `true` by default; `false` shows the window. |
 | `args` | Extra Chrome flags, added after the package's own. |
 | `sandbox` | Chrome's own sandbox, on unless `false`. When absent, `PI_BROWSER_NO_SANDBOX=1` turns it off. Turn it off only where Chrome cannot start its sandbox (root, a container, restricted user namespaces), and only for pages you trust. A Chrome that exits before it opens its debugging port fails the create with its last lines of stderr, and with this hint when it aborted or named the sandbox. |
+
+### Attaching to a host-owned browser over CDP
+
+When the host already owns a running Chrome and exposes a CDP endpoint (either a direct `ws://` or `wss://` debugger URL, or an `http(s)://` debugging origin that `/json/version` resolves to one), pass `endpoint` to `cdpProvider` and pair it with `cdpDriver()`:
+
+```js
+import { cdpProvider } from "@parcha/pi-browser/providers/cdp";
+import { cdpDriver } from "@parcha/pi-browser/driver/cdp";
+
+// Read the existing browser's CDP endpoint (ws://, wss://, or http(s)://) from host configuration.
+const provider = cdpProvider({ endpoint: process.env.BROWSER_CDP_URL });
+const driver = cdpDriver();
+// Pass provider (`provider: () => provider`) and driver to createBrowserExtension(...).
+```
+
+Lease semantics in endpoint mode:
+
+- **One existing browser per provider.** Endpoint mode leases the existing browser at `endpoint` and attaches every lease to that same browser (`caps.sharedBrowser` is `true`, `caps.profiles` is `false`, and `downloads` is omitted). Two tasks that need isolation should start with separately assigned browsers and endpoints.
+- **The host owns the browser's lifetime.** Closing an opened driver (`close()`) detaches from the target and closes its WebSocket without stopping Chrome, so another connection can still attach. Calling `provider.release(session)` leaves Chrome running and marks that lease's `provider.status(session)` as `"gone"`; releasing the same lease again is idempotent. Stopping or retaining Chrome and revoking the endpoint stay with the host.
+- **Session vault (`ownBrowser`).** By default, endpoint mode omits `vault` so a shared browser is not offered to a session vault. Set `ownBrowser: true` only when the host started that browser exclusively for this run; never set it for a shared browser.
 
 A host passes the provider it wants; see [For hosts](#for-hosts).
 
@@ -273,7 +293,7 @@ Stagehand, undici, zod and the two HTML packages are dependencies. Three optiona
 |---|---|
 | `@earendil-works/pi-durable` and `@earendil-works/chord` | `/durable`, the adapter for a pi-durable Harness. |
 
-The pi peers are `@earendil-works/pi-durable` and `chord` `1.8.0` exactly. CI tests pi 1.8.0.
+The pi peers are `@earendil-works/pi-durable` and `chord` `1.11.0` exactly. CI tests pi 1.11.0.
 
 ## Entries
 

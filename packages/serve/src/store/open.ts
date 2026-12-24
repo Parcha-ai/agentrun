@@ -7,6 +7,7 @@
 import type { Store, StoreOwned, StoreRole } from "./store.js";
 import { openSqliteStore, STORE_FILE } from "./sqlite/store.js";
 import { DEFAULT_SCHEMA, openPostgresStore } from "./postgres/store.js";
+import type { OwnerHandoff } from "./postgres/connection.js";
 import { MIGRATE_ENV, migrateMode } from "./postgres/migrate.js";
 import { secret } from "../secrets.js";
 import { join } from "node:path";
@@ -71,6 +72,10 @@ export interface OpenStoreOptions {
   readonly warn?: (message: string) => void;
   /** A server's, on Postgres: told when its owner lock is lost for good (PostgresStoreOptions.onOwnerLost). */
   readonly onOwnerLost?: (error: StoreOwned) => void;
+  /** A server's, on Postgres, that hands over (AGENTRUN_HANDOFF): PostgresStoreOptions.handoff. */
+  readonly handoff?: OwnerHandoff;
+  /** A server's, on Postgres, that serves beside others (AGENTRUN_SHARED_STORE): PostgresStoreOptions.shared. */
+  readonly shared?: boolean;
 }
 
 /** Opens the store `options` names (storeTarget): the server's and the runner's one way in. On Postgres its pool holds at
@@ -81,7 +86,7 @@ export interface OpenStoreOptions {
  *  server holds, its schema built in code with no migration files to apply ahead of the start or to review, and the
  *  server snapshots the file before it upgrades it in place (upgrade-snapshot.ts), which is what a rollback restores. A
  *  server started with off there would either migrate anyway, against what it was told, or never start a new build. */
-export async function openStore({ dataDir, role = "server", now, url, env = process.env, warn, onOwnerLost }: OpenStoreOptions): Promise<Store> {
+export async function openStore({ dataDir, role = "server", now, url, env = process.env, warn, onOwnerLost, handoff, shared }: OpenStoreOptions): Promise<Store> {
   const target = storeTarget(dataDir, env, url ?? storeUrl());
   const poolSize = storePoolSize(env);
   const migrating = migrateMode(env);
@@ -89,5 +94,5 @@ export async function openStore({ dataDir, role = "server", now, url, env = proc
     throw new TypeError(`${MIGRATE_ENV}=off applies to a Postgres store (AGENTRUN_STORE_URL) alone: the SQLite store in ${storePlace(target)} has no separate migrate step, and its server upgrades it at its start after a snapshot of the file. Unset ${MIGRATE_ENV}, or set it to auto.`);
   }
   if (target.kind === "sqlite") return openSqliteStore({ dataDir, role, ...(now ? { now } : {}), ...(warn ? { warn } : {}) });
-  return openPostgresStore({ url: target.url, schema: target.schema, role, poolSize, env, ...(now ? { now } : {}), ...(warn ? { warn } : {}), ...(onOwnerLost ? { onOwnerLost } : {}) });
+  return openPostgresStore({ url: target.url, schema: target.schema, role, poolSize, env, ...(now ? { now } : {}), ...(warn ? { warn } : {}), ...(onOwnerLost ? { onOwnerLost } : {}), ...(handoff ? { handoff } : {}), ...(shared ? { shared } : {}) });
 }

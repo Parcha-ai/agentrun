@@ -1,8 +1,8 @@
 // EXPERIMENTAL: a pane on its workspace's disk (workspace-disk.ts). A pane of an agent whose workspace has a disk (made
 // and available: not pending) keeps its work there, not on the agent's own disk: the agent's workspace on that disk,
 // agents/<agent>/workspace (paths.ts agentWorkspaceKey, beside the agent's AGENTS.md), mounted at /workspace, exclusive,
-// by the image's root helper as on the agent's own disk; and the whole disk read-only at /ws beside it (mount-archil.ts
-// VIEW), so each pane reads every other agent's workspace live and writes none of them.
+// by the image's root helper as on the agent's own disk; and the disk's desk/ and repos/ read-only at /ws beside it
+// (mount-archil.ts VIEW). No pane reads or writes another agent's folder, or any run's files (agents/<agent>/runs/).
 //
 // That folder is never forced there. Found held, it is handed over by the server alone (folder-takeover.ts): only when
 // Archil lists every delegation on it as orphaned and the provider lists no other box recording a mount of it. A box the
@@ -38,7 +38,7 @@ export function panePlacementRefusal(disk: WorkspaceDisk | undefined, env: KeyEn
  *  `workspaceDisk`: a pane runs on its workspace's disk, so it is never moved there silently, and never kept off it. Said
  *  at its start (runs-over-store.ts) and again at its claim (runner/pane-loop.ts), for a disk the workspace made between. */
 export function paneDiskRefusal(named: string, workspaceDisk: string): string {
-  return `This pane names Archil disk ${named} (archil_disk), and its workspace keeps every pane on the workspace's disk ${workspaceDisk}, with each agent's workspace there and the whole disk at /ws. Start the pane without archil_disk; a run that is no pane can still name ${named}.`;
+  return `This pane names Archil disk ${named} (archil_disk), and its workspace keeps every pane on the workspace's disk ${workspaceDisk}, with each agent's workspace there and the shared folders at /ws. Start the pane without archil_disk; a run that is no pane can still name ${named}.`;
 }
 
 export interface PaneTakeOverOptions {
@@ -110,20 +110,33 @@ async function layerOf(disk: Pick<ArchilDisk, "getRange">, folder: string): Prom
  *  only a disk that does not answer leaves them out. pane-loop.ts reads them beside the pane's own setup. */
 export const LAYER_MS = 30_000;
 
+/** A layer's read that did not answer within its time (instructionLayersRead): this module's own value, compared by
+ *  identity, so no file's text (one that says `late`, say) is ever taken for it. */
+const LATE: unique symbol = Symbol("late");
+
 /** The instruction layers people write on a workspace disk, read at a pane's claim: the workspace's desk/AGENTS.md and
  *  agent `agentId`'s agents/<agent>/AGENTS.md (each CLAUDE.md where there is no AGENTS.md). A layer that can't be read,
  *  or isn't read within `ms`, is said on `log` and left out: the pane starts with the others, never held by a slow disk. */
 export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ workspace?: string; agent?: string }> {
+  return (await instructionLayersRead(disk, agentId, log, ms)).layers;
+}
+
+/** instructionLayers, with the folders whose layer could not be read or was not read within `ms` (`unread`), each left
+ *  out of `layers`: a folder with neither AGENTS.md nor CLAUDE.md is no layer and is not one of them. */
+export async function instructionLayersRead(disk: Pick<ArchilDisk, "getRange">, agentId: string, log: (line: string) => void, ms = LAYER_MS): Promise<{ layers: { workspace?: string; agent?: string }; unread: string[] }> {
+  const unread: string[] = [];
   const read = async (folder: string): Promise<string | undefined> => {
     let timer: NodeJS.Timeout | undefined;
     try {
-      const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), ms); });
+      const late = new Promise<typeof LATE>((resolve) => { timer = setTimeout(() => resolve(LATE), ms); });
       const got = await Promise.race([layerOf(disk, folder), late]);
-      if (got !== "late") return got;
+      if (got !== LATE) return got;
       log(`the instructions in ${folder}/ on the workspace disk were not read in ${ms} ms, so the pane starts without them`);
+      unread.push(`${folder}/`);
       return undefined;
     } catch (error) {
       log(`the instructions in ${folder}/ on the workspace disk could not be read, so the pane starts without them: ${error instanceof Error ? error.message : String(error)}`);
+      unread.push(`${folder}/`);
       return undefined;
     } finally {
       clearTimeout(timer);
@@ -134,5 +147,5 @@ export async function instructionLayers(disk: Pick<ArchilDisk, "getRange">, agen
   // Said at every pane's start, found or not, so a pane that starts without them shows why in the server's log.
   const said = (folder: string, text: string | undefined) => `${folder}/ ${text === undefined ? "none" : `${Buffer.byteLength(text)} bytes`}`;
   log(`the instructions on the workspace disk at this pane's start: ${said("desk", workspace)}, ${said(own, agent)}`);
-  return { ...(workspace !== undefined ? { workspace } : {}), ...(agent !== undefined ? { agent } : {}) };
+  return { layers: { ...(workspace !== undefined ? { workspace } : {}), ...(agent !== undefined ? { agent } : {}) }, unread };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computerFields, pickKind, runnerShellOf } from "./computers";
+import { carry, computerFields, pickKind, runnerShellOf, takesOwnImage, withImage, wordsOf } from "./computers";
 import type { Computer, ComputerKindView } from "./v2";
 
 // A switch of a computer's kind or provider carries what the old one set where the new one takes it, and says what it
@@ -26,6 +26,35 @@ describe("a sandbox's needs across a switch", () => {
     const { computer, dropped } = pickKind(DESKTOP, current);
     expect(computer).toEqual({ kind: "desktop", provider: "orgo" });
     expect(dropped).toEqual({ needs: MEDIA });
+  });
+});
+
+// A sandbox's own image (its provider's served own_images) is the agent's: a switch to another provider that takes one
+// keeps it, a switch to one that doesn't, or to another kind, drops it in words. The Image field sets it, and an empty
+// field takes it off, back to the provider's default.
+describe("a sandbox's own image", () => {
+  const takes = { ...provider("docker", "Docker"), own_images: { names: "a listed image", builds: false } };
+  const OWN = { ...SANDBOX, providers: [takes, provider("daytona", "Daytona")] } as unknown as ComputerKindView;
+  const current = { kind: "sandbox", provider: "docker", image: "agentrun-base:1" } as Computer;
+  it("a provider that takes its own images keeps it", () => {
+    expect(carry({ kind: "sandbox", provider: "docker" }, current, OWN)).toEqual({ computer: current, dropped: {} });
+  });
+  it("one that takes none drops it and says so", () => {
+    expect(carry({ kind: "sandbox", provider: "daytona" }, current, OWN)).toEqual({ computer: { kind: "sandbox", provider: "daytona" }, dropped: { image: "agentrun-base:1" } });
+  });
+  it("a desktop drops it", () => {
+    expect(pickKind(DESKTOP, current).dropped).toEqual({ image: "agentrun-base:1" });
+  });
+  it("only a sandbox, only a name unless the provider builds", () => {
+    expect(takesOwnImage({ kind: "sandbox" }, takes, "x:1")).toBe(true);
+    expect(takesOwnImage({ kind: "sandbox" }, takes, "  ")).toBe(false);
+    expect(takesOwnImage({ kind: "sandbox" }, takes, { from: "x:1" })).toBe(false);
+    expect(takesOwnImage({ kind: "desktop" }, takes, "x:1")).toBe(false);
+    expect(takesOwnImage({ kind: "sandbox" }, provider("daytona", "Daytona") as never, "x:1")).toBe(false);
+  });
+  it("the field sets it, and empty takes it off", () => {
+    expect(withImage({ kind: "sandbox", provider: "docker" } as Computer, "agentrun-base:1")).toEqual(current);
+    expect(withImage(current, "")).toEqual({ kind: "sandbox", provider: "docker" });
   });
 });
 
@@ -81,4 +110,14 @@ describe("computerFields to the runner, by the choice's served shell", () => {
     }
     expect([...runnerShellOf({ kind: "desktop", provider: "e2b", exec: true } as Computer, kinds)]).toEqual(["bash"]);
   });
+});
+
+it("picks a named embedded device without carrying over a cloud sandbox or its shell", () => {
+  const board = kind("embedded", [], [provider("cmp-board", "Board")]);
+  expect(wordsOf(board.kind).label).toBe("Embedded");
+  const { computer, dropped } = pickKind(board, { kind: "sandbox", provider: "docker", needs: MEDIA });
+  expect(computer).toEqual({ kind: "embedded", provider: "cmp-board" });
+  expect(dropped).toEqual({ needs: MEDIA });
+  const tools = [{ name: "bash", sandbox_only: true as const }, { name: "read" }];
+  expect(computerFields(computer, ["bash", "read"], tools, [board])).toEqual({ computer, place: { mode: "runner" }, tools: ["read"] });
 });

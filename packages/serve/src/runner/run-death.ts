@@ -8,6 +8,7 @@
 // a run ends, never loops. Its OOM-kill count is memory-pressure.ts oomKills. Per turn, so a long conversation that met
 // deaths weeks ago is not ended by one now: each new turn is a person's new ask.
 import { readdirSync, readFileSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import type { FailureCause } from "./failure-cause.js";
 
 /** How many times in one turn a run whose process died is handed back to resume from its journal, across every runner,
@@ -89,6 +90,23 @@ export type RunDeath =
 /** The signals a machine's stop sends every process in the container (a runtime that signals them all, the run's beside
  *  its runner's), before any SIGKILL, which by then takes the runner too. */
 const STOP_SIGNALS: ReadonlySet<string> = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+
+/** Whether a child process's failure (`execFile`'s error, or an error whose `cause` holds one) is a death by a machine's
+ *  stop (STOP_SIGNALS): its own `signal`, or a child of its own that died so, which a shell exits with as 128 plus the
+ *  signal's number (bash's 143 for SIGTERM, saying "Terminated"). Never a kill its parent made (`killed`: execFile's
+ *  timeout, a child.kill): that is the step's own failure. */
+export function stopSignalled(error: unknown): boolean {
+  for (let at = error, depth = 0; at !== null && typeof at === "object" && depth < 8; at = (at as { cause?: unknown }).cause, depth++) {
+    const { signal, code, killed } = at as { signal?: unknown; code?: unknown; killed?: unknown };
+    if (killed === true) return false;
+    if (typeof signal === "string" && STOP_SIGNALS.has(signal)) return true;
+    if (typeof code === "number" && STOP_EXIT_CODES.has(code)) return true;
+  }
+  return false;
+}
+
+/** The exit codes a shell gives for a child of its own a stop's signal ended (STOP_SIGNALS): 128 plus its number. */
+const STOP_EXIT_CODES: ReadonlySet<number> = new Set([...STOP_SIGNALS].map((name) => 128 + osConstants.signals[name as NodeJS.Signals]));
 
 /** Whether `death` is one a machine's stop makes (STOP_SIGNALS): one while the run's runner closes is the close's, handed
  *  back cut drain and counted as no death of the run's (runner.ts closesUnder). A SIGKILL, an OOM kill, a crash or a hang

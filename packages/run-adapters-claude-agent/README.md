@@ -3,8 +3,8 @@
 The Claude Agent SDK as an AgentRun harness (adapter id `claude-agent`): a DSL `agent` node runs on the Claude Agent CLI
 through `@parcha/agentrun-kernel`, durable in AgentRun's own store, with the host's tools as its only tools.
 
-The host brings the SDK: `@anthropic-ai/claude-agent-sdk` is an exact optional peer dependency (0.3.286, whose CLI is
-2.1.286), used under Anthropic's terms, and this package never ships it. Install it with its optional dependencies (they
+The host brings the SDK: `@anthropic-ai/claude-agent-sdk` is an exact optional peer dependency (0.3.355, whose CLI is
+2.1.355), used under Anthropic's terms, and this package never ships it. Install it with its optional dependencies (they
 carry the CLI for your platform), or load it where your runtime installed it and pass it in.
 
 ```ts
@@ -53,7 +53,11 @@ const runNode = createHarnessRunner(
 - **Steers mid-turn.** A message `steer()` places while a turn runs goes to the CLI at once, at priority `next`; the CLI
   hands it to the model at its next step, after the tool calls in flight finish, in the same turn. The session's
   `message_taken` event says when the transcript holds it. One placed as the turn ends starts the next turn, and one
-  placed again under the same id places nothing.
+  placed again under the same id places nothing. Messages that wait together for a turn reach the model as one: the CLI
+  joins them, and the session says of each that it was taken.
+- **Clients, by option.** With `attach: true` each session gets `attach(client, door)`: a person's stock `claude` terminal UI,
+  through the host's socket, is sent the conversation from the session's records, then each message as it comes, and its turns
+  go through the host's `door`, never to the CLI. Design: `docs/claude-attach.md`.
 
 `./testing` has a scripted Agent SDK (no CLI, key or network) and a scripted Anthropic Messages API for the real CLI.
 

@@ -472,9 +472,9 @@ for (const harness of ["claude-agent", "codex"]) {
     // with its result), so the turn is read from the run, working with the person's message in.
     await follow(api, runId, ["working"], { deadlineMs: 30_000 });
     const sent = await api("POST", `/runs/${runId}/messages`, { content: "and then?" });
-    // claude-agent steers mid-turn (its facts), so the API answers steer; this faux session takes no steer, so the runner
-    // still sends it as the next turn. codex takes no message mid-turn: follow_up.
-    assert.deepEqual([sent.status, sent.body.mode], [202, harness === "claude-agent" ? "steer" : "follow_up"], JSON.stringify(sent.body));
+    // claude-agent and codex steer mid-turn (their facts), so the API answers steer; this faux session takes no steer, so
+    // the runner still sends it as the next turn.
+    assert.deepEqual([sent.status, sent.body.mode], [202, harness === "claude-agent" || harness === "codex" ? "steer" : "follow_up"], JSON.stringify(sent.body));
     await writeFile(go, "");
     const rows = await completesOnlyAfter(api, runId, "Answer 2.");
     assert.deepEqual(rows.filter((r) => ["user_message", "final_answer", "text_block"].includes(r.kind)).map((r) => r.summary), ["You: hi", "Answer 1.", "You: and then?", "Answer 2."]);
@@ -680,10 +680,25 @@ test("a capped run with a request cut by a crash goes on: on a model listed at $
   assert.deepEqual([cut.usd, cut.bookedUsd, cut.free], [0, 0, true], `booked a known $0: ${JSON.stringify(cut)}`);
 });
 
-// Three runs in turn, each followed for up to 55 s.
-test("the run's thinking level reaches the harness's session: the revision's, and Codex's highest where serve's is max", { timeout: 180_000 }, async (t) => {
+test("a run rejects unsupported explicit effort and forwards a supported override unchanged", async (t) => {
   const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
-  for (const [harness, thinking, said] of [["claude-agent", "high", "Thinking high."], ["claude-agent", "max", "Thinking max."], ["codex", "max", "Thinking xhigh."]]) {
+  const definition = agent("thinking", { harness: "codex", instructions: "Say your thinking.", thinking: "low" });
+  assert.equal((await api("POST", "/agents", definition)).status, 201);
+  const start = (effort) => api("POST", "/agents/thinking/runs", { input: { content: "hi" }, effort });
+  const refused = await start("max");
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  const [issue] = refused.body.error.fields;
+  assert.deepEqual([issue.field, issue.reason], ["effort", "not_an_option"]);
+  const run = await start("xhigh");
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await follow(api, run.body.run_id, ["completed"], { deadlineMs: 55_000 });
+  assert.equal(await answer(api, run.body.run_id), "Thinking xhigh.");
+});
+
+// Three runs in turn, each followed for up to 55 s.
+test("the session keeps supported revision levels and uses the model default for stale settings", { timeout: 180_000 }, async (t) => {
+  const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
+  for (const [harness, thinking, said] of [["claude-agent", "high", "Thinking high."], ["claude-agent", "max", "Thinking max."], ["codex", "max", "Thinking undefined."]]) {
     const id = `think-${harness}-${thinking}`;
     assert.equal((await api("POST", "/agents", agent(id, { harness, instructions: "Say your thinking.", thinking }))).status, 201);
     const run = await api("POST", `/agents/${id}/runs`, { input: { content: "hi" } });

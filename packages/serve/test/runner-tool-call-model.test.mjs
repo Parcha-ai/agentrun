@@ -136,7 +136,7 @@ test("a route carries what its catalog model takes as input, on every wire: a te
   // DeepSeek's chat model takes text alone in pi-ai's catalog: through the route's own Messages translation.
   const translated = await routeOf("openrouter/deepseek/deepseek-chat", key);
   assert.deepEqual(translated.like?.input, ["text"], `the translated route says text alone: ${JSON.stringify(translated.like)}`);
-  // On OpenAI's Responses the route says what the catalog says too (pi-ai 1.8.0 lists no OpenAI model that takes text
+  // On OpenAI's Responses the route says what the catalog says too (pi-ai 1.11.0 lists no OpenAI model that takes text
   // alone, so this one takes images).
   const responses = await routeOf("openai/gpt-6.1-sol", key, "default", ["anthropic-messages", "openai-responses"]);
   assert.equal(responses.provider.api, "openai-responses");
@@ -153,8 +153,8 @@ test("a model without image input reading an image is sent pi-ai's placeholder, 
   assert.ok(result, `the read's result was sent back: ${JSON.stringify(toolResults(requests[1]))}`);
   assert.equal(result.images, 0, "no image sent to a model that takes none");
   assert.ok(result.text.includes(TOOL_IMAGE_PLACEHOLDER), `pi-ai's placeholder in its place: ${result.text}`);
-  // pi 1.8.0's read adds no note of its own: the placeholder is what says the model takes no images.
-  assert.ok(result.text.startsWith("Read image file [image/png]"), `pi's read named the file it read: ${result.text}`);
+  // pi 1.11.0's read adds no note of its own: the placeholder is what says the model takes no images.
+  assert.ok(result.text.startsWith("Read image file pic.png [image/png]"), `pi's read named the file it read: ${result.text}`);
 });
 
 test("an image over the calling model's limits is held to them: pi's read refuses it in its words, never sending it at pi's defaults", { timeout: 60_000 }, async (t) => {

@@ -193,6 +193,79 @@ test(`past ${MIRROR_GROWTH} times its size when made, a keep makes the next gene
   git(pane, "fsck", "--connectivity-only", "--no-dangling");
 });
 
+test("a mirror keep opens no disk folder until the run has a repository token", async () => {
+  for (const mint of [undefined, async () => ({ ok: false, reason: "withheld", message: "unavailable" }), async () => { throw new Error("offline"); }]) {
+    const opened = [];
+    const open = (key) => {
+      opened.push(key);
+      return { list: async () => [] };
+    };
+    const kept = await keepMirrors({ repo: "acme/widgets", mint, open });
+    assert.equal(kept.current, undefined);
+    assert.deepEqual(opened, []);
+  }
+});
+
+test("the mirror token is revoked even when the disk cannot be opened", async () => {
+  const revoked = [];
+  const kept = await keepMirrors({
+    repo: "acme/widgets",
+    mint: async () => ({ ok: true, token: "example", expires_at: Date.now() + 3600_000 }),
+    revoke: async (token) => void revoked.push(token),
+    open: () => { throw new Error("disk unavailable"); },
+  });
+  assert.equal(kept.current, undefined);
+  assert.deepEqual(revoked, ["example"]);
+});
+
+test("a private repository's mirror in two generations: a later run with no usable token (none, or a mint that gives none) borrows no generation, so its workspace holds none of the repository; a run with a token still borrows the one it fetched", { timeout: 180_000 }, async (t) => {
+  const dir = await scratch(t);
+  const s = await setup(t, dir);
+  const work = join(dir, "work");
+  git(dir, "clone", "-q", s.pull.bare, work);
+  writeFileSync(join(work, "blob.bin"), randomBytes(2 * 1024 * 1024));
+  git(work, "add", ".");
+  git(work, "commit", "-q", "-m", "grow");
+  git(work, "push", "-q", "origin", "HEAD:refs/heads/main");
+  const tip = git(work, "rev-parse", "HEAD");
+  // A run with the token keeps generation 0, then (past the growth bound) generation 1: two whole generations on the disk.
+  assert.equal((await keepMirrors({ ...s.access, repo: "acme/private", open: s.open })).current, generationKey("acme/private", 0));
+  writeFileSync(join(work, "blob2.bin"), randomBytes(4 * 1024 * 1024));
+  git(work, "add", ".");
+  git(work, "commit", "-q", "-m", "grow more");
+  git(work, "push", "-q", "origin", "HEAD:refs/heads/main");
+  const second = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  assert.equal(second.current, generationKey("acme/private", 1), second.said.join("; "));
+  assert.ok(readFileSync(join(s.disk, "repos/acme/private.git/HEAD"), "utf8").length > 0, "generation 0 is still on the disk");
+
+  // Later runs that can't reach the repository themselves: no mint at all, and a mint that gives no token.
+  const noToken = [
+    ["no mint", {}],
+    ["a mint that gives no token", { mint: async () => ({ ok: false, reason: "no_token", message: "the hook gave no token" }) }],
+  ];
+  for (const [i, [what, access]] of noToken.entries()) {
+    const kept = await keepMirrors({ ...access, web: s.server.url, repo: "acme/private", open: s.open });
+    assert.equal(kept.current, undefined, `${what}: the failed keep falls back to no older generation (${kept.said.join("; ")})`);
+    const at = `agents/none-${i}/workspace`;
+    const made = await cloneAgentRepo({ ...access, web: s.server.url, workspace: s.open(at), repo: "acme/private", ...(kept.current ? { mirror: kept.current } : {}) });
+    assert.equal(made.cloned, false, `${what}: nothing cloned (${made.note})`);
+    const folder = join(s.disk, at);
+    assert.throws(() => readFileSync(join(folder, ".git/objects/info/alternates")), `${what}: no alternates to any mirror`);
+    assert.throws(() => git(folder, "cat-file", "-e", tip), `${what}: none of the repository's objects in the workspace`);
+    assert.throws(() => readFileSync(join(folder, "blob.bin")), `${what}: none of its files`);
+  }
+
+  // A run with the token still borrows: the generation its own keep fetched.
+  const kept = await keepMirrors({ ...s.access, repo: "acme/private", open: s.open });
+  assert.equal(kept.current, generationKey("acme/private", 1), kept.said.join("; "));
+  const made = await cloneAgentRepo({ ...s.access, workspace: s.open("agents/with/workspace"), repo: "acme/private", mirror: kept.current });
+  assert.equal(made.cloned, true, made.note);
+  assert.match(made.note, /borrows every object from the workspace's mirror/);
+  const folder = join(s.disk, "agents/with/workspace");
+  assert.equal(readFileSync(join(folder, ".git/objects/info/alternates"), "utf8").trim(), `${s.disk}/repos/acme/private.git@1/objects`);
+  assert.equal(git(folder, "rev-parse", "HEAD"), git(work, "rev-parse", "HEAD"));
+});
+
 test("a mirror made before generations (no size when made) takes its size at the next keep as its baseline", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   const s = await setup(t, dir);

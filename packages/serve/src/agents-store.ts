@@ -1,10 +1,11 @@
 // The agents this server holds, over the one store (store.agents); the body check is store/agent-body.ts. An agent is a
 // row with revisions written once; a definition is one revision; an edit commits the next and makes it current. A
 // revision's body is checked by store/agent-body.ts before anything is written; its skill texts ride on the revision's row.
-// The one server per store (the owner lock) is the sole writer of agents and revisions, so a read-then-write here is not
-// racing another writer; the store's own transactions make each write atomic.
+// The API's writes to an agent go one at a time across the servers on a store (agent-turn.ts). A source checkpoint a runner
+// publishes takes no turn: it commits only while the revision it was built on is current. Each write is one store transaction.
 //
 // The run counts an agent view shows (runs.count, runs.live) are E3's run reads, not this module's; agentView takes them.
+import { subagentsSettingOf } from "./subagents-setting.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { purgedAgent } from "./agents.js";
 import { uuidv7 } from "./ids.js";
@@ -14,6 +15,7 @@ import { ApiError, invalid } from "./errors.js";
 import { harnessOfBody } from "./harness.js";
 import { type LearningSetting, learningSettingIssue } from "./learning-setting.js";
 import { learningSettingForBody } from "./store/agent-body.js";
+import type { MutationKey } from "./store/mutation-receipt.js";
 import { isCatalogName } from "./tool-names.js";
 import { storedHarness } from "./harness-table.js";
 import {
@@ -129,6 +131,7 @@ function revisionInputOf(definition: Json, files: Record<string, string>): Revis
     ...(isObject(definition.output_schema) ? { outputSchema: definition.output_schema } : {}),
     ...(definition.checkout === "pull_request" || definition.checkout === "repository" ? { checkout: definition.checkout } : {}),
     ...(typeof definition.repo === "string" ? { repo: definition.repo } : {}),
+    ...(subagentsSettingOf(definition.subagents) ? { subagents: subagentsSettingOf(definition.subagents)! } : {}),
     ...common,
     ...learning,
     ...capped,
@@ -173,6 +176,17 @@ function checkPast(definition: Json, current: number): void {
   }
 }
 
+/** Whether a workflow body's definition names a catalog tool, in its tools or on a node: read from its text, as a preview
+ *  only needs to know that a pin may differ. */
+const namesCatalogTool = (body: unknown): boolean => {
+  let found = false;
+  JSON.stringify([(body as WorkflowBody).tools, (body as WorkflowBody).workflow], (key, value) => {
+    if (typeof value === "string" && (key === "tool" || /^\d+$/.test(key)) && isCatalogName(value)) found = true;
+    return found ? undefined : value;
+  });
+  return found;
+};
+
 /** Whether committing `next` would leave the agent's current revision unchanged: the same kind and body (skills are in the
  *  body as their SHA-256, so equal files are an equal body — and equal pins an equal body, keys sorted by the validator),
  *  and the same pins: a save after a server changed a granted tool (or monid an endpoint) is a new revision, pinned anew
@@ -182,7 +196,7 @@ function compareRevision(current: RevisionRow, next: Draft, pins: "preview" | "c
   // A template's update that changes only the package is a new revision too.
   if (next.package !== undefined && canonical(current.package ?? null) !== canonical(next.package)) return "changed";
   // A preview cannot list granted tools. Only equal bodies can depend on the result.
-  if (pins === "preview" && next.kind === "agentic" && (next.body as AgenticBody).tools?.some(isCatalogName)) return "unlisted";
+  if (pins === "preview" && (next.kind === "agentic" ? (next.body as AgenticBody).tools?.some(isCatalogName) : namesCatalogTool(next.body))) return "unlisted";
   return canonical(current.mcpPin ?? null) === canonical(next.mcpPin ?? null) && canonical(current.monidPin ?? null) === canonical(next.monidPin ?? null)
     ? "current" : "changed";
 }
@@ -266,11 +280,12 @@ export async function listAgents(store: AgentsStore, options: { archived?: boole
 
 /** A new agent and its first revision, current, in one store transaction (store.agents.create). A definition id already
  *  here is 409 agent_exists. `check` sees the revision before anything is written and may refuse it (a workflow's own
- *  check). `fresh`: the place and tools a new agent that names none is saved with (an agentic definition alone). */
+ *  check). `fresh`: the place and tools a new agent that names none is saved with (an agentic definition alone).
+ *  `receipt`: the request's key, kept with the agent (Agents.create). */
 export async function createAgent(
   store: AgentsStore,
   { definition, skills = {}, note }: DefinitionBody,
-  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string } = {},
+  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string; receipt?: MutationKey } = {},
 ): Promise<AgentEntry> {
   const given = typeof definition.id === "string" ? definition.id : undefined;
   if (given !== undefined && !ID_PATTERN.test(given)) throw invalid([{ field: "definition.id", reason: "invalid", message: `definition.id does not match ${ID_PATTERN.source}` }]);
@@ -287,7 +302,7 @@ export async function createAgent(
   const id = given ?? uuidv7();
   const name = definition.name as string;
   try {
-    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision);
+    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision, options.receipt);
   } catch (error) {
     if (error instanceof StoreConstraint && given !== undefined) throw new ApiError("agent_exists", `an agent ${given} exists here`);
     storeError(error);
@@ -417,6 +432,9 @@ function buildEdit<T extends Draft>(
         ...((currentBody as AgenticBody).sdk && definition.sdk === undefined ? { sdk: (currentBody as AgenticBody).sdk } : {}),
         ...((currentBody as AgenticBody).native && definition.native === undefined ? { native: (currentBody as AgenticBody).native } : {}),
         ...(definition.harness === undefined && currentBody.harness ? { harness: currentBody.harness } : {}),
+        // Its sub-agents are the host's too ({} clears them to the server's default): an edit or a template's update that
+        // leaves them out never turns an owner's choice back to the default. A package that names them sets them.
+        ...(definition.subagents === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).subagents !== undefined ? { subagents: (currentBody as AgenticBody).subagents } : {}),
         // The agent's own repository is the host's binding (the CLI's), never a package's: an edit or an update that leaves
         // it out keeps it; null clears it.
         ...(definition.repo === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).repo !== undefined ? { repo: (currentBody as AgenticBody).repo } : {}),
@@ -426,7 +444,7 @@ function buildEdit<T extends Draft>(
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
   // answer schemas and the checkout it leaves out are gone, never carried from the revision the package wrote before.
-  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does,
+  // What the host owns (the sdk and native references, the harness, sub-agents, the computer and place) carries as an edit's does,
   // unless the update changes the agent's kind (kindChanged).
   const owned = current && !fromPackage
     ? {
@@ -501,7 +519,7 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
   // (the host's default applies).
   const computer = settingOfDefinition(body)?.computer;
   const kindBody = revision.kind === "agentic"
-    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...common }
+    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...((body as AgenticBody).subagents !== undefined ? { subagents: (body as AgenticBody).subagents } : {}), ...common }
     : { workflow: (body as WorkflowBody).workflow, ...common };
   return {
     id: agent.id,

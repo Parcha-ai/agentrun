@@ -11,6 +11,7 @@ import { ANALYTICS, statsWith } from "./AgentAnalytics.sample";
 import type { Run } from "@/lib/v2";
 import type { Upload } from "@/lib/uploads";
 import type { NativeBinding } from "@/lib/native";
+import { optionsOf, pick, picker } from "@/test/picker";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const runsOf = (slug: string) => recorded<{ runs: Run[] }>(`agent.${slug}.runs`).body.runs;
@@ -19,12 +20,13 @@ afterEach(() => { act(() => roots.splice(0).forEach((root) => root.unmount())); 
 const settle = async () => { await act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); }); };
 type Page = { runs: Run[]; next_cursor: string | null };
 type Opts = {
+  efforts?: string[];
   runs?: Run[]; next?: string | null; read?: (cursor: string | null) => Promise<Page>; agentRead?: () => Promise<Agent>; reads?: (n: number) => Promise<Agent>;
   tab?: string; stats?: () => Promise<unknown>; models?: { default: string; source: string; route_prefix?: string | null };
   harnesses?: { id: string; default_model?: string | null; available?: boolean; reason?: string; needs?: ("key" | "chatgpt")[] }[];
   places?: Places | null; learning?: "on" | "off" | null; strict?: boolean; agentError?: unknown; upload?: Upload;
 };
-async function open(agent: Agent, { runs = runsOf("invoice-checker"), next = null, read, agentRead, reads, tab, stats = async () => statsWith(ANALYTICS), models, harnesses, places, learning, strict, agentError, upload }: Opts = {}) {
+async function open(agent: Agent, { runs = runsOf("invoice-checker"), next = null, read, agentRead, reads, tab, stats = async () => statsWith(ANALYTICS), models, harnesses, efforts, places, learning, strict, agentError, upload }: Opts = {}) {
   const went: string[] = [];
   const asked: string[] = [];
   const starts = vi.fn(); const timelines = vi.fn();
@@ -41,7 +43,7 @@ async function open(agent: Agent, { runs = runsOf("invoice-checker"), next = nul
   };
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host); roots.push(root);
-  const props = { v2: v2 as never, agentId: agent.agent_id, routePrefix: models?.route_prefix, harnesses: harnesses ?? (models ? [{ id: "pi", default_model: models.default }] : editorCaps.harnesses), places, ...(upload ? { upload } : {}), go: (h: string) => went.push(h), tab, learning };
+  const props = { v2: v2 as never, agentId: agent.agent_id, routePrefix: models?.route_prefix, harnesses: harnesses ?? (models ? [{ id: "pi", default_model: models.default }] : editorCaps.harnesses), efforts, places, ...(upload ? { upload } : {}), go: (h: string) => went.push(h), tab, learning };
   act(() => root.render(strict ? createElement(StrictMode, null, createElement(AgentPage, props)) : createElement(AgentPage, props)));
   await settle();
   const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label)!;
@@ -179,6 +181,27 @@ describe("AgentPage overview and run workspace", () => {
     expect(page.starts).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(page.starts.mock.calls[0])).toContain("Check invoice INV-1");
     expect(page.went).toEqual(["#/runs/run_here_1"]);
+  });
+
+  it("offers the server's global effort choices for a workflow in the run bar", async () => {
+    const harnesses = [{ id: "pi", effort_levels: ["low"] }];
+    const page = await open(agentFixture("lead-scorer"), { harnesses, efforts: ["low", "high"] });
+    expect((await optionsOf(picker(page.host, "Effort")!)).map(o => o.value)).toEqual(["", "low", "high"]);
+  });
+
+  it("offers and sends the saved model's native effort from the run bar", async () => {
+    const base = agentFixture("invoice-checker");
+    const selected = { ...base, definition: { ...base.definition, model: "custom/model" } };
+    const harnesses = [{ id: "pi", effort_levels: ["low"], model_effort_levels: { "custom/model": ["xhigh"] } }];
+    const page = await open(selected, { harnesses });
+    page.starts.mockResolvedValue({ status: 201, run: { run_id: "run_here_1" } });
+    const field = picker(page.host, "Effort")!;
+    expect((await optionsOf(field)).map(o => o.value)).toEqual(["", "xhigh"]);
+    await pick(field, "xhigh");
+    const message = page.host.querySelector<HTMLTextAreaElement>("[data-run-here] textarea")!;
+    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(message, "Check it."); message.dispatchEvent(new Event("input", { bubbles: true })); });
+    await page.click("Run");
+    expect(page.starts.mock.calls[0][1]).toEqual({ input: { content: "Check it." }, effort: "xhigh" });
   });
 
   it("links each row to the existing full run page, retaining effort, timing and partial cost", async () => {
@@ -428,6 +451,32 @@ describe("AgentPage freshness and pagination", () => {
     fail = false;
     await page.focus();
     expect(page.rows().map((row) => row.querySelector("a")?.getAttribute("href"))).toEqual([7, 6, 5, 4, 3, 2].map((id) => `#/runs/run-${id}`));
+    expect(page.host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("reads on past a page the server cut short, or left empty, and a refresh whose pages are cut short reads on to the oldest run shown", async () => {
+    const base = runsOf("invoice-checker")[0];
+    const listed: Run[] = [6, 5, 4, 3, 2, 1].map((number) => ({ ...base, run_id: `run-${number}`, title: `Job ${number}`, created_at: new Date(Date.UTC(2026, 0, 1, 0, number)).toISOString() }));
+    // How many runs the page at each offset holds: a server that builds its runs again ends a page early, with a cursor.
+    let sizes: Record<number, number> = { 0: 3, 3: 1, 4: 0 };
+    const page = await open(agentFixture("invoice-checker"), { read: async (cursor) => {
+      const start = Number(cursor ?? 0), size = sizes[start] ?? 3, end = start + (size || 1);
+      return { runs: listed.slice(start, start + size), next_cursor: end < listed.length ? String(end) : null };
+    } });
+    const shown = () => page.rows().map((row) => row.querySelector("a")?.getAttribute("href")?.replace("#/runs/run-", ""));
+    expect(shown()).toEqual(["6", "5", "4"]);
+    await page.click("Load more");
+    expect(shown()).toEqual(["6", "5", "4", "3"]);
+    await page.click("Load more");
+    expect(shown()).toEqual(["6", "5", "4", "3"]);
+    await page.click("Load more");
+    expect(shown()).toEqual(["6", "5", "4", "3", "1"]);
+    expect(page.button("Load more")).toBeUndefined();
+    sizes = { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1 };
+    listed.splice(4, 1);
+    listed.unshift({ ...base, run_id: "run-7", title: "Job 7", created_at: new Date(Date.UTC(2026, 0, 1, 0, 7)).toISOString() });
+    await page.focus();
+    expect(shown()).toEqual(["7", "6", "5", "4", "3", "1"]);
     expect(page.host.querySelector('[role="alert"]')).toBeNull();
   });
 

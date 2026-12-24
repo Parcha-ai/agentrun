@@ -94,15 +94,24 @@ function cliEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-/** `agentrun-serve <args>`, run to its end: status and output. */
-function cli(args, env = cliEnv()) {
+/** `agentrun-serve <args>`, run to its end: status and output. A child still running after `boundMs` is killed and
+ *  resolves with `stalled` set and its output so far, so one stall fails its own assertion instead of the test's timeout. */
+function cli(args, env = cliEnv(), boundMs = 60_000) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let stalled = false;
+    const bound = setTimeout(() => {
+      stalled = true;
+      child.kill("SIGKILL");
+    }, boundMs);
     child.stdout.on("data", (c) => (stdout += c));
     child.stderr.on("data", (c) => (stderr += c));
-    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    child.on("close", (status) => {
+      clearTimeout(bound);
+      resolve({ status, stdout, stderr: stalled ? `stalled past ${boundMs} ms: ${args.join(" ")}\n${stderr}` : stderr, stalled });
+    });
   });
 }
 
@@ -191,6 +200,19 @@ test("the loader refuses a recipe with the title tie and no announces field, in 
   assert.deepEqual([...new Set(refused.codes)], [RECIPE_CODES.invalid], refused.message);
   assert.match(refused.message, /title tie .*needs announces/);
   assert.deepEqual(parseRecipe(JSON.stringify(recipeOf(undefined, TIED))).quirks, { permissionTie: "title" }, "with the field it loads");
+});
+
+test("an owner's recipe file sets no helpers, nor what the built-in Muse recipe alone may: the toolCallId tie, the kinds it allows (tieKinds), a work marker, a bare binary", () => {
+  const helpers = refusalOf(recipeOf(undefined, { helpers: ["/usr/bin/node"] }));
+  assert.equal(helpers.code, RECIPE_CODES.invalid, helpers.message);
+  assert.match(helpers.message, /"helpers" is not a recipe field/);
+  for (const quirks of [{ permissionTie: "toolCallId" }, { permissionTie: "toolCallId", tieKinds: { write: "edit" } }, { permissionTie: "title", tieKinds: { write: "edit" } }, { tieKinds: { bash: "execute" } }, { workMarker: ".git" }]) {
+    const refused = refusalOf(recipeOf(undefined, { ...TIED, quirks, ownTools: "refused", work: "fresh" }));
+    assert.equal(refused.code, RECIPE_CODES.invalid, refused.message);
+  }
+  const bare = recipeOf();
+  bare.release.archives[PLATFORM].format = "binary";
+  assert.equal(refusalOf(bare).code, RECIPE_CODES.binary);
 });
 
 test("the loader refuses an announces path that starts at the update's title, toolCallId, kind, status, rawOutput, content, locations or sessionUpdate: one through them would let a title name a call again", () => {
@@ -295,8 +317,9 @@ test("one list names the variables the adapter and the proxy set, by part, and i
 test("harness-check refuses a recipe that breaks each of the five rules, by the rule's code, and starts nothing", async (t) => {
   const data = join(await scratch(t), "agents");
   const rules = [RECIPE_CODES.keys, RECIPE_CODES.binary, RECIPE_CODES.paths, RECIPE_CODES.install, RECIPE_CODES.env].map((each) => BROKEN.find(([, code]) => code === each));
-  const runs = await Promise.all(rules.map(async ([, code, make]) => ({ code, run: await check(t, await recipeFile(t, make()), data) })));
-  for (const { code, run } of runs) {
+  // One after another: five cold CLI starts at once can stall a loaded runner.
+  for (const [, code, make] of rules) {
+    const run = await check(t, await recipeFile(t, make()), data);
     assert.equal(run.status, 1, run.stderr);
     assert.match(run.stdout, new RegExp(`harness-check: refused: ${code}`), run.stdout);
     assert.equal(run.report.ok, false);
@@ -304,6 +327,14 @@ test("harness-check refuses a recipe that breaks each of the five rules, by the 
     assert.equal(run.report.stage2, undefined, "no stage ran");
   }
   assert.equal(existsSync(join(data, "harnesses")), false, "nothing installed or downloaded");
+});
+
+test("a CLI child that stalls is killed at its bound and fails with its stderr, not the test's timeout", { timeout: 30_000 }, async () => {
+  const hang = "process.stderr.write('loading\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);";
+  const run = await cli(["--help"], cliEnv({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hang)}` }), 2_000);
+  assert.equal(run.stalled, true);
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /stalled past 2000 ms: --help\nloading/);
 });
 
 test("rule 4: a check of a recipe its owner has not installed downloads nothing and says the install command", async (t) => {
@@ -1084,6 +1115,25 @@ test("a key's handed name and env never name a variable that changes what the ag
     assert.ok(env.codes.includes(RECIPE_CODES.env), `env setting ${name}: ${env.message}`);
   }
 });
+
+// The parent-death check's /bin/sh unsets PWD, sets OPTIND and PPID, and resets IFS before it execs the agent: a value
+// handed under one would never reach the agent, so the loader refuses it by name, as the ACP adapter does.
+for (const name of ["PWD", "OPTIND", "PPID", "IFS"]) {
+  test(`a key's handed name, env and model.env never name ${name}: the shell that starts the agent drops or rewrites it`, () => {
+    const plan = { billing: "plan", maxTurns: 8, maxToolCalls: 8 };
+    const KEY = { name: "MODEL_AGENT_GEMINI_API_KEY", env: "GEMINI_API_KEY" };
+    const dropped = new RegExp(`${name}, which the shell that starts the agent drops or rewrites`);
+    const handed = refusalOf(recipeOf(undefined, { model: plan, keys: [{ name: "MODEL_AGENT_GEMINI_API_KEY", env: name }] }));
+    assert.ok(handed.codes.includes(RECIPE_CODES.env), handed.message);
+    assert.match(handed.message, dropped);
+    const env = refusalOf(recipeOf(undefined, { model: plan, keys: [KEY], env: { [name]: "x" } }));
+    assert.ok(env.codes.includes(RECIPE_CODES.env), env.message);
+    assert.match(env.message, dropped);
+    const model = refusalOf(recipeOf(undefined, { model: { billing: "proxy", wire: "anthropic-messages", env: name } }));
+    assert.ok(model.codes.includes(RECIPE_CODES.env), model.message);
+    assert.match(model.message, dropped);
+  });
+}
 
 test("an archive is pinned by exactly one digest, its sha256 or its sha512 (as Google's agy CLI manifest lists it), and release.registry is optional", () => {
   const SHA512 = "a".repeat(128);

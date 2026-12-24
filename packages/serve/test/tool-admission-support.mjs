@@ -13,7 +13,7 @@ export const read = async () => ({
 export async function scenario(t, enabled = true, live = false) {
   const clock = { now: Date.parse(context.as_of) - 120_002 };
   const { store, file } = await storeOn(t, { clock });
-  const body = { host_scope: call.host_scope, turn_id: call.turn_id, ...(enabled ? { features: { tool_admission_v1: true, ...(live ? { live_usage_v1: true, turn_budget_v1: true } : {}) } } : {}) };
+  const body = { host_scope: call.host_scope, turn_id: call.turn_id, ...(enabled && live && { turn_rates: { "*": 1 } }), ...(enabled ? { features: { tool_admission_v1: true, ...(live ? { live_usage_v1: true, turn_budget_v1: true } : {}) } } : {}) };
   await store.runs.createInline({
     agent: { id: "agent", name: "Example", ref: "example:program:42" },
     revision: { id: "revision", version: "1", kind: "agentic", body: { instructions: "Render." }, skills: {} },
@@ -31,17 +31,17 @@ export async function scenario(t, enabled = true, live = false) {
   return { store, file, clock, journal: store.toolAdmissions, reclaim, restart };
 }
 
-export async function openToolSession(store, runId, epoch) {
+export async function openToolSession(store, runId, epoch, runner) {
   const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
   const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
   const { createModels } = await import("@earendil-works/pi-ai/models");
   const { journalSessions } = await import("../dist/runner/sessions.js");
   const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
-  const claim = { runId, runner: "runner", epoch };
+  const claim = { runId, runner: runner ?? "runner", epoch };
   const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
-  const sessions = journalSessions(harness, ctx, store);
+  const sessions = journalSessions(harness, ctx, runner ? { claim, flush: () => store.flush() } : store);
   const paid = await runCap({ sessions, capUsd: () => 1, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  return { sessions, paid, close: () => harness.close(ctx) };
+  return { sessions, paid, harness, close: () => harness.close(ctx) };
 }
 
 export async function finishUsage(store, clock, epoch, costUsd) {

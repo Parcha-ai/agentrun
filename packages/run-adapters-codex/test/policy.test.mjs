@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { after, test } from 'node:test';
-import { modelPortFor } from '@parcha/agentrun-kernel';
+import { modelPortFor, toolArgumentProblems } from '@parcha/agentrun-kernel';
 import * as host from '@parcha/agentrun-kernel/host';
 import { codexPolicy, usageOf, webSearchUsd, withWebSearches } from '../dist/host/policy.js';
 
@@ -20,13 +20,13 @@ const completed = (usage, extra = {}) => ({ type: 'response.completed', response
 
 /** A proxy on the Codex policy whose provider answers each request with `answer()` (a Response). With `webSearch`, the
  *  price adds each search, as the session's machine wires it. */
-async function proxy({ tools = ['lookup'], announce, webSearch, model = 'session-model', hooks, answer = () => new Response(RECORDED_STREAM, { status: 200, headers: { 'content-type': 'text/event-stream' } }) } = {}) {
+async function proxy({ tools = ['lookup'], announce, webSearch, collaboration, model = 'session-model', hooks, answer = () => new Response(RECORDED_STREAM, { status: 200, headers: { 'content-type': 'text/event-stream' } }) } = {}) {
   const forwarded = [];
   const asked = [];
   const reports = [];
   const tokens = (_model, u) => (u.input + u.output + u.cacheRead) / 1e6;
   const p = await startModelProxy({
-    policy: codexPolicy({ model, tools, ...(announce ? { announce } : {}), ...(webSearch ? { webSearch } : {}) }),
+    policy: codexPolicy({ model, tools, ...(announce ? { announce } : {}), ...(webSearch ? { webSearch } : {}), ...(collaboration ? { collaboration } : {}) }),
     hooks: hooks ?? { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async (u) => { reports.push(u); } },
     model,
     origin: 'https://provider.invalid',
@@ -371,7 +371,66 @@ test("a code-mode request passes with Codex's exec and wait and nothing else of 
   assert.deepEqual(forwarded.at(-1).body.tools.map((t) => t.name), ['lookup']);
 });
 
-test("a code-mode request has parallel tool calls off: written false when the CLI says nothing, false kept, true refused; a classic request is as sent", async () => {
+test("with collaboration (a pane whose sub-agents are on) a code-mode request also keeps its collaboration namespace, its recorded tools alone", async () => {
+  const { p, forwarded } = await proxy({ collaboration: true });
+  const carrier = { ...CODE_MODE_CARRIER, tools: [...CODE_MODE_CARRIER.tools.slice(0, 1), { type: 'namespace', name: 'collaboration', description: '', tools: [
+    ...['followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent'].map((name) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })),
+    { type: 'function', name: 'a_tool_a_later_codex_adds', parameters: { type: 'object', properties: {} } },
+    { type: 'custom', name: 'spawn_agent' },
+  ] }, { type: 'namespace', name: 'clock', description: '', tools: [{ type: 'function', name: 'sleep', parameters: {} }] }] };
+  const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, carrier] } });
+  assert.equal(r.status, 200, r.text);
+  const kept = forwarded[0].body.input.find((item) => item.type === 'additional_tools');
+  assert.deepEqual(kept.tools.map((t) => [t.name, t.tools.map((x) => `${x.type}:${x.name}`)]), [
+    ['functions', ['custom:exec', 'function:wait']],
+    ['collaboration', ['function:followup_task', 'function:interrupt_agent', 'function:list_agents', 'function:send_message', 'function:spawn_agent', 'function:wait_agent']],
+  ], 'a tool name not recorded, or of another type, is dropped; another namespace is dropped as ever');
+  assert.equal(forwarded[0].body.parallel_tool_calls, false, 'still one exec at a time');
+});
+
+test("with collaboration, a sub-agent's own request (Codex's x-openai-subagent and x-codex-parent-thread-id, as 0.172 sends them) is offered no sub-agent tools: the session's sub-agents go one level deep, a V2 model's too", async () => {
+  const HEADERS = { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'text/event-stream', 'session-id': 'sid', 'thread-id': 'tid', 'x-client-request-id': 'rid', 'x-codex-window-id': 'wid', originator: 'codex_exec' };
+  const fn = (name) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } });
+  const subagent = ['spawn_agent', 'wait_agent', 'send_input', 'close_agent', 'resume_agent'];
+  const { p, forwarded } = await proxy({ collaboration: true, tools: ['lookup', ...subagent] });
+  // A classic model's: its sub-agent tools in Codex's multi_agent_v1 namespace.
+  const classic = { ...RECORDED_REQUEST, tools: [fn('lookup'), { type: 'namespace', name: 'multi_agent_v1', description: '', tools: subagent.map(fn) }, fn('spawn_agent')] };
+  // A code-mode model's: its collaboration namespace in the request's additional_tools.
+  const carrier = { ...CODE_MODE_CARRIER, tools: [...CODE_MODE_CARRIER.tools.slice(0, 1), { type: 'namespace', name: 'collaboration', description: '', tools: ['spawn_agent', 'wait_agent'].map(fn) }] };
+  const codeMode = { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, carrier] };
+  const toolsOf = (body) => body.tools.map((t) => t.type === 'namespace' ? t.name : t.name);
+  const carried = (body) => body.input.find((item) => item.type === 'additional_tools').tools.map((t) => t.name);
+  for (const [who, headers] of [['the root', HEADERS], ['a spawned sub-agent', { ...HEADERS, 'x-openai-subagent': 'collab_spawn', 'x-codex-parent-thread-id': 'parent-thread' }], ['a sub-agent by either header alone', { ...HEADERS, 'x-openai-subagent': 'collab_spawn' }]]) {
+    const root = who === 'the root';
+    assert.equal((await send(p.url, { body: classic, headers })).status, 200, who);
+    assert.deepEqual(toolsOf(forwarded.at(-1).body), root ? ['lookup', 'multi_agent_v1', 'spawn_agent'] : ['lookup'], `${who}: classic`);
+    assert.equal((await send(p.url, { body: codeMode, headers })).status, 200, who);
+    assert.deepEqual(carried(forwarded.at(-1).body), root ? ['functions', 'collaboration'] : ['functions'], `${who}: code mode`);
+  }
+  // Without collaboration a sub-agent's headers change nothing: the session is as before the setting.
+  const off = await proxy({ tools: ['lookup', ...subagent] });
+  assert.equal((await send(off.p.url, { body: classic, headers: { ...HEADERS, 'x-openai-subagent': 'collab_spawn' } })).status, 200);
+  assert.deepEqual(toolsOf(off.forwarded.at(-1).body), ['lookup', 'multi_agent_v1', 'spawn_agent']);
+});
+
+test("an additional_tools item left with no tool of the session's is dropped, and a namespace left with none: the provider refuses an empty list", async () => {
+  // What a thread resumed on another Codex release adds: a tool of Codex's own that changed, announced again.
+  const again = (id, ...tools) => ({ type: 'additional_tools', id, role: 'developer', tools });
+  const asks = { type: 'namespace', name: 'functions', description: '', tools: [{ type: 'function', name: 'request_user_input', parameters: { type: 'object', properties: {} } }] };
+  const other = { type: 'namespace', name: 'collaboration', description: '', tools: [{ type: 'function', name: 'a_tool_a_later_codex_adds', parameters: { type: 'object', properties: {} } }] };
+  for (const collaboration of [false, true]) {
+    const { p, forwarded } = await proxy({ collaboration });
+    const input = [CODE_MODE_CARRIER, ...RECORDED_REQUEST.input, again('at_2', asks), again('at_3', other), again('at_4', asks, other)];
+    const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input } });
+    assert.equal(r.status, 200, r.text);
+    const sent = forwarded[0].body.input;
+    assert.deepEqual(sent.filter((item) => item.type === 'additional_tools').map((item) => item.id), ['at_1'], 'the first alone holds a tool');
+    assert.ok(sent.filter((item) => item.type === 'additional_tools').every((item) => item.tools.length && item.tools.every((t) => t.tools.length)));
+    assert.deepEqual(sent.filter((item) => item.type !== 'additional_tools'), RECORDED_REQUEST.input, 'every other item is as sent');
+  }
+});
+
+test("a code-mode request has parallel tool calls off: written false whether the CLI says nothing, false or true; a value that is no boolean is refused; a classic request is as sent", async () => {
   const { p, forwarded } = await proxy();
   const codeMode = { ...RECORDED_REQUEST, input: [...RECORDED_REQUEST.input, CODE_MODE_CARRIER] };
   const { parallel_tool_calls: _, ...without } = codeMode;
@@ -379,8 +438,11 @@ test("a code-mode request has parallel tool calls off: written false when the CL
   assert.equal(forwarded.at(-1).body.parallel_tool_calls, false, 'written when absent');
   assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: false } })).status, 200);
   assert.equal(forwarded.at(-1).body.parallel_tool_calls, false);
+  // A code-mode thread resumed by a Codex whose catalog lacks the model: it asks for parallel calls.
+  assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: true } })).status, 200);
+  assert.equal(forwarded.at(-1).body.parallel_tool_calls, false, 'turned off when asked for');
   const before = forwarded.length;
-  for (const value of [true, 'yes', 1, null]) assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: value } })).status, 400, String(value));
+  for (const value of ['yes', 1, null]) assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: value } })).status, 400, String(value));
   assert.equal(forwarded.length, before, 'nothing was forwarded');
   assert.equal(RECORDED_REQUEST.parallel_tool_calls, true, 'the recorded classic request allows them');
   assert.equal((await send(p.url, { body: RECORDED_REQUEST })).status, 200);
@@ -533,6 +595,19 @@ test("exec is offered after a script that finished when Codex's header and the p
   const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input } });
   assert.equal(r.status, 200, r.text);
   assert.deepEqual(offered(forwarded), ['exec', 'wait']);
+});
+
+test("Codex's own tool_search, which it adds for a model it runs without code mode, is dropped and the host's tools go on; asked for by name it is refused", async () => {
+  const { p, forwarded } = await proxy();
+  const lookup = { type: 'function', name: 'lookup', description: 'Looks a word up.', parameters: { type: 'object', properties: {} } };
+  const search = { type: 'tool_search', description: 'Searches the tools.' };
+  const { input: _input, ...rest } = RECORDED_REQUEST;
+  const body = { ...rest, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }], tools: [search, lookup] };
+  const r = await send(p.url, { body });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(forwarded[0].body.tools.map((tool) => tool.name ?? tool.type), ['lookup']);
+  assert.equal((await send(p.url, { body: { ...body, tool_choice: { type: 'tool_search' } } })).status, 400);
+  assert.equal(forwarded.length, 1);
 });
 
 // Codex's own web search, live: the request the pinned CLI sent with `web_search = "live"` on the session's generated
@@ -868,4 +943,65 @@ test("the #1592 walk on codex: a request at $100 a million output tokens under a
 test("the #1592 walk on codex at a catalog price: $10 a million output tokens under a $0.05 cap, stopped after 1,170 characters after the echo, counts that text and the allowance, far below its hold, and 'Go on.' is admitted", async () => {
   const run = await codexWalk({ perMillion: 10, cap: 0.05, chars: 1_170 });
   assert.deepEqual(run.seen, run.want, 'the text and the allowance, $0.02194 of the $0.05 cap, and "Go on." goes');
+});
+
+// The Responses compiler can reject every tool in the request over one pattern intersected
+// with a length range. Model that refusal at the provider boundary, before any tool call.
+for (const mode of [{ strict: true }, {}, { strict: null }]) {
+  test(`Responses can offer a catalog cursor alongside another tool (strict ${String(mode.strict)})`, async () => {
+    const name = 'monid__example__videos__search';
+    const token = { type: 'string', pattern: '^ct2_[A-Za-z0-9_-]{100,}$', minLength: 1, maxLength: 32768 };
+    const parameters = { type: 'object', properties: { page_token: token } };
+    const catalog = { type: 'function', name, parameters, ...mode };
+    const other = { type: 'function', name: 'lookup', parameters: { type: 'object', properties: {} } };
+    const { p, forwarded } = await proxy({ tools: [name, 'lookup'], answer() {
+      const field = forwarded.at(-1).body.tools[0].parameters.properties.page_token;
+      if (field.pattern && field.maxLength) return Response.json({ error: { message: 'Cannot compile pattern and length' } }, { status: 400 });
+      return new Response(RECORDED_STREAM, { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const res = await send(p.url, { body: { ...RECORDED_REQUEST, tools: [catalog, other] } });
+    assert.equal(res.status, 200);
+    assert.equal(forwarded.length, 1);
+    assert.deepEqual(forwarded[0].body.tools, [
+      { ...catalog, parameters: { ...parameters, properties: { page_token: { type: 'string', minLength: 1, maxLength: 32768 } } } },
+      other,
+    ]);
+  });
+}
+
+test('Responses only changes paired keywords at schema positions in strict catalog tools', () => {
+  const pair = { type: 'string', minLength: 2, pattern: '^ok' };
+  const literal = { pattern: 'keep', maxLength: 8 };
+  const props = { pattern: pair, nested: { type: 'array', items: { anyOf: [pair, { type: 'null' }] } } };
+  const parameters = { type: 'object', properties: props, $defs: { field: pair }, propertyNames: { ...pair, pattern: "^[a-z]" }, default: literal, examples: [literal] };
+  const mcp = { type: 'function', name: 'mcp__example__search', parameters, strict: true };
+  const untouched = [
+    { ...mcp, strict: false },
+    { ...mcp, name: 'lookup' },
+    { ...mcp, parameters: { type: 'object', properties: { key: { pattern: '^ok' }, text: { maxLength: 8 } } } },
+  ];
+  const policy = codexPolicy({ model: 'model', tools: [mcp.name, 'lookup'] });
+  const input = { ...RECORDED_REQUEST, tools: [mcp, ...untouched] };
+  const before = JSON.stringify(input);
+  const [sent, ...same] = policy.apply(input).tools;
+  assert.equal(JSON.stringify(same), JSON.stringify(untouched));
+  assert.equal(JSON.stringify(input), before);
+  const plain = { type: 'string', minLength: 2 };
+  assert.deepEqual(sent.parameters, { ...parameters, properties: {
+    pattern: plain, nested: { type: 'array', items: { anyOf: [plain, { type: 'null' }] } },
+  }, $defs: { field: plain }, propertyNames: plain });
+  assert.ok(toolArgumentProblems(parameters, { pattern: 'no' }).length, 'original schema still rejects the argument');
+  assert.deepEqual(toolArgumentProblems(parameters, { pattern: 'ok' }), []);
+});
+
+test('a catalog tool loaded later in a Responses tool search gets the same schema as an initial offer', () => {
+  const name = 'mcp__example__list';
+  const field = { type: 'string', pattern: '^[a-z]+$', maxLength: 18 };
+  const tool = { name, type: 'function', parameters: { type: 'object', properties: { key: field } }, defer_loading: true };
+  const item = { type: 'tool_search_output', tools: [tool, { ...tool, strict: false }] };
+  const policy = codexPolicy({ model: 'model', tools: [name] });
+  const out = policy.apply({ ...RECORDED_REQUEST, input: [item] });
+  assert.deepEqual(out.input[0].tools[0].parameters.properties.key, { type: 'string', maxLength: 18 });
+  assert.deepEqual(out.input[0].tools[1], item.tools[1]);
+  assert.equal(item.tools[0].parameters.properties.key.pattern, '^[a-z]+$');
 });

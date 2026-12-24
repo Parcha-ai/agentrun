@@ -51,7 +51,7 @@
     "@parcha/agentrun-kernel": "0.1.0-beta.83"
   },
   "peerDependencies": {
-    "@openai/codex": "0.174.0"
+    "@openai/codex": "0.179.0"
   },
   "peerDependenciesMeta": {
     "@openai/codex": {
@@ -59,7 +59,7 @@
     }
   },
   "devDependencies": {
-    "@openai/codex": "0.174.0",
+    "@openai/codex": "0.179.0",
     "@parcha/agentrun-dsl": "0.1.0-beta.83"
   },
   "repository": {

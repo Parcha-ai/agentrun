@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Pane autoqa: one harness for every pane kind (codex, pi, claude, agy). For each kind in --kinds it makes an agent,
+// Pane autoqa for Codex. For each kind in --kinds it makes an agent,
 // starts its pane on the server at --base, and runs the scenarios (lib/scenarios.mjs) through the kind's driver
 // (kinds/*.mjs), then the real CLI in tmux (lib/tui.mjs), then cleans up what it made (lib/cleanup.mjs): runs cancelled
 // first, agents archived and deleted, MCP servers deleted, and the runs' Archil sandboxes found (either naming,
@@ -21,10 +21,10 @@ import { parkScenario, tuiKit, tuiScenario } from "./lib/tui.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const { values: o } = parseArgs({ options: {
   base: { type: "string" }, "token-file": { type: "string" }, "token-var": { type: "string", default: "AGENTRUN_TOKEN" }, "token-env": { type: "string" },
-  kinds: { type: "string", default: "codex,pi,claude,agy" }, only: { type: "string" }, skip: { type: "string" }, reps: { type: "string", default: "3" },
+  kinds: { type: "string", default: Object.keys(KINDS).join(",") }, only: { type: "string" }, skip: { type: "string" }, reps: { type: "string", default: "3" },
   out: { type: "string" }, tag: { type: "string" }, ledger: { type: "string" }, repo: { type: "string", default: "octocat/Spoon-Knife" },
   computer: { type: "string", default: '{"kind":"sandbox","provider":"e2b"}' }, "max-cost-usd": { type: "string", default: "2" },
-  "codex-model": { type: "string", default: "openrouter/openai/gpt-6.1-terra" }, "pi-model": { type: "string" }, "claude-model": { type: "string" }, "agy-model": { type: "string" },
+  "codex-model": { type: "string", default: "openrouter/openai/gpt-6.1-terra" },
   "mcp-url": { type: "string" }, "mcp-name": { type: "string", default: "qamcp" }, "expect-web-search": { type: "boolean" },
   "park-run": { type: "string", multiple: true }, "no-tui": { type: "boolean" }, cli: { type: "string" }, node: { type: "string", default: process.execPath }, "tmux-prefix": { type: "string", default: "autoqa-" },
   keep: { type: "boolean" }, limits: { type: "string" }, record: { type: "boolean" },
@@ -32,7 +32,7 @@ const { values: o } = parseArgs({ options: {
   janitor: { type: "string", default: "auto" }, "janitor-wait-s": { type: "string", default: "60" }, "idle-wait-s": { type: "string" }, help: { type: "boolean", short: "h" },
 } });
 if (o.help || !o.base) {
-  console.log("usage: autoqa.mjs --base URL (--token-env VAR | --token-file FILE [--token-var NAME]) [--kinds codex,pi,claude,agy] [--reps 3] [--only s1,s2] [--skip s] [--cli PATH] [--no-tui] [--archil-exec CMD | --archil-key-env VAR] [--archil-server LABEL] ... (README.md)");
+  console.log("usage: autoqa.mjs --base URL (--token-env VAR | --token-file FILE [--token-var NAME]) [--kinds codex] [--reps 3] [--only s1,s2] [--skip s] [--cli PATH] [--no-tui] [--archil-exec CMD | --archil-key-env VAR] [--archil-server LABEL] ... (README.md)");
   process.exit(o.help ? 0 : 2);
 }
 const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(4, 13).toLowerCase();
@@ -43,14 +43,14 @@ if (o.record) mkdirSync(join(OUT, "transcripts"), { recursive: true });
 const ledger = o.ledger ?? join(OUT, "created.txt");
 const T = { ...LIMITS, ...(o.limits ? JSON.parse(o.limits) : {}) };
 const kinds = o.kinds.split(",").map((k) => k.trim()).filter(Boolean);
-for (const k of kinds) if (!KINDS[k]) { console.error(`unknown kind ${k}: ${Object.keys(KINDS).join(", ")}`); process.exit(2); }
+const wakeKinds = (o["park-run"] ?? []).map((run) => run.split(":")[0]);
+for (const k of [...kinds, ...wakeKinds]) if (!Object.hasOwn(KINDS, k)) { console.error(`unknown kind ${k}: ${Object.keys(KINDS).join(", ")}`); process.exit(2); }
 const token = loadToken({ tokenFile: o["token-file"], tokenVar: o["token-var"], tokenEnv: o["token-env"] });
 const c = client({ base: o.base, token });
 const R = createReport({ out: OUT, ledger, meta: { tag, base: o.base, kinds, reps: Number(o.reps), argv: process.argv.slice(2).map(mask) } });
 const want = (s) => (!o.only || o.only.split(",").includes(s)) && !(o.skip ?? "").split(",").includes(s);
 const kit = tuiKit({ ...o, cli: o.cli ?? "" }, OUT, tag);
 const runDir = mkdtempSync(join(tmpdir(), "pane-autoqa-cwd-"));
-const save = (name, text) => { if (text) writeFileSync(join(OUT, "screens", `${name}.txt`), mask(text)); };
 
 // ---------------------------------------------------------------- health
 {
@@ -66,10 +66,8 @@ const perKind = {};
 const shared = {};
 for (const name of kinds) {
   const k = KINDS[name];
-  const avail = k.available ? await k.available() : true;
   const S = (perKind[name] = {});
-  const x = { c, o, R, k, T, S, tag, reps: Number(o.reps), save, shared, sandboxes: async ({ runs }) => (archilKey() ? archil(idsArgs([], runs)) : undefined) };
-  if (avail !== true) { R.skip("kind", "driver_available", avail, { kind: name }); continue; }
+  const x = { c, o, R, k, T, S, tag, reps: Number(o.reps), shared, sandboxes: async ({ runs }) => (archilKey() ? archil(idsArgs([], runs)) : undefined) };
   if (o.record) x.log = (frame) => writeFileSync(join(OUT, "transcripts", `${name}.jsonl`), `${JSON.stringify(frame)}\n`, { flag: "a" });
   const t0 = now();
   for (const sc of PLAN) {

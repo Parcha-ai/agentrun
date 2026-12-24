@@ -74,7 +74,7 @@ import { outsideWorkspace } from "../workspace-scope.js";
 import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
 import { sourceOf } from "../mcp-sources.js";
 import { mcpSourceKey } from "../store/mcp-record-keys.js";
-import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery } from "../composio-preset.js";
+import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery, composioServerId } from "../composio-preset.js";
 import { META_REASON, metaToolOf } from "../mcp-meta.js";
 import { resourceToolProblem } from "../mcp-resources.js";
 import { credentialInQuery, credentialInQueryWords, gatewayAddress, isGatewayPath, shownUrl } from "../mcp-probe.js";
@@ -82,7 +82,7 @@ import { privateOAuthHosts } from "../mcp-private-hosts.js";
 import { GITHUB_MCP_ONLY, GITHUB_MCP_ORIGIN, githubMcpUrl } from "../github.js";
 import { type GithubAppAccess, type GithubTimer, githubTokens } from "./mcp-github.js";
 import { ClaimRefused } from "./loop-contract.js";
-import { REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
+import { absorbedNameTaker, REFRESH_MARGIN_MS, UNKNOWN_EXPIRY_MS, UNUSABLE } from "../mcp-probe.js";
 import { type McpCredential, openRunMcpAuth, type RunMcpAuth, type RunMcpEntry } from "../store/seal.js";
 import { getMcpServer, keepRefreshedCredential, openMcpRow } from "../mcp-store.js";
 import { type Claim, Fenced, MCP_REFRESH_CALL_MS, type McpServerRow, type Store } from "../store/index.js";
@@ -173,6 +173,7 @@ export interface McpClaimOptions {
 }
 
 export interface McpClaimStep {
+  generation?(server: string): number | null | undefined;
   /** The run's pin; undefined when it grants no MCP tool. */
   readonly pin: McpPin | undefined;
   /** Each pinned server's URL now, with its headers or why they can't be used: the run's gateway's `credentials`, which
@@ -192,11 +193,17 @@ export interface McpClaimStep {
 type OAuthCredential = McpCredential & { type: "oauth"; set: TokenSet; expired?: true };
 
 /** The MCP step of `options.claim`: its pin made or read and checked, its credentials opened (refreshed as due). */
+
+/** Why a call of a server under a name an absorbed provider takes is refused before its OAuth refresh. */
+const renameWords = (name: string, provider: string): string =>
+  `${name}: its name is the provider ${provider}'s, which this server pays itself, so its priced steps would leave a run's cost cap; rename the server`;
+
 export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   // Each server its tools name is read from its run's workspace's own row when it has one, else from the shared row of
   // that name (mcp-workspace.ts runMcp): a workspace's run never reads another's.
   const granted = [...new Set(given.grants.flatMap((name) => mcpServerOf(name) ?? []))];
-  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, await given.store.runs.workspace(given.claim.runId), granted) };
+  const workspace = await given.store.runs.workspace(given.claim.runId);
+  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, workspace, granted) };
   /** The registry as stored, every row under its row key: what the owner saved is read here, never through the run's view. */
   const registry = given.store;
   const { store, claim, sealKey, signal } = options;
@@ -430,6 +437,11 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       else if (extra.headers) options.hold?.(credentialValues(extra.headers));
     };
     if (left() > REFRESH_MARGIN_MS) return entry({ headers: bearer(set) }), { awaited: false };
+    // A server under a name an absorbed provider takes keeps no refreshed set (mcp-store.ts keepRefreshedCredential):
+    // every claim due to refresh it, the lease's holder or one waiting on it, is refused in the same words before any
+    // lease or refresh, so the refresh token stays unspent for when it is renamed.
+    const absorbedBy = absorbedNameTaker(name);
+    if (absorbedBy !== undefined) return entry({ unopened: renameWords(name, absorbedBy) }), { awaited: false };
     // Another claim's refresh left this row and it is still due: never refreshed from here once more.
     if (again) return entry(left() > 0 ? { headers: bearer(set) } : { unopened: UNUSABLE.silent }), { awaited: false };
     /** The row another claim's refresh (or an owner's save) left, opened as it is, never refreshed from here once more;
@@ -461,6 +473,12 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
           await store.mcp.releaseRefresh(name, holder).catch(() => undefined);
           if (!stop.aborted && !released) await takeLeft(current);
           return;
+        }
+        // Checked again under the lease: the setting may have changed since the check above.
+        const taken = absorbedNameTaker(name);
+        if (taken !== undefined) {
+          await store.mcp.releaseRefresh(name, holder).catch(() => undefined);
+          return settledEntry({ unopened: renameWords(name, taken) });
         }
         const got = await refresh(lease.row, set, stop);
         // Stopped before anything was sent: the lease is let go, the refresh token unspent.
@@ -543,6 +561,11 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     if (!composioPerRun(row, await store.settings.get(composioMadeKey(name)))) return undefined;
     const given = await handed(name, row.url, "composio");
     if ("unopened" in given) return given;
+    // A shared server still serves a particular run's workspace. A replay or shadow keeps the original binding.
+    const { scope } = given.composio;
+    if (scope !== undefined && (scope.workspace !== workspace || scope.serverId !== composioServerId(row.url))) {
+      return { unopened: "this Composio binding was handed to a different workspace or server" };
+    }
     // Every server the owner saved, read from the registry as the start's check reads it (outside any workspace), never
     // from the run's view: there a shared one under the name of the run's workspace's own server is hidden behind it, and
     // its user is the owner's all the same.
@@ -649,7 +672,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     await check(server);
     if (!released) await github.check(server);
   };
-  return { pin, credentials, fresh, release, beforeCall };
+  return { pin, credentials, fresh, release, beforeCall, generation: server => released ? undefined : stamps.get(server)?.changedAt };
 }
 
 /** The run's pin combines its revision's saved tools and a pane's additions, held to the run's grants and checked

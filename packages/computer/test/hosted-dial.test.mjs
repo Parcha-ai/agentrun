@@ -180,6 +180,18 @@ test("delete revokes the machine's token before it closes the socket, and closes
 	assert.match(notes.join("\n"), /its machine token could not be revoked \(the store is down\)/);
 });
 
+test("a delete the vendor does not answer has revoked the machine's token and closed its socket all the same: the machine dialing back later is refused", async () => {
+	const { fake, hub, tokens, provider, kit } = setup();
+	const ref = made(await create(provider));
+	const token = fake.calls.find(([what]) => what === "create")[1].boot.env.AGENTRUN_ATTACH_TOKEN;
+	fake.host.get = async () => { throw new Error("the vendor is down"); };
+	assert.equal((await provider.release(ref, "delete")).ok, false, "the machine may still be there");
+	assert.equal(tokens.check(token), undefined);
+	assert.equal(hub.online(ref.name), false);
+	assert.equal(await kit().dialAs(token, { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups: [] }), ATTACH_CLOSE.unauthorized);
+	assert.equal(hub.online(ref.name), false);
+});
+
 test("a token store that never answers a revoke holds a delete back no longer than requestMs: the socket closes and the machine is deleted", async () => {
 	const { fake, tokens, hub } = setup();
 	const dial = { url: PUBLIC_URL, tokens: { mint: (machine, mint) => tokens.mint(machine, mint), revoke: () => new Promise(() => {}), refused: (machine) => tokens.refused(machine) }, hub };
@@ -602,6 +614,42 @@ test("a dial desktop boots init with DISPLAY and --window-manager, starts the X 
 	assert.equal(hub.online(ref.name), true);
 	made(await provider.release(ref, "delete"));
 	assert.deepEqual(fake.live(), []);
+});
+
+test("a dial desktop's connection goes on once its machine has dialed back: a call while it is away, and the first one after, answer that they were never sent, and the next one runs on the same machine", async () => {
+	const { fake, provider, hub } = setup({ facts: { windowManager: true }, starts: ["dials", "dials"] }, { kind: "desktop" });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	made(await connection.client.call("ping", {}));
+	fake.sockets.get(ref.id).close(1001, "the server goes");
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(hub.online(ref.name), false);
+	const away = await connection.client.call("ping", {});
+	assert.deepEqual([away.error?.code, away.error?.goneReason], ["gone", "not_connected"]);
+	await fake.host.redial(ref.id);
+	for (let n = 0; n < 100 && !hub.online(ref.name); n++) await new Promise((resolve) => setTimeout(resolve, 5));
+	const told = await connection.client.call("ping", {});
+	assert.deepEqual([told.error?.code, told.error?.goneReason], ["gone", "not_connected"]);
+	assert.equal((await connection.client.call("ping", {})).ok, true);
+	assert.equal(fake.creates(), 1);
+	made(await provider.release(ref, "delete"));
+});
+
+test("a dial machine's connection told to stay: two calls at once after a redial are both never sent, though the first still waits for the vendor's read, and a new connection reaches the machine", async () => {
+	const { fake, provider, hub } = setup({ starts: ["dials", "dials"] });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	assert.equal(typeof connection.stay, "function", "kept by every wrapper around the hub's connection");
+	connection.stay();
+	fake.sockets.get(ref.id).close(1001, "the server goes");
+	await fake.host.redial(ref.id);
+	for (let n = 0; n < 100 && !hub.online(ref.name); n++) await new Promise((resolve) => setTimeout(resolve, 5));
+	const both = await Promise.all([connection.client.call("ping", {}), connection.client.call("ping", {})]);
+	assert.deepEqual(both.map((one) => [one.error?.code, one.error?.goneReason]), [["gone", "not_connected"], ["gone", "not_connected"]]);
+	const fresh = made(await provider.connect(ref));
+	fresh.stay();
+	assert.equal((await fresh.client.call("ping", {})).ok, true);
+	made(await provider.release(ref, "delete"));
 });
 
 const LINUX_HELLO = { protocol: mintedComputer("computer-5f3a9c1e7b2d", { kind: "linux", os: "linux", arch: "amd64" }).hello.protocol, version: "0.1.0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };

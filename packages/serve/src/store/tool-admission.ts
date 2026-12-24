@@ -72,6 +72,10 @@ export interface Observation extends ToolKey {
   billable?: boolean;
 }
 export type Receipt = Observation & { sequence: number };
+// Keep a web settlement that differs from the provider bill in the same
+// transaction as its receipt. Only the provider amount goes to the host.
+type LocalPrice = { web_settled_micros?: number };
+type SavedReceipt = Receipt & LocalPrice;
 /** Local transaction reads only. Includes committed stops, even before the runner parks. */
 export type ReadTurnLimits = (tx: Tx, runId: string) => Promise<{
   turnId: string;
@@ -140,13 +144,14 @@ async function setState(tx: Tx, c: Candidate, state: Row["state"]) {
     state, ...key(c), c.decision_id);
 }
 
-async function append(tx: Tx, observation: Observation): Promise<Receipt> {
+async function append(tx: Tx, observation: Observation & LocalPrice): Promise<SavedReceipt> {
   const { sequence, host_scope, run_id, turn_id, call_id, claim_epoch, decision_id, input_digest, quote_id, record_id,
     outcome, batch_id, reason, provider_request_id, actual_provider_micros, credit_provider_micros, billable } = observation;
   requireThat(["unsent", "accepted", "uncertain", "not_charged", "metered", "credited"].includes(outcome)
     && (reason === undefined || validId(reason)) && (provider_request_id === undefined || validId(provider_request_id))
     && (billable === undefined || typeof billable === "boolean") && (credit_provider_micros === undefined || amount(credit_provider_micros)));
-  const event: Observation = {
+  const event: Observation & LocalPrice = {
+    ...(observation.web_settled_micros === undefined ? {} : { web_settled_micros: observation.web_settled_micros }),
     host_scope, run_id, turn_id, call_id, claim_epoch, decision_id, input_digest, quote_id, record_id, outcome,
     ...(batch_id === undefined ? {} : { batch_id }), ...(reason === undefined ? {} : { reason }),
     ...(provider_request_id === undefined ? {} : { provider_request_id }),
@@ -304,8 +309,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
     return { candidate: c, noJob };
   }
 
-  async function mcpMeters(runId: string, open: readonly string[]) {
-    const meters = new Map<string, { candidate: Candidate; quote: number | null; actual: number; uncertain: boolean }>();
+  async function bookingMeters(runId: string, open: readonly string[], scope: "mcp" | "direct" | "all") {
+    const meters = new Map<string, { candidate: Candidate; quote: number | null; actual: number; uncertain: boolean; free: boolean }>();
     const ids = [...new Set(open.map(id => id.slice(0, id.lastIndexOf(":"))))];
     // Limit the lookup to outstanding decisions. Page the bind parameters
     // even when a long run accumulates many unresolved steps.
@@ -315,18 +320,28 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         FROM tool_decisions d JOIN tool_intents i ON i.run_id = d.run_id AND i.turn_id = d.turn_id AND i.group_id = d.group_id
         JOIN tool_outcomes o ON o.run_id = i.run_id AND o.turn_id = i.turn_id AND o.call_id = i.call_id
         WHERE d.run_id = ? AND d.decision_id IN (${page.map(() => "?").join(",")})
-          AND o.call_id LIKE 'mcp-%' AND d.state IN ('closed','dispatching','accepted','uncertain')
+          AND d.state IN ('closed','dispatching','accepted','uncertain')
         ORDER BY o.sequence`, runId, ...page);
       for (const row of rows) {
-        const e: Receipt = JSON.parse(row.event);
-        if ((e.outcome !== "metered" && e.outcome !== "uncertain") || e.actual_provider_micros == null) continue;
+        const e: SavedReceipt = JSON.parse(row.event);
         const c: Candidate = JSON.parse(row.candidate);
         if (c.decision_id !== e.decision_id) continue;
         const items = itemsOf(c);
-        const index = items.findIndex(i => i.call_id === e.call_id && i.carrier === "mcp"
-          && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
-        if (index >= 0) meters.set(c.decision_id + ":" + index, {
-          candidate: c, quote: items[index]!.provider_micros, actual: e.actual_provider_micros, uncertain: e.outcome === "uncertain",
+        const index = items.findIndex(i => i.call_id === e.call_id && i.quote_id === e.quote_id && i.input_digest === e.input_digest);
+        const item = items[index];
+        if (!item) continue;
+        const direct = !("items" in c) && item.route === "direct" && item.carrier === "web";
+        if (direct) {
+          if (scope === "mcp" || e.claim_epoch !== c.claim_epoch || !same(c.host_scope, e.host_scope) ||
+              e.run_id !== runId || e.turn_id !== c.turn_id || e.batch_id !== undefined) continue;
+        } else if (scope === "direct" || item.carrier !== "mcp" || !e.call_id.startsWith("mcp-")) continue;
+        const free = direct && e.outcome === "not_charged";
+        if (free && (e.billable !== false || e.actual_provider_micros !== 0 || e.credit_provider_micros != null)) continue;
+        const actual = e.actual_provider_micros;
+        if (actual == null || (!free && e.outcome !== "metered" && e.outcome !== "uncertain")) continue;
+        meters.set(c.decision_id + ":" + index, {
+          candidate: c, quote: item.provider_micros, free,
+          actual: Math.max(actual, e.web_settled_micros ?? actual), uncertain: e.outcome === "uncertain",
         });
       }
     }
@@ -543,7 +558,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       });
     },
 
-    record(event: Observation, proxyEpoch?: number) {
+    record(event: Observation & LocalPrice, proxyEpoch?: number) {
       return locked(event, async (tx) => {
         const row = await tx.get<Row>(`SELECT * FROM tool_decisions
           WHERE run_id = ? AND turn_id = ? AND decision_id = ?`, ...key(event), event.decision_id);
@@ -554,6 +569,8 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           && c.claim_epoch === event.claim_epoch && ("batch_id" in c ? c.batch_id : undefined) === event.batch_id);
         requireThat(validId(event.record_id) && (event.actual_provider_micros == null || amount(event.actual_provider_micros)));
         if (event.outcome === "metered") requireThat(event.actual_provider_micros != null, "invalid metered receipt");
+        if (event.web_settled_micros !== undefined) requireThat(item.carrier === "web" && item.route === "direct" &&
+          event.outcome === "metered" && amount(event.web_settled_micros), "invalid web settlement");
         if (event.outcome === "credited") requireThat(amount(event.credit_provider_micros!) && event.credit_provider_micros! > 0);
         const prior = await tx.get<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND record_id = ?`, ...key(event), event.call_id, event.record_id);
@@ -566,6 +583,10 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
         const history = rows.map((r): Receipt => JSON.parse(r.event)).filter(e => e.decision_id === c.decision_id);
         if (event.provider_request_id) requireThat(history.every(e => !e.provider_request_id ||
           e.provider_request_id === event.provider_request_id), "tool receipt conflict");
+        if (item.route === "direct" && item.carrier === "web" && event.outcome === "not_charged") {
+          requireThat(event.billable === false && event.actual_provider_micros === 0 && event.credit_provider_micros == null &&
+            !history.some(e => e.outcome === "metered"), "invalid direct receipt");
+        }
         if (item.carrier === "fal" && item.route === "gateway") {
           requireThat(event.outcome !== "not_charged" && !history.some(e => e.outcome === "not_charged"),
             "gateway lookup required");
@@ -611,7 +632,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       return locked(r, async (tx) => {
         const rows = await tx.all<{ event: string }>(`SELECT event FROM tool_outcomes
           WHERE run_id = ? AND turn_id = ? AND call_id = ? AND (acknowledged >= 0 OR acknowledged IN (-2, -4)) ORDER BY sequence`, ...key(r), r.call_id);
-        return rows.map((row): Receipt => JSON.parse(row.event));
+        return rows.map((row): SavedReceipt => JSON.parse(row.event));
       }, true);
     },
 
@@ -637,15 +658,25 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       }, true);
     },
 
-    mcpMeters,
+    mcpMeters: (runId: string, steps: readonly string[]) => bookingMeters(runId, steps, "mcp"),
+    bookingMeters,
 
     // Delivery acknowledgement alone cannot price a call. A batch stays
     // dispatching even after some members settle, so check each member of
     // the exact generation, including a crash before the first observation.
     async hasUnsettledTools(runId: string, childSteps: readonly string[] = []) {
       if (childSteps.length) {
-        const meters = await mcpMeters(runId, childSteps);
+        // A closed direct decision can precede its local charge. Missing or
+        // conflicting evidence must not turn a pending child into a free call.
+        const meters = await bookingMeters(runId, childSteps, "all");
         if (childSteps.some(id => meters.has(id))) return true;
+        const ids = [...new Set(childSteps.map(id => id.slice(0, id.lastIndexOf(":"))))];
+        for (let i = 0; i < ids.length; i += 256) {
+          const page = ids.slice(i, i + 256);
+          const rows = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
+            WHERE run_id = ? AND decision_id IN (${page.map(() => "?").join(",")})`, runId, ...page);
+          if (rows.length !== page.length || rows.some(row => JSON.parse(row.candidate).route === "direct")) return true;
+        }
       }
       // A closed decision proves the meter arrived, not that its cost
       // reached the runner ledger. Do not publish a final cut in that gap.
@@ -654,7 +685,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
       if (ledger) {
         const open = JSON.parse(ledger.value).open;
         if (open && Object.keys(open).length) {
-          for (const id of (await mcpMeters(runId, Object.keys(open))).keys()) if (open[id]?.admittedUsd !== undefined) return true;
+          for (const id of (await bookingMeters(runId, Object.keys(open), "all")).keys()) if (open[id]?.admittedUsd !== undefined) return true;
         }
       }
       const decisions = await db.all<{ candidate: string }>(`SELECT candidate FROM tool_decisions
@@ -677,10 +708,10 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
 
     // The outbox scan includes earlier turns. For each turn,
     // recover their immutable scope from one receipt, even after purge.
-    async pendingMcpTurns(after: Pick<ToolKey, "run_id" | "turn_id">): Promise<ToolKey[]> {
+    async pendingOutcomeTurns(after: Pick<ToolKey, "run_id" | "turn_id">, carrier: "mcp" | "web"): Promise<ToolKey[]> {
       const turns = await db.all<{ event: string }>(`SELECT MIN(event) AS event FROM tool_outcomes
-        WHERE (run_id, turn_id) > (?, ?) AND acknowledged = 0 AND call_id LIKE 'mcp-%'
-        GROUP BY run_id, turn_id ORDER BY run_id, turn_id LIMIT 8`, after.run_id, after.turn_id);
+        WHERE (run_id, turn_id) > (?, ?) AND acknowledged = 0 AND call_id LIKE ?
+        GROUP BY run_id, turn_id ORDER BY run_id, turn_id LIMIT 8`, after.run_id, after.turn_id, carrier + "-%");
       return turns.map(row => {
         const { run_id, turn_id, host_scope }: Receipt = JSON.parse(row.event);
         return { run_id, turn_id, host_scope };
@@ -693,7 +724,7 @@ export function toolAdmissions(db: StoreConnection, now: () => number) {
           WHERE run_id = ? AND turn_id = ? AND acknowledged <= 0 AND NOT EXISTS (
             SELECT 1 FROM tool_outcomes denied WHERE denied.run_id = tool_outcomes.run_id AND denied.turn_id = tool_outcomes.turn_id
               AND denied.call_id = tool_outcomes.call_id AND denied.acknowledged <= -2) ORDER BY call_id, sequence`, ...key(r));
-        return rows.map((row): Receipt => JSON.parse(row.event));
+        return rows.map((row): SavedReceipt => JSON.parse(row.event));
       }, true);
     },
 

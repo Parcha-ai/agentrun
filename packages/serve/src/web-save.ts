@@ -46,7 +46,13 @@ export type Unsaved = { ok: false; url: string; path?: string; refused: string }
  *  named the path itself from a type someone else declared (fal's outputs), never for a path a person chose: bytes of one
  *  of those types save under its extension whatever the path's extension or the host's Content-Type said. Unset (web_save,
  *  and every other caller): the path's and the host's types are checked against the bytes, and a disagreement refused. */
-export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { beforeWrite?: () => Promise<void>; maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>; bySignature?: ReadonlySet<string> };
+export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & {
+  maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>;
+  beforeWrite?: () => Promise<void>;
+  bySignature?: ReadonlySet<string>;
+  /** Internal observer of a fresh, successful save. Never passed to the network or tool. */
+  onSaved?: (url: string, type: string, bytes: Uint8Array) => void;
+};
 
 /** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
 class AdmitRefused extends Error {}
@@ -133,6 +139,23 @@ const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2egr
 /** Whether `bytes` are an ISO media file (an ftyp box first) of a brand that is not MP4 or M4A. */
 const notMp4 = (bytes: Uint8Array): boolean => ascii(bytes, 4, "ftyp") && NOT_MP4_BRAND.test(String.fromCharCode(...bytes.subarray(8, 12)));
 
+/** The extensions a provider's output is saved under (fal's, monid's): images, audio, video and binary glTF 3D models alone, whose bytes web_save
+ *  checks against their type. Any other output (a JSON file) is answered unsaved with its URL. */
+export const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "flac", "aac", "mp4", "m4a", "webm", "glb"]);
+
+/** The extension an output is saved under: its declared type's (under any name web_save knows it by, audio/x-flac as
+ *  audio/flac), else its URL's or its file name's; one no output is saved under, of a type that has a usual extension,
+ *  as that extension (.opus as .ogg). */
+export function extensionFor(file: { url: string; content_type?: string; file_name?: string }): string {
+  const declared = file.content_type ? extensionOf(bare(file.content_type)) : undefined;
+  if (declared) return declared;
+  // A URL that does not parse names no extension: web_save then refuses it in its own words, and the rest still save.
+  const named = [URL.canParse(file.url) ? new URL(file.url).pathname : "", file.file_name ?? ""].map((name) => extname(name).slice(1).toLowerCase()).find((ext) => /^[a-z0-9]{1,5}$/.test(ext));
+  if (named === undefined) return "bin";
+  const type = SAVED_EXTENSIONS.has(named) ? undefined : typeOf(`x.${named}`);
+  return (type === undefined ? undefined : extensionOf(type)) ?? named;
+}
+
 /** The media type `bytes` are by their signature, and its extension, when that extension is one of `allowed`; else
  *  undefined (bytes of no media type, or of one outside `allowed`). A signature some types share (an ISO media file is
  *  video/mp4 or audio/mp4) is the first of `preferred` it allows, else its own first type; `types`, every type it allows. */
@@ -202,7 +225,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   } catch (error) {
     return failed(error);
   }
-  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, beforeWrite, ...guard } = options;
+  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, beforeWrite, onSaved, ...guard } = options;
   // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
   const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
   const cut = (error: unknown, waited: string): Unsaved => {
@@ -270,12 +293,13 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
       // Workspace has writeNew (local, attached, an Archil run disk) a file another writer makes after this check is kept
       // too; where it doesn't, web_save keeps its check then a write.
       if (beforeWrite) await unlessAborted(signal, beforeWrite);
-      const saved = await saveOnce(work, at, file.bytes, { checkThenWrite: true });
+      const saved = await saveOnce(work, at, file.bytes, { checkThenWrite: true, ...(guard.signal ? { signal: guard.signal } : {}) });
       if ("held" in saved) return { ...heldWords(saved.held), url: final };
     } catch (error) {
       return { ...failed(error), url: final };
     }
     const seconds = lengthOf(file.bytes, typed.type);
+    onSaved?.(file.url, typed.type, file.bytes);
     return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final, ...(overruled ? { overruled } : {}) };
   } finally {
     release();

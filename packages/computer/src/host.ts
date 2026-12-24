@@ -10,7 +10,7 @@
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
 import type { ImageSpec } from "./image-spec.js";
-import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import type { BulkRecoveryFilter, CapacityChoice, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -283,6 +283,8 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only used by create(): report a change in boot phase. */
+	onProgress?: (words: string) => void;
 	/** Only used by list(): the create knows which version of the name it wrote. */
 	exactName?: true;
 	/** Only used by list(): filter by vendor name before opening a guest. */
@@ -294,6 +296,7 @@ export interface HostCall {
  * its image's refuses it in its own check.
  */
 export interface MachineRequest {
+	choice?: CapacityChoice;
 	/** computer-<12 hex digits>, from the create's request id: the vendor's native name, or a label it lists by. */
 	name: string;
 	/** The image or template, as the spec names it (host.check holds it to the vendor's rule). */
@@ -351,6 +354,8 @@ export interface Machine {
 	state: "starting" | "running" | "stopped" | "gone";
 	/** With facts.parks "pause": a stopped machine that is paused (its memory and processes kept), which resume runs again. */
 	parked?: true;
+	/** With parked: the pause is still under way, and the vendor takes no resume, stop or delete until it ends. */
+	parking?: true;
 	/** With facts.lifetime "vendor": when the vendor's timer ends it. */
 	endsAt?: Date;
 	/**

@@ -435,6 +435,33 @@ test("a raise above the cap but short of the request's need resumes the run once
   assert.equal(w.sent.length, 0, "no request reached the provider");
 });
 
+// A message can land while the run parks, before its claim is released. No message resumes a run at its cap.
+test("a message sent as the run parks at its cap does not wake it: it stays parked with no claim, and after the raise the message is answered", async (t) => {
+  let told;
+  const w = await cappedRun(t, [{ say: "done" }, { say: "answered" }], {
+    storeOf: (store) => new Proxy(store, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (key !== "release") return typeof value === "function" ? value.bind(target) : value;
+        return async (...args) => {
+          told ??= await sendCommand(w.server, "run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
+          return value.apply(target, args);
+        };
+      },
+    }),
+  });
+  const parked = await w.settled("parked");
+  assert.ok(told, "the message landed as it parked");
+  await sleep(STEADY.pollMs * 20);
+  assert.equal((await w.server.runs.get("run-1")).epoch, parked.epoch, "never claimed again");
+  assert.equal((await commandOf(w.server, told.id)).takenAt, null, "the message waits");
+  await w.raise(1);
+  await until(async () => (await commandOf(w.server, told.id)).takenAt !== null, "the message taken");
+  assert.equal((await w.settledIn(["ended", "failed"])).state, "ended");
+  assert.ok(w.sent.some((body) => JSON.stringify(body.messages).includes("one more thing")), "the message reached the model");
+  assert.equal((await rootEntries(w.store, "agentrun.budget")).length, 1, "parked once");
+});
+
 // The cap a raised run is held to is the raise's, at every admission, model requests included: the spec's figure is the
 // launch's, and the raise row is all the server writes.
 test("a run refused at its cap, parked and raised, is held to the raised cap: its next model request is admitted, never refused at the launch's cap", async (t) => {

@@ -283,7 +283,9 @@ export interface ModelRequest {
    *  `under`: the key of the model session whose tool call it runs in (the CLI's session): a request of that session
    *  still in flight may be the one that asked for the call, unbooked until the call returns (Claude Code books its
    *  cost after its calls, Codex starts a call with its response open), so the call never waits on it (runBooking).
-   *  Not written on its record. `reported`: what it is settled at is the provider's own figure for the call (its answer
+   *  Not written on its record. `within`: the conversations of that session the call runs in (InConversation): its own
+   *  and each it descends from, none for the main one; the call then waits on the session's other conversations' requests,
+   *  never on these or the main one's. Absent: on none of the session's. `reported`: what it is settled at is the provider's own figure for the call (its answer
    *  says what it charged), not a price this server set; written on its record, so a read of the booking can say how a
    *  charge's figure was reached. `on_model_key`: it was sent on the run's own model key (a fal job through the model
    *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
@@ -293,7 +295,7 @@ export interface ModelRequest {
    *  `reserve`: a call's reserve that its own model request takes over (a workflow `llm` call node's hold, given back
    *  before that request is written): nothing is ever sent under it, so a lost claim's is given back, never booked as
    *  cut, as a hold-only step's is; judged in flight like any step (never `stays`). Written on its record. */
-  paid?: { name: string; basis: string; ledgerId?: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; ledgerId?: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; pendingEstimate?: true; pendingReceiptKey?: string; ref?: string; under?: string; within?: readonly string[]; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
@@ -480,8 +482,9 @@ export interface SessionIO {
 /** The record of a call of the harness's own that host tool calls nest in (SessionIO.ownCalls). Each is said from what the
  *  harness's own stream holds (the call's id, its input, its output), never a made-up id. */
 export interface OwnCalls {
-  /** The call started, `input` what it was given (once per call id: a second says nothing). */
-  opened(callId: string, name: string, input: unknown): Promise<void>;
+  /** The call started, `input` what it was given (once per call id: a second says nothing). `conversation`: the sub-agent
+   *  whose call it is, when it is one's. */
+  opened(callId: string, name: string, input: unknown, conversation?: string): Promise<void>;
   /** The host tool call `callId` runs inside the harness's call `parent`: said before the call reaches the gate, so its
    *  row (a refused or parked one's too) names its parent. */
   nestedIn(callId: string, parent: string): void;
@@ -503,8 +506,45 @@ export function withdrawnSince(started: readonly string[] | undefined, now: read
 
 export const hostedTool = (io: Pick<SessionIO, "hostTool">, tool: HostTool): HostTool => (io.hostTool ? io.hostTool(tool) : tool);
 
+/** Whose it is, in a session whose harness runs sub-agents: the harness's own id for the child's conversation. Absent: the
+ *  session's main conversation. The host compares it and shows it, and reads nothing else in it. */
+export interface InConversation {
+  readonly conversation?: string;
+}
+
+/** A sub-agent's conversation: working; between turns, its work done or its next message awaited; or cut off by a lost
+ *  process, a stop or a crash, so what it last did is not known. */
+export type ChildState = "running" | "idle" | "unknown";
+
+/** A sub-agent the harness started itself, said at its start and at each change of its state or its facts (the same `id`:
+ *  the same child). Its text and calls carry its id (InConversation). A harness's turn ends only once every child it
+ *  started has stopped running, or the turn was stopped with them. */
+export interface ChildEvent {
+  readonly type: "child";
+  /** The harness's own id for the child's conversation. */
+  readonly id: string;
+  /** The child that started it; absent, the main conversation did. */
+  readonly parent?: string;
+  /** The harness's call that started it, when it names one. */
+  readonly callId?: string;
+  readonly title?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly state: ChildState;
+  /** Said with `idle`: its last work failed or was stopped, so what it said last is no answer. */
+  readonly failed?: boolean;
+}
+
+/** What a harness's own sub-agents support (AdapterFacts.subagents). */
+export interface SubagentFacts {
+  /** Whether one child can be stopped while the others go on. */
+  readonly stopsOne: boolean;
+  /** The limits the harness's own settings hold: how many children run at once, and how deep they nest. */
+  readonly limits: { readonly number: boolean; readonly depth: boolean };
+}
+
 /** A call as the host's gate is asked about it. */
-export interface GateCall {
+export interface GateCall extends InConversation {
   readonly callId: string;
   readonly tool: string;
   readonly args: Record<string, unknown>;
@@ -522,30 +562,45 @@ export type GateAnswer = "allow" | { readonly deny: string } | { readonly park: 
 /** A tool's setting on the host (SessionIO.permission): it runs, it waits for a person's answer, or it is refused. */
 export type ToolPermission = "allow" | "ask" | "deny";
 
+/** Where the person's plan a turn's model requests ran on stands with one of its limits, as its provider last said during
+ *  that turn. Only `status` is sure to be there. */
+export interface PlanLimit {
+  /** The limit, by the provider's name for it (`five_hour`, `seven_day`). An open set. */
+  limit?: string;
+  /** `rejected`: the limit is reached, and a request was refused on it. */
+  status: "allowed" | "allowed_warning" | "rejected";
+  /** How much of the limit is used, in percent, from 0 to 100. Absent when the provider did not say. */
+  usedPercent?: number;
+  /** When the limit resets, in milliseconds since the epoch. */
+  resetsAt?: number;
+}
+
 /** An event of a session, as the adapter reports it. The runner adds the node it belongs to. A call's `tool_end` is sent
  *  only once its outcome is durable in the session's records, so a host never shows a result its store does not have;
  *  `result` is the text recorded, when the adapter reports it. A call stopped before its outcome was recorded gets no
  *  `tool_end`: its turn's `turn_end` closes it. */
 export type AdapterEvent =
-  | { type: "text"; delta: string }
+  | ChildEvent
+  | ({ type: "text"; delta: string } & InConversation)
   /** The model's message ended inside the turn, and another may follow in it (a CLI that resumes a cut answer itself):
    *  what it said so far is one message. */
-  | { type: "text_end" }
+  | ({ type: "text_end" } & InConversation)
   /** `refused`: the harness turned the call down itself (a tool the session does not have), so `name` is only the
    *  model's words, never a tool of the session's. */
-  | { type: "tool_start"; callId: string; name: string; args: unknown; parent?: string; refused?: true }
-  | { type: "tool_end"; callId: string; name: string; isError: boolean; result?: string; truncated?: true }
+  | ({ type: "tool_start"; callId: string; name: string; args: unknown; parent?: string; refused?: true } & InConversation)
+  | ({ type: "tool_end"; callId: string; name: string; isError: boolean; result?: string; truncated?: true } & InConversation)
   /** `stopReason: "length"` only when the turn's final answer was cut at the model's output limit (unfinished), with that
    *  answer's output tokens when the adapter knows them: a host reads the answer as cut, never as the run's end. `capCut`:
-   *  the limit it was cut at was the run's cap's (ModelTicket.capCut), with the cap and the least cap that finishes it. */
-  | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut }
+   *  the limit it was cut at was the run's cap's (ModelTicket.capCut), with the cap and the least cap that finishes it.
+   *  `planLimit`: what the provider last said in the turn of the person's plan it ran on, when it said any. */
+  | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
    *  its host records the message where the model read it. */
   | { type: "message_taken"; ids: readonly string[] }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
    *  host shows it as a step of the run, never as the model's text. */
-  | { type: "notice"; text: string };
+  | ({ type: "notice"; text: string } & InConversation);
 
 /** An event as a host receives it: the adapter's, the runner's own, and the node each belongs to. */
 export type HarnessEvent = (AdapterEvent
@@ -625,6 +680,8 @@ export interface AdapterFacts {
    *  holds the turn, and only its model calls again (a CLI). Absent: a restart reruns a replay-safe call, by the
    *  kernel's rule. */
   readonly rerunsStarted?: false;
+  /** Its own sub-agents, which the host counts, checks, saves and shows. Absent: it has none, and the host offers none. */
+  readonly subagents?: SubagentFacts;
   /** How many times the harness resumes an answer its model's output limit cut, itself, inside one turn (a CLI's own
    *  recovery): above 0, a turn never ends on such a cut until those run out; 0, a cut ends its turn, as pi's does.
    *  Absent: not declared. */

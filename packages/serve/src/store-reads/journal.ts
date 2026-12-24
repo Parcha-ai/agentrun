@@ -19,8 +19,8 @@ import { labelled, type Reflect, reflects } from "../reflect-range.js";
 import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
-import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
-import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems } from "../runner/metrics.js";
+import { type ChildData, endedAnswer, KINDS } from "../runner/journal-kinds.js";
+import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
 import { costOfRun } from "./runs.js";
@@ -67,12 +67,50 @@ export async function runReflect(store: Store, runId: string, context: Context):
 type Records = Awaited<ReturnType<typeof journalRecords>>;
 
 /** runReflect over records already read. */
-export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
+export function reflectOf(records: Pick<Records, "entries" | "submissions">): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
   const ranges = reflectRanges(records.submissions ?? [], records.entries);
   const newest = ranges.at(-1);
   if (newest === undefined) return undefined;
   const earlier = ranges.slice(0, -1).flatMap(({ from, until }) => (until === undefined ? [] : [{ after: from - 1, until }]));
   return { after: newest.from - 1, ...(newest.until !== undefined ? { until: newest.until } : {}), ...(earlier.length ? { earlier } : {}) };
+}
+
+/** A run's sub-agents a CLI harness started itself, by the harness's id for each: the entries that say its start and its
+ *  newest facts, and the last thing it said since its newest work began (`since`). */
+type Child = { first: EntryLike; last: EntryLike; facts: ChildData; said: string; since: EntryLike };
+export function childrenOf(entries: readonly EntryLike[]): Map<string, Child> {
+  const children = new Map<string, Child>();
+  for (const entry of entries) {
+    if (entry.kind !== KINDS.child) continue;
+    const facts = entry.data as ChildData;
+    const before = children.get(facts.id);
+    children.set(facts.id, { first: before?.first ?? entry, last: entry, facts, said: "", since: facts.state === "running" && before?.facts.state !== "running" ? entry : before?.since ?? entry });
+  }
+  const at = new Map([...children.values()].map((child) => [child.facts.conversation, child]));
+  if (at.size) for (const entry of entries) {
+    const child = entry.kind === KINDS.message ? at.get(entry.conversationId ?? 0) : undefined;
+    if (child && (entry.id ?? 0) >= (child.since.id ?? 0)) child.said = String((entry.data as { text?: unknown }).text ?? "");
+  }
+  return children;
+}
+
+/** Whether a row is of a sub-agent a CLI harness started itself: its call, its rest, or a row of its own conversation. */
+export function childRow(entries: readonly EntryLike[]): (row: TimelineEvent) => boolean {
+  const children = childrenOf(entries);
+  const conversations = new Set([...children.values()].map((child) => child.facts.conversation));
+  return (row) => children.has(row.tool_use_id ?? "") || conversations.has(row.conversation_id ?? 0);
+}
+
+/** A sub-agent's record as pi's own `subagent` call is kept, on the conversation of the one that started it: a call under
+ *  the sub-agent's id, whose result is its last words once it rests (an error when its work failed), or that it was cut off. */
+function childShaped(entry: EntryLike, { first, last, facts, said }: Child, children: ReadonlyMap<string, Child>): EntryLike[] {
+  const { id, title, model, effort, state, failed, conversation } = facts;
+  const on = { ...entry, conversationId: (facts.parent && children.get(facts.parent)?.facts.conversation) || entry.conversationId! };
+  const at = (entry.data as ChildData).at;
+  const timestamp = at === undefined ? {} : { timestamp: at };
+  const call = { ...on, kind: "pi.assistant", recordedCall: true as const, spawns: conversation, model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id, name: "subagent", arguments: { task: title ?? id, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } }], ...timestamp }] };
+  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : {}), ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
+  return [...(entry === first ? [call] : []), ...(entry === last && state !== "running" ? [result] : [])];
 }
 
 /** The CLI record (a harness whose own records are resume log only, record "loop": runner/loop/cli-record.ts openCliRecord) as the
@@ -81,8 +119,10 @@ export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
  *  shaped) pass through unchanged, so a pi run is untouched. */
 export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
+  const children = childrenOf(entries);
   return entries.flatMap((entry) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
+    if (entry.kind === KINDS.child) return childShaped(entry, children.get((entry.data as ChildData).id)!, children);
     // When the record's entry was written (`at`), as pi's own message carries its timestamp: the Timeline dates the row by it.
     const timestamp = typeof data.at === "number" ? { timestamp: data.at } : {};
     if (entry.kind === KINDS.message) {
@@ -140,7 +180,9 @@ export function withPaidCosts(entries: readonly EntryLike[]): EntryLike[] {
   for (const e of entries) {
     if (e.conversationId !== conv || e.kind !== RUNNER_RECORDS.request) continue;
     const d = (e.data ?? {}) as { turn?: number; model?: string; call?: string; charged_by?: string; tool?: string; tag?: string };
-    if (typeof d.turn === "number" && typeof d.model === "string" && d.model.startsWith("paid:")) named.set(d.turn, { ...(typeof d.tool === "string" && d.tool ? { tool: d.tool, own: true as const } : { tool: d.model.slice("paid:".length) }), ...(typeof d.call === "string" ? { call: d.call } : {}), ...(typeof d.charged_by === "string" && d.charged_by ? { chargedBy: d.charged_by } : {}), ...(typeof d.tag === "string" && d.tag ? { tag: d.tag } : {}) });
+    // A single submit's receipt marker is internal. Display its paid name or the calling tool.
+    const tool = d.tool === "fal.submit_job.single" || d.tool === "fal.submit_jobs.single" ? undefined : d.tool;
+    if (typeof d.turn === "number" && typeof d.model === "string" && d.model.startsWith("paid:")) named.set(d.turn, { ...(typeof tool === "string" && tool ? { tool, own: true as const } : { tool: d.model.slice("paid:".length) }), ...(typeof d.call === "string" ? { call: d.call } : {}), ...(typeof d.charged_by === "string" && d.charged_by ? { chargedBy: d.charged_by } : {}), ...(typeof d.tag === "string" && d.tag ? { tag: d.tag } : {}) });
   }
   const charges: { turn: number; tool: string; own?: true; call?: string; chargedBy?: string; tag?: string; usd: number | null }[] = [];
   for (const e of entries) {
@@ -191,8 +233,9 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
 
 /** The call a run's turn ended on waiting for a person (timeline endedOnTurnEndingTool), over its root's entries as the
  *  run keeps them: a CLI harness's record read as pi's (piShaped), as its Timeline and its view read it, so the runner's
- *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run. */
-export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries) : entries);
+ *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
+ *  A sub-agent that starts or rests after the question is no step of that turn's. */
+export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
 
 /** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
  *  other as given. */
@@ -233,6 +276,14 @@ export function withoutFeedbackRounds<Row extends { readonly id: string; readonl
   });
 }
 
+/** The same live bookings feed the cost block and the timeline. Fall back to
+ *  answers before the first model booking unless a cut left a request out. */
+export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
+  if (costIsBooked(entries, isCliRecord(entries))) return undefined;
+  const settled = withoutOpenRequests(entries, cut);
+  return bookedSpend(settled, "model").requests || (cut && openRequestsOf(entries)) ? settled : undefined;
+}
+
 /** A run's timeline rows, the renderer (timelineOf) unchanged, over the one store's entries, with a CLI harness's record
  *  rendered as its pi-shaped entries (piShaped) and its paid tool charges read back from the paid-tools session
  *  (withPaidCosts). A run whose record carries no per-request cost (a CLI harness's, a workflow's: metrics.ts
@@ -262,7 +313,9 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // (sideOf); a run whose cost is its booking's (costIsBooked) has its usage row from that booking (bookedUsage).
   const booked = costIsBooked(entries, cli) || pane !== undefined;
   const side = booked ? undefined : sideOf(entries);
-  const read = { ...options, ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
+  // A sub-agent's rows say whose they are, in words no label of the server's own is (the title is its model's).
+  const labels = new Map([...childrenOf(shown).values()].map(({ facts }) => [facts.conversation, `Sub-agent: ${options.redact?.(facts.title ?? facts.id) ?? facts.title ?? facts.id}`]));
+  const read = { ...options, ...(labels.size ? { agentLabel: (conv: number) => labels.get(conv) } : {}), ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).
@@ -314,9 +367,11 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
   const rendered = hashed.size ? await render(hashed) : first;
-  const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
-  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
+  const live = !booked && !options.settled && run?.state === "running" && !run.importedFrom && (!reflect || reflect.until !== undefined)
+    ? inFlightEntries(entries, read.turnCut === true) : undefined;
+  const priced = booked || live ? bookedUsage(rendered, live ?? entries, options, entries, run?.startedAt) : withFreeUsage(rendered, entries, options);
+  // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
   return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
 }
@@ -383,10 +438,10 @@ const catalogNamed = (rows: TimelineEvent[], catalog: ReadonlyMap<string, string
 
 /** Whether the run's newest turn is over, cut (turns.ts: no message of the run's open, the newest one's end interrupted),
  *  its end-of-run turn's entries apart, as the run's view reads its status. */
-function turnCutOf(records: Records, reflect: Reflect | undefined): boolean {
+export function turnCutOf(records: Pick<Records, "entries" | "submissions">, reflect = reflectOf(records) as Reflect | undefined): boolean {
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], reflect ? (id: number) => reflects(reflect, id) : undefined);
-  return turns.end()?.status === "interrupted";
+  return turns.cut;
 }
 
 /** `rows` with each tool call's result row carrying the computer protocol calls it made (`computer_calls`, and
@@ -448,14 +503,14 @@ function withFreeUsage(rows: readonly TimelineEvent[], entries: readonly EntryLi
   return rows.map((each, i) => (i === at ? { ...row, summary, usage: { ...row.usage!, free: true as const } } : each));
 }
 
-/** A CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
+/** A live, CLI or workflow run's `rows` with its usage row in its booking's words (runner/metrics.ts bookedSpend over every
  *  session of the run but its decisions'): its model requests and its paid tool calls, their sum (unknown while one's cost is, with what is known so far,
  *  costsofar/1), in the renderer's words (`Cost` once ended, else `Cost so far`). The renderer's own row is replaced in
  *  place; a run that booked a request and rendered none gets one at the end. One that booked none keeps its rows, with no
  *  usage row, unless it is a CLI run whose model worked with none booked (metrics.ts cliModelWorked: its requests went
  *  past its model proxy): its usage row says its cost is unknown, its model's work one charge with no price, so its view,
  *  live or ended, reads unknown, never $0. */
-function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions): TimelineEvent[] {
+function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike[], options: TimelineOptions, sent = entries, startedAt?: number): TimelineEvent[] {
   const nativeAggregate = entries.some(entry => entry.kind === 'runner.request' && (entry.data as {aggregate?:boolean})?.aggregate);
   const model = bookedSpend(entries, "model");
   const paid = bookedSpend(entries, "paid");
@@ -474,26 +529,35 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   // hold keeps its bound on a known sum ("at most"), and joins no known part of an unknown one.
   const cost = costWordsOf([model, paid], unbooked ? 1 : 0);
   const usd = cost.usd;
-  // Every model request on a free model, booked so, and nothing else charged: its $0 says why.
-  const free = usd === 0 && model.free === true;
+  // Pending requests count as sent and prevent an all-free label. Their holds never add spend.
+  const sentModel = sent === entries ? model : bookedSpend(sent, "model");
+  const free = usd === 0 && sentModel.free === true;
   const dollars = (value: number) => (value === 0 ? "$0" : `$${value.toFixed(4)}`);
   const spent = free ? FREE_COST : usd !== null ? `${cost.upper_bound ? "at most " : ""}${dollars(usd)}` : `${dollars(cost.so_far_usd ?? 0)} known, ${cost.unpriced ?? 0} not priced,`;
   // Its tool calls with no price as the renderer counted them from the journal (TOOL_UNMETERED), as on a pi run's row.
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
   const calls = toolCallWords(paid.requests - extraBatchItems(entries), notMetered);
+  const requests = sentModel.requests;
   const summary = nativeAggregate
     // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
     ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")
     : unbooked
     ? usageWords(options, "unknown", `its model's requests were not metered${calls}`, ", ")
-    : usageWords(options, spent, `${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`);
+    : usageWords(options, spent, `${requests} model request${requests === 1 ? "" : "s"}${calls}`);
   // Its so-far figures whenever the words say them: while the cost is unknown, and beside a bound (its exact part and holds).
-  const usage = { usd, requests: nativeAggregate ? null : model.requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
+  const usage = { usd, requests: nativeAggregate ? null : requests, ...(cost.so_far_usd !== undefined && cost.unpriced !== undefined ? { so_far_usd: cost.so_far_usd, unpriced: cost.unpriced } : {}), ...(notMetered ? { not_metered: notMetered } : {}), ...(free ? { free: true as const } : {}), ...(cost.upper_bound ? { upper_bound: true as const } : {}) };
   const last = rows[rows.length - 1];
+  const start = !last && startedAt !== undefined ? new Date(startedAt).toISOString() : undefined;
   const base: TimelineEvent = at >= 0 ? rows[at]! : {
+    ...(start ? { timestamp: start, created_at: start } : {}),
     ...last!, id: `${last?.conversation_id ?? 0}:usage`, agent_label: null, text: null,
     tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
   };
+  // A synthetic usage row shares the preceding row's time, never its message origin.
+  if (at < 0) {
+    delete base.origin;
+    delete base.trigger;
+  }
   const row: TimelineEvent = { ...base, kind: "usage", summary, usage };
   const out = [...kept];
   out.splice(at >= 0 ? at : out.length, 0, row);
@@ -732,7 +796,7 @@ function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptio
   const cut = given.redact && cutOfRedactor.get(given.redact);
   if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
-    if (name === "redact" || name === "holds" || name === "held" || (name === "path" && !given.path)) continue;
+    if (name === "redact" || name === "holds" || name === "held" || ((name === "path" || name === "agentLabel") && !given[name])) continue;
     if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
   }
   if (servedSince(store) !== cut.since) return undefined;

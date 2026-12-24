@@ -47,14 +47,14 @@ export const FLAGS = {
     options: { wait: { type: "boolean" }, timeout: { type: "string" }, attach: { type: "string", multiple: true } },
     help: [
       ["--attach PATH", "upload a local file (POST /files, its bytes in one request) and add its file_id to the body's file_ids: the run finds it at inputs/<its name>. Repeat it for each file. A refusal of an upload starts no run"],
-      ["--wait", `then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else ${START_MS / 1000} s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes. The wait reads the run at most ${READS_PER_MINUTE} times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names`],
+      ["--wait", `then wait until the run ends, waits on a person, or ends a turn a terminal attached to it keeps open, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting, a gateway's 5xx) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key, after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else ${START_MS / 1000} s); past that it exits 1, naming the key, and the run when the server named one. A start over the concurrency limit (429) waits for a free slot the same way, until --timeout, else for as long as it takes. The wait reads the run at most ${READS_PER_MINUTE} times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names`],
       ["--timeout SECONDS", `with --wait: stop waiting after this long, exit 1 (the run goes on). No start is sent past it, but the answer to one already sent is waited for until ${START_ANSWER_MS / 1000} s after the command began when --timeout is shorter, so the run it made is named`],
     ],
   },
   sendMessage: {
     options: { wait: { type: "boolean" }, timeout: { type: "string" } },
     help: [
-      ["--wait", "then wait for this message's turn to end or wait on a person, and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits"],
+      ["--wait", "then wait for this message's turn to end (or the run to end or wait on a person), and print the run as runs wait does. The timeline is read before the message is sent, so the turn before it never counts, on a server that still answers the ended run for a while too. A retry the server replays (Idempotent-Replayed) is waited for as runs wait --message waits"],
       ["--timeout SECONDS", "with --wait: stop waiting after this long, exit 1 (the run goes on)"],
     ],
   },
@@ -83,7 +83,7 @@ export const ALL = {
 export const WAIT = {
   command: ["runs", "wait"],
   pathParams: ["run_id"],
-  summary: "Wait until the run ends or waits on a person, and print it",
+  summary: "Wait until the run ends, waits on a person, or ends a turn a terminal attached to it keeps open, and print it",
   route: "GET /runs/{run_id}/timeline, long-polled, then GET /runs/{run_id}",
   help: [
     ["--timeout SECONDS", `stop waiting after this long, exit 1 (the run goes on). With or without it, the wait reads the run at most ${READS_PER_MINUTE} times a minute, and a read refused for now (a 429 marked retryable: a read limit) is read again after the wait it names`],
@@ -289,17 +289,20 @@ function turnOf({ message, mark }) {
  *  With `turn` (`{ message, mark }`, turnOf), only an end or a wait on a person that comes with or after that message's
  *  row counts: a server that took a message may go on answering the ended run, its last answer final, until the
  *  message's turn starts. With `unnamed` (a function), the caller holds a run it has not named (a start's): it is
- *  called before a read the server refuses, or one that reaches no server, ends the wait, so the run is named. */
-export async function waitRun(client, runId, timeoutMs, turn, unnamed) {
+ *  called before a read the server refuses, or one that reaches no server, ends the wait, so the run is named.
+ *  A run that stays open for an attached terminal reads working and idle between turns: once it serves the turn's answer
+ *  (a `result`) with the page ours, the wait ends there, exit 0, unless `turnEnd` is false (a caller that wants the run's own
+ *  end: race, team). A server that serves no such result changes nothing. */
+export async function waitRun(client, runId, timeoutMs, turn, unnamed, { turnEnd = true } = {}) {
   try {
-    return await waitFor(client, runId, timeoutMs, turn, (code) => (unnamed?.(), code));
+    return await waitFor(client, runId, timeoutMs, turn, (code) => (unnamed?.(), code), turnEnd);
   } catch (error) {
     unnamed?.();
     throw error;
   }
 }
 
-async function waitFor(client, runId, timeoutMs, turn, failed) {
+async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd = true) {
   const id = encodeURIComponent(runId);
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + Math.ceil(timeoutMs);
   const reached = { yes: false };
@@ -347,6 +350,20 @@ async function waitFor(client, runId, timeoutMs, turn, failed) {
         funds = true;
       } else if (ended(run.value.status)) return settle(client, run.value, runId);
     }
+    // Between turns of a run held open for an attached terminal (working, idle): its turn's answer, when the server serves
+    // it, is what this wait is for. A message the server accepted keeps the run's state working until its row and its turn's
+    // start are in, so an idle page never lacks it.
+    if (turnEnd && mine && !page.has_more && page.status === "working" && page.state === "idle") {
+      const run = await getJson(client, `/runs/${id}`, reached, deadline, pace);
+      if (run.late) return late();
+      if (run.code !== undefined) return failed(run.code);
+      last = run.value;
+      if (run.value.status === "working" && run.value.state === "idle" && run.value.result != null) {
+        client.print(run.value);
+        client.io.stderr.write(`Run ${runId} ended its turn and stays open for its attached terminal.\n`);
+        return 0;
+      }
+    }
     // Nothing new (unchanged, or a page with no rows: a queued run's timeline answers at once, its long poll not held
     // yet): its poll_after_ms before the next read, so a wait does not read as fast as the server answers.
     if (!page.has_more && (page.unchanged || !page.rows?.length)) await pause(Math.min(page.poll_after_ms ?? 1000, deadline - Date.now()));
@@ -389,11 +406,12 @@ async function* events(body, heard) {
 /** The longest line `rowLine` prints, in characters; a longer one is cut and ends with an ellipsis. */
 const LINE_MAX = 200;
 /** Characters a row's text loses before it reaches a terminal: C0 and C1 controls (escape sequences among them), line
- *  and paragraph separators, and bidirectional overrides and isolates, each run of them one space. */
-const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
+ *  and paragraph separators, zero-width spaces, bidirectional controls, and tags, each run of them one space. The
+ *  joiners U+200C and U+200D stay: Persian words and joined emoji are written with them. */
+export const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]+/gu;
 /** A row's text made safe to print on one line: the run's text (a model's, a tool's, a person's) never moves the cursor
  *  or recolours the terminal. */
-const printable = (text) => String(text).replace(UNPRINTABLE, " ").replace(/ {2,}/g, " ").trim();
+export const printable = (text) => String(text).replace(UNPRINTABLE, " ").replace(/ {2,}/g, " ").trim();
 /** Dollars to four places; `upper_bound` (a request counted at the most it could have cost) reads "at most". */
 const money = (usd, upperBound) => `${upperBound === true ? "at most " : ""}$${usd.toFixed(4)}`;
 

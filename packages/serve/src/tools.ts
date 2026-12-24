@@ -312,7 +312,7 @@ const webFetchEntry = (name: string): ToolEntry => ({
   // A call node's Page is the workflow's, not a model's context: it reads the most of a part by default, from the page
   // the run read (its Web's pages) where it holds the URL. Its request to Parallel, when it makes one, is booked under the call
   // (paid-calls.ts); a part from what the run read makes none and books nothing.
-  effect: async (args, run) => bookedIn(run.ledger, async () => fetchFor(run.env, args.url, { ...(await fetchOptions(run.env, FAUX_ENV)), redactGuard: run.redact, ...fetchAskOf({ offset: args.offset as number | undefined, maxChars: (args.max_chars as number | undefined) ?? TEXT_CAP, objective: args.objective }), signal: run.signal })),
+  effect: async (args, run) => bookedIn(run.ledger, async () => fetchFor(run.env, args.url, { ...(await fetchOptions(run.env, FAUX_ENV)), redactGuard: run.redact, ...fetchAskOf({ offset: args.offset as number | undefined, maxChars: (args.max_chars as number | undefined) ?? TEXT_CAP, objective: args.objective }), signal: run.signal }, args)),
 });
 
 const NODE_READ_MAX = 64 * 1024;
@@ -1026,8 +1026,8 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     byDefault: true,
     // On the runner its hosted search goes through the run's own route (host.search, run.search), labelled web_search.
     // A template eval's web fake (host.web) answers in the provider's place.
-    bind: async (host) => installTool(host, "web-search", booking(webSearchTool(host.env, host.search, host.web && ((args, provider) => fakeSearch(host.web!, args, provider)))) as unknown as ToolRegistration),
-    effect: async (args, run) => bookedIn(run.ledger, () => searchFor(run.env, args, run.signal, run.search)),
+    bind: async (host) => installTool(host, "web-search", booking(webSearchTool(host.env, host.search, host.web && ((args, provider) => fakeSearch(host.web!, args, provider)), undefined, undefined, host.redact)) as unknown as ToolRegistration),
+    effect: async (args, run) => bookedIn(run.ledger, () => searchFor(run.env, args, run.signal, run.search, run.redact)),
   },
   // web_save (web-save.ts). It makes no paid request, so nothing books it. No node or call node names it.
   [WEB_SAVE_TOOL]: {
@@ -1169,6 +1169,13 @@ export async function grantedTools(revision: { kind: string; tools?: readonly st
   const { inspectWorkflow } = await import("@parcha/agentrun-dsl");
   const named = workflowTools(workflowNodes(revision.workflow, inspectWorkflow(revision.workflow)));
   return [...new Set([...(revision.tools ?? []), ...named.nodes, ...named.calls])];
+}
+
+/** The tools a stored revision grants its run (grantedTools), read from its body; for a workflow the DSL cannot read, those
+ *  its `tools` list, and its save or run says what is wrong with it. */
+export async function grantedOf(revision: { readonly kind: string; readonly body: unknown }): Promise<string[]> {
+  const body = revision.body as { readonly tools?: readonly string[]; readonly workflow?: unknown };
+  return grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow }).catch(() => [...(body.tools ?? [])]);
 }
 
 /** Why `tool` does not run in `place`, or undefined where it does: the one place rule a save, a run and a run's default

@@ -31,7 +31,7 @@ import { defineTool, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earend
 import { registerLabel, registerOutcome } from "./timeline/index.js";
 import { LEARNED_NODES, LEARNED_NODES_MAX, type LearnedEnded, type LearnedNode, type LoopRow } from "./learned-nodes.js";
 import { draftProblems, LEARNED_MAX_TURNS } from "./learn/index.js";
-import { repickLabels, repickSiteOf } from "./learn/check.js";
+import { hasStaticReferenceCalls, repickLabels, repickSiteOf } from "./learn/check.js";
 import { capState, REPICK_MARK, repickMarked } from "./learn/repick.js";
 import { decisionsAsked, deniedDecisionWords } from "./learn/workflow-draft.js";
 import { DEFAULT_DECISION_PROVIDER } from "./decisions.js";
@@ -44,11 +44,14 @@ import type { Plane } from "./tool-plane.js";
 import { ARGS_PREVIEW_BYTES, deniedText, type SettingFrom } from "./tool-gate.js";
 import type { DenyFrom } from "./refusal-words.js";
 import { allows, CALL_TOOLS, learnedDraftTools, toolOf, workflowTools } from "./tools.js";
+import { mcpValue } from "./mcp-value.js";
 import { isMcpName } from "./tool-names.js";
 import type { Complete } from "./llm.js";
 import type { SearchOn } from "./web-search.js";
 import type { Workspace } from "./workspace/workspace.js";
-import type { DecisionProvider } from "@parcha/agentrun-dsl";
+import { canonicalArgs } from "./approval-card.js";
+import { isObject } from "./validate.js";
+import { type DecisionProvider, type WorkflowNode, inspectWorkflow, placeholdersOf } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
@@ -72,7 +75,8 @@ const LEARNED_ASK_CARD_BYTES = ARGS_PREVIEW_BYTES - 128;
  *  arguments are filled in, then each action with its arguments' shape, as many as the card's preview shows whole
  *  (LEARNED_ASK_CARD_BYTES). The card leads with these (the call's own input after them), so they are never cut behind a
  *  long input. An action past the bound is not named, so its call asks on its own as it runs, never approved unseen; and
- *  since an approval passes by tool (learnedApprovedTools), a tool with any action past the bound is not named at all. */
+ *  since an action shown can match one of the same tool that is not (learnedCardCovers: a `{name}` takes any value), a tool
+ *  with any action past the bound is not named at all. */
 export function learnedAskShown(asks: readonly LearnedAction[]): Record<string, unknown> {
   const shown: LearnedAction[] = [];
   for (const action of asks) {
@@ -87,27 +91,102 @@ export function learnedAskShown(asks: readonly LearnedAction[]): Record<string, 
  *  call's input, which the model wrote, is never shown on its card. */
 export const LEARNED_CARD_FIELDS: ReadonlySet<string> = new Set(["mcp_arguments", "mcp_calls"]);
 
-/** The MCP tools an approval card names (learnedAskShown's `mcp_calls`, read from the card a person approved): a call
- *  nested in the approved one whose tool is among them passes its ask. None for a card that named none. */
-export const learnedApprovedTools = (card: unknown): ReadonlySet<string> => {
+/** The MCP actions an approval card names (learnedAskShown's `mcp_calls`); none for a card that named none. */
+const cardActions = (card: unknown): LearnedAction[] => {
   const named = card && typeof card === "object" ? (card as { mcp_calls?: unknown }).mcp_calls : undefined;
-  return new Set(Array.isArray(named) ? named.flatMap((one) => (one && typeof one === "object" && typeof one.tool === "string" ? [one.tool as string] : [])) : []);
+  return Array.isArray(named) ? named.filter((one): one is LearnedAction => !!one && typeof one === "object" && typeof one.tool === "string") : [];
 };
+
+/** The MCP tools an approval card names: what the card is about (whether any is destructive), never what it approves
+ *  (learnedCardCovers). */
+export const learnedCardTools = (card: unknown): ReadonlySet<string> => new Set(cardActions(card).map((one) => one.tool));
+
+/** Whether `text` is `template` with each of its `{name}`s filled in: the words around them as written, in order. */
+const filledFrom = (template: string, text: string): boolean => {
+  const fixed: string[] = [];
+  let rest = template;
+  for (const { path } of placeholdersOf(template)) {
+    const at = rest.indexOf(`{${path}}`);
+    fixed.push(rest.slice(0, at));
+    rest = rest.slice(at + path.length + 2);
+  }
+  if (fixed.length === 0) return text === template;
+  const [first, ...between] = fixed as [string, ...string[]];
+  if (!text.startsWith(first)) return false;
+  let from = first.length;
+  for (const words of between) {
+    const at = text.indexOf(words, from);
+    if (at < 0) return false;
+    from = at + words.length;
+  }
+  return text.length - rest.length >= from && text.endsWith(rest);
+};
+
+/** Whether `value` is what the workflow's argument `shape` can fill in to (the engine's interpolateValue): a string that
+ *  is one `{name}` is any value, one with `{name}`s among its words is those words with them filled in, and everything
+ *  else, an object's keys and a list's length included, is as written. */
+const fillsShape = (shape: unknown, value: unknown): boolean => {
+  if (typeof shape === "string") {
+    const [only] = placeholdersOf(shape);
+    if (only && shape === `{${only.path}${only.optional ? "?" : ""}}`) return true;
+    return typeof value === "string" && filledFrom(shape, value);
+  }
+  if (Array.isArray(shape)) return Array.isArray(value) && value.length === shape.length && shape.every((one, at) => fillsShape(one, value[at]));
+  if (shape && typeof shape === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(shape);
+    return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key) && fillsShape((shape as Record<string, unknown>)[key], (value as Record<string, unknown>)[key]));
+  }
+  return shape === value;
+};
+
+/** Whether the card a person approved covers a call of `tool` with `args` nested in the approved one: it names an action
+ *  of that tool whose arguments' shape the call's fill in (fillsShape). Any other call, one of a tool the card names with
+ *  other arguments included, asks on its own. The runner also supplies the exact template of the named step. */
+export const learnedCardCovers = (card: unknown, tool: string, args: unknown, template?: unknown): boolean =>
+  cardActions(card).some((one) => one.tool === tool && one.args !== undefined
+    && (template === undefined || canonicalArgs(one.args) === canonicalArgs(template)) && fillsShape(one.args, args ?? {}));
+
+/** A composed workflow prefixes the label. Outside maps and loops the inspection path is also the execution
+ *  path, so the runner can check the exact key. At runtime-only positions it can check the label and key
+ *  format, but the digest cannot establish which item or iteration ran. */
+export function learnedStepApproved(flows: readonly LearnedWorkflow[], card: unknown, key: string, tool: string, args: unknown): boolean {
+  if (!isObject(card) || !isObject(card.input) || !isMcpName(tool)) return false;
+  const flow = flows.find((one) => one.name === card.name);
+  if (!flow) return false;
+  const doc = JSON.parse(flow.workflow);
+  const inspection = inspectWorkflow(doc);
+  const nodes = workflowNodes(doc, inspection) as WorkflowNode[];
+  const byPath = new Map(inspection.nodes.map((step) => [step.path, step]));
+  for (const [i, step] of inspection.nodes.entries()) {
+    const call = nodes[i]!;
+    if (call.node !== "call" || call.via !== "tool" || call.tool !== tool) continue;
+    if (!learnedCardCovers(card, tool, args, call.args ?? {})) continue;
+    let label = call.label;
+    let dynamic = false;
+    for (let path = step.parent; path;) {
+      const parent = byPath.get(path)!;
+      if (parent.kind === "workflow") label = `${parent.label}/${label}`;
+      if (parent.kind === "map" || parent.kind === "loop") dynamic = true;
+      path = parent.parent;
+    }
+    const prefix = nestedLabel(label) + "-";
+    if (!key.startsWith(prefix)) continue;
+    const parts = /^([0-9a-f]{16})(?:-([1-9][0-9]*))?$/.exec(key.slice(prefix.length));
+    if (!parts || (!call.poll && Number(parts[2] ?? 0) >= (call.retry?.attempts ?? 1))) continue;
+    if (dynamic || prefix + parts[1] === nestedKey(label, step.path, undefined)) return true;
+  }
+  return false;
+}
 
 /** The MCP actions a learned workflow's call nodes name (`via: "tool"`, `tool: "mcp:<server>/<tool>"`), each with its
  *  arguments as written, once per distinct pair; none for one that does not read. The run's gate asks about them before
  *  the workflow's call runs (adapter-run-spec.ts). */
 export async function learnedMcpCalls(workflow: string): Promise<LearnedAction[]> {
-  let doc: unknown;
   try {
-    doc = JSON.parse(workflow);
-  } catch {
-    return [];
-  }
-  const { inspectWorkflow } = await import("@parcha/agentrun-dsl");
-  try {
+    const doc = JSON.parse(workflow);
     const seen = new Map<string, LearnedAction>();
-    for (const node of workflowNodes(doc, inspectWorkflow(doc as never))) {
+    for (const node of workflowNodes(doc, inspectWorkflow(doc))) {
       if (node.node !== "call" || node.via !== "tool" || typeof node.tool !== "string" || !isMcpName(node.tool)) continue;
       const action = { tool: node.tool, args: node.args ?? {} };
       seen.set(JSON.stringify(action), action);
@@ -117,15 +196,6 @@ export async function learnedMcpCalls(workflow: string): Promise<LearnedAction[]
     return [];
   }
 }
-
-/** A call node's MCP result as the workflow's value: its text as JSON when it parses, else `{ text }`. */
-const mcpValue = (text: string): unknown => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { text };
-  }
-};
 
 export const LEARNED_WORKFLOW_TOOL = "learned_workflow";
 
@@ -419,6 +489,12 @@ const learnedRunsNoCode = async (node: { readonly label: string }): Promise<neve
   throw new Error(`a learned workflow runs no code node, so its step "${node.label}" did not run`);
 };
 
+/** Defense-in-depth character ceiling on an off-fast-tier node's serialized state when the workflow includes a static
+ *  reference call (check.ts hasStaticReferenceCalls): normal reference tables (~10–25 KB) pass untouched; a runaway
+ *  static payload is bounded via capState rather than blowing up strong-tier tokens. */
+export const STATIC_REF_STATE_MAX_CHARS = 64_000;
+const STATIC_REF_STATE_REFUSED = "learned workflow node state past static reference ceiling";
+
 export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded; refused?: true }> {
   const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const, refused: true as const });
   if (!input || typeof input !== "object" || Array.isArray(input)) return refuse("its input must be a JSON object");
@@ -450,6 +526,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // most characters of state it sends: its prompt state is cut to that (capState), its longest strings first; the
   // workflow's state, which the quote check after it reads, stays whole.
   const pages = repickMarked(repickSiteOf(doc));
+  const staticRefCap = hasStaticReferenceCalls(doc) ? STATIC_REF_STATE_MAX_CHARS : undefined;
   // The marker's key is the host's: an input holding it would pick the re-pick's pass (or fail its route), whatever the
   // input's schema says of it, so such an input is refused before anything runs.
   if (pages && Object.hasOwn(input as object, REPICK_MARK)) return refuse(`its input holds "${REPICK_MARK}", the key its quote re-pick keeps its pass under`);
@@ -505,7 +582,10 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const model = run.models.getModel(ref.provider, ref.modelId);
     if (!model) throw new Error(`the model ${ref.provider}/${ref.modelId} is not known here`);
     const registry = { getAll: () => run.models.getModels() as never, streamSimple: (m: unknown, ctx: object, options?: object) => sideStream(run.models, m, ctx, options) as never };
-    const runner = createPiHostRunner({ cwd: run.work, model: model as never, modelRegistry: registry as never }, { tools: [], maxTurns: LEARNED_MAX_TURNS });
+    const runner = createPiHostRunner(
+      { cwd: run.work, model: model as never, modelRegistry: registry as never },
+      { tools: [], maxTurns: LEARNED_MAX_TURNS, ...(tier === "fast" ? { thinkingLevel: "low" } : {}) },
+    );
     runners.set(tier ?? "default", runner);
     return runner;
   };
@@ -518,10 +598,13 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const ref = run.modelOf(tier);
     const model = !ref ? undefined : ref.provider === PORT_PROVIDER ? (run.modelName?.(tier) ?? undefined) : ref.modelId;
     if (model && typeof request.executionPath === "string") ranOn.set(request.executionPath, { model, ...(tier ? { tier } : {}) });
-    const cap = request.label === pages?.label ? pages.cap : undefined;
+    const isRepickClone = request.label === pages?.label;
+    const cap = isRepickClone ? pages!.cap : tier !== "fast" ? staticRefCap : undefined;
     const user = cap === undefined ? request.user : capState(request.user, cap);
-    // A state past the cap with every string cut to nothing is never sent: the node fails and the re-pick hands back.
-    if (user === undefined) throw new Error(`${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`);
+    // A state past the cap with every string cut to nothing is never sent: the node fails and hands back cleanly.
+    if (user === undefined) throw new Error(isRepickClone
+      ? `${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`
+      : `${STATIC_REF_STATE_REFUSED}: its node "${request.label}" holds more than ${cap} characters of state with every string cut`);
     const system = run.operatorSystem ? [run.operatorSystem, ...request.system] : request.system;
     const sent = { ...request, user, system };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
@@ -646,12 +729,14 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   }
 }
 
+const nestedLabel = (label: string): string => label.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+
 /** A node's key among the calls and values of its learned_workflow call (NestedCalls: `<callId>/<key>`), the same in
  *  every rerun of the call: its label, then a digest of its label, its execution path and its item in a map, which no
  *  other node shares. Only letters, digits, `_` and `-`, so a `/` of its path never reads as another level of nesting
  *  and its call id passes whole through a URL (an approval's). */
 const nestedKey = (label: string, executionPath: string | undefined, item: { index: number } | undefined): string =>
-  `${label.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40)}-${createHash("sha256").update(JSON.stringify([label, executionPath ?? "", item?.index ?? null])).digest("hex").slice(0, 16)}`;
+  `${nestedLabel(label)}-${createHash("sha256").update(JSON.stringify([label, executionPath ?? "", item?.index ?? null])).digest("hex").slice(0, 16)}`;
 
 /** The draft check's decisions for `run` (learn/workflow-draft.ts DraftDecisions): its providers, and the gate's setting of each
  *  provider `text` asks (its bare id as the settings key) where it is not allow, with where a deny was set. A run handed

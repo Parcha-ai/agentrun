@@ -8,7 +8,7 @@ import { type ComputerError, DESCRIPTORS } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { ServerCantDial } from "./computer-unoffered.js";
 import { redactSecrets } from "./redact/secrets.js";
-import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, providerError } from "./workspace/provider-error-words.js";
+import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, NOT_READY, providerError } from "./workspace/provider-error-words.js";
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
@@ -52,7 +52,25 @@ export class CapacityRefused extends Error {
   }
 }
 
-/** What a claim throws for a create `provider` refused for run `runId`: RateLimited for code limit that is the vendor's
+/** How a spec refusal's words begin, after the start's lead: what a reader of the run's end matches (specRefusedEnd). */
+const SPEC_REFUSED_LEAD = "the run's computer settings were refused before ";
+
+/** A create its provider refused for the spec itself, before any call to its vendor (ComputerError.spec): the
+ *  provider's check's words, which are the computer package's own and name what to change, never a vendor's. The same
+ *  spec is refused the same way on every try, so the words invite none. Marked as serve's own words, as CapacityRefused is. */
+export class SpecRefused extends Error {
+  override name = "SpecRefused";
+  constructor(label: string, words: string) {
+    super(`${SPEC_REFUSED_LEAD}${label} was called (${words.replace(/\.$/, "")}). Change the agent's computer settings: starting the run again gets the same answer.`);
+    asOwnWords(this);
+  }
+}
+
+/** Whether a start-refused end's message (startRefusedEndMessage) is a spec refusal's (SpecRefused). */
+export const specRefusedMessage = (message: string): boolean => message.includes(`computer: ${SPEC_REFUSED_LEAD}`);
+
+/** What a claim throws for a create `provider` refused for run `runId`: SpecRefused for a refusal of the spec itself
+ *  (ComputerError.spec), once `log` has its words; RateLimited for code limit that is the vendor's
  *  rate limit (ComputerError.rateLimited), else CapacityRefused for code limit, once `log` has
  *  the vendor's words, cut of every secret shape and of `secrets` (the provider's keys, where the site holds them);
  *  ServerCantDial for a create refused since this server can't take its machines' dial (serverLacks), once `log` has its
@@ -61,6 +79,10 @@ export function createRefusal(error: ComputerError, runId: string, provider: str
   if (error.code === "refused" && error.serverLacks !== undefined) {
     log(`run ${runId}: ${provider}'s computer can't be offered on this server: ${error.message}`);
     return new ServerCantDial(error.message);
+  }
+  if (error.code === "refused" && error.spec === true) {
+    log(`run ${runId}: ${provider} refused its computer's spec before any call to its vendor: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+    return new SpecRefused(DESCRIPTORS.find((descriptor) => descriptor.id === provider)?.label ?? provider, error.message);
   }
   if (error.code !== "limit") return providerError(error);
   if (error.rateLimited === true) {
@@ -102,12 +124,13 @@ export const rateLimitedDetails = (message: string): { reason: string; provider?
   return { reason: RATE_LIMITED_REASON, ...(provider === undefined ? {} : { provider }), status: 429 };
 };
 
-/** The run's error's `details.reason` for a computer whose provider was not reached at its start, past its launch's
- *  tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
+/** The run's error's `details.reason` for a computer whose provider was not reached at its start, or whose computer was
+ *  not ready in time, past its launch's tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
 export const UNREACHED_REASON = "unreached";
 
-/** How an unreachedEnd ends: class down's sentence, not reached or answered with an error on its side (provider-error-words.ts). */
-const UNREACHED_TAILS = [DOWN_UNREACHED, DOWN_ANSWERED];
+/** How an unreachedEnd ends: class down's sentence, not reached or answered with an error on its side, or class
+ *  unready's, its computer made and not ready in time (provider-error-words.ts). */
+const UNREACHED_TAILS = [DOWN_UNREACHED, DOWN_ANSWERED, NOT_READY];
 
 /** The run's end once `label`'s `kind` computer could not be started because its provider was not reached (`words`:
  *  serve's sentence for a provider down, provider-error-words.ts). It begins with its code, as capacityEnd's does, so a
@@ -122,6 +145,10 @@ export const unreachedEndMessage = (summary: string | null | undefined): string 
  *  an unreached provider (a key refused, a setting it rejects, a workspace to pick): what a client matches, not the
  *  words. Not retryable: the same start fails the same way until its owner changes something. */
 export const START_REFUSED_REASON = "start_refused";
+
+/** A start-refused end's `details` (the message startRefusedEndMessage read): its reason, and `spec` where its provider
+ *  refused the computer's spec itself before any call to its vendor (SpecRefused): data a client reads, never the words. */
+export const startRefusedDetails = (message: string): { reason: string; spec?: true } => ({ reason: START_REFUSED_REASON, ...(specRefusedMessage(message) ? { spec: true as const } : {}) });
 
 const START_LEAD = " could not start a ";
 

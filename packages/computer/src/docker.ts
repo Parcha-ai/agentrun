@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { DaemonClient } from "./client.js";
 import { daemonCopy, defaultDaemonCache } from "./daemon-copy.js";
 import { daemonFix } from "./daemon-fix.js";
+import { DAEMON_VERSION } from "./daemon-version.js";
 import { DOCKER } from "./descriptors/docker.js";
 import { DESKTOP_GROUPS, type DesktopOptions, desktopOf, startDisplay } from "./desktop.js";
 import {
@@ -335,7 +336,7 @@ const ours = (report: DockerInspect) => report.Config?.Labels?.[COMPUTER_LABEL] 
 
 export class DockerProvider implements ComputerProvider {
 	readonly id = "docker";
-	readonly version = VERSION;
+	readonly version = DAEMON_VERSION;
 	readonly #daemonPath: string;
 	readonly #daemonCache: string;
 	/** The volume option: the daemon's staged directory and a run folder are its subpaths (src/docker/volume.ts). */
@@ -947,7 +948,7 @@ export class DockerProvider implements ComputerProvider {
 		const { arch, apparmor, selinux } = host;
 		const { kind, groups } = this.capabilities();
 		return {
-			version: VERSION, kind, groups, arch, apparmor, selinux, daemonPath, deadline, user, proxy, egressCode: this.#code, hostAddresses: this.#hostLocal(),
+			version: DAEMON_VERSION, kind, groups, arch, apparmor, selinux, daemonPath, deadline, user, proxy, egressCode: this.#code, hostAddresses: this.#hostLocal(),
 			...(this.#volume === undefined ? {} : { volume: this.#volume }),
 		};
 	}
@@ -1126,9 +1127,16 @@ export class DockerProvider implements ComputerProvider {
 	async connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
 		if (!NAME.test(ref.name)) return fail("invalid", `${ref.name} is not the name of a Docker computer (computer-<12 hex digits>)`);
 		const opened = await this.#open(ref);
-		if (!opened.ok) return opened;
+		if (!opened.ok) {
+			// docker exec fails the same way whatever is wrong, so inspect says whether the container stopped. An inspect that
+			// fails, or finds it in any other state, adds nothing: it may answer the next connect.
+			if (opened.error.code !== "vendor") return opened;
+			const found = await this.#inspect([ref.name], AbortSignal.timeout(HELLO_TIMEOUT_MS));
+			const status = found.ok ? found.value[0]?.State?.Status : undefined;
+			return status === "exited" || status === "dead" ? { ok: false, error: { ...opened.error, standing: "stopped" } } : opened;
+		}
 		const { kind, groups } = this.capabilities();
-		const found = helloDrift(opened.value.hello, { version: VERSION, kind, groups });
+		const found = helloDrift(opened.value.hello, { version: DAEMON_VERSION, kind, groups });
 		if (found.length === 0) return opened;
 		await opened.value.close();
 		return fail("refused", `the daemon in ${ref.name} does not match this provider: ${found.join("; ")}`);

@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isAlias, parse, parseDocument } from 'yaml';
-import { checkCover, commandsOf, modelSeconds, plan, pools, readConfig, readSuites, testMatrix, testShards, timingDrift, unitsOf } from './ci-plan.mjs';
+import { pgShares, checkCover, commandsOf, modelSeconds, plan, pools, readConfig, readSuites, testMatrix, testShards, timingDrift, unitsOf } from './ci-plan.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'ci-plan-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -179,25 +179,20 @@ test("this repository's shards cover every test file of every suite once, and ci
   assert.ok(job.steps.slice(0, job.steps.indexOf(matrix)).some((step) => step.run?.startsWith('pnpm install') && step.if.includes("github.event_name == 'pull_request'")));
   assert.deepEqual(testMatrix(shards), ['checks', 'packages', 'source', ...Object.keys(shards).filter((name) => !leanShards.includes(name))], 'the test job runs checks, packages, source and every shard but the lean pool\'s');
   assert.deepEqual(leanTests.strategy.matrix.shard, leanShards, 'test-lean runs the lean pool\'s shards');
-  for (const key of ['name', 'needs', 'runs-on', 'timeout-minutes', 'steps']) assert.deepEqual(leanTests[key], testJob[key], `test-lean's ${key} is the test job's`);
+  for (const key of ['name', 'runs-on', 'timeout-minutes', 'steps']) assert.deepEqual(leanTests[key], testJob[key], `test-lean's ${key} is the test job's`);
   assert.deepEqual(leanTests.strategy.matrix.node, testJob.strategy.matrix.node, 'on the same Node');
-  // The lean job waits for the lean pool's shards and no other; verify fails on a red shard of either job, on a red
-  // share of the store's suite on Postgres, and on an import scanner that its source does not rebuild byte for byte.
-  assert.deepEqual(workflow.jobs.lean.needs, ['test-lean']);
-  const verify = workflow.jobs.verify;
-  assert.deepEqual(verify.needs, ['plan', 'changes', 'test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
-  const gate = verify.steps.find((step) => step.env);
-  for (const job of verify.needs) {
-    const name = Object.entries(gate.env).find(([, value]) => value === `\${{ needs.${job}.result }}`)?.[0];
-    assert.ok(name && gate.run.includes(`test "$${name}" = success`), `verify passes only when ${job} succeeded`);
-  }
+  // The lean job waits for the lean pool's shards and no other's; what verify requires is in ci-changes.test.mjs.
+  assert.deepEqual(workflow.jobs.lean.needs, ['test-lean', 'changes']);
   const lean = workflow.jobs.lean.steps.find((step) => /collect\.mjs/.test(step.run ?? '')).run;
   assert.deepEqual([...lean.matchAll(/lean-sweep-([\w-]+)/g)].map((m) => m[1]), leanShards, 'the lean job reads every lean shard\'s captures');
   // A lean shard whose files validate no workflow uploads the hook's marker alone (spec/lean/sweep/capture-register.mjs).
   const upload = testJob.steps.find((step) => step.name === 'Keep the workflows the tests validated, for the lean job').with.path;
   assert.match(upload, /lean-sweep\/\*\.json$/m, 'a lean shard uploads its captures');
   assert.match(upload, /lean-sweep\/reached$/m, 'and the capture hook\'s marker');
-  // The any pool's shards install poppler for serve's pdf_pages.
+  // An any shard installs poppler, Ghostscript and ffmpeg when the plan says a test it runs names one (ci-shard.test.mjs).
+  assert.equal(job.outputs.tool_shards, '${{ steps.matrix.outputs.tool_shards }}');
+  const tools = testJob.steps.find((step) => /install -y --no-install-recommends poppler-utils ghostscript ffmpeg/.test(step.run ?? ''));
+  assert.equal(tools.if, "startsWith(matrix.shard, 'any-') && contains(fromJSON(needs.plan.outputs.tool_shards), matrix.shard)");
   assert.ok(Object.values(shards).some((s) => s.pool === 'any' && s.suites.some((x) => x.name === '@parcha/agentrun-serve')), 'serve is in the any pool');
 });
 
@@ -265,15 +260,17 @@ test("the Postgres job's shares hold every test file that opens the store once, 
     assert.deepEqual(shares.flat().sort(), [...files].sort(), `${n} shares hold every file once`);
   }
   const job = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8')).jobs['serve-postgres'];
-  const listed = job.strategy.matrix.shard;
-  const n = listed.length;
-  assert.deepEqual(listed, Array.from({ length: n }, (_, index) => index + 1), 'the job runs the shares 1 to n');
-  const suite = job.steps.find((step) => (step.run ?? '').endsWith(` pnpm --filter ./packages/serve run test:pg --shard=\${{ matrix.shard }}/${n}`));
-  assert.ok(suite, `the suite's step runs the matrix's share of ${n}`);
+  assert.equal(job.strategy.matrix.shard, '${{ fromJSON(needs.plan.outputs.pg_shards) }}', 'the plan job names the shares');
+  const named = pgShares(), n = named.length;
+  assert.deepEqual(named, Array.from({ length: n }, (_, index) => `${index + 1}/${n}`), 'without a pick, the shares 1 to n of every file');
+  const listed = named.map((share) => parseShard(`--shard=${share}`).k);
+  const suite = job.steps.find((step) => (step.run ?? '').endsWith(' pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}'));
+  assert.ok(suite, "the suite's step runs the matrix's share");
+  assert.equal(suite.env.AGENTRUN_TEST_PG_FILES, '${{ needs.plan.outputs.pg_files }}', 'of the files the plan picked');
   assert.equal(suite.env?.NODE_COMPILE_CACHE, "${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}",
     'only pull requests reuse compiled modules, in the temporary directory of each shard');
   assert.equal(job.env?.NODE_COMPILE_CACHE, undefined, 'setup does not populate the test cache');
-  assert.equal(job.name, `serve store on Postgres (\${{ matrix.shard }}/${n})`);
+  assert.equal(job.name, 'serve store on Postgres (${{ matrix.shard }})');
   const shares = listed.map((k) => shareOf(files, { k, n }));
   const split = shares.map((share, i) =>
     `Shard ${i + 1} (${share.length} files) — ${share.filter(heavy).join(', ') || 'none'}`).join('\n');
@@ -284,6 +281,17 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const sizes = shares.map((share) => share.length);
   assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `Unbalanced Postgres shares\n${split}`);
   assert.ok(shares.every((share) => share.length), `Empty Postgres share\n${split}`);
+});
+
+test("a pull request's Postgres shares grow with its picks, about a minute of tests each; no pick, no job", () => {
+  const files = Array.from({ length: 200 }, (_, i) => `packages/serve/test/${i}.test.mjs`);
+  const timings = { files: Object.fromEntries(files.map((file) => [file, 16.2])) };
+  const shares = (count) => pgShares({ picked: files.slice(0, count), timings });
+  assert.deepEqual(shares(0), []);
+  assert.deepEqual(shares(1), ['1/1']);
+  assert.deepEqual(shares(10), ['1/1'], 'ten files of 16.2 s at 2.7 at once: a minute');
+  assert.deepEqual(shares(20), ['1/2', '2/2']);
+  assert.equal(shares(200).length, 6, 'never more than the full suite takes');
 });
 
 test('a pool\'s "affected" is true or false', () => {
@@ -300,7 +308,7 @@ test('a file a named pool lists runs once: the rest pool drops it from its own s
   assert.ok(config.rootSuites.includes('test:workflows') && seen.has('packages/serve/test/durable-crash-sweep.test.mjs'));
 });
 
-test('the affected matrix covers the selected files and whole suites once, leaving pinned files to lean', () => {
+test('the affected matrix covers the selected files and whole suites once, a file the lean pool pins among them', () => {
   const files = Array.from({ length: 50 }, (_, i) => `test/${i}.test.mjs`);
   const pinned = 'packages/a/test/0.test.mjs';
   const root = repo('sizing', {
@@ -311,16 +319,17 @@ test('the affected matrix covers the selected files and whole suites once, leavi
   const paths = files.map((file) => `packages/a/${file}`);
   const timings = { files: Object.fromEntries(paths.map((path) => [path, 30])), parallelism: {}, walls: { b: 10 } };
   const matrix = (count, whole = false) => {
-    const picked = paths.slice(0, count + 1);
+    const picked = paths.slice(0, count);
     const affected = { files: new Set(picked), suites: new Set(whole ? ['a', 'b'] : ['a']) };
     const shards = testShards(root, { timings, affected });
+    assert.deepEqual(testMatrix(shards, []).slice(0, 2), ['checks', 'any-1'], 'no package consumer unless it is asked for');
     const names = testMatrix(shards).slice(3);
-    assert.deepEqual(names.flatMap((name) => ids(shards[name])).sort(), [...picked.slice(1).map((path) => `file:${path}`), ...(whole ? ['suite:b'] : [])].sort());
+    assert.deepEqual(names.flatMap((name) => ids(shards[name])).sort(), [...picked.map((path) => `file:${path}`), ...(whole ? ['suite:b'] : [])].sort());
     assert.deepEqual(ids(shards['lean-1']), [`file:${pinned}`]);
     return names.length;
   };
-  assert.equal(matrix(0), 1, 'one no-op shard when only lean has work');
-  assert.equal(matrix(1), 1);
+  assert.equal(matrix(0), 1, 'one no-op shard when nothing is picked');
+  assert.equal(matrix(1), 1, 'the pinned file runs here too: a pull request may leave the lean pool out');
   assert.equal(matrix(2), 1, 'a few seconds over a minute still round to one worker');
   assert.equal(matrix(3), 2);
   assert.equal(matrix(5), 3);
@@ -328,6 +337,6 @@ test('the affected matrix covers the selected files and whole suites once, leavi
   assert.equal(matrix(15), 8, 'more work in the same package can use more workers');
   assert.equal(matrix(49), 20, 'one package can fill the pool');
   assert.equal(matrix(49, true), 20, 'the configured maximum for a broad selection');
-  timings.files[paths[1]] = 200;
+  timings.files[paths[0]] = 200;
   assert.equal(matrix(1), 1, 'one slow file still needs only one worker');
 });

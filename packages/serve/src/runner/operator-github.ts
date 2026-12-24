@@ -6,7 +6,12 @@
 //   - git's credential helper for https://github.com, given as command-line config (GIT_CONFIG_COUNT and its KEY_n and
 //     VALUE_n), appended after any entries already in the command's environment: first an empty helper, which drops
 //     every helper an image or a config file set for that host, then one that answers `get` with the token from
-//     $GH_TOKEN, so `git push` and `git fetch` over https work with nothing written anywhere.
+//     $GH_TOKEN, so `git push` and `git fetch` over https work with nothing written anywhere;
+//   - GIT_AUTHOR_NAME/EMAIL and GIT_COMMITTER_NAME/EMAIL naming the GitHub App the token belongs to (`<slug>[bot]` at
+//     its users.noreply.github.com address), each only where the command's environment does not set it already. The App
+//     is asked of GitHub with the claim's first token (GraphQL `viewer`); where GitHub does not say within IDENTITY_MS,
+//     or names no bot, it is asked once more at once. A second failure hands that token on with none of these, logs one
+//     line, and is not kept: the claim's next token asks again. A named App is kept for the claim.
 // Nothing is written to a file, argv, the image's env, the run's folder, $HOME, /tmp, a repository's config or a remote
 // URL: the token lives in the command's environment while it runs, and a kept or persistent computer keeps nothing of it.
 //
@@ -25,6 +30,7 @@
 // beside it, else the server's relay through the store), and a run's own process asks its runner for it (held.ts
 // githubToken), holding each token in its own redactor too. A shell under a bash policy is handed none (run-tools.ts):
 // the read-only policy turns git's transports off (protocol.allow never), and a stricter policy is never loosened.
+import { bashPolicyOf } from "../bash-read-only.js";
 import { GITHUB_API } from "../github.js";
 import { githubTokenOf } from "../learning-judge.js";
 import { MIN_SECRET } from "../redact/secrets.js";
@@ -32,6 +38,12 @@ import { held } from "./held.js";
 
 /** The one value RunCreate's `github` takes: the run's GitHub token comes from its operator's launch hook. */
 export const GITHUB_OPERATOR = "operator";
+
+/** Whether a pane's commands are handed the run's operator token: the run was launched with `github: "operator"` and its
+ *  revision's tool settings set no bash policy (as run-tools.ts hands a shell under one none). Every pane CLI's commands
+ *  go by it: pi's and Claude Code's through the tool bridge (pane-bridge.ts), Codex's through its exec-server relay and a
+ *  person's `!command` (onepassword/codex-secrets.ts). */
+export const paneGetsOperatorToken = (github: string | undefined, toolSettings: unknown): boolean => github === GITHUB_OPERATOR && bashPolicyOf(toolSettings) === undefined;
 
 /** A command is handed a token with at least this long to go: one with less is asked for again first. */
 export const RENEW_UNDER_MS = 30 * 60_000;
@@ -46,8 +58,12 @@ export const GITHUB_CREDENTIAL_HELPER = '!f() { test "$1" = get || exit 0; echo 
 /** The config key of git's credential helper for GitHub alone. */
 const HELPER_KEY = "credential.https://github.com.helper";
 
-/** A token the operator gave for a run, and when it expires (ms since the epoch). */
-export type OperatorToken = { readonly token: string; readonly expiresAt: number };
+/** The git author and committer a command of the run commits as: the GitHub App its token belongs to. */
+export type OperatorIdentity = { readonly name: string; readonly email: string };
+
+/** A token the operator gave for a run, when it expires (ms since the epoch), and the App it belongs to where GitHub
+ *  named it. */
+export type OperatorToken = { readonly token: string; readonly expiresAt: number; readonly identity?: OperatorIdentity };
 
 /** One ask of the operator for the run's token: a token, or undefined for none. Never throws. */
 export type OperatorAsk = () => Promise<OperatorToken | undefined>;
@@ -62,13 +78,22 @@ const TOKEN_SHAPE = /^[\x21-\x7e]+$/;
 const TOKEN_MAX = 1024;
 export const tokenShaped = (token: unknown): token is string => typeof token === "string" && token.length >= MIN_SECRET && token.length <= TOKEN_MAX && TOKEN_SHAPE.test(token);
 
-/** `env` with GitHub's variables for `token`: GH_TOKEN, no prompt from gh or git, and the credential helper appended after
- *  any GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n entries `env` already holds (their indexes kept, the count raised). */
-export function githubCommandEnv(env: Readonly<Record<string, string>>, token: string): Record<string, string> {
+/** `identity`'s git variables, less each one `env` sets itself. */
+function identityEnv(env: Readonly<Record<string, string>>, identity: OperatorIdentity | undefined): Record<string, string> {
+  if (!identity) return {};
+  const all = { GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email };
+  return Object.fromEntries(Object.entries(all).filter(([name]) => env[name] === undefined));
+}
+
+/** `env` with GitHub's variables for `token`: GH_TOKEN, no prompt from gh or git, the credential helper appended after
+ *  any GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n entries `env` already holds (their indexes kept, the count raised), and
+ *  git's author and committer for `identity` where `env` names none. */
+export function githubCommandEnv(env: Readonly<Record<string, string>>, token: string, identity?: OperatorIdentity): Record<string, string> {
   const given = Number(env.GIT_CONFIG_COUNT ?? "0");
   const count = Number.isSafeInteger(given) && given > 0 ? given : 0;
   return {
     ...env,
+    ...identityEnv(env, identity),
     GH_TOKEN: token,
     GH_PROMPT_DISABLED: "1",
     GIT_TERMINAL_PROMPT: "0",
@@ -96,14 +121,26 @@ export interface OperatorGithubTokens {
 }
 
 /** A claim's operator tokens over `ask`. `hold`: each new token, before any command is handed it (the redactor's carry).
- *  `revoke`: each token at the release (none: a run's own process, whose runner revokes them). */
-export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void; readonly revoke?: (token: string) => Promise<void>; readonly now?: () => number }): OperatorGithubTokens {
+ *  `revoke`: each token at the release (none: a run's own process, whose runner revokes them).
+ *  `identify`: the App a token belongs to, asked before the token is handed on, once more at once when it names none; a
+ *  named App is kept, a failure is not (none: a run's own process, whose runner's tokens carry it). */
+export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void; readonly revoke?: (token: string) => Promise<void>; readonly identify?: (token: string) => Promise<OperatorIdentity | undefined>; readonly now?: () => number }): OperatorGithubTokens {
   const now = options.now ?? Date.now;
   const handed = new Set<string>();
   let held: OperatorToken | undefined;
   let quietUntil = 0;
   let asking: Promise<OperatorToken | undefined> | undefined;
   let released = false;
+  let identity: OperatorIdentity | undefined;
+  // The App is kept once named. A failure is not: it is tried once more here, and again with the next token.
+  const identified = async (token: string): Promise<OperatorIdentity | undefined> => {
+    if (identity || !options.identify) return identity;
+    const once = () => options.identify!(token).catch(() => undefined);
+    identity = await once();
+    if (!identity && !released) identity = await once();
+    if (!identity && !released) console.warn("[runner] GitHub did not name the App of the operator's token (asked twice): its commands get no git identity until the next token");
+    return identity;
+  };
   const lasts = (one: OperatorToken | undefined): one is OperatorToken => one !== undefined && one.expiresAt - now() >= RENEW_UNDER_MS;
   const ask = async (): Promise<OperatorToken | undefined> => {
     const got = await options.ask().catch(() => undefined);
@@ -113,7 +150,10 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
       handed.add(got.token);
       // Landed after the release began: the release, which waits on this ask, revokes it with the rest.
       if (released) return undefined;
-      if (lasts(got)) return (held = got);
+      if (lasts(got)) {
+        const app = await identified(got.token);
+        return (held = app ? { ...got, identity: app } : got);
+      }
     }
     quietUntil = now() + UNAVAILABLE_MS;
     return undefined;
@@ -130,7 +170,7 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
     current,
     commandEnv: async (env) => {
       const one = await current();
-      return one ? githubCommandEnv(env, one.token) : env;
+      return one ? githubCommandEnv(env, one.token, one.identity) : env;
     },
     shown: () => [...handed],
     release: async () => {
@@ -141,6 +181,37 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
       await Promise.all([...handed].map((token) => options.revoke?.(token).catch(() => undefined)));
     },
   };
+}
+
+/** How long the ask for the token's App waits for GitHub. */
+export const IDENTITY_MS = 3_000;
+
+/** A GitHub App's bot account as `viewer.login` names it. */
+const BOT_LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,99}\[bot\]$/;
+
+/** The GitHub App the installation token `token` belongs to, asked of GitHub's API `api`: its bot's login, at the noreply
+ *  address GitHub credits to that account. Undefined where GitHub does not say within `ms`, or names no bot. Never
+ *  throws. */
+export async function installationIdentity(token: string, api: string = GITHUB_API, ms: number = IDENTITY_MS): Promise<OperatorIdentity | undefined> {
+  try {
+    const res = await fetch(`${api.replace(/\/+$/, "")}/graphql`, {
+      method: "POST",
+      headers: { accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "agentrun-serve", authorization: `token ${token}` },
+      body: JSON.stringify({ query: "{viewer{login databaseId}}" }),
+      redirect: "error",
+      signal: AbortSignal.timeout(ms),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const viewer = ((await res.json()) as { data?: { viewer?: { login?: unknown; databaseId?: unknown } } } | null)?.data?.viewer;
+    const { login, databaseId: id } = viewer ?? {};
+    if (typeof login !== "string" || !BOT_LOGIN.test(login) || typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return undefined;
+    return { name: login, email: `${id}+${login}@users.noreply.github.com` };
+  } catch {
+    return undefined;
+  }
 }
 
 /** How long a revoke waits for GitHub. */
@@ -178,5 +249,6 @@ export function runOperatorGithub(deps: OperatorGithubDeps, run: { readonly runI
     ask: () => ask({ kind: "github_token", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels } }),
     hold,
     revoke: (token) => revokeInstallationToken(token, deps.githubApi),
+    identify: (token) => installationIdentity(token, deps.githubApi),
   });
 }

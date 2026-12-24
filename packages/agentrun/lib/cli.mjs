@@ -24,7 +24,11 @@ import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
-export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
+/** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
+ *  so PATH is never searched for these (`agentrun PI` never finds an old agentrun-pi on a disk that ignores case). They
+ *  stay CLI words, so a launcher flag before one (--base-url URL agy) still gets the CLI's unknown-command refusal. */
+const RETIRED = new Set(["pi", "agy"]);
+export const NOUNS = new Set(["api", "help", ...RETIRED, ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
 const START = "start it with `npx @parcha/agentrun`, or pass --base-url (or set AGENTRUN_BASE_URL) to the address the server printed";
 const GLOBAL = { "base-url": { type: "string" }, data: { type: "string" }, help: { type: "boolean", short: "h" } };
@@ -99,9 +103,12 @@ const HELP = ({ keep = () => true, note } = {}) => {
     "Output: the response's JSON on stdout, a file's bytes as they are; an error's on stderr. Exit codes: 0 ok, 1 the",
     "server refused, 2 bad usage (a bad base URL among it), 3 the server cannot be reached, 4 no token, the token was",
     "refused, or the config file, the server's record or its token file was refused, 5 the server does not offer the",
-    "command here (501, unsupported_here; the error says why). runs wait, runs start --wait and runs message --wait",
+    "command here (501, unsupported_here; the error says why). For panes ls and panes rm, a proxy 404 is an unexpected",
+    "response (1); a 405 or the server's own no route 404 means unsupported (5).",
+    "runs wait, runs start --wait and runs message --wait",
     "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
-    "message's own turn does): 0 completed, 1 failed, cancelled or --timeout passed (it goes on),",
+    "message's own turn does), or once a turn ends on a run a terminal attached to it keeps open: 0 completed or that",
+    "turn ended, 1 failed, cancelled or --timeout passed (it goes on),",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
@@ -972,8 +979,9 @@ async function stopAndSettle(client, req, runId) {
  *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
  *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
- *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given). */
-async function startAndWait(client, req, agentId, timeout) {
+ *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given).
+ *  `waiting`: waitRun's options (`turnEnd`). */
+async function startAndWait(client, req, agentId, timeout, waiting) {
   const { io } = client;
   const began = Date.now();
   const bound = timeout ?? START_MS;
@@ -1040,7 +1048,7 @@ async function startAndWait(client, req, agentId, timeout) {
     const run = jsonOf(started.bytes)?.value;
     if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
     const named = () => io.stderr.write(`Run ${run.run_id} was started and goes on: wait for it with \`agentrun runs wait ${run.run_id}\`.\n`);
-    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named);
+    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named, waiting);
   }
 }
 
@@ -1103,7 +1111,7 @@ const isFile = (file) => {
  *  (its file names match in any case there); PATHEXT is not read. `platform` is for the tests; the paths are this
  *  machine's. */
 export function externalOf(name, env, platform = process.platform) {
-  if (!EXTERNAL_NAME.test(name)) return undefined;
+  if (!EXTERNAL_NAME.test(name) || RETIRED.has(name.toLowerCase())) return undefined;
   const stem = `agentrun-${name}`;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!isAbsolute(dir)) continue;

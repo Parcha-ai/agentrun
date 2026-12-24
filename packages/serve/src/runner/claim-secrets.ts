@@ -12,6 +12,8 @@ import { FAUX_ENV, FAUX_PROVIDER, GATEWAY_KEY_ENV, hostModel, modelKeys, PROVIDE
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { BROWSER_FIELDS, keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "../run-secrets.js";
 import { BUILTIN_OWN_KEYS } from "../harness-table.js";
+import { pageGuardFrom } from "../env-switch.js";
+import { checkOn } from "../web-run.js";
 import { DECISION_KEYS, withoutSecrets } from "../secrets.js";
 import { getSealedKey, getSealedKeys } from "../server-keys.js";
 import { handingBack, PLAN_PROVIDER, planOf, type PlanReader, planReaderOf, withPlan } from "../chatgpt-plan.js";
@@ -19,6 +21,7 @@ import type { SealedKeys } from "../store/store.js";
 import { handsJevWeb, handsParallel } from "../tool-plane.js";
 import type { Revision } from "../agent-rows.js";
 import { held, held as runnerSeam } from "./held.js";
+import { claimRunToken } from "../onepassword/lease.js";
 import { savedGatewayIn } from "../model-gateway.js";
 import type { HeldRedact } from "./redact.js";
 import { type HeldModelKey, noServerKeyWords, runGatewayBase, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
@@ -28,6 +31,7 @@ import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { withFetchRun } from "../fetch-budget.js";
+import { bindJev, hostedJev } from "../jev-operator.js";
 import { withWebResult, type WebResult } from "../web-result.js";
 
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
@@ -76,15 +80,17 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  written (no one holds them after the turn); a plain JS caller that passes none lays no run key, and throws. A run whose
  *  model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner, a faux-pinned
  *  one) is laid no model key and no plan sign-in. A held run its model kept from running at its create (hold.refused) is
- *  laid no built-in harness's own key either (harness-table.ts BUILTIN_OWN_KEYS: Cursor's): its agent never starts. Its
+ *  laid no built-in harness's own key either (harness-table.ts BUILTIN_OWN_KEYS: Cursor's): its agent never starts. A run on
+ *  a model login its host supplies (onHostLogin) is laid no model key and no plan sign-in either: its login pays. Its
  *  tools' keys, its decision keys and its own tool keys are laid as any run's. The one tool key row that names
  *  a model key's name, TypeSafe's (key-words.ts; model.ts PROVIDER_KEYS typesafe), is a decision key (secrets.ts
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
-export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
-  const base = withoutSecrets(deps.env ?? {});
+export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold" | "modelAccess">, runId?: string): Promise<NodeJS.ProcessEnv> {
+  const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
+  const hostLogin = onHostLogin(launch);
   const modelRefused = launch.hold?.refused !== undefined;
   // A run that sends no model key (sendsNoModelKey) lays none, so its claim reads none for the run: a key it never lays is
   // never read for it (the run's redactors still hold every sealed secret: store-secrets.ts holdStored). A run with
@@ -115,14 +121,21 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !((keyless || hostLogin) && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const browserComputer = revision.kind === "agentic" && revision.body.computer?.kind === "browser";
-  const jevWeb = !keyless && handsJevWeb(launch.plane ?? {}, working, needs.harness, browserComputer);
+  const webAsksJev = !keyless && handsJevWeb(launch.plane ?? {}, working, needs.harness, browserComputer);
+  // A run on its host's model login is laid no TypeSafe key for its web tools: the server's key may be spent on its page
+  // checks and nothing else (model-access.ts), and whoever holds a key can ask anything of it. The runner keeps it and
+  // answers the run's checks, as on the operator's route: a binding of a guard alone, with no provider to rank, pick or
+  // decide with (held-jev.ts), and none where the guard is off.
+  const keptKey = webAsksJev && launch.modelAccess && jevRoute(working) === "typesafe" ? working[JEV_KEY_ENV] : undefined;
+  const jevWeb = webAsksJev && keptKey === undefined;
   const decision = decisionKeysFor(working, { providers: needs.decisionProviders, parallelWeb: launch.plane ? handsParallel(launch.plane) : false, jevWeb });
   // A decision key is a plain value, as before, under a model key's name too (OpenRouter's, which Jev's nodes use).
   for (const [name, value] of Object.entries(decision)) Object.defineProperty(env, name, { value, enumerable: true, writable: true, configurable: true });
+  if (keptKey !== undefined && pageGuardFrom(env).mode !== "off") bindJev(env, { route: "run_gateway", guard: checkOn(env, keptKey) });
   // The run's own tool keys, sealed with its launch: each one its revision declares, over the server's by the same name.
   // Opened by a runner, which holds the seal key; a run's own process is handed them with the rest of its claim's keys.
   if (runId !== undefined && deps.sealKey && deps.store.runs) {
@@ -142,7 +155,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // a run that can reach a plan model: one pinned to a key's model (and its tiers on keys) never holds the sign-in, which
   // renews and spends the person's plan for any process that holds it.
   // With the loop's handBack, a renewal refused because the runner is closing hands the run back (handingBack).
-  const plan = keyless ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
+  const plan = keyless || hostLogin ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
   return plan && reachesPlan(withPlan({ ...working }, plan), scoped, revision) ? withPlan(env, plan) : env;
 }
 
@@ -153,6 +166,12 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
  *  has no model of its own to send a key for. Such a run is laid no model key (claimSecrets), and its own process is
  *  handed none, a saved gateway's neither (run-child-host.ts). */
 export const sendsNoModelKey = (launch: Pick<RunLaunch, "model" | "hold">, env: NodeJS.ProcessEnv): boolean => launch.hold?.refused !== undefined || Boolean(env[FAUX_ENV]) || launch.model?.provider === FAUX_PROVIDER;
+
+/** Whether a run is on a model login its host supplies (model-access.ts): it goes on that login alone, so its claim lays it
+ *  no model key and its process is handed none, a saved gateway's neither (run-child-host.ts), whatever it asks. Its tools'
+ *  keys are laid as any run's, and the runner keeps the page check's (claimSecrets' keptKey). A run moved to a model key
+ *  (model-access-move.ts) has no such login on its launch, so its next claim is any run's on a key. */
+export const onHostLogin = (launch: Pick<RunLaunch, "modelAccess">): boolean => launch.modelAccess !== undefined;
 
 const onPlan = (model: string | undefined): boolean => model?.startsWith(`${PLAN_PROVIDER}/`) === true;
 
@@ -176,7 +195,7 @@ function reachesPlan(env: NodeJS.ProcessEnv, needs: RunNeeds, revision: Revision
  *  from neither. The store's are one read of the rows of every name the environment does not hold (getSealedKeys), never a
  *  read a row: each is a round trip on the way to the run's first model request. */
 async function workingEnv(deps: ClaimSecretsDeps, unread: readonly string[] = []): Promise<NodeJS.ProcessEnv> {
-  const working: NodeJS.ProcessEnv = { ...withoutSecrets(deps.env ?? {}) };
+  const working = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const wanted = CANDIDATES.filter((name) => !unread.includes(name));
   // A name present with no value (`-e NAME`, an empty optional secret) is not a key: the store's saved one stands.
   const fromStore = wanted.filter((name) => !deps.env?.[name]);
@@ -365,6 +384,28 @@ export async function openRunKeys(deps: { readonly runs: RunLaunchReader; readon
   const opened = openRunLaunch(deps.sealKey, runId, sealed);
   if (!opened) throw new Error("This run's launch secrets do not open with this runner's seal key: its keys are not sent.");
   return opened.keys;
+}
+
+/** Claim `claim`'s run's own 1Password token, for its commands' environment (onepassword/run-token.ts withRunToken), carried
+ *  into the claim's redactor (`carry`) before this returns, so it is cut from what the run writes before any command can
+ *  print it. Opened from the run's launch by a runner, which holds the seal key, once for the claim and its lease
+ *  (onepassword/lease.ts claimRunToken); in a run's own process, asked of its runner (held.ts runOnePassword), which
+ *  opens it so. None for a run that carries none. */
+export async function claimOnePasswordToken(deps: { readonly store: { readonly runs?: RunLaunchReader }; readonly sealKey: Buffer | undefined }, claim: { readonly runId: string; readonly epoch: number }, carry: (values: readonly string[]) => void): Promise<string | undefined> {
+  const at = deps.sealKey ? undefined : runnerSeam();
+  const token = at ? await at.runOnePassword() : deps.sealKey && deps.store.runs ? await claimRunToken(claim, { runs: deps.store.runs, sealKey: deps.sealKey }) : undefined;
+  if (token !== undefined) carry([token]);
+  return token;
+}
+
+/** claimOnePasswordToken asked as `claim` starts, before its setup awaits anything (its workspace, its MCP servers, its
+ *  computer): the claim uses the token its run held then, so a message that replaces it during the setup reaches the
+ *  run's next claim, as it does once the claim's commands have it. Returned unawaited for the step that hands it on; a
+ *  failure is that await's, never an unhandled rejection meanwhile. */
+export function claimOnePasswordTokenAtStart(deps: { readonly store: { readonly runs?: RunLaunchReader }; readonly sealKey: Buffer | undefined }, claim: { readonly runId: string; readonly epoch: number }, carry: (values: readonly string[]) => void): Promise<string | undefined> {
+  const asked = claimOnePasswordToken(deps, claim, carry);
+  asked.catch(() => undefined);
+  return asked;
 }
 
 /**

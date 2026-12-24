@@ -146,8 +146,9 @@ export type LoopEnd =
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
-   *  parks the row again; else the loop's last commit parked it. */
-  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true };
+   *  parks the row again; else the loop's last commit parked it. `messagesWait`: parked for what no message
+   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
@@ -168,6 +169,28 @@ export class ClaimRefused extends Error {
   constructor(message?: string, options: ErrorOptions & { readonly failure?: "refused" | "harness_signin" } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.failure = options.failure ?? "refused";
+  }
+}
+
+/** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
+ *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness
+ *  not available here (failure-of.ts: harness_install), never as an error of the CLI's or its model's. Its message is
+ *  the step's own; `cause` is what the step threw. */
+export class PaneUnprepared extends Error {
+  override name = "PaneUnprepared";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
+/** A pane's CLI whose start failed before it returned its session (PaneDriver.start: its jail's probe, its spawn, its
+ *  initialize): the run never reached its model, so it ends failed as what the run needs before its harness starts
+ *  (failure-of.ts: setup), never as an error of the CLI's or its model's. Its message is the start's own; `cause` is what
+ *  the start threw. */
+export class PaneUnstarted extends Error {
+  override name = "PaneUnstarted";
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
   }
 }
 
@@ -260,12 +283,19 @@ export interface Loop {
   start(claim: Claim): Promise<LoopEnd>;
   /** steer, approve, deny, raise. Never stop: that comes as stop(). */
   command(command: Command): Promise<CommandOutcome>;
+  /** Whether the claim's session is open. Until it is, command() may answer only once it is or the claim is over, so the
+   *  dispatch holds the run's rows itself and a stop behind one still reaches the loop. Absent: always. */
+  opened?(): boolean;
   /** Aborts the in-flight turn; resolves once the loop will write nothing more. */
   stop(reason: StopReason): Promise<void>;
   /** Whether a person's stop `reason` ends only the agent, the run keeping its computer for its owner (a held computer,
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
+  /** Whether a client is attached to the run's front (a TUI's, codex-run-front.ts). Such a run ends only when its clients
+   *  let it go, so a runner's close never drains it but stops it at once for its shutdown, its computer kept for the next
+   *  claim. Absent: never. */
+  heldForClients?(): boolean;
   /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
    *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
    *  memoryEnder). Undefined while it has none (not started, or exited). Absent from a loop that runs in the runner's own
@@ -324,10 +354,20 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Waits for the runner's own ledger of the claim's paid steps (runner-ledger.ts) to write what it holds, up to the
+   *  release's margin: asked by the run's end before it reads its cost and a person's stop that came meanwhile, so a stop
+   *  that arrives while those writes land is this end's. Set by a run in a process of its own (run-child.ts), whose
+   *  runner's ledger is across the channel; absent in the runner's own process, where nothing is waited for. */
+  ledgerSettled?: () => Promise<unknown>;
   /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
    *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
    *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
   claimLost?: () => boolean;
+  /** ArchilClaimOptions.claimGone: aborted when the claim is lost, or the runner's close window is over. */
+  claimGone?: AbortSignal;
+  /** Whether any client is attached to the run's front, told as that changes: what heldForClients answers. In a run's own
+   *  process it is across the channel; absent in the runner's own process. */
+  clientsAttached?: (attached: boolean) => void;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */
@@ -378,9 +418,17 @@ export interface LoopDeps {
   /** How long a cut's booking (each host's releaseCut) may take before the cut is written, the margin releaseBoundMs
    *  adds to the cleanup bound. Absent: RELEASE_MARGIN_MS. */
   releaseMarginMs?: number;
+  /** Told `ms` more each time a tool host's release that still works took them past its share of the bound (loop/release.ts
+   *  ReleaseRoom.extend): the release's bound has moved by them, and what ends a stopped run's process waits as much longer. */
+  releaseHeld?: (ms: number) => void;
   /** While its runner closes: when the loop's release must have ended (ms since the epoch), so the cut and its record land
    *  inside the close's window (Runner.close). Undefined: not closing, and the release has its own bound alone. */
   releaseBy?: () => number | undefined;
+  /** While its runner closes: what is left of the close's window in ms (ProcessClose.stopLeftMs, on the monotonic clock
+   *  the runner's own wait for the window's end runs on), past which its claims are no longer renewed. The claim's ledger
+   *  flush keeps its margin but ends there, never a whole margin after a cut's booking: the booking and the flush share
+   *  the one deadline. Undefined: not closing, the margin alone. */
+  stopLeftMs?: () => number | undefined;
 }
 
 /** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake

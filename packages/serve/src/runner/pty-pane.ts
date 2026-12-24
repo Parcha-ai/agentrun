@@ -22,8 +22,9 @@
 // and logged as pane_isolation), as Codex's app-server does: the terminal is made outside it (node-pty, this process's),
 // and the jail, started on it, keeps it for the CLI (the jail's terminal rule). The jail lets the CLI read what its
 // `jailed` names, write its home, its working folder and the private folder, and connect to the session's ports alone.
-// Where the host can't give the jail, the CLI runs without it. Either way its environment is the names its setup gives
+// Only an owner-only server may run without the jail. Either way its environment is the names its setup gives
 // alone: the terminal host adds nothing of the runner's.
+import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneSlot } from "./run-child-host.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { randomBytes } from "node:crypto";
@@ -36,7 +37,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, type PaneGithub, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneAccount, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { checkPaneFiles, holdNetwork, inJail, jailedProcessOf, PANE_JAIL, type PaneAccount, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -49,6 +50,7 @@ const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const
 
 /** What a PTY pane's session takes whatever its CLI: where it runs, its sandbox, its model and its hand-over. */
 export type PtyPaneCommon = {
+  readonly serverFacts: PaneCommon["serverFacts"];
   readonly paneSlot?: PaneSlot;
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
@@ -131,7 +133,7 @@ export type PtyPaneOptions = PtyPaneCommon & {
 /** The isolation a CLI runs under, from the jail's: a CLI that reads /proc runs in the jail only where the pane has a
  *  uid of its own (tier A), which keeps every other process's /proc (the server's environment) from it. The jail's file
  *  layer can't give /proc/self alone (it would name the jail's own), and under tier B alone /proc is never a pane's:
- *  there it runs without the jail, saying why. */
+ *  report why the jail cannot hold this CLI. */
 export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc">): PaneIsolation {
   if (!jailed.proc || isolation.tier !== "B") return isolation;
   return { tier: "none", why: `${jailed.proc}, and a pane reads /proc only with a uid of its own (tier A); this host gives tier B alone` };
@@ -245,7 +247,9 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const jail = opts.jail ?? PANE_JAIL;
     const check = async (terminal?: { account: PaneAccount; session: string }) => {
       const probe = { ...(terminal ? { account: terminal.account, terminalSession: terminal.session } : {}), program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])], ...(opts.jailed.listens ? { listens: opts.jailed.listens } : {}) };
-      const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe);
+      const files = ptyIsolation(await paneIsolation(jail, probe), opts.jailed);
+      await checkPaneFiles(files, opts.serverFacts);
+      const isolation = await holdNetwork(files, jail, probe);
       say?.(paneIsolationLine(isolation));
       return isolation;
     };
@@ -302,7 +306,11 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
     const jailed = inJail(isolation);
     const host = await startPtyHost({
-      program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach, terminal),
+      program: async (ask) => {
+        const next = await program(ask);
+        await checkPaneFiles(isolation, opts.serverFacts);
+        return ptyProgramIn(next, isolation, jail, reach, terminal);
+      },
       ...(opts.paneSlot ? { stopProcesses: opts.paneSlot.stopProcesses } : {}),
       // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
       spawned: (pid) => proxy.admitProcess(jailed ? jailedProcessOf(pid) : pid),
