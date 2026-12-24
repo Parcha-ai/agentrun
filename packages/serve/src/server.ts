@@ -663,6 +663,11 @@ export type ServeOptions = {
   openStore?: typeof openStore;
   /** Where the log lines go (print.ts); none without it. AGENTRUN_LOG=quiet leaves out the request lines. */
   log?: (line: string) => void;
+  /** The file descriptor `log` writes to, when it is this process's own (the CLI's: 1, standard output): the line of a
+   *  hold of the event loop still under way is written there by another thread (stall-profile.ts), as plain text in
+   *  print.ts's format and never through `log`, which the held thread can't call. Leave it out when `log` formats its lines
+   *  (as JSON) or sends them on: such a hold is then said through `log`, only once it is over. */
+  logFd?: number;
   /** The lines a person reads about a stop on this data root: this server's, as its close begins and runs' processes are
    *  left to finish their turn. Default: standard error, after `agentrun-serve: `. */
   notice?: (line: string) => void;
@@ -2871,7 +2876,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const bearerOf = bearerCheck(tokens);
   const workspaceTokens = new Set(options.workspaceTokens ?? []);
   const tokenUsed = new WeakMap<IncomingMessage, string>();
-  const { markRoute, observeRequest } = requestReporting({
+  const { markRoute, observeRequest, routeLabel } = requestReporting({
     log,
     quiet,
     stopping,
@@ -5475,7 +5480,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const { onRequest, onUpgrade } = httpListener({
-    callerOf, observeRequest, markRoute, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
+    callerOf, observeRequest, markRoute, routeLabel, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
     fileContent, route, shareRoute, mcp, liveRoute, upgrades, upgradeViewer,
     get names() { return names; },
     get apiOnly() { return options.apiOnly; },

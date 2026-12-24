@@ -1004,13 +1004,17 @@ before.
 A server whose event loop is held says what held it, in two log lines. `server_loop_stall`, after each hold of
 `AGENTRUN_LIVE_STALL_MS` or more, names the requests and builds under way. `server_stall_profile` names the code: once the
 loop is held for 500 ms a worker thread profiles the server's thread for 10 s, at most once in 10 minutes, and the line
-gives the three busiest functions with their callers. It opens no port, and holds function names and line numbers, never a
-value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
+gives the three busiest functions with their callers. It opens no port, and its profile is function names and line numbers,
+never a value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
 A runner says the same in `runner_stall_profile`, with the steps its runs had open before the hold. When the hold is
-still going after the profile, the worker thread writes the line itself, marked `still_held=1` with `held_ms` so far. A
+still going after the profile, the worker thread writes the line itself after a line break, marked `still_held=1` with `held_ms` so far. A
 supervisor that kills a runner over a stale heartbeat still gets the line. A hold in one native call, which the profiler
-can't sample, is written as `profile=unanswered`. That's one line per hold, at most 2 KiB.
+can't sample, is written as `profile=unanswered`, on Linux with where the kernel has the thread: `thread_state`,
+`thread_wait` (the kernel function it waits in) and `thread_syscall` (the system call's number). That's one line per hold,
+at most 2 KiB. A server's worker does the same, so a hold that never ends still leaves its line. A server's line also names
+the requests and builds under way before the hold and, once it's over, after it (`before_doing`, `after_doing`): each
+request's method and route template, never its path. A thread state that can't be read is `unknown`.
 
 A server that falls behind refuses reads before it starts them, so a run's start, message, stop and cancel, and the
 health, liveness and capabilities checks, still answer while clients poll more than it can serve. Only a read (a GET or
