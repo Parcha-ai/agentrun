@@ -71,9 +71,9 @@ const HELP = [
  *  That part alone becomes its words; a tool's own output, tags in it or not, stays as it is. */
 export function plainNotes(content) {
   const last = Array.isArray(content) ? content.at(-1) : undefined;
-  const notes = last?.type === "text" && typeof last.text === "string" ? /^<harness>\n(\[(?:error|warn|info)\] [^]*)\n<\/harness>$/.exec(last.text)?.[1] : undefined;
+  const notes = last?.type === "text" && typeof last.text === "string" ? /^<harness>\n(\[(?:error|warn(?:ing)?|info)\](?=\s)[^]*)\n<\/harness>$/.exec(last.text)?.[1] : undefined;
   if (notes === undefined) return content;
-  const text = notes.replace(/^\[(?:error|warn|info)\] /gm, "");
+  const text = notes.replace(/^\[(?:error|warn(?:ing)?|info)\](?: |$)/gm, "");
   return [...content.slice(0, -1), { ...last, text }];
 }
 

@@ -270,16 +270,16 @@ test("live messages are drawn as they come: a console turn, a tool call and its 
 test("pi's own notes at the end of a tool result are drawn as plain words, live and in the history: a stopped call, a cut output; a tool's own text keeps its tags", async (t) => {
   const note = (...lines) => ({ type: "text", text: `<harness>\n${lines.join("\n")}\n</harness>` });
   const stopped = { ...result("toolu_n1", "bash", "", true), content: [note("[error] Tool bash was aborted")] };
-  const cut = { ...result("toolu_n2", "bash", "", true), content: [{ type: "text", text: "partial output" }, note("[warn] Output was cut", "[error] Tool bash timed out")] };
+  const cut = { ...result("toolu_n2", "bash", "", true), content: [{ type: "text", text: "partial output" }, note("[warn] Output was cut", "[warning] 9 bytes dropped", "[error]", "[error] Tool bash timed out")] };
   const own = result("toolu_n3", "bash", "echoed <harness> [error] mine </harness>");
   const call = (id, command) => assistant([{ type: "toolCall", id, name: "bash", arguments: { command } }], "toolUse");
   const history = [user("Run them."), call("toolu_n1", "sleep 60"), stopped, call("toolu_n2", "make"), cut, call("toolu_n3", "cat notes"), own];
   const hub = await hubOf(t, { history, open: true, model: "claude-sonnet-5-5" });
   const { term } = await tuiOf(t, hub);
   let screen = await until(async () => ((text) => text.includes("echoed") && text)(await term.screen()), "the history");
-  for (const part of ["Tool bash was aborted", "partial output", "Output was cut", "Tool bash timed out", "echoed <harness> [error] mine </harness>"]) assert.ok(screen.includes(part), `${part}\n${screen}`);
+  for (const part of ["Tool bash was aborted", "partial output", "Output was cut", "9 bytes dropped", "Tool bash timed out", "echoed <harness> [error] mine </harness>"]) assert.ok(screen.includes(part), `${part}\n${screen}`);
   assert.equal(screen.split("<harness>").length, 2, `only the tool's own text shows a tag\n${screen}`);
-  assert.doesNotMatch(screen, /\[(error|warn)\] (Tool|Output)/);
+  assert.doesNotMatch(screen, /\[(?:error|warn|warning)\](?! mine)/);
   hub.live(
     { type: "tool_execution_start", toolCallId: "toolu_n4", toolName: "bash", args: { command: "sleep 90" } },
     { type: "tool_execution_end", toolCallId: "toolu_n4", toolName: "bash", result: { content: [note("[error] Tool bash was aborted while live")] }, isError: true },
