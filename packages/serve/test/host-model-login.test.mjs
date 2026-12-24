@@ -915,8 +915,7 @@ for (const moves of [true, false]) test(`where the network of a login's CLI must
   await run.startRunner();
   const view = await run.settled();
   assert.equal(view.status, moves ? "completed" : "failed", JSON.stringify(view));
-  // The run's end as it is stored: its read still shows the stopped turn's error, the newest one on its timeline.
-  if (!moves) assert.match(db.prepare("SELECT summary FROM runs WHERE id = ?").get(run.runId).summary, /network is held to Anthropic alone.*no jail at/);
+  if (!moves) assert.match(view.error.message, /network is held to Anthropic alone.*no jail at/);
   assert.deepEqual([...new Set(gateway.keys)], moves ? [key] : [], "the key's requests alone reached the gateway");
   assert.deepEqual([run.host.asks.length, run.reached], [asked, ["a"]], "no login was asked for or used again");
 });

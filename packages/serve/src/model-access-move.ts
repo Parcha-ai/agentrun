@@ -3,8 +3,9 @@
 // used up stops it.
 //
 // To a newer sign-in of the same connection (`model_access` as a start takes it, its `generation` alone higher), as often
-// as the person signs in again: the launch body with that generation, its CLI's network held as it was. A claim reads its launch once it holds the run, and a
-// message opens a run no claim holds, so each claim asks its host for one generation alone (model-login-claim.ts).
+// as the person signs in again: the launch body with that generation, its CLI's network held as it was. A
+// claim reads its launch once it holds the run, and a message opens a run no claim holds, so each claim asks its host for
+// one generation alone (model-login-claim.ts).
 //
 // To a model key (`model_access: {"kind": "model_key"}` with `model_key`), in one direction, once: a new launch body, written with the message that opens the run again (Runs.reopen `relaunch`): the body with
 // no `model_access`, its model on the route a key pays for, its web tools' ranking as the server has it, and
@@ -13,7 +14,7 @@
 // on their own journal entries (`billing: "plan"`), at zero.
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import type { Revision } from "./agent-rows.js";
-import { hostLoginModel, type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, keptModelAccessOf, modelAccessBody, modelAccessOf } from "./model-access.js";
+import { hostLoginModel, type ModelAccess, keptModelAccessOf, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessBody, modelAccessOf } from "./model-access.js";
 import { gatewayRefusesKey } from "./model-gateway.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { providerFor } from "./provider.js";
