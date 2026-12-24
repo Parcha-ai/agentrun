@@ -56,9 +56,14 @@ export async function museHelper({ dir, ...line }) {
 }
 
 /** How the guard is started for the TUI on `helper`, with the TUI's home written in `dir`. */
-export function museLaunch({ program, runId, dir, helper, env }) {
+export function museLaunch({ program, runId, dir, work, helper, env }) {
   const [home, config, tmp] = ["home", "config", "tmp"].map((name) => join(dir, name));
   for (const path of [home, join(config, "muse"), tmp]) mkdirSync(path, { recursive: true, mode: 0o700 });
+  // The working folder is a repository of its own: under a folder of the person's kept in git, Muse would take that one for
+  // its workspace, read its settings, and refuse to start with its TMPDIR inside.
+  const git = join(work, ".git");
+  for (const path of ["objects", "refs"]) mkdirSync(join(git, path), { recursive: true, mode: 0o700 });
+  writeFileSync(join(git, "HEAD"), "ref: refs/heads/main\n", { mode: 0o600, flag: "wx" });
   writeFileSync(join(config, "muse", "settings.json"), JSON.stringify(SETTINGS), { mode: 0o600, flag: "wx" });
   const guarded = { program, link: join(dirname(program), `.run-${randomUUID()}`), args: ["attach", runId, "--provider", PROVIDER, "--trust-workspace"], dirs: [dir, helper.data] };
   return {

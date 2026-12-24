@@ -2,7 +2,7 @@
 // from its vendor and checked; and the whole command on a stand-in server and a stand-in Muse, which starts itself again
 // when its host is gone. The command killed at any moment leaves nothing of it.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -172,7 +172,7 @@ const at = (name) => new URL(name, import.meta.url);
 const [self, ...args] = process.argv.slice(2);
 if (args[0] === "again") writeFileSync(at("agent"), "again"), process.exit(0);
 const mode = readFileSync(at("mode"), "utf8");
-const saw = () => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd() }));
+const saw = () => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), repository: spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout?.trim() }));
 setInterval(() => {}, 1000);
 if (mode === "late") saw();
 else {
@@ -207,6 +207,8 @@ function setUp(mode) {
 
 test("agentrun muse: a new run, Muse attached to it with nothing of the person's, a message answered, and nothing left", { timeout: 60_000 }, async (t) => {
   const { dir, env, saw, clean } = setUp("ask");
+  // The person keeps their home folder in git.
+  assert.equal(spawnSync("git", ["init", "-q", dir]).status, 0);
   const { seen, base } = await standIn(t, "muse");
   const out = await cli(env, ["muse", "--agent", "muse", "--base-url", base, "--max-cost-usd", "2"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
@@ -216,6 +218,7 @@ test("agentrun muse: a new run, Muse attached to it with nothing of the person's
   assert.deepEqual(tui.args, ["attach", "run-7", "--provider", "echo", "--trust-workspace"]);
   for (const path of [tui.cwd, tui.env.HOME, tui.env.XDG_CONFIG_HOME, tui.env.TMPDIR]) assert.ok(path.startsWith(join(dir, ".cache", "agentrun", "muse-")), path);
   assert.deepEqual([tui.env.META_API_KEY, tui.env.MUSE_TEST, tui.env.AGENTRUN_API_KEY, tui.env.HTTPS_PROXY, tui.env.MUSE_NO_AUTO_UPDATE], [undefined, undefined, undefined, "http://127.0.0.1:9", "1"]);
+  assert.equal(tui.repository, tui.cwd, "Muse's workspace is its own folder, never the person's repository");
   // A socket's path holds 104 characters on macOS, and Muse's is 54 below its data folder.
   assert.ok(tui.env.XDG_DATA_HOME.length + 54 < 104, tui.env.XDG_DATA_HOME);
   assert.match(out.err, /run-7 holds a short while for a client/);
