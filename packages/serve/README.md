@@ -1816,7 +1816,8 @@ image it is: a Docker box's image is still `AGENTRUN_DOCKER_IMAGE`'s, and anothe
 claim asks the box it started, before the run's first model request: one `sh` with the names as its arguments, which
 prints those that are neither a program `command -v` finds nor such a library, searching the folders the agent's shell searches (`/usr/local/sbin`,
 `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), never a PATH the image sets. A box that lacks one, or that cannot be asked, is let go and the run ends
-`failed` (`run_failed`), its words naming what is missing and how to give the box an image that has it:
+`failed` (`run_failed`), its words naming what is missing and what to do, on a Docker box how to give it an image that
+has it:
 
 ```text
 This agent's sandbox on Docker lacks chrome, ffmpeg, ffprobe, and hyperframes, which the agent needs (computer.needs),
@@ -1824,8 +1825,11 @@ so nothing ran. Set AGENTRUN_DOCKER_IMAGE to an image that has them and restart 
 ffprobe, hyperframes), build the media image: ...
 ```
 
-Nothing is installed and nothing falls back. A provider whose image is a setting of its own (Daytona's
-`AGENTRUN_DAYTONA_SNAPSHOT`) is named in the fix instead. Only a sandbox takes `needs` (422 `not_allowed` on another
+Nothing is installed and nothing falls back. On a vendor's sandbox the words name no server setting, since the agent's
+owner may run no server: take them out of `computer.needs` and have the agent install them in its run, without root,
+where npm or pip has them, or use a sandbox that has them. On a server of your own, give a vendor's sandboxes an image
+that has them by its own setting (Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`, E2B's `AGENTRUN_E2B_TEMPLATE`), or name one in
+the agent's `computer.image` where its provider takes one. Only a sandbox takes `needs` (422 `not_allowed` on another
 kind; a stored setting or a launch's computer that has them on another kind fails the run at claim in words, nothing
 started); an agent without it is checked for nothing, and its revision is as before. A template states them as `needs`
 beside `computer: [shell]` ([templates](templates/README.md)), and apply writes them onto the sandbox it picks, or
