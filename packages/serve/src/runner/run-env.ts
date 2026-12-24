@@ -86,6 +86,8 @@ export const AGENTRUN_ENV: readonly string[] = [
   // The operator's sub-agents default (subagents-setting.ts SUBAGENTS_DEFAULT_ENV): a pane's claim resolves its run's
   // setting over it, as the server's capabilities say it.
   "AGENTRUN_SUBAGENTS_DEFAULT",
+  // The headless harnesses that may run their own (SUBAGENTS_HARNESSES_ENV).
+  "AGENTRUN_SUBAGENTS_HARNESSES",
   "AGENTRUN_WEBHOOK_PRIVATE_TARGETS", "AGENTRUN_WEB_JEV_OFF", "AGENTRUN_WORKSPACE_TOKENS",
   // The run's model: its name, route, gateway and price (AGENT_MODEL_PRICES: the host's price of each model on its gateway,
   // model-prices.ts), never its key.

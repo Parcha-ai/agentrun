@@ -84,7 +84,7 @@ import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
-import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, onHostLogin, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
 import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from "./operator-github.js";
@@ -119,6 +119,8 @@ import { IMAGE_ENV } from "../place-offers.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
+import { stopGrace } from "./process-close.js";
+import { FINAL_SYNC_MAX_MS } from "../workspace/synced-folder.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
@@ -1328,13 +1330,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const modelRefused = launch.hold?.refused !== undefined;
   /** Whether the claim's run sends no model key (claim-secrets.ts sendsNoModelKey: a held run as above, any run on a --faux
    *  runner, a faux-pinned one; `deps.env` is the claim's environment): the runner answers its process no tier's model key.
-   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. */
-  const keyless = sendsNoModelKey(launch, deps.env ?? {});
+   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. A run on a model login its
+   *  host supplies (onHostLogin) is answered none either. */
+  const keyless = sendsNoModelKey(launch, deps.env ?? {}) || onHostLogin(launch);
   const refusedSpend = (): ClaimRefused => new ClaimRefused("a held run its model kept from running asks its runner for no model spend: it routes no model and takes no learning step");
   /** What a learned workflow must never hold, as this runner sees it: every secret it holds (learning-seed.ts). */
   const shown = async () => secretsShown(runnerSecrets(deps.env, await storeSecrets(store, sealKey, deps.data)), { local: true });
   /** The workflows the claim's learned_workflow tool runs, as this runner chose them (held.learnedFirst): what scopes the
-   *  tier and decision keys it hands. None until it chose. */
+   *  tier and decision keys it hands and the MCP steps an approved workflow can run. None until it chose. */
   let learnedFlows: readonly LearnedWorkflow[] = [];
   let needs: ReturnType<typeof needsOf> | undefined;
   const jev = heldJev(binding, store, claim, deps.env, ledger, log, async kind => {
@@ -1549,7 +1552,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       releases.push(() => made.release());
       // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
       // refuses it, and an ask needs a person's approval of that very call in the store, whatever the process says.
-      const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
+      const exposed = heldMcpOf(made, cut, heldMcpGate({ store, claim, revision, workflows: () => learnedFlows, effectOf: (name) => made.effectOf(name), argumentsOf: (name) => made.argumentsOf(name), log }));
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
     // The card and the request come from one copy of the tool input. No
@@ -2400,6 +2403,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let hungFor: number | undefined;
   /** A person's stop's grace, cut to end by `by` (ms since the epoch) when that is sooner: the runner's close (closing). */
   let cutGrace: ((by: number) => void) | undefined;
+  /** The same grace, moved `ms` later: its release still gets further (the process's releaseHeld). */
+  let holdGrace: ((ms: number) => void) | undefined;
+  /** What its release has asked for so far (releaseHeld), ms. */
+  let releaseHeldMs = 0;
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
@@ -2685,8 +2692,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
         // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
-        // a faux-pinned one).
-        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        // a faux-pinned one) or goes on a login its host supplies (onHostLogin).
+        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) && !onHostLogin(launch) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
         const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const handedKeys = SECRET_NAMES.flatMap((name) => {
           const value = handed(name);
@@ -2896,6 +2903,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void (await endWaits.settled());
               case "clients":
                 return void (attached = args[0] === true);
+              case "releaseHeld": {
+                // Its release still gets further (LoopDeps.releaseHeld): a stop's grace moves by it, never past the most a
+                // last copy waits, however often its process asks.
+                const ms = Math.min(Math.max(0, Number(args[0]) || 0), FINAL_SYNC_MAX_MS - releaseHeldMs);
+                releaseHeldMs += ms;
+                return void holdGrace?.(ms);
+              }
               case "asked":
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
@@ -3108,26 +3122,15 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       // A shutdown's grace ends with the close's window (the release's cut and its booking's margin: never past the
       // window's end, runner.ts runnerStopBy), so its kill comes inside the close; with no close, STOP_GRACE_MS / 3.
       const grace = reason.kind === "command" ? commandGraceMs(loopDeps.releaseBoundMs ?? releaseBoundMs(), margin) : releaseBy === undefined ? STOP_GRACE_MS / 3 : Math.max(0, releaseBy - Date.now() + margin);
-      let timer: NodeJS.Timeout | undefined;
-      let graceEnds = Date.now() + grace;
-      const late = await Promise.race([
-        told.then(() => false),
-        new Promise<boolean>((resolve) => {
-          const arm = () => {
-            clearTimeout(timer);
-            timer = setTimeout(() => resolve(true), Math.max(0, graceEnds - Date.now()));
-          };
-          arm();
-          // A person's stop under way as the runner closes: its grace ends with the close's window too (closing).
-          cutGrace = (by) => {
-            if (by >= graceEnds) return;
-            graceEnds = by;
-            arm();
-          };
-        }),
-      ]);
-      clearTimeout(timer);
+      // A person's stop under way as the runner closes: its grace ends with the close's window too (closing). A release that
+      // still gets further moves a person's stop's, never past that window.
+      const ends = stopGrace(Date.now() + grace, releaseBy === undefined ? Infinity : releaseBy + margin);
+      cutGrace = ends.cut;
+      if (reason.kind === "command") holdGrace = ends.hold;
+      const late = await Promise.race([told.then(() => false), ends.over.then(() => true)]);
+      ends.clear();
       cutGrace = undefined;
+      holdGrace = undefined;
       // A loop that did not stop in its grace: its process ends now (its group, or every process of its slot's uid), and
       // the run's start ends as its process's exit says.
       if (!late) return;

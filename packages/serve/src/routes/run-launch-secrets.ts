@@ -2,7 +2,7 @@ import type { Revision } from "../agent-rows.js";
 import { HANDED_SECRET_FIELDS } from "../body-fields.js";
 import { composioMadeKey, composioPerRun } from "../composio-made.js";
 import { ownersComposioUsers, ownersUser } from "../composio-owners.js";
-import { COMPOSIO_PER_RUN, type ComposioControl } from "../composio-preset.js";
+import { COMPOSIO_PER_RUN, type ComposioControl, composioServerId } from "../composio-preset.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { RETIRED_MAX, retiredValues } from "../handed-values.js";
 import { RUN_LEARNING_FOLLOW_UP_NEEDS_KEY } from "../learning-setting.js";
@@ -90,7 +90,11 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
           if (!perRunComposio) issues.push({ field, reason: "not_an_option", message: `The MCP server ${server} is not a per-run Composio server: only one saved through the Composio preset with user_id "${COMPOSIO_PER_RUN}" takes a Composio account from a run.` });
           else if (refused) issues.push(refused);
           else if (!options.apiOnly && by === "token" && ownersUser((owners ??= await ownersComposioUsers(store)), entry.composio.user_id)) issues.push({ field: `${field}.composio_user_id`, reason: "not_allowed", message: "That composio_user_id is a Composio user the owner connects on this install: a run the API token starts or messages binds its own person's Composio user, never the owner's." });
-          else auth[server] = { composio: { ...entry.composio, by }, origin: new URL(row.url).origin };
+          else {
+            const serverId = composioServerId(row.url);
+            if (!serverId) issues.push({ field, reason: "not_an_option", message: `The saved address of ${server} has no Composio server ID.` });
+            else auth[server] = { composio: { ...entry.composio, by, scope: { workspace: target ?? null, serverId } }, origin: new URL(row.url).origin };
+          }
         } else if (row.auth === "per_run") auth[server] = { headers: entry.headers, origin: new URL(row.url).origin };
         else issues.push({ field, reason: "not_an_option", message: perRunComposio ? `The MCP server ${server} takes a Composio account from each run, not headers: send {"composio_user_id": "<user>", "connected_account_id": "ca_..."} (the account optional).` : `The MCP server ${server} keeps its own credential (auth ${row.auth}): only a per_run server takes one from a run.` });
       }

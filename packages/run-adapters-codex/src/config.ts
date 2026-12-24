@@ -95,6 +95,9 @@ export interface CodexConfigOptions {
   /** How long Codex waits on a streamed answer that sends nothing (`stream_idle_timeout_ms` on its provider). Absent:
    *  Codex's own limit, five minutes. A host sets it for a model on its own machine (LOCAL_STREAM_IDLE_MS). */
   streamIdleMs?: number;
+  /** Codex's own sub-agents on (V2, with the host's tools in each and a finished one waking its parent), `maxThreads` of
+   *  them at once at most; absent, off. How deep they go is Codex's: V2 has no depth setting. */
+  subagents?: SubagentsOption;
   /** Merged over the generated config, last. */
   extra?: Record<string, TomlValue>;
 }
@@ -108,6 +111,14 @@ export const SHELL_ENVIRONMENT_POLICY: Readonly<{ inherit: 'core'; exclude: read
 export function excludedName(name: string): boolean {
   return SHELL_ENVIRONMENT_POLICY.exclude.some((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`, 'i').test(name));
 }
+
+/** Codex's own sub-agents in a session. `maxThreads`: the most running at once (Codex's own default when absent). */
+export interface SubagentsOption {
+  readonly maxThreads?: number;
+}
+
+/** What Codex 0.179 needs for its sub-agents to have the host's tools and to wake the parent they finish under. */
+const SUBAGENTS_ON = Object.freeze({ multi_agent_v2: true, multi_agent_v2_dynamic_tools: true, wake_on_agent_messages: true });
 
 export function codexConfig(options: CodexConfigOptions): Record<string, TomlValue> {
   const commandEnv = options.commandEnv ? Object.fromEntries(Object.entries(options.commandEnv).filter(([k]) => !excludedName(k))) : undefined;
@@ -134,11 +145,11 @@ export function codexConfig(options: CodexConfigOptions): Record<string, TomlVal
       },
     },
     ...(options.cwd ? { projects: { [options.cwd]: { trust_level: 'untrusted' } } } : {}),
-    features: { ...BUILTINS_OFF },
+    features: { ...BUILTINS_OFF, ...(options.subagents ? SUBAGENTS_ON : {}) },
     analytics: { enabled: false },
     // No sub-agents. `multi_agent = false` turns off only V1, and a model Codex's catalog marks V2 (luna, sol) still gets V2's
     // collaboration tools and a developer message saying it can spawn sub-agents: `enabled = false` turns off both.
-    agents: { enabled: false, max_depth: 0 },
+    agents: options.subagents ? { enabled: true, ...(options.subagents.maxThreads !== undefined ? { max_concurrent_threads_per_session: options.subagents.maxThreads } : {}) } : { enabled: false, max_depth: 0 },
   };
   return merge(base, options.extra ?? {});
 }

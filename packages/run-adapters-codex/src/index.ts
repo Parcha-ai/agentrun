@@ -5,6 +5,7 @@ export { codexPolicy, planLimitOf, webSearchUsd, withWebSearches } from "./host/
 export { skillProblems } from "@parcha/agentrun-kernel";
 export type { HostSkill } from "@parcha/agentrun-kernel";
 export type { CodexAdapterOptions, CodexAttachSession, CodexProvider, CodexWebSearch } from "./adapter.js";
+export type { SubagentsOption } from "./config.js";
 /** Clients on a session's live app-server (attach.ts, docs/codex-attach.md). */
 export { ATTACH_GRACE_MS, CLIENT_METHODS, NEW_RUN } from "./attach.js";
 export type { Attached, AttachClient, AttachDoor } from "./attach.js";

@@ -40,7 +40,8 @@ import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { within } from "./computer-reconnect.js";
+import { emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
@@ -95,6 +96,8 @@ export type LaunchedComputer = {
   /** A sandbox made at the run's first call of it, not yet made at the claim (ClaimSide.launch's `lazy`): whether it is
    *  made, and its making. Until then it has no id or hello. */
   readonly lazy?: LazySandbox;
+  /** Whether its connection is cut and being made again (computer-for-claim.ts lostAware). */
+  readonly cut?: () => boolean;
   release(): Promise<void>;
 };
 
@@ -410,6 +413,10 @@ export type StartedComputer = {
   /** A synced folder's delta before the run's look-back, bounded by its caller: a `sync` asked while it runs waits for
    *  it, and fails once it is past that bound (finalGuarded). `final` is still to come. */
   readonly copy?: () => Promise<Result<void>>;
+  /** Its caller gave the last `copy` up: a `sync` asked before it answers fails from now (finalGuarded). */
+  readonly copyLeft?: () => void;
+  /** How often the folder's syncs got further so far (HeldFolder.moves), for a caller that waits on `copy` or `final`. */
+  readonly moves?: () => number;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -897,9 +904,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         sync: guarded.sync,
         final: guarded.final,
         copy: guarded.copy,
+        copyLeft: guarded.left,
+        moves: () => held.moves ?? 0,
         async release() {
           if (guarded.made()) return launched.release();
-          const synced = await guarded.final();
+          // One still on its way is waited for, while its computer answers: a connection that is cut has the final sync's
+          // bound to come back in, never a call's longer wait.
+          const final = guarded.final();
+          let synced = await within(final, [], FINAL_SYNC_MS);
+          while (synced === undefined) synced = launched.cut?.() ? { ok: false, error: { code: "timeout", message: "the connection to the computer did not come back in time" } } : await within(final, [], FINAL_SYNC_MS);
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end is written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone.

@@ -182,6 +182,8 @@ export interface EventNaming {
  *  `naming.content`, a call's arguments (as JSON) and result and the model's text come too, held to HELD_MAX and not
  *  yet redacted: the trace redacts content as it keeps it, with the run's redactor (tracer.ts). */
 export function tracedEvent(event: AdapterEvent, naming: EventNaming): TraceEvent {
+  // A sub-agent's words are never the run's answer, which the trace's content is.
+  if ((event.type === "text" || event.type === "text_end") && event.conversation !== undefined) return { type: "other" };
   if (event.type === "tool_start") {
     const parent = event.parent === undefined ? {} : { parent: event.parent };
     const args = naming.content ? argumentsText(event.args) : undefined;
