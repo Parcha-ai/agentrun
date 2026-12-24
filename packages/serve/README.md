@@ -6848,11 +6848,16 @@ The server, the store's relay and the runner carry ciphertext alone.
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
    is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
    never renews a token itself. The token goes when the claim is let go, with the worker's process.
+   - **No model key beside it.** The worker is handed none of this server's model keys: not one from the environment or
+     saved in Settings, nor a saved gateway's key, nor this server's own ChatGPT sign-in. It has its tools' keys, as any
+     run does. The key of the page check stays with the runner, which makes the check.
    - **Between turns.** Each turn starts a new CLI, and the worker asks for a new token first when the one it holds has
      under a minute left.
    - **During a turn.** When Anthropic answers a request with HTTP 401, the worker ends that CLI, asks the host once with
      the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
      hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
+     If the 401 comes while the worker already asks for a new token (the old one near its end), the host was not told of
+     it. If it then answers with the refused token again, the worker asks once more, with the fingerprint.
      A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
      or 529 ends the turn (item 5 has the codes) or is tried again on the same token.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
