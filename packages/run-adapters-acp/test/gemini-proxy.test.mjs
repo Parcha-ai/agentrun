@@ -1259,15 +1259,22 @@ test("a turn's request the cap refuses reaches the host as the turn's own answer
 });
 
 // A host that keeps a gateway's refusal as data answers a sentence of its own in its place (ModelProxyHooks.refusalWords):
-// the run has to end in that sentence, whatever the gateway's status.
-for (const [name, status, type, words] of [['a spent budget', 400, 'budget_exceeded', 'Budget has been exceeded!']]) {
-  test(`${name} a host names in its own sentence ends agy's run in that sentence`, async (t) => {
+// the run has to end in that sentence, whatever the gateway's status. A refusal that is not our gateway's of the run's key
+// (a provider's own, passed on; a provider that is no gateway) is agy's to say, as before.
+const BLOCKED = 'Authentication Error, Key is blocked. Update via `/key/unblock` if you are admin.';
+for (const [name, gateway, status, type, words, ends] of [
+  ['a spent budget', 'litellm', 400, 'budget_exceeded', 'Budget has been exceeded!', /^over sentence$/],
+  ['a blocked key', 'litellm', 401, 'auth_error', BLOCKED, /^blocked sentence$/],
+  ["a provider's own refusal", 'litellm', 401, 'auth_error', `litellm.AuthenticationError: ${BLOCKED}`, /^model_request_failed: .*\(401\)/],
+  ['a refusal from no gateway', undefined, 401, 'auth_error', BLOCKED, /^model_request_failed: .*\(401\)/],
+]) {
+  test(`${name}, on a host that keeps refusals, ends agy's run in ${String(ends)}`, async (t) => {
     const halted = [];
-    const models = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => said && 'the fixed sentence' };
+    const models = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => said && (/is blocked/.test(said) ? 'blocked sentence' : 'over sentence') };
     const fetch = async () => new Response(JSON.stringify({ error: { message: words, type } }), { status, headers: { 'content-type': 'application/json' } });
-    const proxy = await geminiProxy({ model: MODEL, provider: { origin: 'https://gateway.invalid', gateway: 'litellm', credential: () => PROVIDER_KEY }, price, fetch })({ models, tools: ['echo'], server: 'agentrun', halt: (reason) => halted.push(reason.message) });
+    const proxy = await geminiProxy({ model: MODEL, provider: { origin: 'https://gateway.invalid', ...(gateway ? { gateway } : {}), credential: () => PROVIDER_KEY }, price, fetch })({ models, tools: ['echo'], server: 'agentrun', halt: (reason) => halted.push(reason.message) });
     t.after(() => proxy.close());
     await (await globalThis.fetch(`${proxy.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'x-goog-api-key': proxy.env.GEMINI_API_KEY, 'content-type': 'application/json' }, body: JSON.stringify(agyBody()) })).text();
-    assert.equal(halted[0], 'the fixed sentence', JSON.stringify(halted));
+    assert.match(halted[0] ?? '', ends, JSON.stringify(halted));
   });
 }

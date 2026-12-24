@@ -13,6 +13,7 @@ import { KINDS } from "../dist/runner/journal-kinds.js";
 import { noAnswerEnd } from "../dist/runner/loop-contract.js";
 import { storeCall } from "../dist/runner/run-child-host.js";
 import { keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
+import { RunStorage } from "../dist/store/journal/storage.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { client, follow, serve, withEnv } from "./support.mjs";
@@ -372,6 +373,24 @@ test("pi: a turn refused, that goes on to an answer and then fails at the provid
   const run = await at.settle(await at.start());
   assert.ok(asked > 2 && run.error.message.includes("made-up upstream failure"), `${asked} ${JSON.stringify(run)}`);
   assert.equal(run.gateway_refusal, null);
+});
+
+test("pi: a journal that does not read at the end leaves the field off, and the end is written", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  const scan = RunStorage.prototype.scanEntries;
+  let failed = 0;
+  // The read the end's record makes, and no other: it is asked for from under refusalRecordOf.
+  t.mock.method(RunStorage.prototype, "scanEntries", function (...args) {
+    if (!new Error().stack.includes("refusalRecordOf")) return scan.apply(this, args);
+    failed += 1;
+    return Promise.reject(new Error("the journal did not read"));
+  });
+  at.state.refusal = SPENT;
+  const run = await at.settle(await at.start());
+  assert.equal(failed, 1);
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  assert.ok(run.error.message.includes(REFUSAL_OVER) && run.ended_at, JSON.stringify(run));
+  assert.ok(!("gateway_refusal" in run), JSON.stringify(run));
 });
 
 test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {
