@@ -122,7 +122,9 @@ async function paused(t, harness, during, cap = 0.2, checked = false, late = fal
     const sent = await message(runId, during);
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     // The run takes it while it works, not as its turn stops.
-    for (let i = 0; !late && i < 400 && !(await server.store.commands(runId, 0)).some((command) => command.kind === "steer" && command.takenAt !== null); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    let taken = late;
+    for (let i = 0; !taken && i < 1_200; i++) (await new Promise((resolve) => setTimeout(resolve, 25)), (taken = (await server.store.commands(runId, 0)).some((command) => command.kind === "steer" && command.takenAt !== null)));
+    assert.ok(taken, "the run took the message while it worked");
     working.release();
   }
   const read = async () => (await server.api("GET", `/runs/${runId}`)).body;

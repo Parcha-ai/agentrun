@@ -146,7 +146,9 @@ test("stopped at its cap and sent a message, a run reads at work until that turn
   assert.deepEqual(await at.budgetRows(), ["paused", "waiting"]);
   await at.stop();
   await at.running().down();
-  assert.equal((await at.send("after stop")).status, 202);
+  const after = await at.send("after stop");
+  assert.equal(after.status, 202);
+  const withdrawn = [["after stop", after]];
 
   assert.deepEqual(await at.reads(), at.AT_WORK);
   assert.equal(await at.listedWorking(), true, "a client that lists the working runs sees it");
@@ -170,7 +172,9 @@ test("stopped at its cap and sent a message, a run reads at work until that turn
   const spent = (await at.read()).cost.usd;
   for (const content of ["second round", "third round"]) {
     await at.stop();
-    assert.equal((await at.send(content)).status, 202);
+    const sent = await at.send(content);
+    assert.equal(sent.status, 202);
+    if (content === "second round") withdrawn.push([content, sent]);
     await at.parked();
     assert.deepEqual([at.posts().length, (await at.read()).cost.usd, (await at.budgetRows()).filter((row) => row === "waiting")], [1, spent, ["waiting"]]);
   }
@@ -178,7 +182,10 @@ test("stopped at its cap and sent a message, a run reads at work until that turn
   assert.equal((await at.raise(30)).resumed, true);
   await at.completed();
   assert.equal(at.posts().length, 2, "one turn once raised");
-  for (const content of ["first ask", "after stop", "second round", "third round"]) assert.equal(count(at.asked(), content), 1, content);
+  for (const content of ["first ask", "third round"]) assert.equal(count(at.asked(), content), 1, content);
+  // A message still waiting at the cap when a Stop lands never ran: in no request, and named.
+  for (const [content] of withdrawn) assert.ok(!at.posts().some((post) => post.raw.includes(content)), content);
+  assert.deepEqual((await at.read()).refused_messages.map((each) => [each.message_id, each.code]), withdrawn.map(([, sent]) => [sent.body.message_id, "withdrawn_by_stop"]));
 });
 
 test("a raise before the reopened run is claimed is taken: one turn, the message once, and a retry starts nothing", { timeout: 200_000 }, async (t) => {
