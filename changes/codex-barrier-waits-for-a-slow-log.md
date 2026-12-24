@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-harness-codex
-kind: fix
----
-On the Codex harness, a call that may run at most once (a `never` tool, a shell command or patch, or a `never` call nested in a code-mode script) is no longer refused because Codex's log is slow to show it. Before such a call runs, the adapter waits for the call's `function_call` line in Codex's rollout. Codex's rollout writer is asynchronous, and the adapter gave up after five looks, about 0.75 s. On a slow sandbox disk the line can come later than that: the call was declined, and the model was told "the session's log had not caught up with this call yet" and had to make the call again. The barrier now keeps looking, with a pause that grows to 0.5 s, for up to 15 s (`BARRIER_WAIT_MS`). It stops sooner when the drive stops, or when the invocation has less than that left before its commands' 25 s margin. A call whose line never comes is still declined, so nothing runs without its line in the log. A nested call declined because two scripts are live is still declined at once. Under the host's gate, a replay-safe call whose line lags waits up to the same bound before it runs untied.
