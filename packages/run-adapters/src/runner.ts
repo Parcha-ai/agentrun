@@ -398,8 +398,9 @@ export interface ModelBooking {
   /** Books, once, each paid request a crash cut off (a `runner.request` with no `runner.turn`): a `runner.turn` marked
    *  `cut`, at its hold as the most it can have cost (CUT_AT_HOLD) or, with none, at an unknown price (one billed to a
    *  plan, its runner.request's `plan`: at $0, `billing: "plan"`), and a `request_end` saying so. A booked request is answered, so this is idempotent.
-   *  Call it before the session sends anything. */
-  bookCut(): Promise<void>;
+   *  Call it before the session sends anything. `only`: of those, the ones whose runner.request it takes; the others
+   *  stay open. */
+  bookCut(only?: (request: unknown) => boolean): Promise<void>;
 }
 
 /** A booking that is an explicit $0 give-back: a hold let go with nothing spent (`givenBack`, at the number 0, not -0). */
@@ -1080,7 +1081,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   };
   // One booking of the cut requests at a time: a call made while one is writing waits for it, never books them again.
   let cutting: Promise<void> | undefined;
-  const bookCut = async () => {
+  const bookCut = async (only?: (request: unknown) => boolean) => {
     // A paid request a crash cut off kept its runner.request and has no runner.turn: the provider may have billed it.
     // Each is booked once, as cut, at an unknown price, and the host is told as for any answered request, so its ledger
     // shows the possible spend instead of nothing. Booked, it is answered: a later attempt never books it again.
@@ -1155,7 +1156,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       }
       handoffDone(scope);
     }
-    const left = inherited.filter((t) => !answered.has(t));
+    const requests = options.records.filter((r) => r.kind === RUNNER_RECORDS.request);
+    const left = inherited.filter((t, i) => !answered.has(t) && (only === undefined || only(requests[i]?.data)));
     if (left.length === 0) return;
     // A hold-only step an earlier process left open is given back: money reserved, not spent (its holder's charges book
     // the money), never booked as cut. Every other cut step keeps the rule below.
@@ -1362,8 +1364,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     capSpentUsd: () => (rateOf ? capSpentUsd : spentUsd),
     capHeldUsd: (flying) => heldAt(rateFor, flying),
     capRate: rateFor,
-    bookCut() {
-      cutting ??= bookCut().catch((error) => {
+    bookCut(only) {
+      cutting ??= bookCut(only).catch((error) => {
         cutting = undefined;
         throw error;
       });
