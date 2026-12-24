@@ -12,7 +12,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES } from "../model-access.js";
-import { refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -48,6 +48,7 @@ function cutStart(body: Json, values: readonly string[]): Json {
 }
 
 interface RunCreateDeps<Handed> {
+  readonly env: NodeJS.ProcessEnv;
   readonly learning: LearningMode;
   /** AGENTRUN_TURN_BUDGET_V1 as the server started: a host-scoped start may then learn under its turn's guard. */
   readonly turnSwitch?: boolean;
@@ -87,7 +88,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
   byServerToken,
   store, runnerApart, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
-  linkOrigin, viewDepsFor, settings, toolGateFor,
+  linkOrigin, viewDepsFor, settings, toolGateFor, env,
   learning, turnSwitch, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
@@ -152,6 +153,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       await refuseModelLoginWhileEarlierRunner(store.runners);
       // A server with no runner of its own takes its runners' word for how they keep runs apart.
       if (runnerApart) await refuseModelLoginWhileShared(store.runners, store.settings);
+      await refuseLoginEgressUnkept(store.runners, store.settings, env);
     }
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.

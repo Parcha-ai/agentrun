@@ -34,6 +34,7 @@ test('a change to what a job alone tests starts that job', () => {
     'packages/computer/daemon/main.go': ['computer-docker'],
     'packages/computer/test/phoned/driver.test.mjs': ['phoned'],
     'packages/serve/runas/main.go': ['runas', 'pane-jail'],
+    'packages/run-adapters-claude-agent/src/host/egress.ts': ['runas'],
     'packages/serve/docker/Dockerfile': ['deploy-compose', 'image-custody'],
     'deploy/compose.yaml': ['deploy-compose'],
     'packages/serve/src/workspace/beneath.ts': ['macos-local-run'],

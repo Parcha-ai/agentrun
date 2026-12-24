@@ -16,6 +16,8 @@ const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { claimSecrets, openRunModelKey } = await import("../dist/runner/claim-secrets.js");
 const { usageJournalSample } = await import("../dist/run-usage.js");
+const { staysInRunner } = await import("../dist/runner/run-child-host.js");
+const { writeLearningJudge } = await import("../dist/learning-judge.js");
 const { signInMoveOf } = await import("../dist/model-access-move.js");
 const { modelAccessOf } = await import("../dist/model-access.js");
 const { modelLoginCheck } = await import("../dist/model-login-claim.js");
@@ -414,4 +416,76 @@ test("a claim asks its host for the generation its turn runs on alone: one from 
   for (const generation of [5, 6]) assert.ok(await ask(old, generation), `nor once another holds the run, at ${generation}`);
   assert.match(await ask(next, 5), /not on that model login/);
   assert.equal(await ask(next, 6), undefined);
+});
+
+test("a move leaves the login's held network behind: it is taken, and claimed, where a runner can't hold that network", { timeout: 120_000 }, async (t) => {
+  const { api, store, run, launch, send } = await hosted(t, { env: { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" } });
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  const id = await run(LIMIT_END);
+  assert.equal((await launch(id)).model_access.egress, "required", "positive control: its server held it");
+  await store.runners.put({ runner: "open", incarnation: "i-open", refused: null, slots: 1, version: "0.1.0-beta.9999" });
+  await store.settings.put("runner.run_isolation.v1.i-open", "uid");
+  await store.settings.put("runner.login_egress.v1.i-open", "cannot");
+  const { features } = (await api("GET", "/capabilities")).body;
+  assert.deepEqual([features.model_login, features.model_login_move], [false, true]);
+  const claim = async () => staysInRunner({ store, sealKey: Buffer.alloc(32, 9), env: process.env, data: "/nonexistent" }, "claude-agent", readLaunchBody(await launch(id)), id, { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
+  await assert.rejects(claim(), (error) => error.name === "ClaimRefused" && /can't hold its network/.test(error.message));
+  const sent = await send(id, MOVE);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const moved = await launch(id);
+  assert.equal(moved.model_access, undefined);
+  assert.doesNotMatch(JSON.stringify(moved), /egress/);
+  assert.equal((await claim()).stays, false, "a process of its own, on no login");
+});
+
+/** A run on the login `access` as another server's setting left it on the launch, ended so by its login's `code`. */
+const startedElsewhere = async ({ store, run, launch }, id, access, code) => {
+  const first = await run();
+  const { agentId, revisionId } = await store.runs.get(first);
+  await store.runs.create({ id, agentId, revisionId }, { body: { ...(await launch(first)), model_access: access } });
+  await finish(store, id, { ...LIMIT_END, summary: `${code}: made up` });
+};
+
+for (const code of ["model_login_plan_limit", "model_login_token_refused"]) test(`a run whose login's network its server held stays held after ${code}, on a plain message and at a newer sign-in, where neither the server nor the runner is set so by now`, { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { env: { AGENTRUN_LOGIN_EGRESS: "off", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" } });
+  const { store, launch, send } = at;
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  const claim = async (id) => staysInRunner({ store, sealKey: Buffer.alloc(32, 9), env: process.env, data: "/nonexistent" }, "claude-agent", readLaunchBody(await launch(id)), id, { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
+  const refusedHere = (error) => error.name === "ClaimRefused" && /can't hold its network/.test(error.message);
+  await startedElsewhere(at, "run-open", signIn(5), code);
+  assert.equal((await claim("run-open")).stays, false, "positive control: a run that is not held is claimed here");
+  const held = { ...signIn(5), egress: "required" };
+  await startedElsewhere(at, "run-held", held, code);
+  const before = await launch("run-held");
+  assert.equal((await send("run-held", { content: "Go on." })).status, 202);
+  assert.deepEqual(await launch("run-held"), before);
+  await assert.rejects(claim("run-held"), refusedHere);
+  await ran(store, "run-held");
+  const sent = await send("run-held", newer(6));
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.deepEqual(await launch("run-held"), { ...before, model_access: { ...held, generation: 6 } });
+  await assert.rejects(claim("run-held"), refusedHere);
+});
+
+test("a run started before its server was set to hold a login's network is held from its newer sign-in on, as a start then is", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { env: { AGENTRUN_LOGIN_EGRESS: "required" } });
+  await startedElsewhere(at, "run-open", signIn(5), "model_login_token_refused");
+  const before = await at.launch("run-open");
+  assert.equal((await at.send("run-open", newer(6))).status, 202);
+  assert.deepEqual(await at.launch("run-open"), { ...before, model_access: { ...signIn(6), egress: "required" } });
+});
+
+test("while a login's network can't be held a newer sign-in is refused as a start is, and nothing is written", { timeout: 120_000 }, async (t) => {
+  const { api, store, run, refused } = await hosted(t, { env: { AGENTRUN_LOGIN_EGRESS: "required" } });
+  const id = await run(LIMIT_END);
+  await store.runners.put({ runner: "open", incarnation: "i-open", refused: null, slots: 1, version: "0.1.0-beta.9999" });
+  await store.settings.put("runner.run_isolation.v1.i-open", "uid");
+  await store.settings.put("runner.login_egress.v1.i-open", "cannot");
+  const answer = await refused(id, newer(6));
+  assert.deepEqual([answer.status, answer.code, answer.reason], [503, "unavailable", "model_login_egress"]);
+  const { features } = (await api("GET", "/capabilities")).body;
+  assert.deepEqual([features.model_login, features.model_login_generation, features.model_login_move], [false, false, true]);
+  await store.settings.put("runner.login_egress.v1.i-open", "held");
+  assert.equal((await api("GET", "/capabilities")).body.features.model_login_generation, true);
+  assert.equal((await api("POST", `/runs/${id}/messages`, newer(6))).status, 202);
 });

@@ -427,7 +427,7 @@ function standInHelper(dir) {
   return helper;
 }
 
-async function loginRun(t, connection, tools = [], start = {}) {
+async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
   const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
   const api = client(server.baseUrl, server.token);
@@ -439,7 +439,7 @@ async function loginRun(t, connection, tools = [], start = {}) {
   // start refuses the field: model-access.test.mjs), before any runner is there to claim it.
   const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
   try {
-    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 }), runId);
+    db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access', json(?)) WHERE run_id = ?").run(JSON.stringify({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5, ...kept }), runId);
   } finally {
     db.close();
   }
@@ -624,6 +624,39 @@ for (const [connection, refuses, code, answered] of [
     assert.deepEqual(reached, refuses);
   });
 }
+
+const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
+/** The run's CLI once it starts in the network-only jail, its parent the jail that names it: never one of another run on this
+ *  machine (its config is under `folder`, this test's). Undefined where none did in a minute. */
+async function jailedCli(folder) {
+  const argvOf = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return []; } };
+  const jailed = () => readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).map((pid) => ({ pid, argv: argvOf(pid) })).find(({ pid, argv }) => {
+    if (argv[0] !== JAIL || argv[2] !== "--network-only") return false;
+    try { return readFileSync(`/proc/${pid}/environ`, "utf8").includes(folder); } catch { return false; }
+  });
+  let found;
+  for (const end = Date.now() + 60_000; !found && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) found = jailed();
+  return found;
+}
+for (const [where, set, kept] of [["under AGENTRUN_LOGIN_EGRESS=required", { AGENTRUN_LOGIN_EGRESS: "required" }, {}], ["on a runner without the setting, where the run's server had it", {}, { egress: "required" }]]) test(`${where}, the run's CLI starts in the network-only jail, and a provider on this machine's loopback hears nothing from it`, { timeout: 120_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
+  withEnv(t, set);
+  const { api, runId, data, runnerData, host, dir } = await loginRun(t, "conn-ok", [], {}, kept);
+  let heard = 0;
+  const gate = createServer((_req, res) => res.writeHead(500).end()).on("connection", () => heard++);
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  t.after(() => { gate.closeAllConnections(); gate.close(); });
+  for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
+  const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}` } });
+  t.after(() => close());
+  const found = await jailedCli(runnerData);
+  assert.ok(found, "the CLI started in the jail");
+  assert.match(found.argv[found.argv.indexOf("--") + 1], /\/claude$/);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.equal(heard, 0, "its own way to a loopback address is refused");
+  assert.equal(host.asks[0].answered, "sealed A", "it holds the token its host gave");
+  assert.ok((await api("POST", `/runs/${runId}/cancel`)).status < 300);
+  await follow(api, runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
+});
 
 for (const [what, status, type, code] of [
   ["a 403", 403, "permission_error", "model_login_forbidden"],
@@ -863,6 +896,55 @@ test("a move to a model key sent while no runner is there: the runner that start
   assert.deepEqual([...new Set(gateway.keys)], [key]);
   assert.equal(run.host.asks.length, asked);
   assert.ok(view.cost.usd > 0, JSON.stringify(view.cost));
+});
+
+for (const moves of [true, false]) test(`where the network of a login's CLI must be held and can't be, a run its server held ${moves ? "goes on once moved to a model key: its CLI is on the runner's network, as any run's on a key" : "stays refused while it is on its login"}`, { timeout: 300_000, skip: noPinnedCli }, async (t) => {
+  const gateway = await keyGateway(t);
+  const run = await refusedRun(t, "conn-ok", ["a"], LIMITED);
+  await limitedBy(run, run.view);
+  const asked = run.host.asks.length;
+  await run.stopRunner();
+  // As a server set `required` keeps it, before a runner with no jail to start a CLI in.
+  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: "/nonexistent/agentrun-jail" });
+  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
+  t.after(() => db.close());
+  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  const key = `not-a-secret-key-${randomBytes(4).toString("hex")}`;
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...(moves ? { model_access: { kind: "model_key" }, model_key: key } : {}) });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const view = await run.settled();
+  assert.equal(view.status, moves ? "completed" : "failed", JSON.stringify(view));
+  if (!moves) assert.match(view.error.message, /network is held to Anthropic alone.*no jail at/);
+  assert.deepEqual([...new Set(gateway.keys)], moves ? [key] : [], "the key's requests alone reached the gateway");
+  assert.deepEqual([run.host.asks.length, run.reached], [asked, ["a"]], "no login was asked for or used again");
+});
+
+for (const [what, stop, code, generation] of [
+  ["a plan limit stopped", LIMITED, "model_login_plan_limit"],
+  ["a refused token stopped", {}, "model_login_token_refused"],
+  ["a refused token stopped, at a newer sign-in,", {}, "model_login_token_refused", 6],
+]) test(`a run ${what} goes on with its login's network held where its server held it: its next CLI starts in the network-only jail`, { timeout: 300_000, skip: noPinnedCli || (!JAIL && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") }, async (t) => {
+  const run = await refusedRun(t, "conn-again", ["a"], stop);
+  await stoppedByLogin(run, run.view, code);
+  const [asked, reached] = [run.host.asks.length, [...run.reached]];
+  assert.deepEqual(reached, ["a"], "positive control: a CLI on the open network reaches the provider here");
+  await run.stopRunner();
+  // As a server set `required` keeps it; neither the server nor the runner is by now.
+  const db = new DatabaseSync(join(run.data, "store.sqlite"), { timeout: 5_000 });
+  t.after(() => db.close());
+  db.prepare("UPDATE run_launch SET body = json_set(body, '$.model_access.egress', 'required') WHERE run_id = ?").run(run.runId);
+  const access = generation && { model_access: { kind: "host_login", provider: "claude", connection_id: "conn-again", generation } };
+  const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", ...access });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await run.startRunner();
+  const found = await jailedCli(run.runnerData);
+  assert.ok(found, "the CLI started in the jail");
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.deepEqual(run.reached, reached, "its own way to a loopback address is refused");
+  assert.deepEqual([...new Set(run.host.asks.slice(asked).map(({ ask }) => ask.generation))], [generation ?? 5]);
+  assert.ok((await run.api("POST", `/runs/${run.runId}/cancel`)).status < 300);
+  await follow(run.api, run.runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
 });
 
 test("a run's cap holds the key it moved to: the turn its login ran took none of it, and one the key can't pay for waits for a raise", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
@@ -1182,7 +1264,6 @@ test("on a runner that jails no script, a run on its host's login runs none in e
   for (const answer of await scriptedRun(t)) assert.match(answer, /can't run here.*AGENTRUN_SCRIPT_JAIL.*Nothing was run\./s);
 });
 
-const JAIL = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
 test("on a runner that jails its scripts, a run on its host's login runs them in either language, jailed as any run's", { timeout: 240_000, skip: skipNoCli || (!JAIL && "needs AGENTRUN_SCRIPT_JAIL_PATH, a built agentrun-jail (CI's runas job sets it)") }, async (t) => {
   withEnv(t, { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: JAIL });
   for (const answer of await scriptedRun(t)) assert.match(answer, /\b42\b/);
