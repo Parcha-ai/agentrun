@@ -2093,7 +2093,7 @@ export async function computerForClaim(
   /** The synced folder's listing on the disk (storedFolder), marked with its pages and entries (computer.stored). */
   const storedMarked = (store: FolderStore): Promise<StoredFolder> => {
     const at = stepNow();
-    return storedFolder(store, (listing) => stepMarks(launch.runId, tell.log)("computer.stored", at, listing));
+    return storedFolder(store, (listing) => stepMarks(launch.runId, tell.log)("computer.stored", at, listing), deps.signal);
   };
   /** The store's clock (the deadlines': the database's on Postgres), the one a kept computer's `until` is stamped and
    *  judged by everywhere (computer-kept.ts Kept.until), never this runner's own. */
