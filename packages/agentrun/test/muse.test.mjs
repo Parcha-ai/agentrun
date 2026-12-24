@@ -148,11 +148,12 @@ test("the session's folder is made only once the run has answered, so a command 
   let asked = 0;
   let made = 0;
   const starting = startMuseHost({ runId: "run-7", folder: () => ((made += 1), data), work: "/work", attach: async (how) => ((asked += 1), await up.promise, attach(how)) });
+  t.after(async () => (up.resolve(), (await starting).close()));
   await until(() => asked === 1);
   await new Promise(setImmediate);
   assert.equal(made, 0);
   up.resolve();
-  (await starting).close();
+  await starting;
   assert.equal(made, 1);
 });
 
