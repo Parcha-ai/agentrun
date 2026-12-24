@@ -980,17 +980,23 @@ const TERMINALS = {
 
 /** What a 403 the server gave no words for is told when run `runId`'s agent runs another tool than `name`'s command opens:
  *  that tool, and its command. The server answers such a run as one that is missing, so it is read here, with the caller's
- *  own token: undefined (the plain line) for a run or an agent that token may not read, and for any other cause. */
+ *  own token. A pane's run names its tool itself; any other takes it from its agent, only while the agent is still at the
+ *  run's own revision, and pi's only on a sandbox (the one computer its terminal opens on). Undefined (the plain line)
+ *  for a run or an agent that token may not read, and for any other cause. */
 async function otherTool({ cli, target, io, runId, name, flags, signal }) {
   const read = async (path) => (await call(cli, target, io, "GET", path, undefined, { signal: AbortSignal.any([AbortSignal.timeout(READ_MS), ...(signal ? [signal] : [])]) }).catch(() => undefined))?.answer;
-  const agent = (await read(`/runs/${encodeURIComponent(runId)}`))?.agent_id;
-  if (typeof agent !== "string") return undefined;
-  const answer = await read(`/agents/${encodeURIComponent(agent)}`);
-  if (answer?.definition === null || typeof answer?.definition !== "object") return undefined;
-  const harness = harnessOf(answer);
+  const run = await read(`/runs/${encodeURIComponent(runId)}`);
+  let harness = run?.pane;
+  if (harness === undefined) {
+    if (typeof run?.agent_id !== "string" || typeof run.revision !== "string") return undefined;
+    const agent = await read(`/agents/${encodeURIComponent(run.agent_id)}`);
+    if (agent?.revision !== run.revision || agent.definition === null || typeof agent.definition !== "object") return undefined;
+    harness = harnessOf(agent);
+    if (harness === "pi" && run.computer?.kind !== "sandbox") return undefined;
+  }
   const runs = Object.hasOwn(TERMINALS, harness) ? TERMINALS[harness] : undefined;
   if (!runs || runs.command === name) return undefined;
-  return `This run's agent runs ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
+  return `This run is on ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
 }
 
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for

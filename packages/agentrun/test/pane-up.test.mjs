@@ -258,14 +258,18 @@ async function refusing(t, reads, body = "") {
   t.after(() => server.close());
   return { base: `http://127.0.0.1:${server.address().port}/v2`, asked };
 }
-const RUN = { "/v2/runs/run-9": { run_id: "run-9", status: "running", agent_id: "helper" } };
-const agentOn = (harness) => ({ ...RUN, "/v2/agents/helper": { agent_id: "helper", definition: { ...(harness ? { harness } : {}) } } });
+const runWith = (more) => ({ "/v2/runs/run-9": { run_id: "run-9", status: "running", agent_id: "helper", revision: "rev-1", ...more } });
+const RUN = runWith({ computer: { kind: "sandbox", provider: "docker", state: "ready" } });
+const agentOn = (harness, run = RUN, revision = "rev-1") => ({ ...run, "/v2/agents/helper": { agent_id: "helper", revision, definition: { ...(harness ? { harness } : {}) } } });
 const PLAIN = "Attaching a terminal to this run was refused (403).";
 
 for (const [what, reads, body, expected] of [
-  ["a Claude Code run", agentOn("claude-agent"), "", "This run's agent runs Claude Code, which `agentrun codex` can't open. Use `agentrun claude --run run-9`."],
-  ["a run of an agent that names no harness (pi's)", agentOn(), "", "This run's agent runs pi, which `agentrun codex` can't open. Use `agentrun pi --run run-9`."],
+  ["a Claude Code run", agentOn("claude-agent"), "", "This run is on Claude Code, which `agentrun codex` can't open. Use `agentrun claude --run run-9`."],
+  ["a run of an agent that names no harness (pi's)", agentOn(), "", "This run is on pi, which `agentrun codex` can't open. Use `agentrun pi --run run-9`."],
   ["a Codex run refused for another cause", agentOn("codex"), "", PLAIN],
+  ["a pi run on no sandbox, which takes no terminal", agentOn("pi", runWith({})), "", PLAIN],
+  ["a run whose agent was changed after it started", agentOn("claude-agent", RUN, "rev-2"), "", PLAIN],
+  ["a Codex pane of a Claude Code agent", agentOn("claude-agent", runWith({ pane: "codex" })), "", PLAIN],
   ["a harness with no terminal", agentOn("constructor"), "", PLAIN],
   ["a run the key may not read", {}, "", PLAIN],
   ["an agent the key may not read", RUN, "", PLAIN],
