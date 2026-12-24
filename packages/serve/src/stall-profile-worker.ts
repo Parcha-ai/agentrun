@@ -31,9 +31,9 @@ async function said(own: Record<string, string | number>, heldMs: number, stillH
     } catch (error) {
       // A line it could not write never stops the watch.
       if ((error as NodeJS.ErrnoException).code !== "EAGAIN") return false;
+      await sleep(LOOK_MS);
       // The loop is back before any of it was written: the thread says the hold itself. One begun is written to its end.
       if (!begun && !stillHeld()) return false;
-      await sleep(LOOK_MS);
     }
   }
   parentPort!.postMessage({ written: line });

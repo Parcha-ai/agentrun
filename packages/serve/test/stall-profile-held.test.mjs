@@ -110,6 +110,42 @@ test("a line that finds its stream full is written once the reader takes more, w
   assert.match(said[0], /^at=\S+ event=runner_stall_profile .* still_held=1 held_ms=\d+ .*level=warn$/);
 });
 
+test("a hold that ends while its line waits for room is said by the thread itself, never as still held", { timeout: 60_000, skip: process.platform === "win32" }, async (t) => {
+  const pipe = join(mkdtempSync(join(tmpdir(), "held-over-")), "pipe");
+  assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
+  const fd = openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK);
+  t.after(() => closeSync(fd));
+  const all = Buffer.alloc(65_536, "x");
+  let read = "";
+  const until = (step) => {
+    try {
+      while (step() > 0);
+    } catch (error) {
+      assert.equal(error.code, "EAGAIN");
+    }
+  };
+  const drain = () => until(() => {
+    const got = readSync(fd, all);
+    read += all.toString("utf8", 0, got);
+    return got;
+  });
+  until(() => writeSync(fd, all));
+  until(() => writeSync(fd, "x"));
+  const written = [];
+  const watch = startStallProfile({ write: (line) => written.push(line), afterMs: 300, forMs: 500, everyMs: 60_000, heldFd: fd });
+  t.after(() => watch.stop());
+  await sleep(1_000);
+  for (const end = performance.now() + 2_500; performance.now() < end; ) JSON.stringify({ a: 1 });
+  // The loop's beat first, then room at once: the worker is in its wait between two tries.
+  await sleep(1);
+  drain();
+  for (const end = Date.now() + 5_000; !written.length && Date.now() < end; ) await sleep(50);
+  drain();
+  assert.doesNotMatch(read, /still_held=1/);
+  assert.equal(written.length, 1, JSON.stringify(written));
+  assert.match(written[0], /event=server_stall_profile started_after_ms=\d+ samples=\d+ /);
+});
+
 test("a write of the line that never comes back holds up no stop", { timeout: 60_000, skip: process.platform === "win32" }, async (t) => {
   const pipe = join(mkdtempSync(join(tmpdir(), "held-full-")), "pipe");
   assert.equal(spawnSync("mkfifo", [pipe]).status, 0);
