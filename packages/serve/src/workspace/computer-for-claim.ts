@@ -2357,13 +2357,14 @@ export async function computerForClaim(
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
    *  capacity, whose provider was not reached, or that its provider would not start for another reason, is said on the
-   *  run's timeline in the run's error's words. */
+   *  run's timeline in the run's error's words. A start cut by the claim's own signal (a stop, a cancel, the claim given
+   *  up) is no failure of its provider's: nothing is said of it. */
   const startFailed = async (error: unknown): Promise<void> => {
     await meter?.stopAll().catch(() => undefined);
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
     const message = (error as Error | null)?.message;
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
-    if (said !== undefined) deps.onComputerNote?.(said);
+    if (said !== undefined && !deps.signal?.aborted) deps.onComputerNote?.(said);
   };
   /** Whether the run's journal says an earlier claim made it a computer of its own (deps.hadComputer), read once a claim.
    *  The journal is serve's own store: a read that fails is said in its words, never as the provider's. */
