@@ -109,7 +109,10 @@ export interface SessionMachine {
     upload(dir: CacheDir, files: readonly CacheFile[]): Promise<void>;
     wipe(): Promise<void>;
   };
-  tail(dir: CacheDir, path: string, options?: { offset?: number }): Promise<MachineTail>;
+  /** `thread`: the sub-agent's thread the file is the rollout of; absent, the main one's. */
+  tail(dir: CacheDir, path: string, options?: { offset?: number; thread?: string }): Promise<MachineTail>;
+  /** This machine as a sub-agent's thread `id` reads it: its own announced scripts, answers and rollout lines. */
+  thread?(id: string): SessionMachine;
   /** Per acquire: a machine re-attached for a later drive announces nothing until its proxy has seen an answer.
    *  The code-mode `exec` call the model proxy's latest answer carried, read before Codex could act on it (none when that
    *  answer held none): what a nested call of a script is tied to, even before the `exec`'s line is in the rollout. */

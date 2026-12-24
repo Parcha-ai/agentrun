@@ -8,6 +8,7 @@ interface CallRecord {
   start(id: string, name: string, input: unknown, replaySafe: false, nests: true): Promise<void>;
   nestedIn(id: string, parent: string): void;
   end(id: string, status: "done" | "failed", output: string): Promise<void>;
+  inChild(callId: string, child: string): void;
 }
 
 export function createSessionIO(live: {
@@ -41,7 +42,10 @@ export function createSessionIO(live: {
       return pending;
     }
     return {
-      opened: (callId, name, input) => track(record.start(callId, name, input, false, true)),
+      opened: (callId, name, input, conversation) => {
+        if (conversation !== undefined) record.inChild(callId, conversation);
+        return track(record.start(callId, name, input, false, true));
+      },
       nestedIn: (callId, parent) => record.nestedIn(callId, parent),
       ended: (callId, output, failed) => track(record.end(callId, failed ? "failed" : "done", output)),
     };

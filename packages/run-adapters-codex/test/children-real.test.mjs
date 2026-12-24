@@ -1,0 +1,382 @@
+// Codex's own sub-agents in a hosted session: the actual pinned Codex, its model a scripted fetch behind the local proxy.
+// No provider credentials, external network or paid request.
+import assert from 'node:assert/strict';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { findCodex } from '../dist/binary.js';
+import { verifyCodexBinary } from '../dist/verify.js';
+
+const binary = verifyCodexBinary(findCodex());
+const problem = binary instanceof Error ? binary.message : undefined;
+const skip = problem && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? problem : false;
+const CODE = 'gpt-6.1-sol';
+const CLASSIC = 'gpt-5.5';
+const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 };
+const ROOT = '/root';
+
+/** A session's world: `script(who, asked, body)` gives each answer's items, `who` the sub-agent's path and `asked` how many
+ *  requests of its the model had before this one. */
+function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', subagents = { maxThreads: 4 }, more, ownCalls } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-children-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const w = { asked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
+  let n = 0;
+  const adapter = codexAdapter({
+    model,
+    provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+    price: () => 0,
+    sessionsDir: join(dir, 'sessions'),
+    ...(subagents ? { subagents } : {}),
+    ...more,
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const who = body.input.findLast((item) => item.type === 'agent_message' && item.recipient !== ROOT)?.recipient ?? ROOT;
+      const k = w.bodies.filter((one) => one.who === who).length;
+      const id = `r${++n}`;
+      w.bodies.push({ who, body });
+      w.open += 1;
+      let items;
+      try {
+        items = await Promise.race([script(who, k, body), new Promise((_, no) => init.signal?.addEventListener('abort', () => no(init.signal.reason), { once: true }))]);
+      } finally {
+        w.open -= 1;
+      }
+      const events = [
+        { type: 'response.created', response: { id } },
+        ...items.map((item, i) => (item.type === 'message' ? { ...item, id: `m_${id}_${i}` } : { ...item, id: `c_${id}_${i}`, call_id: item.call_id ?? `call_${id}_${i}` })).flatMap((item, i) => [
+          ...(item.type === 'message' ? [{ type: 'response.output_item.added', output_index: i, item: { ...item, content: [] } }, { type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text }] : []),
+          { type: 'response.output_item.done', output_index: i, item },
+        ]),
+        items.cut ? { type: 'response.incomplete', response: { id, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage } } : { type: 'response.completed', response: { id, usage } },
+      ];
+      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
+  const store = memorySessionStore();
+  w.store = store;
+  w.open_ = async (signal = new AbortController().signal, as = gate) => {
+    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
+      writer: await store.open('s1'), signal,
+      models: { beforeRequest: async (request) => { w.asked.push(request.conversation); return { turn: 0 }; }, afterRequest: async () => {} },
+      onEvent: (event) => w.events.push(event),
+      ...(ownCalls ? { ownCalls } : {}),
+      gate: async (one) => { w.gated.push(one); return as(one); },
+    });
+    t.after(() => session.close());
+    return session;
+  };
+  w.children = () => new Map(w.events.filter((e) => e.type === 'child').map((e) => [e.title, e]));
+  return w;
+}
+const words = (text) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+const agent = (name, args) => ({ type: 'function_call', namespace: 'collaboration', name, arguments: JSON.stringify(args) });
+const spawn = (name, fork = 'none') => agent('spawn_agent', { task_name: name, message: `do ${name}`, fork_turns: fork });
+const lookupBy = (model, q) => (model === CODE ? { type: 'custom_tool_call', name: 'exec', input: `text(await tools.lookup({ q: ${JSON.stringify(q)} }))` } : { type: 'function_call', name: 'lookup', arguments: JSON.stringify({ q }) });
+const until = async (what, ms = 20_000) => {
+  for (const end = Date.now() + ms; !(await what()); await new Promise((r) => setTimeout(r, 25))) if (Date.now() > end) assert.fail(`not within ${ms} ms: ${what}`);
+};
+const outputs = (body) => body.input.filter((item) => /_output$/.test(item.type)).map((item) => JSON.stringify(item.output));
+
+for (const model of [CODE, CLASSIC]) {
+  test(`${model}: sub-agents are told, gated and booked apart, wake the main thread, and go on after a restart`, { skip, timeout: 120_000 }, async (t) => {
+    const w = world(t, model, async (who, k, body) => {
+      if (who === ROOT) {
+        if (k === 0) return [spawn('child_a'), spawn('child_b')];
+        if (body.input.some((item) => JSON.stringify(item).includes('again please')) && !w.bodies.some((b) => b.who !== ROOT && b.again)) {
+          if (!w.followed) return ((w.followed = true), [agent('followup_task', { target: '/root/child_a', message: 'once more' })]);
+        }
+        return [words(`main ${k}`)];
+      }
+      if (k === 0) return [lookupBy(model, who)];
+      return [words(`answer of ${who} ${k}`)];
+    });
+    const a = await w.open_();
+    await a.send('go');
+    const ended = await a.turnEnd();
+    assert.equal(ended.status, 'completed', JSON.stringify(ended));
+    assert.deepEqual(w.ran.toSorted(), ['/root/child_a', '/root/child_b']);
+    const kids = w.children();
+    assert.deepEqual([...kids.keys()].toSorted(), ['child_a', 'child_b']);
+    for (const [title, last] of kids) {
+      assert.equal(last.state, 'idle', title);
+      assert.ok(last.callId, 'the call that started it');
+      assert.equal(last.parent, undefined);
+      const own = w.events.filter((e) => e.conversation === last.id);
+      assert.deepEqual(own.map((e) => e.type), ['tool_start', 'tool_end', 'text', 'text_end'], JSON.stringify(own));
+      assert.equal(own[2].delta, `answer of /root/${title} 1`);
+      assert.equal(w.gated.find((call) => call.args.q === `/root/${title}`).conversation, last.id);
+      assert.equal(w.asked.filter((id) => id === last.id).length, 2, 'its requests are booked under it');
+    }
+    // The main thread had ended before a sub-agent did: it was woken, and read each answer.
+    const main = w.bodies.filter((b) => b.who === ROOT).at(-1).body;
+    for (const name of ['child_a', 'child_b']) assert.ok(JSON.stringify(main.input).includes(`answer of /root/${name} 1`), `the main thread read ${name}`);
+    for (const { who, body } of w.bodies) if (who !== ROOT) assert.ok(JSON.stringify(body).includes('HOST RULES'), 'a sub-agent has the host\'s own instructions');
+    await a.close();
+
+    const b = await w.open_();
+    assert.equal(b.state, 'idle');
+    const before = w.events.length;
+    await b.send('again please');
+    assert.equal((await b.turnEnd()).status, 'completed');
+    const again = w.events.slice(before);
+    assert.deepEqual(new Set(again.filter((e) => e.type === 'child').map((e) => e.id)), new Set([kids.get('child_a').id]), 'the same sub-agent goes on');
+    const last = w.bodies.filter((one) => one.who === '/root/child_a').at(-1).body;
+    assert.ok(JSON.stringify(last.input).includes('answer of /root/child_a 1') && outputs(last).some((o) => o.includes('found')), 'with its history');
+    assert.equal(w.ran.length, 2, 'nothing ran again');
+    assert.ok(!w.bodies.some((one) => JSON.stringify(one.body.input).includes('interrupted before they finished')), 'nothing was cut, so nothing is said to be');
+    await b.close();
+  });
+
+  test(`${model}: a sub-agent's call waits for its approval, runs once, and the cut sub-agent is named to the main thread`, { skip, timeout: 120_000 }, async (t) => {
+    let parked;
+    const wasParked = new Promise((resolve) => (parked = resolve));
+    const w = world(t, model, async (who, k, body) => {
+      if (who === ROOT) {
+        if (k === 0) return [spawn('child_a')];
+        const told = JSON.stringify(body.input).includes('interrupted before they finished');
+        if (told && !w.followed) return ((w.followed = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })]);
+        return told ? [words('all done')] : [agent('wait_agent', { timeout_ms: 60_000 })];
+      }
+      return k < 2 ? [lookupBy(model, ['x', 'y'][k])] : [words('child done')];
+    }, { gate: async () => (parked(), { park: true }) });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await wasParked;
+    const { id } = w.children().get('child_a');
+    assert.equal(w.gated[0].conversation, id);
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    assert.deepEqual(w.ran, []);
+
+    const b = await w.open_(undefined, async () => 'allow');
+    assert.equal(b.state, 'open_turn');
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    assert.deepEqual(w.ran, ['x', 'y'], 'the approved call ran once, and its next one after it');
+    assert.deepEqual(w.gated.map((call) => call.conversation), [id, id, id]);
+    assert.equal(w.gated[0].callId, w.gated[1].callId);
+    assert.ok(w.events.some((e) => e.type === 'child' && e.id === id && e.state === 'unknown'), 'it was cut off');
+    const main = w.bodies.filter((one) => one.who === ROOT).at(-1).body;
+    const notes = main.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('interrupted before they finished'));
+    assert.equal(notes.length, 1, 'told once');
+    assert.match(JSON.stringify(notes[0]), /\/root\/child_a/);
+    const child = w.bodies.filter((one) => one.who === '/root/child_a').at(-1).body;
+    assert.ok(outputs(child).some((o) => o.includes('found')), 'the sub-agent goes on with its call\'s result');
+    await b.close();
+    const c = await w.open_();
+    await c.send('and then');
+    assert.equal((await c.turnEnd()).status, 'completed');
+    assert.equal(w.bodies.at(-1).body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('interrupted before they finished')).length, 1, 'never told again');
+    await c.close();
+  });
+
+  test(`${model}: a stop ends every sub-agent, and nothing of the parent's runs for a forked one`, { skip, timeout: 120_000 }, async (t) => {
+    const w = world(t, model, async (who, k) => {
+      if (who === ROOT && k === 0) return [lookupBy(model, 'parent')];
+      if (who === ROOT && k === 1) return [spawn('child_a', 'all'), spawn('child_b', 'all')];
+      if (who === ROOT && !w.stopped) return [agent('wait_agent', { timeout_ms: 60_000 })];
+      if (w.stopped) return [words('after')];
+      return new Promise(() => {});
+    });
+    const a = await w.open_();
+    await a.send('go');
+    await until(() => w.bodies.filter((one) => one.who !== ROOT).length === 2 && [...w.children().values()].filter((c) => c.state === 'running').length === 2);
+    await a.interrupt();
+    await a.turnEnd().catch(() => undefined);
+    await until(() => w.open === 0, 5_000);
+    const spent = w.bodies.length;
+    w.stopped = true;
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(w.bodies.length, spent, 'nothing is asked after the stop');
+    await a.send('what now');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    assert.deepEqual(w.ran, ['parent'], 'the parent\'s call is not run again for a fork of it');
+    const note = w.bodies.at(-1).body.input.filter((item) => item.role === 'developer' && JSON.stringify(item).includes('interrupted before they finished'));
+    assert.equal(note.length, 1);
+    assert.match(JSON.stringify(note[0]), /\/root\/child_a.*\/root\/child_b/);
+    await a.close();
+  });
+}
+
+for (const model of [CODE, CLASSIC]) for (const cut of ['after', 'during']) {
+  test(`${model}: a sub-agent's action a crash came ${cut} is never done again`, { skip, timeout: 120_000 }, async (t) => {
+    let crashed = false;
+    let reached;
+    const there = new Promise((resolve) => (reached = resolve));
+    const w = world(t, model, async (who, k, body) => {
+      const told = JSON.stringify(body.input).includes('interrupted before they finished');
+      if (who === ROOT) {
+        if (k === 0) return [spawn('child_a')];
+        if (!crashed) return [agent('wait_agent', { timeout_ms: 60_000 })];
+        return told && !w.followed ? ((w.followed = true), [agent('followup_task', { target: '/root/child_a', message: 'go on' })]) : [words('all done')];
+      }
+      if (k === 0) return [lookupBy(model, 'pay')];
+      if (!crashed) return reached(), new Promise(() => {});
+      return [words('child done')];
+    }, { call: async (_args, io) => (cut === 'after' ? 'paid once' : (reached(), new Promise((_, no) => io.signal.addEventListener('abort', () => no(io.signal.reason), { once: true })))) });
+    const stop = new AbortController();
+    const a = await w.open_(stop.signal);
+    await a.send('go');
+    await there;
+    crashed = true;
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const b = await w.open_();
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    assert.deepEqual(w.ran, ['pay']);
+    const read = outputs(w.bodies.filter((one) => one.who === '/root/child_a').at(-1).body).join();
+    assert.match(read, cut === 'after' ? /paid once/ : /may (or may not )?have taken effect|interrupted/i);
+    assert.doesNotMatch(read, /Call it again/);
+    await b.close();
+  });
+}
+
+test('a message that comes while the main thread rests reaches it, and the turn ends after its sub-agent', { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    if (k === 0) return [spawn('child_a')];
+    if (JSON.stringify(body.input.at(-1)).includes('hurry')) return finish(), [words('told it')];
+    return [words(JSON.stringify(body.input).includes('child done') ? 'all in' : 'waiting')];
+  });
+  const a = await w.open_();
+  await a.send('go');
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  await new Promise((r) => setTimeout(r, 300));
+  await a.steer('hurry');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);
+  assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
+  assert.equal(w.events.at(-1).type, 'turn_end');
+  await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent whose answer is cut at the output limit is not paid for again: its turn ends, its parent hears, and it goes on when asked`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => {
+    if (who !== ROOT) return k === 0 ? Object.assign([words('half an ans')], { cut: true }) : [words('whole')];
+    return [[spawn('child_a')], [agent('wait_agent', { timeout_ms: 20_000 })], [agent('followup_task', { target: 'child_a', message: 'go on' })], [agent('wait_agent', { timeout_ms: 20_000 })]][k] ?? [words('done')];
+  });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.equal(w.bodies.filter((one) => one.who !== ROOT).length, 2, 'the cut answer, and the work it was sent after');
+  assert.equal(w.asked.filter((id) => id !== undefined).length, 2, 'no other request is admitted');
+  await a.close();
+});
+
+for (const model of [CODE, CLASSIC]) test(`${model}: the turn does not end before the main thread is asked with its sub-agent's answer, however late Codex is heard`, { skip, timeout: 60_000 }, async (t) => {
+  const w = world(t, model, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    // The main thread rests by now.
+    await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'main 1'));
+    await new Promise((r) => setTimeout(r, 300));
+    // This process stands still while the sub-agent ends and Codex wakes the main thread: the file is read first.
+    setTimeout(() => { for (const end = Date.now() + 1_500; Date.now() < end;); }, 20);
+    return [words('found by child_a')];
+  });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const last = w.bodies.at(-1);
+  assert.ok(last.who === ROOT && JSON.stringify(last.body.input).includes('found by child_a'), 'the main thread read it in this turn');
+  await a.close();
+});
+
+test('with sub-agents off, none is offered', { skip, timeout: 60_000 }, async (t) => {
+  for (const model of [CODE, CLASSIC]) {
+    const w = world(t, model, async () => [words('done')], { subagents: null });
+    const a = await w.open_();
+    await a.send('go');
+    assert.equal((await a.turnEnd()).status, 'completed');
+    assert.ok(!JSON.stringify(w.bodies).includes('spawn_agent'));
+    await a.close();
+  }
+});
+
+test("a sub-agent's script the host did not run fails the turn, naming the host", { skip, timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-no-host-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Codex starts its host from its own directory: this one has none by the time a script needs it.
+  const host = join(dir, 'codex-code-mode-host');
+  copyFileSync(binary.path, join(dir, 'codex'));
+  copyFileSync(join(dirname(binary.path), 'codex-code-mode-host'), host);
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return k === 0 ? (rmSync(host), [lookupBy(CODE, 'x')]) : [words('I could not')];
+    return k === 0 ? [spawn('child_a')] : [words('all is well')];
+  }, { more: { binary: { path: join(dir, 'codex') }, codeModeHostJail: { mode: 'off' } } });
+  const a = await w.open_();
+  await a.send('go');
+  const end = await a.turnEnd();
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, /codex-code-mode-host did not run the model's script/);
+  assert.deepEqual(w.ran, []);
+  assert.equal(w.open, 0);
+  await a.close();
+});
+
+test("a sub-agent the main thread interrupts in a script fails nothing", { skip, timeout: 60_000 }, async (t) => {
+  let calling;
+  const called = new Promise((resolve) => (calling = resolve));
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return [lookupBy(CODE, 'x')];
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : [words('stopped it')];
+  }, { replay: 'safe', call: () => (calling(), new Promise((resolve) => setTimeout(resolve, 2_000, 'late'))) });
+  const a = await w.open_();
+  await a.send('go');
+  const end = await a.turnEnd();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.equal(w.children().get('child_a').state, 'idle');
+  assert.ok((await w.store.read('s1')).some((r) => JSON.stringify(r).includes('aborted by user')), 'Codex wrote the script as stopped');
+  await a.close();
+});
+
+test("a sub-agent's own web search is a call of its own, on the live events and the host's record", { skip, timeout: 60_000 }, async (t) => {
+  const rows = [];
+  const ownCalls = { opened: async (...row) => void rows.push(row), nestedIn: () => {}, ended: async (id) => void rows.push([id, 'ended']) };
+  const query = 'agentrun';
+  const w = world(t, CLASSIC, async (who, k) => {
+    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words('main')];
+    return [{ type: 'web_search_call', status: 'completed', action: { type: 'search', query } }, words('found it')];
+  }, { more: { webSearch: 'live' }, ownCalls });
+  const a = await w.open_();
+  await a.send('go');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  const { id } = w.children().get('child_a');
+  assert.deepEqual(w.events.filter((e) => e.conversation === id).map((e) => e.type), ['tool_start', 'tool_end', 'text', 'text_end']);
+  assert.equal(w.events.find((e) => e.type === 'tool_start').name, 'web_search');
+  assert.deepEqual(rows.map(([, name, , whose]) => [name, whose]), [['web_search', id], ['ended', undefined]]);
+  assert.equal(rows[0][2].query, query);
+  await a.close();
+});
+
+test("a sub-agent started with a history that holds a script a restart answered fails nothing", { skip, timeout: 60_000 }, async (t) => {
+  let running;
+  const reached = new Promise((resolve) => (running = resolve));
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return [words('child done')];
+    return k === 0 ? [lookupBy(CODE, 'x')] : w.forked ? [words('main done')] : ((w.forked = true), [spawn('child_a', 'all')]);
+  }, { call: async (_args, { signal }) => (running(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true }))) });
+  const stop = new AbortController();
+  const a = await w.open_(stop.signal);
+  await a.send('go');
+  await reached;
+  stop.abort();
+  await a.turnEnd().catch(() => undefined);
+  await a.close();
+  const b = await w.open_();
+  await b.recover();
+  const end = await b.turnEnd();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.ok(outputs(w.bodies.find((one) => one.who !== ROOT).body).some((o) => o.includes('cut short')), 'its history holds the script');
+  await b.close();
+});

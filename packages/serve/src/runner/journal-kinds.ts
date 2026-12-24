@@ -10,6 +10,7 @@ import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
 
 /** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
@@ -75,6 +76,10 @@ export const KINDS = {
   answer: "agentrun.answer",
   /** On the root conversation: a CLI adapter's session key and the conversation that holds its resume log. */
   sessionKey: "agentrun.session.key",
+  /** On the root conversation: a sub-agent a CLI harness started itself (ChildData), as it started and at each change of
+   *  its state, its newest entry standing. Its own messages and calls are entries of its own conversation, which this
+   *  names, so nothing it says or does reads as the run's own. Neither a call nor a message: the reader passes over it. */
+  child: "agentrun.child",
   /** The loop's end commit: how the run ended (ended, stopped, failed). Its commit carries the run row's patch and any
    *  command it takes; neither a call nor a message, so the reader passes over it. */
   end: "agentrun.end",
@@ -293,6 +298,13 @@ export interface BudgetData {
   readonly node?: string | null;
 }
 
+/** A sub-agent of a CLI harness's own on the run's record (KINDS.child): the harness's id for it, the run's conversation
+ *  that holds what it said and did, and what the harness said of it (ChildEvent). */
+export interface ChildData extends Omit<ChildEvent, "type"> {
+  readonly conversation: number;
+  readonly at?: number;
+}
+
 export interface CallStartData {
   readonly callId: string;
   /** A checked SDK workflow callback's owning learned_workflow invocation. */
@@ -411,6 +423,8 @@ export type ApprovalPrice = number | "not metered" | "priced by usage";
 export interface AskData {
   readonly callId: string;
   readonly tool: string;
+  /** The sub-agent whose call it is, by its harness's id for it; absent, the run's own. */
+  readonly conversation?: string;
   /** The call's input as the gate saw it; null when it had none. */
   readonly args?: unknown;
   /** Why a call its setting allows asks a person anyway (a tool's own ask, tools.ts ToolEntry.asks): the gate's alone,

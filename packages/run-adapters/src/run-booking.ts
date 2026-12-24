@@ -34,7 +34,10 @@
 //   (the call's id is in the response, never on the request's records), so each of them counts as one. For the call,
 //   they are `stays`: held beside it, never waited on. It fits beside them or is refused now (a raise sends it), never
 //   admitted past the cap. It still waits on every other step, which settles without it (another session's requests
-//   included: pi's children, each booked before its own calls run).
+//   included: pi's children, each booked before its own calls run). Where the call says which of the session's
+//   conversations it runs in (`paid.within`: its own and each it descends from), only those conversations' requests and
+//   the main one's may be its parents: it waits on a sibling child's, unless that child has a call of its own waiting
+//   too (`calling`), before which its request may not settle either.
 // - A paid call whose own session has a request in flight goes ahead of the line's steps that are not such calls (after
 //   any that are, in the order they came): a step waiting for room may wait on that request, which cannot settle until
 //   the call is done, so behind it the call would wait on its own request too.
@@ -76,6 +79,9 @@ export interface RunBookingOptions {
   readonly identifyFlights?: boolean;
   /** Reports on this cap that must land before reading the sessions for an admission. */
   reports?: PendingCharges;
+  /** The conversations (`paid.within`) of each paid call asked for and not yet admitted or refused, one waiting behind
+   *  another in its own session's booking included. */
+  calling?: ReadonlySet<readonly string[]>;
   /** Whether the run has parked (a step refused for room it could not wait for, a paid call's refusal): a request waiting
    *  for room leaves the line refused in its own words, so nothing more is sent until a raise. */
   parked?(): boolean;
@@ -168,12 +174,15 @@ function lostRoutes(records: readonly SessionRecord[], turns: readonly number[],
  *  call whose own session had a request in flight as it came, which goes ahead of the steps that are not. */
 type Place = { wake?: () => void; under?: true };
 
+/** Whether a request of `conversation` (undefined: the main one) may be one a paid call in `within` runs under. */
+const mayBeOver = (within: readonly string[] | undefined, conversation: string | undefined): boolean => within === undefined || conversation === undefined || within.includes(conversation);
+
 /** `before`, asked about each request with the run's totals over `sessions` in place of its session's own; a refusal that
  *  waits is asked again once the room may be there (above). */
 export function runBooking(sessions: RunSessions, before: BeforeRequest, options: RunBookingOptions = {}): BeforeRequest {
   /** Admitted here and not yet answered, by session and turn, with when. One whose record never lands (its write refused,
    *  its process gone) stays held: the run's spend is never under-counted. */
-  const admitted = new Map<string, InFlight & { at: number; key: string }>();
+  const admitted = new Map<string, InFlight & { at: number; key: string; conversation?: string }>();
   let queue: Promise<unknown> = Promise.resolve();
   /** The requests waiting for room, in the order they came: only the first asks. */
   const line: Place[] = [];
@@ -241,14 +250,14 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       const now = Date.now();
       const settling = new Set<string>();
       const inFlight: InFlight[] = [];
-      const under = request.paid?.under;
-      for (const [id, { at, key, ...flight }] of admitted) {
+      const { under, within } = request.paid ?? {};
+      for (const [id, { at, key, conversation, ...flight }] of admitted) {
         if (flight.freeRequest && !recorded.has(id)) freeRequestsMade += 1;
         if (flight.localRequest && !recorded.has(id)) localRequestsMade += 1;
         // One that may never settle by itself (a hold-only step, an admission whose record never landed) stays: held, and
         // never waited on. So does, for a paid call, a request of the session it runs in: it may be the one that asked
         // for the call, which settles only once the call is done.
-        const stays = flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under);
+        const stays = flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under && (mayBeOver(within, conversation) || (conversation !== undefined && [...(options.calling ?? [])].some((chain) => chain.includes(conversation)))));
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
       }
@@ -262,6 +271,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         admitted.set(idOf(request.key, request.turn), {
           at: Date.now(),
           key: request.key,
+          ...(request.conversation === undefined ? {} : { conversation: request.conversation }),
           ...(options.identifyFlights ? {
             usageId: JSON.stringify([request.key, request.turn]),
             meter: request.paid ? paidMeter(request.paid.tool) : modelMeter(request.model, chargedBy),
@@ -335,7 +345,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
   const underOpen = async (request: Parameters<BeforeRequest>[0]): Promise<boolean> => {
     const under = request.paid?.under;
     if (under === undefined) return false;
-    const turns = [...admitted.values()].filter((flight) => flight.key === under).map((flight) => flight.turn);
+    const turns = [...admitted.values()].filter((flight) => flight.key === under && mayBeOver(request.paid?.within, flight.conversation)).map((flight) => flight.turn);
     if (turns.length === 0) return false;
     const answered = sessionSpendOf(await sessions.read(under)).answered;
     return turns.some((turn) => !answered.has(turn));
