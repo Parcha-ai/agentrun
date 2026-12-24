@@ -71,7 +71,11 @@ export function nextRolloutOrdinal(lines: readonly string[]): number | undefined
  *  Throws when the call does not dangle: an answered call is never rewritten. */
 export function settleCall(lines: readonly string[], callId: string, outcome: CallOutcome, now = Date.now()): string[] {
   if (!danglingCalls(lines).some((call) => call.callId === callId)) throw new Error(`Codex's rollout has no call ${callId} of the host's that it made and never got an output for`);
+  return [...lines, itemLine(lines, { type: 'function_call_output', call_id: callId, output: outcome.text }, now)];
+}
+
+/** The line that records `item` after the last of `lines`, as Codex records one of the model's history. */
+export function itemLine(lines: readonly string[], item: Record<string, unknown>, now = Date.now()): string {
   const ordinal = nextRolloutOrdinal(lines);
-  const output = JSON.stringify({ timestamp: new Date(now).toISOString(), ...(ordinal === undefined ? {} : { ordinal }), type: 'response_item', payload: { type: 'function_call_output', call_id: callId, output: outcome.text } });
-  return [...lines, output];
+  return JSON.stringify({ timestamp: new Date(now).toISOString(), ...(ordinal === undefined ? {} : { ordinal }), type: 'response_item', payload: item });
 }

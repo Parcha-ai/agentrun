@@ -1,0 +1,482 @@
+// The sub-agents Codex starts itself, each a thread of its own beside the session's. Written for AgentRun.
+//
+// A sub-agent's thread is kept as the main one is: its rollout mirrored line by line into the session's records and written
+// back before Codex starts again, its host tool calls through the same gate and effects under the model's own call ids, its
+// scripts read by a code mode of its own (code-mode.ts). This module holds what is one thread's; the harness routes to it.
+//  - `codex.child` records name each thread, the session's thread it belongs to and its file. A thread is known from the
+//    first thing Codex says of it, and nothing it asks is answered until its record is in the log.
+//  - A restart answers the calls each thread was cut in, from the log, before Codex starts. Codex starts none of them
+//    again: the main thread is told once which were cut and that it may go on with them.
+//  - A forked thread's file begins with its parent's history. The calls in it are the parent's: never answered or run here.
+import type { GateAnswer, GateCall } from '@parcha/agentrun-kernel';
+import type { RpcNotification } from './app-server.js';
+import { untilLogged } from './barrier.js';
+import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
+import { repairOutput } from './harness.js';
+import type { DriveContext, HostTool } from './host/kernel.js';
+import { type ExtrasBridge, type MachineTail, Mutex, type NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, toolBridges } from './host/process.js';
+import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout } from './rollout.js';
+import { NESTED_CALL } from './scripts.js';
+import { danglingCalls, itemLine, nextRolloutOrdinal, settleCall } from './transcript.js';
+
+/** The stream naming each sub-agent's thread: a `ChildRecord`, the last one of a thread wins. */
+export const CHILD_STREAM = 'codex.child';
+/** The turns of sub-agents the harness stopped (`stopped`), and those the main thread was told of (`told`). */
+const TURN_STREAM = 'codex.child-turn';
+/** How long a sub-agent's turn may take to end once interrupted. */
+const STOP_MS = 10_000;
+
+interface ChildRecord {
+  /** The session's thread it belongs to: a thread started in place of that one has none of it. */
+  root: string;
+  threadId: string;
+  path: string;
+  /** The thread that started it, when it is not the session's own. */
+  parent?: string;
+  /** Codex's name for it (`/root/tests/unit`). */
+  agentPath: string;
+}
+
+export interface Child {
+  readonly record: ChildRecord;
+  /** Its rollout as the log holds it. */
+  readonly lines: string[];
+  readonly logged: Set<string>;
+  readonly bridge: ExtrasBridge;
+  /** Its host tool calls, one at a time, beside every other thread's. */
+  readonly slot: Mutex;
+  readonly code: ReturnType<typeof codeMode>;
+  tail?: MachineTail;
+}
+
+export interface ChildrenDeps {
+  ctx: DriveContext;
+  machine: SessionMachine;
+  journal: NativeJournal;
+  tools: HostTool[];
+  gate?: (call: GateCall) => Promise<GateAnswer>;
+  budget?: ResultBudget;
+  /** The CODEX_HOMEs a rollout's path may be under. */
+  homes(): readonly string[];
+  rpc: CodeModeDeps['rpc'];
+  guard: CodeModeDeps['guard'];
+  waitMs(): number;
+  declined: string;
+  deadline: number;
+  /** The main thread's rollout read into the log: what started a sub-agent is there before anything the sub-agent does. */
+  main(): Promise<void>;
+  /** The calls of the main thread's rollout. */
+  logged(): ReadonlySet<string>;
+  /** A thread's rollout can no longer be kept: the drive stops, as it does on the main one's. */
+  broken(err: unknown): void;
+  /** A sub-agent's turn started or ended. */
+  changed(): void;
+  /** The code-mode host did not run a sub-agent's script: the session's turn fails, as for one of the main thread's. */
+  hostFailed(text: string): void;
+  /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item). */
+  searched(item: Record<string, any>, conversation: string): Promise<void>;
+  log(message: string, fields?: Record<string, unknown>): void;
+}
+
+/** What a sub-agent is called on the host's record: Codex's path for it, less the main thread's part. */
+const titleOf = (agentPath: string) => agentPath.replace(/^\/root\//, '');
+
+/** The message from one agent to another a rollout line records as read, by their paths. */
+function messageIn(raw: string): { from: string; to: string; at: string } | undefined {
+  const line = raw.includes('agent_message') ? parseLine(raw) : undefined;
+  return line?.type === 'response_item' && line.payload?.type === 'agent_message' ? { from: String(line.payload.author), to: String(line.payload.recipient), at: line.timestamp ?? '' } : undefined;
+}
+
+/** The last turn a rollout holds: its id, and how it ended, if it did. */
+function lastTurn(lines: readonly string[]): { id: string; ended?: 'completed' | 'aborted'; at: string } | undefined {
+  for (let i = lines.length - 1, ended: 'completed' | 'aborted' | undefined, at = ''; i >= 0; i--) {
+    const line = parseLine(lines[i]!);
+    if (line?.type !== 'event_msg') continue;
+    const type = line.payload?.type;
+    if (!ended && (type === 'task_complete' || type === 'turn_aborted')) {
+      ended = type === 'task_complete' ? 'completed' : 'aborted';
+      at = line.timestamp ?? '';
+    } else if (type === 'task_started') return { id: String(line.payload?.turn_id ?? i), ...(ended ? { ended } : {}), at };
+  }
+  return undefined;
+}
+
+/** `ctx` for the sub-agent `id`: its live events say whose they are. */
+export const childContext = (ctx: DriveContext, id: string): DriveContext => Object.create(ctx, { live: { value: (event: object) => ctx.live({ ...event, conversation: id }) } });
+
+export class Children {
+  private readonly all = new Map<string, Promise<Child>>();
+  private readonly known = new Map<string, Child>();
+  /** Each thread's turn that runs now. */
+  private readonly turns = new Map<string, string>();
+  /** What Codex says a thread was started by, and on: said in the thread's events. */
+  private readonly facts = new Map<string, { callId?: string; model?: string; effort?: string }>();
+  /** Each thread's events, in order, once the thread is known. */
+  private readonly said = new Map<string, Promise<void>>();
+  private root = '';
+  /** The threads whose turn ended and whose parent has not read its answer yet: Codex wakes the parent for it. */
+  private readonly unread = new Set<string>();
+  /** The threads whose running turn took such an answer: Codex writes that down before it asks the model with it. */
+  private readonly reading = new Set<string>();
+
+  constructor(private readonly deps: ChildrenDeps) {}
+
+  /** Whether a sub-agent's turn runs now. */
+  get running(): boolean {
+    return this.turns.size > 0;
+  }
+
+  /** Whether a sub-agent's answer still waits for its parent to read it, or the turn that reads it has not ended. */
+  get waking(): boolean {
+    return this.unread.size + this.reading.size > 0;
+  }
+
+  /** A line of the rollout of `thread`: a sub-agent's message it now has, or the end of its turn. */
+  readLine(line: string, thread = this.root): void {
+    if (this.reading.has(thread) && endsTurn(line)) this.reading.delete(thread);
+    if (this.unread.size === 0) return;
+    const message = messageIn(line);
+    for (const id of message ? this.unread : []) {
+      const path = this.known.get(id)?.record.agentPath;
+      if (path === message!.from && message!.to === path.slice(0, path.lastIndexOf('/')) && this.unread.delete(id)) this.reading.add(thread);
+    }
+  }
+
+  setRoot(threadId: string): void {
+    this.root = threadId;
+  }
+
+  /** The thread a message of app-server's is about, when it is a sub-agent's. */
+  of(params: Record<string, any> | undefined): string | undefined {
+    const id = params?.threadId ?? params?.conversationId ?? params?.thread?.id;
+    return typeof id === 'string' && id !== '' && this.root !== '' && id !== this.root ? id : undefined;
+  }
+
+  private make(record: ChildRecord, lines: string[]): Child {
+    const { deps } = this;
+    const id = record.threadId;
+    // Its calls carry whose they are, to the gate and on the live events.
+    const ctx = childContext(deps.ctx, id);
+    // What it reads is its own context's: no part of the main turn's budget.
+    const { turn: _turn, ...budget } = deps.budget ?? {};
+    const bridge = toolBridges(ctx, deps.tools, {
+      beforeNever: () => deps.journal.flush(),
+      ...(deps.gate ? { gate: (call: GateCall) => deps.gate!({ ...call, conversation: id }) } : {}),
+      ...(deps.budget ? { budget: budget as ResultBudget } : {}),
+      outsideTurn: (callId) => NESTED_CALL.test(callId),
+    }).fan;
+    const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
+    const child: Child = {
+      record,
+      lines,
+      logged,
+      bridge,
+      slot: new Mutex(),
+      code: codeMode({
+        ctx,
+        machine: deps.machine.thread!(id),
+        // Which script made a call is read thread by thread.
+        journal: { append: (stream, data) => void deps.journal.append(`${stream}:${id}`, data), flush: () => deps.journal.flush(), read: (stream) => deps.journal.read(`${stream}:${id}`) },
+        logged,
+        synced: () => this.saved(),
+        bridge,
+        log: deps.log,
+        lines,
+        rpc: deps.rpc,
+        guard: deps.guard,
+        threadId: () => id,
+        ...(deps.gate ? { gated: true } : {}),
+        waitMs: deps.waitMs,
+        declined: deps.declined,
+        ...(deps.budget ? { budget: budget as ResultBudget } : {}),
+        deadline: deps.deadline,
+        // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. A script in the
+        // history it was started with is its parent's, answered there (a restart's answer to one has no status either).
+        hostFailed: (text, exec) => {
+          const before = record.parent === undefined ? deps.logged() : this.known.get(record.parent)?.logged;
+          if (!text.includes(': aborted by user') && !before?.has(exec!)) deps.hostFailed(text);
+        },
+        // Its rollout may open with a script of its parent's, whose end it never holds: Codex's own bound on a quiet host serves.
+        timed: false,
+      }),
+    };
+    return child;
+  }
+
+  /** The sub-agents the log holds for the session's thread `root`, their unanswered calls answered (`settle`) or left for
+   *  the drive that takes the turn. True: calls were left. */
+  async restore(root: string, settle: boolean, parentLines: readonly string[]): Promise<boolean> {
+    const { ctx, journal } = this.deps;
+    this.root = root;
+    const records = new Map(journal.records<ChildRecord>(CHILD_STREAM).filter((r) => r.data.root === root).map((r) => [r.data.threadId, r.data] as const));
+    for (const record of records.values()) {
+      const lines = (await journal.read<string>(rolloutStream(record.threadId))).map((r) => r.data);
+      // One whose first line never reached the log did nothing the log holds: Codex has no thread to go on with.
+      if (!isSessionMeta(lines[0]) || !isRolloutPath(record.path, record.threadId)) continue;
+      const child = this.make(record, lines);
+      this.known.set(record.threadId, child);
+      this.all.set(record.threadId, Promise.resolve(child));
+    }
+    let left = false;
+    const since = recoveryNote(ctx.state())?.turn.since;
+    for (const child of this.known.values()) {
+      const { record, lines } = child;
+      const inherited = new Set((record.parent === undefined ? parentLines : (this.known.get(record.parent)?.lines ?? [])).flatMap((line) => callIdOf(line) ?? []));
+      const own = <T extends { callId: string }>(calls: readonly T[]) => calls.filter((call) => !inherited.has(call.callId));
+      if (!settle) {
+        left ||= own(danglingCalls(lines)).length > 0;
+        continue;
+      }
+      nextRolloutOrdinal(lines);
+      const keep = async (line: string) => {
+        lines.push(line);
+        // It is followed from after this line: a script it ends is read as ended here.
+        child.code.readLine(line);
+        journal.append(rolloutStream(record.threadId), line);
+        await journal.flush();
+      };
+      await resumeUnstartedCalls(ctx, child.bridge, own(danglingCalls(lines)), async (call, outcome) => keep(settleCall(lines, call.callId, outcome).at(-1)!));
+      const dangling = own(summarizeRollout(lines).dangling);
+      if (dangling.length > 0) {
+        const items: Record<string, unknown>[] = dangling.map((call) => ({ type: 'function_call_output', call_id: call.callId, output: repairOutput(ctx.state(), call) }));
+        await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined);
+        for (const item of items) await keep(itemLine(lines, item));
+      }
+      if (since !== undefined) await child.code.arm(since);
+    }
+    return left;
+  }
+
+  /** The restored rollouts, as files of CODEX_HOME. */
+  files(): { path: string; bytes: Uint8Array }[] {
+    return [...this.known.values()].map(({ record, lines }) => ({ path: record.path, bytes: new TextEncoder().encode(rolloutText(lines)) }));
+  }
+
+  /** Follow the restored rollouts from where they were written to. */
+  async follow(): Promise<void> {
+    for (const child of this.known.values()) await this.tail(child, new TextEncoder().encode(rolloutText(child.lines)).length);
+  }
+
+  private async tail(child: Child, offset: number): Promise<void> {
+    child.tail = await this.deps.machine.tail('codex-home', child.record.path, { offset, thread: child.record.threadId });
+  }
+
+  /** The sub-agent of thread `id`, its record in the log. */
+  get(id: string): Promise<Child> {
+    let child = this.all.get(id);
+    if (!child) {
+      child = this.learn(id);
+      this.all.set(id, child);
+      child.catch((err) => {
+        if (!this.deps.ctx.signal.aborted) this.deps.broken(err);
+      });
+    }
+    return child;
+  }
+
+  private async learn(id: string): Promise<Child> {
+    const { deps } = this;
+    const { thread } = (await deps.guard(deps.rpc().request('thread/read', { threadId: id }))) as { thread?: Record<string, any> };
+    const parent = String(thread?.parentThreadId ?? '');
+    const agentPath = String(thread?.source?.subAgent?.thread_spawn?.agent_path ?? '');
+    if (!parent || !agentPath) throw new Error('agentrun-harness-codex: a thread Codex started is no sub-agent of the session');
+    // Its parent first: every sub-agent of the session hangs from the session's own thread.
+    if (parent !== this.root) await this.get(parent);
+    const facts = this.facts.get(id);
+    this.facts.set(id, { ...facts, ...(facts?.model === undefined && typeof thread?.model === 'string' ? { model: thread.model } : {}) });
+    const record: ChildRecord = { root: this.root, threadId: id, path: rolloutPathIn(deps.homes(), String(thread?.path ?? ''), id), ...(parent === this.root ? {} : { parent }), agentPath };
+    deps.journal.append(CHILD_STREAM, record);
+    const child = this.make(record, []);
+    await this.tail(child, 0);
+    this.known.set(id, child);
+    await this.saved();
+    await deps.journal.flush();
+    return child;
+  }
+
+  /** `work` of a thread, after everything said of it before. */
+  private after(id: string, work: (child: Child) => unknown): Promise<void> {
+    const next = (this.said.get(id) ?? Promise.resolve()).then(async () => void (await work(await this.get(id)))).catch(() => {});
+    this.said.set(id, next);
+    return next;
+  }
+
+  private say(id: string, event: (child: Child) => object): Promise<void> {
+    return this.after(id, (child) => this.deps.ctx.live(event(child)));
+  }
+
+  private sayState(id: string, state: 'running' | 'idle' | 'unknown'): void {
+    void this.say(id, ({ record }) => ({ type: 'child', id, ...(record.parent ? { parent: record.parent } : {}), title: titleOf(record.agentPath), ...this.facts.get(id), state }));
+  }
+
+  /** Everything said of the sub-agents so far is on the live events. */
+  async settled(): Promise<void> {
+    await Promise.all(this.said.values());
+  }
+
+  /** What any thread's notification says of a sub-agent it started. */
+  started(n: RpcNotification): void {
+    const item = n.params?.item;
+    if (item?.type !== 'subAgentActivity' || item.kind !== 'started' || typeof item.agentThreadId !== 'string' || this.facts.get(item.agentThreadId)?.callId !== undefined) return;
+    const id = item.agentThreadId;
+    this.facts.set(id, { callId: String(item.id), ...(item.model ? { model: String(item.model) } : {}), ...(item.reasoningEffort ? { effort: String(item.reasoningEffort) } : {}) });
+    this.sayState(id, this.turns.has(id) || !this.known.has(id) ? 'running' : 'idle');
+  }
+
+  /** A notification of thread `id`'s own. */
+  note(id: string, n: RpcNotification): void {
+    const p = n.params ?? {};
+    if (n.method === 'turn/started') {
+      this.turns.set(id, String(p.turn?.id ?? ''));
+      this.sayState(id, 'running');
+      this.deps.changed();
+    } else if (n.method === 'turn/completed') {
+      this.turns.delete(id);
+      // An interrupted one has no answer, and wakes nothing.
+      if (p.turn?.status !== 'interrupted') this.unread.add(id);
+      this.sayState(id, 'idle');
+      this.deps.changed();
+    } else if (n.method === 'item/agentMessage/delta' && typeof p.delta === 'string') void this.say(id, () => ({ type: 'text', delta: p.delta, conversation: id }));
+    else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') void this.say(id, () => ({ type: 'text_end', conversation: id }));
+    else if (n.method === 'item/completed' && p.item?.type === 'webSearch' && p.item.id) void this.after(id, () => this.deps.searched(p.item, id));
+    this.started(n);
+  }
+
+  /** The thread's calls wait here until it is known and what it said before them is out. */
+  async ready(id: string): Promise<Child> {
+    const child = await this.get(id);
+    await this.said.get(id);
+    return child;
+  }
+
+  /** A call's own line is in the log, flushed (the main thread's barrier, on this thread's rollout). */
+  async barrier(child: Child, callId: string): Promise<boolean> {
+    const look = async () => {
+      await this.saved();
+      return child.logged.has(callId) || undefined;
+    };
+    if (!(await untilLogged(look, this.deps.waitMs(), this.deps.machine.signal))) return false;
+    await this.deps.journal.flush();
+    return true;
+  }
+
+  /** What Codex wrote to every thread's rollout since the last read, into the journal. */
+  mirror(): void {
+    for (const child of this.known.values()) this.read(child);
+  }
+
+  private read(child: Child): void {
+    if (!child.tail) return;
+    for (const line of child.tail.read()) {
+      if (!line) continue;
+      child.lines.push(line);
+      this.readLine(line, child.record.threadId);
+      this.deps.journal.append(rolloutStream(child.record.threadId), line);
+      const callId = callIdOf(line);
+      if (callId) child.logged.add(callId);
+    }
+  }
+
+  private async synced(child: Child): Promise<void> {
+    try {
+      await child.tail?.sync();
+      this.read(child);
+    } catch (err) {
+      if (!this.deps.machine.signal.aborted) this.deps.broken(err);
+      throw err;
+    }
+  }
+
+  /** Every thread's rollout read into the log, the main one's first: a sub-agent's call goes in only with what led to it. */
+  private async saved(): Promise<void> {
+    await this.deps.main();
+    await this.syncAll();
+  }
+
+  async syncAll(): Promise<void> {
+    for (const child of this.known.values()) await this.synced(child);
+  }
+
+  /** The rollout streams of the sub-agents. */
+  streams(): string[] {
+    return [...this.known.keys()].map(rolloutStream);
+  }
+
+  /** Interrupt every sub-agent's turn that runs and wait for its end: nothing of theirs runs, or asks the model, after. */
+  async stop(): Promise<void> {
+    const { deps } = this;
+    const until = Date.now() + STOP_MS;
+    const asked = new Set<string>();
+    while (this.running) {
+      for (const [threadId, turnId] of this.turns) {
+        if (asked.has(turnId)) continue;
+        asked.add(turnId);
+        deps.journal.append(TURN_STREAM, { threadId, turn: turnId, stopped: true });
+        await deps.guard(deps.rpc().request('turn/interrupt', { threadId, turnId })).catch((err) => {
+          if (deps.ctx.signal.aborted || deps.machine.signal.aborted) throw err;
+          deps.log('codex: a sub-agent could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) });
+        });
+      }
+      if (Date.now() >= until) throw new Error('agentrun-harness-codex: a sub-agent went on past its turn and could not be stopped');
+      await deps.guard(new Promise((resolve) => setTimeout(resolve, 50)));
+    }
+  }
+
+  /** The sub-agents' last turns that ended with the session and not by themselves, and those whose answer the main thread
+   *  has not read: what it is told once. */
+  private async owed(rootLines: readonly string[]): Promise<{ cut: Child[]; unread: Child[]; turns: Map<string, string> }> {
+    const marks = (await this.deps.journal.read<{ threadId: string; turn: string; stopped?: true; told?: true }>(TURN_STREAM)).map((r) => r.data);
+    const marked = (kind: 'stopped' | 'told', threadId: string, turn: string) => marks.some((m) => m[kind] && m.threadId === threadId && m.turn === turn);
+    // When the main thread last read a message of each.
+    const heard = new Map<string, string>();
+    for (const raw of rootLines) {
+      const message = messageIn(raw);
+      if (message) heard.set(message.from, message.at);
+    }
+    const out = { cut: [] as Child[], unread: [] as Child[], turns: new Map<string, string>() };
+    for (const child of this.known.values()) {
+      const { threadId, parent, agentPath } = child.record;
+      const turn = lastTurn(child.lines);
+      if (!turn || marked('told', threadId, turn.id)) continue;
+      if (!turn.ended || marked('stopped', threadId, turn.id)) out.cut.push(child);
+      else if (turn.ended === 'completed' && parent === undefined && (heard.get(agentPath) ?? '') < turn.at) out.unread.push(child);
+      else continue;
+      out.turns.set(threadId, turn.id);
+    }
+    return out;
+  }
+
+  /** Whether the main thread is to be told of a sub-agent's turn (tell). */
+  async owes(rootLines: readonly string[]): Promise<boolean> {
+    return (await this.owed(rootLines)).turns.size > 0;
+  }
+
+  /** Tell the main thread, once, which sub-agents were cut off and which finished unread. Codex starts none of them again
+   *  by itself; the main thread goes on with one as it would with any that rests. */
+  async tell(rootLines: readonly string[], synced: () => Promise<void>): Promise<void> {
+    const { deps } = this;
+    const { cut, unread, turns } = await this.owed(rootLines);
+    for (const child of cut) this.sayState(child.record.threadId, 'unknown');
+    if (turns.size === 0) return;
+    const names = (children: Child[]) => children.map((child) => child.record.agentPath).join(', ');
+    const text = [
+      ...(cut.length ? [`These sub-agents were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
+      ...(unread.length ? [`These sub-agents finished, and their last answer did not reach you: ${names(unread)}.`] : []),
+      'To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.',
+    ].join('\n');
+    await deps.guard(deps.rpc().request('thread/inject_items', { threadId: this.root, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }] }));
+    // In the log before it is recorded as told, so a crash between the two tells it again and never leaves it out.
+    await deps.guard(synced());
+    for (const [threadId, turn] of turns) deps.journal.append(TURN_STREAM, { threadId, turn, told: true });
+    await deps.guard(deps.journal.flush());
+  }
+
+  /** The session's turn ended: what a restart armed was for it alone. */
+  turnEnded(): void {
+    for (const child of this.known.values()) child.code.turnEnded();
+  }
+
+  close(): void {
+    for (const child of this.known.values()) child.tail?.close();
+  }
+}

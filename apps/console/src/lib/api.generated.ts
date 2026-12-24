@@ -757,6 +757,7 @@ export interface components {
     github_operator?: boolean;
     model_login?: boolean;
     model_login_move?: boolean;
+    model_login_generation?: boolean;
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
@@ -985,6 +986,11 @@ export interface components {
     model_key?: string;
     model_access?: {
       kind: "model_key";
+    } | {
+      kind: "host_login";
+      provider: "claude";
+      connection_id: string;
+      generation: number;
     };
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
@@ -1326,6 +1332,7 @@ export interface components {
       args_preview: string;
       summary?: string;
       asks_because?: string;
+      child?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
@@ -1989,6 +1996,7 @@ export interface components {
       args_preview: string;
       summary?: string;
       asks_because?: string;
+      child?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;

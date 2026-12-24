@@ -82,13 +82,16 @@ export type BeforeRequest = (request: {
    *  `hold`: a hold-only step, given back on a lost claim; `pending`: a step that may settle after its call returns, held
    *  and never waited on. A cut keeps the price unless the hold is an estimate (`pendingEstimate`).
    *  `ref`: the one booking it names; `under`: the model session
-   *  whose tool call it runs in, whose requests in flight it never waits on (ModelRequest.paid). */
-  paid?: { name: string; basis: string; ledgerId?: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; least?: { usd: number; basis: string } };
+   *  whose tool call it runs in, whose requests in flight it never waits on, but for those of conversations outside
+   *  `within` (ModelRequest.paid). */
+  paid?: { name: string; basis: string; ledgerId?: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; pendingEstimate?: true; ref?: string; under?: string; within?: readonly string[]; least?: { usd: number; basis: string } };
   /** A side call (ModelRequest.side): on another model than the session's (a client's), or the host's own (`host`). */
   side?: true;
   /** A request on the session's model that is no answer of the turn (ModelRequest.unanswered: a title, a summary, a
    *  child's): still the run's own to book, but no answer the host keeps its wrap-up's reserve back for. */
   unanswered?: true;
+  /** The conversation it is asked in (ModelRequest.conversation): what a run's booking waits on is told apart by it. */
+  conversation?: string;
   /** It carries the host's note (ModelRequest.noted), and its input measured without it (`inputTokensMaxWithoutNote`):
    *  a host that admits it only without the note says so (Admission.withoutNote). */
   noted?: true;
@@ -215,7 +218,7 @@ export type HoldShort = { model: string; boundTokens: number; billedTokens: numb
 
 /** What a paid request tells a host, beside its session's key and label. A `request_end` carries how its path saw the
  *  request end (`ended`, booking.ts), when the path said, and `holdShort` when it billed past its hold's bound. */
-export type ModelPortEvent = { type: "request_start"; turn: number; model: string; host?: string } | { type: "request_end"; turn: number; usage: ModelUsage; host?: string; ended?: Ended; holdShort?: HoldShort; noUsage?: NoUsage };
+export type ModelPortEvent = { type: "request_start"; turn: number; model: string; host?: string; conversation?: string } | { type: "request_end"; turn: number; usage: ModelUsage; host?: string; ended?: Ended; holdShort?: HoldShort; noUsage?: NoUsage };
 
 /** A model request booked with no usage reported (no cost of its own: cut, lost, stopped, or an answer that said none),
  *  as a request_end tells its host: its model, what it was booked at (`bookedUsd`, null when unknown), what was held for
@@ -794,7 +797,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   let keptStopped = false;
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
-  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, noted, inputTokensMaxWithoutNote, inputTokensAgain, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
+  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, host, route, signal }: ModelRequest): Promise<ModelTicket> => {
     let inputTokensMax = measured;
     const stopped = options.stopped?.(host === undefined ? {} : { host }) ?? failed;
     if (stopped) throw stopped;
@@ -804,22 +807,22 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // A host that makes the request wait for room (runBooking) lets it go at its client's abort or the booking's own stop.
     const halted = () => options.stopped?.(host === undefined ? {} : { host }) ?? failed ?? options.draining?.();
     const verdict = await options.beforeRequest?.({ ...node, model, turn: turns + 1, maxTurns: limit, ...(options.budgetUsd === undefined ? {} : { budgetUsd: options.budgetUsd }), spentUsd, inFlight: open.map((f) => ({ ...f })), inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }), ...(signal ? { signal } : {}), halted,
-      ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
+      ...(conversation === undefined ? {} : { conversation }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }), ...(outputShare === undefined ? {} : { outputShare }), ...(feeUsd === undefined ? {} : { feeUsd }), ...(paid ? { paid } : {}), ...(side ? { side } : {}), ...(unanswered ? { unanswered } : {}), ...(noted ? { noted,...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}), ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }), ...(host === undefined ? {} : { host }), ...(route === undefined ? {} : { route }) });
     if (verdict && "refuse" in verdict) throw end("refused", verdict.refuse, typeof verdict.code === "string" ? verdict.code : undefined);
     const turn = turns + 1;
     const reservation = verdict?.reservation;
     if (reservation) reservations.set(turn, reservation);
     // Before ticket delivery nothing can be sent. Late withdrawals consume the same reservation id once.
     try {
-      return await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid });
+      return await recordTicket(turn, verdict, { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation });
     } catch (error) {
       if (reservation) await settleReservation(turn, 0);
       throw error;
     }
   };
   const recordTicket = async (turn: number, verdict: Admitted | void,
-    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid }:
-      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid">,
+    { model, inputTokensMax, inputTokensMaxWithoutNote, noted, host, route, side, paid, conversation }:
+      Pick<ModelRequest, "model" | "inputTokensMax" | "inputTokensMaxWithoutNote" | "noted" | "host" | "route" | "side" | "paid" | "conversation">,
   ): Promise<ModelTicket> => {
     const reservation = verdict?.reservation;
     const hold = verdict && "holdUsd" in verdict ? heldFigure(verdict.holdUsd) : undefined;
@@ -891,7 +894,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     try {
       const request = pending.get(turn);
       if (request) request.started = true;
-      await emit({ type: "request_start", turn, model, ...(host === undefined ? {} : { host }) });
+      await emit({ type: "request_start", turn, model, ...(host === undefined ? {} : { host }), ...(conversation === undefined ? {} : { conversation }) });
     } catch (error) {
       await refuseUnsent(turn, host);
       throw error;

@@ -13,7 +13,7 @@ import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
@@ -24,6 +24,7 @@ import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
 import { type CodeModeHostJail, codeModeHostJailOf, heldBackEnv, hostJailFor, replaceableCodexWords, unjailedHostWords, walkBeyond } from "./host-jail.js";
 import { codexTarget, findCodex } from "./binary.js";
+import type { SubagentsOption } from "./config.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
@@ -95,6 +96,9 @@ export interface CodexAdapterOptions {
    *  Codex's config, the model proxy admits exactly the tool Codex then sends, and each search a response ran is added to
    *  its price at the model's per-call price (unknown for a model with no known search price). Default off. */
   webSearch?: CodexWebSearch;
+  /** Codex's own sub-agents (config.ts SubagentsOption), each told to the host as a conversation of its own (ChildEvent).
+   *  Default off: the model is offered none. */
+  subagents?: SubagentsOption;
   /** The most output tokens one request may ask for. Default 32 000. */
   maxOutputTokens?: number;
   /** The model's context window, in tokens: Codex is told it (`model_context_window`), and the host's bound on one tool
@@ -156,7 +160,16 @@ export interface CodexAttachSession extends AdapterSession {
 
 /** The adapter's event for a harness live event, if it has one: a tool's by the host's name for it (`hostName`). */
 function adapterEvent(event: unknown, hostName: (name: string) => string): AdapterEvent | undefined {
+  // A sub-agent's own (children.ts): its state as it is, and its text and calls with whose they are.
+  const conversation = (event as { conversation?: unknown }).conversation;
+  if (typeof conversation === "string") {
+    const { conversation: _whose, ...own } = event as Record<string, unknown>;
+    const mapped = adapterEvent(own, hostName);
+    return mapped && ({ ...mapped, conversation } as AdapterEvent);
+  }
   const e = event as { type?: string; delta?: unknown; name?: unknown; callId?: unknown; args?: unknown; isError?: unknown; result?: unknown; truncated?: unknown };
+  if (e?.type === "child") return event as ChildEvent;
+  if (e?.type === "text_end") return { type: "text_end" };
   if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta };
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
@@ -350,6 +363,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
         builtins: false,
+        ...(options.subagents ? { subagents: options.subagents } : {}),
         // Codex's bundled skills (imagegen, skill-installer, ...), which it writes under `$CODEX_HOME/skills/.system` at every
         // start, are off in every session, skills or not: the model is shown the host's skills and no others.
         // Codex's `<permissions instructions>` message is off too. It describes Codex's own sandbox ("`sandbox_mode` is
@@ -386,6 +400,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
             // (catalog.ts). A stand-in runs no Codex, so it has no catalog to read.
             ...(checked !== undefined ? { catalog: { command: checked, ...(options.log ? { log: options.log } : {}) } } : {}),
+            ...(options.subagents ? { subagents: true } : {}),
             ...(options.webSearch ? { webSearch: options.webSearch, ...(searchAllowed ? { searchAllowed } : {}) } : {}),
             proxy: {
               hooks: io.models,

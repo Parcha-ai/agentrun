@@ -74,7 +74,7 @@ import { outsideWorkspace } from "../workspace-scope.js";
 import { composioEnvKey, composioMadeKey, composioPerRun, recordedMade } from "../composio-made.js";
 import { sourceOf } from "../mcp-sources.js";
 import { mcpSourceKey } from "../store/mcp-record-keys.js";
-import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery } from "../composio-preset.js";
+import { COMPOSIO_OWNERS_USER_WORDS, composioRunQuery, composioServerId } from "../composio-preset.js";
 import { META_REASON, metaToolOf } from "../mcp-meta.js";
 import { resourceToolProblem } from "../mcp-resources.js";
 import { credentialInQuery, credentialInQueryWords, gatewayAddress, isGatewayPath, shownUrl } from "../mcp-probe.js";
@@ -202,7 +202,8 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   // Each server its tools name is read from its run's workspace's own row when it has one, else from the shared row of
   // that name (mcp-workspace.ts runMcp): a workspace's run never reads another's.
   const granted = [...new Set(given.grants.flatMap((name) => mcpServerOf(name) ?? []))];
-  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, await given.store.runs.workspace(given.claim.runId), granted) };
+  const workspace = await given.store.runs.workspace(given.claim.runId);
+  const options: McpClaimOptions = { ...given, store: await runMcp(given.store, workspace, granted) };
   /** The registry as stored, every row under its row key: what the owner saved is read here, never through the run's view. */
   const registry = given.store;
   const { store, claim, sealKey, signal } = options;
@@ -560,6 +561,11 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     if (!composioPerRun(row, await store.settings.get(composioMadeKey(name)))) return undefined;
     const given = await handed(name, row.url, "composio");
     if ("unopened" in given) return given;
+    // A shared server still serves a particular run's workspace. A replay or shadow keeps the original binding.
+    const { scope } = given.composio;
+    if (scope !== undefined && (scope.workspace !== workspace || scope.serverId !== composioServerId(row.url))) {
+      return { unopened: "this Composio binding was handed to a different workspace or server" };
+    }
     // Every server the owner saved, read from the registry as the start's check reads it (outside any workspace), never
     // from the run's view: there a shared one under the name of the run's workspace's own server is hidden behind it, and
     // its user is the owner's all the same.

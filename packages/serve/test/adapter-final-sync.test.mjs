@@ -205,8 +205,8 @@ test("a failed copy's note the store could not take at once is written again in 
   assert.equal(landed.read.folder_sync_failed?.reason, "failed");
 });
 
-test("a sync asked while the copy before the look-back runs waits for it; once the copy is past its deadline a sync fails at once, until the copy answers, and the final one waits its turn", async (t) => {
-  const { syncOf, finalGuarded, FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
+test("a sync asked while the copy before the look-back runs waits for it; past the first deadline too; once the copy was given up a sync fails at once, until the copy answers, and the final one waits its turn", async (t) => {
+  const { syncOf, finalGuarded, FINAL_SYNC_MAX_MS, FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
   const answers = [];
   const guarded = finalGuarded(syncOf({ folder: { sync: () => new Promise((resolve) => answers.push(() => resolve({ ok: true, value: { put: 0, mkdir: 0 } }))) } }));
   const turns = async () => { for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve)); };
@@ -230,12 +230,12 @@ test("a sync asked while the copy before the look-back runs waits for it; once t
     let waited;
     void guarded.sync().then((synced) => (waited = synced));
     await turns();
-    t.mock.timers.tick(FINAL_SYNC_MS - 1);
+    t.mock.timers.tick(FINAL_SYNC_MS + 1);
     await turns();
-    assert.equal(waited, undefined);
-    t.mock.timers.tick(1);
+    assert.equal(waited, undefined, "a copy that may still move is waited for past the first deadline");
+    guarded.left();
     await turns();
-    assert.equal(waited.ok, false, "refused at the copy's deadline");
+    assert.equal(waited.ok, false, "refused once its hook gave the copy up");
     assert.equal((await guarded.sync()).ok, false, "and at once from then on");
     assert.equal(answers.length, 3, "none queued behind it");
     assert.equal(guarded.made(), false, "the final one is still to come");
@@ -251,6 +251,17 @@ test("a sync asked while the copy before the look-back runs waits for it; once t
     await turns();
     answers[4]();
     assert.equal((await after).ok, true);
+    // One nobody gives up is refused at the most a copy has.
+    void guarded.copy();
+    let bounded;
+    void guarded.sync().then((synced) => (bounded = synced));
+    await turns();
+    t.mock.timers.tick(FINAL_SYNC_MAX_MS - 1);
+    await turns();
+    assert.equal(bounded, undefined);
+    t.mock.timers.tick(1);
+    await turns();
+    assert.equal(bounded.ok, false);
   } finally {
     t.mock.timers.reset();
   }

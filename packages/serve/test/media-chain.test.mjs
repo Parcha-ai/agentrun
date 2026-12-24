@@ -730,7 +730,7 @@ for (const [why, catalog, submit, kind, sends] of [
     const f = named({ catalog, submit });
     await assert.rejects(f.claim(staged), (error) => {
       assert.equal(error.reason?.kind, kind, error.message);
-      // A refused submit is free for this call only: calls before it keep their charges.
+      // A refused submit is free for this call only: calls before it may still be charged.
       if (kind === "model_unserved") assert.match(error.message, /No job was made and nothing was charged for this call\./);
       return true;
     });

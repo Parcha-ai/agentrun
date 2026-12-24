@@ -17,7 +17,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { type CallStartData, KINDS, type TurnRecordData } from "./journal-kinds.js";
+import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
 import type { Staged } from "../store/store.js";
@@ -421,7 +421,7 @@ export async function entriesOf(journal: Journal, conversationId: ConversationId
 }
 
 /** The entries of the run's agent conversations, in log order: its root's and each one a task of the run owns (a
- *  subagent's: runner/subagent.ts), never the loop's own session records. What a run's end reads its metrics and cost
+ *  subagent's: runner/subagent.ts) or a CLI harness started itself (KINDS.child), never the loop's own session records. What a run's end reads its metrics and cost
  *  from, so a child's requests count as the run's. */
 export async function agentEntriesOf(journal: Journal, context: Context): Promise<EntryRecord[]> {
   const ids: ConversationId[] = [];
@@ -432,7 +432,13 @@ export async function agentEntriesOf(journal: Journal, context: Context): Promis
     cursor = page.next;
   }
   const out: EntryRecord[] = [];
-  for (const id of ids) out.push(...(await entriesOf(journal, id, context)));
+  for (const id of ids) {
+    const entries = await entriesOf(journal, id, context);
+    out.push(...entries);
+    if (Number(id) !== Number(ROOT_CONVERSATION_ID)) continue;
+    const children = new Set(entries.flatMap((entry) => (entry.kind === KINDS.child ? [(entry.data as unknown as ChildData).conversation] : [])));
+    for (const child of children) out.push(...(await entriesOf(journal, child as unknown as ConversationId, context)));
+  }
   return out.sort((a, b) => Number(a.id) - Number(b.id));
 }
 
