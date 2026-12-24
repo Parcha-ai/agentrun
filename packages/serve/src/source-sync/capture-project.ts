@@ -174,12 +174,17 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     if (entry.type === "directory") requiredDirs.add(path);
     for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) requiredDirs.add(path.slice(0, at));
   }
-  // Restore the original directory modes too, even if a run removed or replaced an ancestor.
+  // Ordinary parents keep their current permissions. Only a missing or replaced parent
+  // needs the baseline mode when we recreate it for a pinned descendant.
+  const parentModes = new Map<string, number>();
+  for (const row of before) {
+    if (row.type === "directory" && requiredDirs.has(row.path)) parentModes.set(row.path, row.mode);
+  }
   const pinnedDirs = new Set<string>();
   for (const entry of baseline.entries) {
     const path = sourcePath(baseline, entry);
     if (entry.type === "directory" && path !== undefined && requiredDirs.has(path) && !automatic(path)) {
-      pinned.push(entry);
+      pinned.push({ ...entry, mode: parentModes.get(path) ?? entry.mode });
       pinnedDirs.add(path);
     }
   }

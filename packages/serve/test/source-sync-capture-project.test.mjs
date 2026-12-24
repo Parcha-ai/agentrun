@@ -156,6 +156,25 @@ for (const external of [false, true]) test(`checkpoint keeps hook removal applie
   assert.equal(snapshot.transforms.length, 1, "original source provenance stays immutable");
 });
 
+test("an existing parent keeps its tightened permissions while its instructions stay pinned", async t => {
+  const { root, work } = await fixture(t, "local"), before = baseline();
+  const original = Buffer.from("owner instructions\n"), sha256 = digest(original);
+  before.blobs[sha256] = original.toString("base64");
+  before.entries.push(
+    { path: "project/docs", type: "directory", role: "project", mode: 0o755, bytes: 0 },
+    { path: "project/docs/AGENTS.md", type: "file", role: "project", mode: 0o644, bytes: original.length, sha256 },
+  );
+  before.digest = sourceSnapshotDigest(before);
+  await current(work);
+  await work.write("docs/AGENTS.md", "task edit");
+  await work.write("docs/result.txt", "private output");
+  await chmod(join(root, "docs"), 0o700);
+  const after = await captureProject({ workspace: work, baseline: before, exclude });
+  assert.equal(after.entries.find(entry => entry.path === "project/docs")?.mode, 0o700);
+  assert.deepEqual(bytesOf(after, "project/docs/AGENTS.md"), original);
+  assert.equal(bytesOf(after, "project/docs/result.txt").toString(), "private output");
+});
+
 for (const backend of ["local", "archil"]) test(`${backend}: checkpoint takes automatic configuration only from the pinned source, even after moves`, async t => {
   const { work } = await fixture(t, backend), before = baseline();
   const original = Buffer.from("owner settings\n"), sha256 = digest(original);
