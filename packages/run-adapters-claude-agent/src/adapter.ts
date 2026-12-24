@@ -25,7 +25,7 @@ import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, LoginRestart,
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
-import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
+import { type ClaudeAgentLogin, type ClaudeLoginToken, loginByToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
 import { CLAUDE_AGENT_SDK_INSTALL, CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION, installedVersion } from "./versions.js";
 export { CLAUDE_AGENT_CLI_SKILL_NAMES } from "./cli-names.js";
@@ -503,6 +503,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
         ...(io.cwd ? { cwd: io.cwd } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
+        ...(options.log ? { log: options.log } : {}),
+        ...(login && loginByToken(login) && login.egress ? { egress: login.egress } : {}),
         // On a login, no proxy: the CLI calls Anthropic itself.
         ...(provider ? { proxy: {
           hooks: capCuts.hooks,
