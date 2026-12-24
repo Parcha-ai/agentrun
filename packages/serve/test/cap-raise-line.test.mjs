@@ -3,20 +3,38 @@
 // is a loopback stand-in; the rows count the model requests made after the message and what the run was charged.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agent, call, client, cookieOf, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { hookServer } from "./trigger-support.mjs";
+
+const { mintSecret } = await import("../dist/standard-webhooks.js");
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
-const LINE = /The cap was raised to \$[0-9.]+; continue the task\./g;
+const LINE = /The cap was raised to \$[0-9.]+; (?:continue the task|go on from the last message)\./g;
+const ON_FROM_THE_MESSAGE = /The cap was raised to \$5; go on from the last message\./;
 const KEY = `not-a-secret-${"raise-line-key"}`;
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 
 /** A run of `harness` paused at its cap after one booked request (a call to a tool no one has), with the runner in the
  *  test's hands. `hold` keeps the next model request unanswered until it is released. */
-async function paused(t, harness, during) {
+/** The run's journal records, oldest first, on SQLite or Postgres. */
+async function journalRows(data, runId) {
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"), { readOnly: true });
+  try {
+    return (await db.all("SELECT record FROM pi_entries WHERE run_id = ? ORDER BY id", runId)).map((row) => JSON.parse(String(row.record)));
+  } finally {
+    await db.close();
+  }
+}
+
+/** With `checked`, the server has the message check on (message-check.ts): `hook` is its host, which allows all. */
+async function paused(t, harness, during, cap = 0.2, checked = false) {
+  const hook = checked ? await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ verdict: "allow" }))) : undefined;
+  const checking = hook ? { launchHook: { url: hook.url, secret: mintSecret() }, messageCheck: true, accounts: true, openSetup: true } : {};
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, ["AGENTRUN_SERVE_HARNESSES"]);
   let gate;
@@ -37,9 +55,9 @@ async function paused(t, harness, during) {
   const posts = () => gw.requests.filter((request) => request.method === "POST");
   t.after(() => gw.close());
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "10,20" }, NAMES);
-  const server = await serve(t, { faux: undefined, runner: false });
+  const server = await serve(t, { faux: undefined, runner: false, ...checking });
   let runner;
-  const up = async () => void (runner = await startInProcessRunner(server.data, { faux: undefined }));
+  const up = async () => void (runner = await startInProcessRunner(server.data, { faux: undefined, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation } }));
   const down = async () => { await runner?.(); runner = undefined; };
   const lost = [];
   const frozen = [];
@@ -77,7 +95,7 @@ async function paused(t, harness, during) {
   });
   t.after(down);
   await up();
-  const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: 0.2 }));
+  const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: cap }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const message = (runId, content, more = {}) => server.api("POST", `/runs/${runId}/messages`, { content, model_key: KEY, ...more });
   let working;
@@ -124,6 +142,12 @@ async function paused(t, harness, during) {
       gate = held;
       return held;
     },
+    server,
+    hook,
+    /** The data of the journal's budget entries, oldest first. */
+    pauses: async () => (await journalRows(server.data, runId)).filter((entry) => entry.kind === KINDS.budget).map((entry) => entry.data),
+    /** How many entries the run's journal holds. */
+    entries: async () => (await journalRows(server.data, runId)).length,
     raise: (usd = 5) => server.api("PATCH", `/runs/${runId}`, { max_cost_usd: usd }),
     message: (content, more) => message(runId, content, more),
     async send(content, more = {}) {
@@ -155,6 +179,13 @@ async function onlyTheMessage(at, { requests, spent, lines = 0, words }) {
   assert.match(at.posts().at(-1).raw, words);
   // One request at the stand-in's usage (19,900 in, 10 out at $10 and $20 a million).
   assert.ok(Math.abs(run.cost.usd - spent - 0.1992) < 1e-4, `${spent} -> ${run.cost.usd}`);
+}
+
+/** The timeline's rows of the person's words are `words`, once each: the server's line is never one of them. */
+async function personRows(at, words) {
+  const { body } = await at.server.api("GET", `/runs/${at.runId}/timeline`);
+  const said = (body.data ?? body.rows).filter((row) => row.kind === "user_message").map((row) => row.summary);
+  assert.deepEqual(said.map((summary) => words.find((each) => summary.includes(each)) ?? summary), words);
 }
 
 const rows = {
@@ -204,11 +235,27 @@ const rows = {
     assert.equal((await at.raise()).status, 200);
     assert.deepEqual(await refusal(), [409, "budget_reached"]);
   },
+  "d4: a turn at work with no message after it: the line says to continue the task": async (at) => {
+    assert.equal((await at.raise()).status, 200);
+    await at.settle(at.asked + 1);
+    assert.match(at.posts().at(-1).raw, /The cap was raised to \$5; continue the task\./);
+  },
+  "row 3: paused before the first request, raise: the task goes once, the line after it points at it": async (at) => {
+    assert.equal(at.asked, 0);
+    assert.equal((await at.raise()).status, 200);
+    const run = await at.settle(1);
+    assert.deepEqual([run.status, at.lines()], ["completed", 1], JSON.stringify(run));
+    at.lineFollows("Remember the word heron.");
+    assert.match(at.posts()[0].raw, ON_FROM_THE_MESSAGE);
+    await personRows(at, ["Remember the word heron."]);
+  },
   "e: a message the run took while it worked, then the pause, then a raise: the line follows it": async (at) => {
     assert.equal((await at.raise()).status, 200);
     const run = await at.settle(at.asked + 1);
     assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 1, 1], JSON.stringify(run));
     at.lineFollows("Call it off.");
+    assert.match(at.posts().at(-1).raw, ON_FROM_THE_MESSAGE);
+    await personRows(at, ["Remember the word heron.", "Call it off."]);
   },
   "e2: the same as e, the runner closed at the pause and another taking the raise: the message is still answered": async (at) => {
     await at.down();
@@ -240,6 +287,140 @@ const rows = {
     assert.equal((await at.raise(6)).status, 200);
     await at.up();
     await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "NO LOOP: a message to a run stopped at its cap takes one claim back to the cap, then nothing for a minute": async (at) => {
+    await at.stop();
+    const row = async () => at.server.store.runs.get(at.runId);
+    const before = (await row()).epoch;
+    await at.send("Call it off.");
+    await at.until(async () => (await at.read()).pending?.kind === "budget" && (await at.state()) === "parked", "back at the cap");
+    const parked = await at.entries();
+    await new Promise((resolve) => setTimeout(resolve, 60_000));
+    // One claim moves the run's epoch twice, as it is taken and as it is given back; the minute moves it no further.
+    const now = await row();
+    assert.deepEqual([now.state, now.epoch - before, at.posts().length], ["parked", 2, at.asked]);
+    assert.equal(await at.entries(), parked, "nothing more on the journal");
+    const { body } = await at.server.api("GET", `/runs/${at.runId}/timeline`);
+    const shown = (body.data ?? body.rows).map((each) => each.summary);
+    assert.deepEqual(shown.filter((summary) => /at the run's cap|to raise the cap/.test(summary)), ["Paused at the run's cap", "Waiting for you to raise the cap"], "no new pause row");
+    const sent = (await at.server.store.commands(at.runId, 0)).filter((command) => command.kind === "steer");
+    assert.deepEqual(sent.map((command) => [command.takenAt, command.refused]), [[null, null]]);
+    assert.equal((await at.raise()).status, 200);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "HELD TWICE: two messages wait on one repeated pause, and the raise runs both, once each, in their order": async (at) => {
+    await at.stop();
+    await at.down();
+    await at.send("First of the two.");
+    await at.send("Second of the two.");
+    await at.up();
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    const [first, again] = await at.pauses();
+    assert.deepEqual([(await at.pauses()).length, again, at.posts().length], [2, { ...first, again: true }, at.asked]);
+    const run = await at.read();
+    assert.deepEqual([run.status, run.pending.kind, run.pending.cap_usd], ["input_required", "budget", 0.2]);
+    assert.equal((await at.raise()).status, 200);
+    const done = await at.settle(at.asked + 1);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    assert.deepEqual([done.status, at.lines()], ["completed", 0], JSON.stringify(done));
+    const raw = at.posts().at(-1).raw;
+    const found = ["First of the two.", "Second of the two."].map((words) => [raw.split(words).length - 1, raw.indexOf(words)]);
+    assert.ok(found[0][0] === 1 && found[1][0] === 1 && found[0][1] < found[1][1], `${JSON.stringify(found)} ${at.posts().length - at.asked}`);
+  },
+  "LOST AT THE REPEAT: a runner lost at the repeated pause leaves one, and the raise runs the message alone": async (at) => {
+    await at.stop();
+    await at.down();
+    await at.send("Call it off.");
+    await at.upToDie(KINDS.budget);
+    await at.up();
+    await new Promise((resolve) => setTimeout(resolve, 8_000));
+    assert.deepEqual([(await at.pauses()).length, at.posts().length, await at.state()], [2, at.asked, "parked"]);
+    assert.equal((await at.raise()).status, 200);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "SMALL CAP: a message naming a cap still too small waits, and the next good raise runs it once": async (at) => {
+    await at.stop();
+    await at.send("Call it off.", { max_cost_usd: 0.21 });
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    const run = await at.read();
+    assert.deepEqual([run.pending.kind, run.pending.cap_usd, (await at.pauses())[1].pending.cap_usd, at.posts().length], ["budget", 0.21, 0.21, at.asked]);
+    assert.equal((await at.raise()).status, 409, "a message set the cap: a raise names what it read");
+    const raised = await at.server.api("PATCH", `/runs/${at.runId}`, { max_cost_usd: 5, after_message_id: run.after_message_id });
+    assert.equal(raised.status, 200, JSON.stringify(raised.body));
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "GOOD CAP: a message naming a cap that is room enough runs at once, with no line": async (at) => {
+    await at.stop();
+    await at.send("Call it off.", { max_cost_usd: 5 });
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+    assert.equal((await at.pauses()).length, 1);
+  },
+  "b2: one message placed before the pause and one waiting: the waiting one opens the turn, both once, no line": async (at) => {
+    await at.stop();
+    await at.send("Waiting words.");
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    assert.equal((await at.raise()).status, 200);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Waiting words\./ });
+    const raw = at.posts().at(-1).raw;
+    assert.deepEqual([raw.split("Call it off.").length - 1, raw.split("Waiting words.").length - 1], [1, 1]);
+    assert.ok(raw.indexOf("Call it off.") < raw.indexOf("Waiting words."), raw);
+  },
+  "c: a waiting message a Stop withdrew is as if it never came": async (at) => {
+    await at.stop();
+    await at.send("Withdrawn words.");
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    await at.stop();
+    await at.until(async () => (await at.read()).refused_messages?.length === 1, "named as not run");
+    assert.deepEqual((await at.read()).refused_messages.map((each) => each.code), ["withdrawn_by_stop"]);
+    assert.equal((await at.raise()).status, 409);
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.equal(at.posts().length, at.asked);
+    await at.send("Later words.");
+    await at.until(async () => (await at.state()) === "parked", "back at the cap");
+    assert.equal((await at.raise()).status, 200);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Later words\./ });
+    assert.ok(!at.posts().at(-1).raw.includes("Withdrawn words."));
+  },
+  "d5: a cancel while the message waits: named as not run once, never started": async (at) => {
+    await at.stop();
+    await at.send("Never run.");
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    const cancelled = await at.server.api("POST", `/runs/${at.runId}/cancel`, {});
+    assert.ok([200, 202].includes(cancelled.status), JSON.stringify(cancelled.body));
+    await at.until(async () => (await at.read()).status === "cancelled", "cancelled");
+    assert.equal((await at.raise()).status, 409);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const run = await at.read();
+    assert.deepEqual([run.status, run.pending, run.refused_messages.length, at.posts().length], ["cancelled", null, 1, at.asked], JSON.stringify(run));
+  },
+  "CHECKED: a person's message that waits was put to the message check once, before any model saw it": async (at) => {
+    await at.stop();
+    const origin = `http://127.0.0.1:${at.server.port}`;
+    const setup = await call(at.server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "not-a-secret" } });
+    const key = await client(at.server.baseUrl, null)("POST", "/settings/api-keys", { name: "member" }, { origin, cookie: cookieOf(setup) });
+    assert.equal(key.status, 201, JSON.stringify(key.body));
+    const sent = await client(at.server.baseUrl, key.body.api_key)("POST", `/runs/${at.runId}/messages`, { content: "Call it off.", model_key: KEY });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const checks = () => at.hook.got.filter(({ sent: asked }) => asked.kind === "message_check").map(({ sent: asked }) => asked.text);
+    assert.deepEqual([checks(), at.posts().length], [["Call it off."], at.asked]);
+    await at.until(async () => (await at.pauses()).length === 2 && (await at.state()) === "parked", "back at the cap");
+    assert.equal((await at.raise()).status, 200);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+    assert.deepEqual(checks(), ["Call it off."]);
+  },
+  "LOOKUP: the untaken message is found by its key and what it named": async (at) => {
+    await at.stop();
+    const path = `/runs/${at.runId}/messages`;
+    const body = { content: "Call it off.", model_key: KEY, after_message_id: (await at.read()).after_message_id ?? null };
+    const sent = await at.server.api("POST", path, body, { "idempotency-key": "held" });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await at.until(async () => (await at.read()).pending?.kind === "budget" && (await at.state()) === "parked", "back at the cap");
+    const [command] = (await at.server.store.commands(at.runId, 0)).filter((each) => each.kind === "steer");
+    assert.equal(command.takenAt, null);
+    const found = await at.server.api("POST", path, { ...body, model_key: undefined, resolve_only: true }, { "idempotency-key": "held" });
+    assert.deepEqual([found.status, found.body], [202, sent.body]);
   },
   "d: pause, raise, no message: the run goes on by itself, the line once": async (at) => {
     assert.equal((await at.raise()).status, 200);
@@ -279,6 +460,6 @@ const rows = {
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
   for (const [name, row] of Object.entries(rows)) {
-    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^e2?:/.test(name) ? "Call it off." : undefined)));
+    test(`${harness} ${name}`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => row(await paused(t, harness, /^(e2?|b2):/.test(name) ? "Call it off." : undefined, name.startsWith("row 3:") ? 0.001 : undefined, name.startsWith("CHECKED"))));
   }
 }

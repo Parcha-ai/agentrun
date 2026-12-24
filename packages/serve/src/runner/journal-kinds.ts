@@ -296,6 +296,8 @@ export interface BudgetData {
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
    *  run's pause. */
   readonly node?: string | null;
+  /** The pause a stopped run's message put back, unraised: the run's history shows the first one's row, never a second. */
+  readonly again?: true;
 }
 
 /** A sub-agent of a CLI harness's own on the run's record (KINDS.child): the harness's id for it, the run's conversation

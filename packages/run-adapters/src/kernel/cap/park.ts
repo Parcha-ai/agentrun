@@ -79,8 +79,9 @@ export function checkRaise(state: RaiseState, raiseUsd: number): RaiseCheck {
   return state.pause === undefined ? { raised: true, resumes: false } : { raised: true, resumes: true, pause: state.pause };
 }
 
-/** The follow-up a raised parked run goes on with: the server's words, never the person's. */
-export const followUpOf = (capUsd: number): { text: string; author: "server"; reason: "cap_raised" } => ({ text: `The cap was raised to ${money(capUsd)}; continue the task.`, author: "server", reason: "cap_raised" });
+/** The follow-up a raised parked run goes on with: the server's words, never the person's. `unread`: the session holds a
+ *  person's message no model request has carried yet, so the line points at it. */
+export const followUpOf = (capUsd: number, unread = false): { text: string; author: "server"; reason: "cap_raised" } => ({ text: `The cap was raised to ${money(capUsd)}; ${unread ? "go on from the last message" : "continue the task"}.`, author: "server", reason: "cap_raised" });
 
 /** Raise commands taken together (in id order, by the claim that wakes the run): each checked against the state the ones
  *  before it left; the run resumes once, at the latest cap, with one follow-up. */
