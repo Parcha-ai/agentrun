@@ -203,18 +203,15 @@ async function waitsUnderTooSmall(at) {
 /** A raise to `usd` sent while the claim's put-back pause is being written: after its look at the cap, before the park. */
 async function raiseInThePark(at, usd) {
   await at.stop(), await at.down(), await at.send("Call it off.");
-  let reached, release;
-  const [writing, released] = [new Promise((resolve) => (reached = resolve)), new Promise((resolve) => (release = resolve))];
+  let reached, release; const [writing, released] = [new Promise((resolve) => (reached = resolve)), new Promise((resolve) => (release = resolve))];
   await at.up((opened) => {
     const journalOf = opened.journal.bind(opened);
-    opened.journal = (claim) => {
-      const journal = journalOf(claim), commit = journal.commit.bind(journal);
+    opened.journal = (claim) => { const journal = journalOf(claim), commit = journal.commit.bind(journal);
       journal.commit = async (batches, ...rest) => (JSON.stringify(batches).includes(`"kind":"${KINDS.budget}"`) && (reached(), await released), commit(batches, ...rest));
       return journal;
     };
   });
-  await writing;
-  assert.equal((await at.raise(usd)).status, 200);
+  await writing, assert.equal((await at.raise(usd)).status, 200);
   await new Promise((resolve) => setTimeout(resolve, 3_000)), release();
 }
 

@@ -1065,6 +1065,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let raiseWaiting: Command[] | undefined;
   /** The `reopen` such a message opens the turn by: sent as the line is, over the paused turn a session still reads open. */
   let raiseOpens: object | undefined;
+  let raiseLanding: Promise<void> | undefined;
   /** A grade's feedback round this claim closes (runner/feedback-round.ts): the run opened again on a grade's words (its
    *  steer, taken with a FEEDBACK entry and never sent as a turn), or a claim that finds such an entry with no end after it.
    *  The agent is asked no turn of the job's: the run goes to its end-of-run step, whose compile, when one is due, is told
@@ -1279,7 +1280,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (named !== undefined && limits && keyOf) raising.keyUsd = keyOf(limits);
       raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: raising.state.pause } };
     }
-    if (!raising.resuming) await takeRaises();
+    if (!raising.resuming) await (raiseLanding = takeRaises());
     return { taken: true };
   };
 
@@ -3498,6 +3499,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             pausing = true;
             return await parkAtCap(harness, root, gate, { ...heldAtCap, pending: { ...heldAtCap.pending, cap_usd: cap }, again: true }, "cap");
           }
+          await raiseLanding; // the turn's first request is judged under a raise still being written here
         }
         /** A waiting message opened this claim's turn, so no line of the server's does. */
         let openedByMessage = false;
