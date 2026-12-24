@@ -268,7 +268,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
-        const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
+        let now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (question !== undefined && (mark === undefined || now.questionAskedAt !== question || now.ambiguousQuestion)) {
@@ -284,6 +284,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           // The row first: a view read after it is no older than the stop the write is fenced on.
           const row = (await store.runs.get(run.id))!;
           setCap = await messageCapOf(store, row, await readView(req, run.id) as Record<string, any>, capTo as number);
+          // Taken again: the message is written as what the run is where its cap was checked. One that stopped since `now`
+          // was read waits on no approval to deny. Of the checks above, a cap goes with expect_mode follow_up alone.
+          now = await needRun(run.id);
+          if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         }
         return message(store, now, content, {
           ...(setCap ? { setCap, beside } : {}),

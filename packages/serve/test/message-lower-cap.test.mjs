@@ -9,6 +9,7 @@ import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-
 import { runEntries } from "../dist/store-reads/journal.js";
 import { message } from "../dist/runs-over-store.js";
 import { CapFenced, lastMessageId, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { openStore } from "../dist/store/index.js";
 import { refuseMovedOn } from "../dist/store/sqlite/run-patch.js";
 import { queue, stores } from "./runner-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -200,6 +201,67 @@ test("a lower cap sent before a stop's end is written is answered retry, and tak
   const sent = await at.send(runId, body, headers);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   assert.equal((await at.read(runId)).cost.cap_usd, body.max_cost_usd);
+});
+
+/** A run waiting on a person's approval of its first tool call. `hold.next`, once set, is awaited by a message before it
+ *  reads which message is the newest: after its first read of the run and before its cap is checked. */
+async function waitingOnApproval(t) {
+  const hold = {};
+  const at = await behindGateway(t, {
+    definition: { tools: ["web_fetch"], tool_settings: { web_fetch: { permission: "ask" } }, place: { mode: "runner" } },
+    gateway: { call: () => (at.posts().length === 1 ? { name: "web_fetch", input: { url: "https://example.com/" } } : undefined) },
+    server: {
+      // An approval needs someone who can give it.
+      accounts: true, openSetup: true,
+      openStore: async (config) => {
+        const store = await openStore(config);
+        const commands = store.commands.bind(store);
+        store.commands = async (...args) => {
+          const held = hold.next;
+          if (held && new Error().stack.includes("refuseSuperseded")) {
+            hold.next = undefined;
+            await held();
+          }
+          return commands(...args);
+        };
+        return store;
+      },
+    },
+  });
+  const runId = await at.start();
+  const run = await at.settle(runId);
+  assert.equal(run.pending?.kind, "approval", JSON.stringify(run));
+  const body = { content: "Go on under this.", max_cost_usd: run.cost.usd + 0.5, after_message_id: run.after_message_id ?? null };
+  return { ...at, hold, runId, body };
+}
+
+test("a run that stops while a message lowering its cap is being taken gets the message as a stopped run, with no approval denied", { timeout: 200_000 }, async (t) => {
+  const at = await waitingOnApproval(t);
+  let held = false;
+  at.hold.next = async () => {
+    held = true;
+    assert.ok((await at.api("POST", `/runs/${at.runId}/stop`, {})).status < 300);
+    for (let tries = 0; (await at.store.runs.get(at.runId)).state !== "stopped" && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  };
+  const sent = await at.send(at.runId, at.body);
+  assert.ok(held, "the stop landed between the message's two reads");
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.equal(sent.body.mode, "follow_up", JSON.stringify(sent.body));
+  const done = await at.settle(at.runId);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  assert.equal(done.cost.cap_usd, at.body.max_cost_usd);
+  const written = await at.store.commands(at.runId, 0);
+  assert.equal(written.filter((row) => row.kind === "deny").length, 0, JSON.stringify(written));
+  assert.equal(written.filter((row) => row.body?.message_id === sent.body.message_id).length, 1, JSON.stringify(written));
+});
+
+test("a run still waiting on its approval takes no cap with a message, and writes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await waitingOnApproval(t);
+  const before = (await at.store.commands(at.runId, 0)).length;
+  const sent = await at.send(at.runId, at.body);
+  assert.deepEqual([sent.status, sent.body.error?.code], [409, "not_continuable"], JSON.stringify(sent.body));
+  assert.equal((await at.store.commands(at.runId, 0)).length, before, "nothing written");
+  assert.equal((await at.read(at.runId)).pending?.kind, "approval");
 });
 
 test("a spend that is not final takes no cap", async () => {
