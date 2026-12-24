@@ -1008,7 +1008,7 @@ gives the three busiest functions with their callers. It opens no port, and its 
 never a value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
 A runner says the same in `runner_stall_profile`, with the steps its runs had open before the hold. When the hold is
-still going after the profile, the worker thread writes the line itself, marked `still_held=1` with `held_ms` so far. A
+still going after the profile, the worker thread writes the line itself after a line break, marked `still_held=1` with `held_ms` so far. A
 supervisor that kills a runner over a stale heartbeat still gets the line. A hold in one native call, which the profiler
 can't sample, is written as `profile=unanswered`, on Linux with where the kernel has the thread: `thread_state`,
 `thread_wait` (the kernel function it waits in) and `thread_syscall` (the system call's number). That's one line per hold,

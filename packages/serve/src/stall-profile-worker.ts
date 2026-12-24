@@ -16,12 +16,14 @@ const { beat, afterMs, forMs, everyMs, heldFd } = watch;
 
 /** The line of a hold still under way written to `heldFd` at once, whole, then handed to the held thread for its log
  *  exporter, which it reaches once its loop comes back: true when it was written. A stream with no room (EAGAIN: its
- *  reader is behind) is tried again until it has some, for as long as the hold goes on: the line is wanted most then. */
+ *  reader is behind) is tried again until it has some, for as long as the hold goes on: the line is wanted most then.
+ *  It begins with a line break: the stream may have stopped in the middle of the held thread's own line, which no write
+ *  here can tell, so an empty line before it is the most it adds. */
 async function said(own: Record<string, string | number>, heldMs: number, stillHeld: () => boolean): Promise<boolean> {
   if (heldFd === undefined) return false;
   const line = heldLine(watch, own, heldMs);
-  let left = Buffer.from(`${line}\n`);
-  for (let begun = false, full = false; left.length; ) {
+  let left = Buffer.from(`\n${line}\n`);
+  for (let begun = false; left.length; ) {
     try {
       const wrote = writeSync(heldFd, left);
       if (wrote > 0) begun = true;
@@ -31,8 +33,6 @@ async function said(own: Record<string, string | number>, heldMs: number, stillH
       if ((error as NodeJS.ErrnoException).code !== "EAGAIN") return false;
       // The loop is back before any of it was written: the thread says the hold itself. One begun is written to its end.
       if (!begun && !stillHeld()) return false;
-      // The stream may have stopped in the middle of the held thread's own line: this one then starts on a line of its own.
-      if (!begun && !full) (full = true), (left = Buffer.from(`\n${line}\n`));
       await sleep(LOOK_MS);
     }
   }

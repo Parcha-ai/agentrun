@@ -74,10 +74,12 @@ test("a line cut to the cap counts UTF-8 bytes, cut at a character", () => {
   assert.equal(bytesAtMost("short level=warn", HELD_LINE_MAX), "short level=warn");
 });
 
-test("a line the worker wrote while the loop was held goes to the log exporter once the loop is back, and to no stream again", { timeout: 60_000 }, async (t) => {
+test("a line the worker wrote while the loop was held starts on a line of its own after one cut short, goes to the log exporter once the loop is back, and to no stream again", { timeout: 60_000 }, async (t) => {
   const file = join(mkdtempSync(join(tmpdir(), "held-line-")), "out.log");
   const fd = openSync(file, "a");
   t.after(() => closeSync(fd));
+  // The stream stopped in the middle of the thread's own line, with room for more.
+  writeSync(fd, "a line cut short");
   const written = [];
   const shipped = [];
   const watch = startStallProfile({ write: (line) => written.push(line), shipped: (line) => shipped.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000, event: "runner_stall_profile", fields: { runner: "pod-1-r1" }, heldFd: fd });
@@ -86,7 +88,8 @@ test("a line the worker wrote while the loop was held goes to the log exporter o
   const text = "a long tool result ".repeat(2_000);
   for (const end = performance.now() + 3_000; performance.now() < end; ) JSON.stringify([...text].reverse());
   for (const end = Date.now() + 5_000; !shipped.length && Date.now() < end; ) await sleep(50);
-  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+  const [cut, ...lines] = readFileSync(file, "utf8").split("\n").filter(Boolean);
+  assert.equal(cut, "a line cut short");
   assert.equal(lines.length, 1, JSON.stringify(lines));
   assert.match(lines[0], / still_held=1 held_ms=\d+ level=warn$/);
   assert.deepEqual(shipped, lines, "the same line, exported");
