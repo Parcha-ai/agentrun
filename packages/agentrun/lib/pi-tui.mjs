@@ -68,9 +68,10 @@ const HELP = [
 
 /** A tool result's content as a person reads it. pi ends one with its own notes (a call that was stopped, an output cut
  *  short) as a last text part, in the tags its model reads: `<harness>`, one `[severity] words` line each, `</harness>`.
- *  That part alone becomes its words; a tool's own output, tags in it or not, stays as it is. */
-export function plainNotes(content) {
-  const last = Array.isArray(content) ? content.at(-1) : undefined;
+ *  That part alone becomes its words; a tool's own output, tags in it or not, stays as it is. So does the only part of
+ *  a call that worked: it is the tool's output (a file that holds just such lines). */
+export function plainNotes(content, isError) {
+  const last = Array.isArray(content) && (isError || content.length > 1) ? content.at(-1) : undefined;
   const notes = last?.type === "text" && typeof last.text === "string" ? /^<harness>\n(\[(?:error|warn(?:ing)?|info)\](?=\s)[^]*)\n<\/harness>$/.exec(last.text)?.[1] : undefined;
   if (notes === undefined) return content;
   const text = notes.replace(/^\[(?:error|warn(?:ing)?|info)\](?: |$)/gm, "");
@@ -473,7 +474,7 @@ export class PiScreen {
         return;
       }
       case "toolResult": {
-        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content) });
+        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
         this.tools.delete(message.toolCallId);
         return;
       }
@@ -512,7 +513,7 @@ export class PiScreen {
         return this.ui.requestRender();
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
-        tool.updateResult({ ...event.result, content: plainNotes(event.result?.content), isError: event.isError, durationMs: event.durationMs });
+        tool.updateResult({ ...event.result, content: plainNotes(event.result?.content, event.isError), isError: event.isError, durationMs: event.durationMs });
         this.tools.delete(event.toolCallId);
         return this.ui.requestRender();
       }
