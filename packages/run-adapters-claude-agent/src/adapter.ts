@@ -12,11 +12,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { AGENT_TOOLS, type SubagentsOption } from "./children.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
@@ -25,7 +26,7 @@ import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, LoginRestart,
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
-import type { ClaudeAgentLogin, ClaudeLoginToken } from "./login.js";
+import { type ClaudeAgentLogin, type ClaudeLoginToken, loginByToken } from "./login.js";
 import type { ToolServerModules } from "./host/tool-server.js";
 import { CLAUDE_AGENT_SDK_INSTALL, CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION, installedVersion } from "./versions.js";
 export { CLAUDE_AGENT_CLI_SKILL_NAMES } from "./cli-names.js";
@@ -168,6 +169,9 @@ export interface ClaudeAgentAdapterOptions {
   /** With `webSearch`: the input tokens a search request may read in beyond its body, added to its input bound, so a cap
    *  can hold it (`inputTokensMax`). Absent, a search request has no input bound. */
   webSearchAllowance?: number;
+  /** Claude Code's own sub-agents, within these limits of the CLI's own: each a conversation of its own, whose requests
+   *  and calls the host is told as its own. Default none: the model is offered no tool for them. Needs `model`'s route. */
+  subagents?: SubagentsOption;
   /** Diagnostics. */
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /**
@@ -409,7 +413,7 @@ class CallsInFlight {
 
 /** The bridge's tool for a host tool (bridgeTool). The host hears of the call (`tool_start`) once its intent is in the
  *  session's records, and of its end only once the outcome is (the live `tool_end` the tool bridge sends after the effect). */
-function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls: CallsInFlight): KernelTool {
+function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls: CallsInFlight, conversation?: string): KernelTool {
   return bridgeTool(tool, {
     start: ({ callId, args }) => {
       // In flight, and past the pause's check, before the host hears of it: a pause the host starts on this tool_start
@@ -419,7 +423,7 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
       if (!tool.nests) calls.begin(callId);
       // A guard: a call begun during a pause is not run; the bridge's per-drive mutex keeps it unreachable while calls are serial, and its test lands with the fan-out PR.
       if (calls.draining) throw new Error(`${tool.name} was not run: the session is pausing`);
-      io.onEvent({ type: "tool_start", callId, name: tool.name, args });
+      io.onEvent({ type: "tool_start", callId, name: tool.name, args, ...(conversation === undefined ? {} : { conversation }) });
     },
     imageProblems: (images) => toolImageProblems(tool.name, images, maxImageBytes),
   });
@@ -447,6 +451,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`agentrun-harness-claude: ${skillsWrong.join("; ")}`);
   const { provider, login } = options;
+  if (options.subagents && login) throw new Error("agentrun-harness-claude: sub-agents need the host's model route, which books each one's requests");
   if (!provider === !login) throw new Error("agentrun-harness-claude: give the adapter a provider or a login, not both and not neither");
   const headersWrong = hostHeaderProblems(provider?.headers);
   if (headersWrong.length) throw new Error(`agentrun-harness-claude: provider.headers: ${headersWrong.join("; ")}`);
@@ -495,7 +500,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const contextWindow = spec.contextWindow ?? options.contextWindow;
       const budget = windowBudget(contextWindow, spec.system);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
-      const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
+      const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
       const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
@@ -503,6 +508,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
         ...(io.cwd ? { cwd: io.cwd } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
+        ...(options.log ? { log: options.log } : {}),
+        ...(login && loginByToken(login) && login.egress ? { egress: login.egress } : {}),
         // On a login, no proxy: the CLI calls Anthropic itself.
         ...(provider ? { proxy: {
           hooks: capCuts.hooks,
@@ -512,6 +519,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           ...(webSearch ? { webSearch: true, ...(options.webSearchAllowance !== undefined ? { webSearchAllowance: options.webSearchAllowance } : {}) } : {}),
           // What the CLI sends with its own tool search on, which the harness turns on as this does (claudeToolSearch).
           ...(claudeToolSearch(tools.map((t) => t.name), spec.deferCatalog) === "true" ? { toolSearch: true } : {}),
+          ...(options.subagents ? { subagents: true } : {}),
           ...(options.price ? { price: options.price } : {}),
           ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
           ...(provider.auth ? { auth: provider.auth } : {}),
@@ -556,6 +564,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         tools: tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls)),
         ...(spec.deferCatalog === undefined ? {} : { deferCatalog: spec.deferCatalog }),
         ...budget,
+        ...(options.subagents ? { subagents: { ...options.subagents, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
         builtins: false,
         // Off by name too, besides tools: []: the pinned CLI's tools that neither the harness's allowlist nor its off list
         // decide (test/tool-off.test.mjs pins the CLI's whole tool set against these lists), but WebSearch when it is on.
@@ -594,23 +603,29 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       /** What the provider last said of the person's plan in the turn in flight. */
       let planLimit: PlanLimit | undefined;
       const live = (event: unknown) => {
-        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown; limit?: unknown };
+        const e = event as { type?: string; delta?: unknown; callId?: unknown; name?: unknown; isError?: unknown; result?: unknown; truncated?: unknown; args?: unknown; reason?: unknown; ids?: unknown; builtin?: unknown; conversation?: unknown; limit?: unknown };
+        // Whose it is, when it is a sub-agent's (children.ts).
+        const whose = typeof e?.conversation === "string" ? { conversation: e.conversation } : {};
+        if (e?.type === "child") {
+          io.onEvent(event as ChildEvent);
+          hub?.child(event as ChildEvent);
+        }
         if (e?.type === "plan_limit") planLimit = e.limit as PlanLimit;
-        if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta });
+        if (e?.type === "text" && typeof e.delta === "string") io.onEvent({ type: "text", delta: e.delta, ...whose });
         // A call of the CLI's own (BuiltinCalls says so), its intent in the session's records: on the host's record at its
         // start, under the host's name for it, after what the model said before it, and ended with its end and what it
         // returned, as Codex's own calls are (SessionIO.ownCalls). The host's tools, on this stream too, say theirs through
         // the bridge, whatever their names.
         if (e?.type === "tool_start" && e.builtin === true && typeof e.callId === "string" && typeof e.name === "string" && io.ownCalls && !own.has(e.callId)) {
           own.add(e.callId);
-          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {});
+          void io.ownCalls.opened(e.callId, facts.nativeTools?.[e.name] ?? e.name, e.args ?? {}, whose.conversation);
         }
         if (e?.type === "tool_end" && typeof e.callId === "string" && own.has(e.callId)) {
           own.delete(e.callId);
           void io.ownCalls?.ended(e.callId, typeof e.result === "string" ? e.result : "", e.isError === true);
         }
         // The model's message ended inside the turn (the CLI resumes a cut answer itself): what it said so far is one message.
-        if (e?.type === "text_end") io.onEvent({ type: "text_end" });
+        if (e?.type === "text_end") io.onEvent({ type: "text_end", ...whose });
         // The CLI took these submissions (its transcript holds the message that carried them): a steer reached the model.
         if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string") });
         // The harness handed these submissions to the CLI: a steer() waiting on one returns. Not the host's to hear.
@@ -619,7 +634,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // hear the call ended, with the text recorded.
         if (e?.type === "tool_end" && typeof e.callId === "string" && typeof e.name === "string") {
           calls.end(e.callId);
-          io.onEvent({ type: "tool_end", callId: e.callId, name: e.name, isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) });
+          io.onEvent({ type: "tool_end", callId: e.callId, name: e.name, isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}), ...whose });
         }
         // A call the CLI refused itself (a tool the session doesn't have): shown as a call that failed, by the name the
         // model gave. The CLI's transcript, mirrored to the store, keeps the refusal.

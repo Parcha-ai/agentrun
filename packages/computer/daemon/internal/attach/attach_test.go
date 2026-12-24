@@ -59,6 +59,9 @@ type server struct {
 	dials   atomic.Int32
 	mu      sync.Mutex
 	closes  []int
+	// named are the header lines of every upgrade's answer; a silent one, by its dial's number, is taken and never answered.
+	named  []string
+	silent map[int]bool
 }
 
 func (s *server) start() *httptest.Server {
@@ -66,6 +69,10 @@ func (s *server) start() *httptest.Server {
 		n := int(s.dials.Add(1)) - 1
 		if n >= len(s.sockets) {
 			http.Error(w, "no more", http.StatusServiceUnavailable)
+			return
+		}
+		if s.silent[n] {
+			<-req.Context().Done()
 			return
 		}
 		if status := s.sockets[n](nil, nil); status != 0 {
@@ -87,7 +94,7 @@ func (s *server) start() *httptest.Server {
 					return
 				}
 			}
-		})(w, req)
+		}, s.named...)(w, req)
 	})
 	srv := httptest.NewServer(ours(refuse))
 	s.t.Cleanup(srv.Close)
@@ -272,6 +279,83 @@ func TestTheRedialDelayDoublesToAMinuteLessUpToAFifth(t *testing.T) {
 	}
 	if d := RedialDelay(1000); d > time.Minute || d < 48*time.Second {
 		t.Fatalf("attempt 1000 waits %s", d)
+	}
+}
+
+func TestTheServersLongestWaitIsTakenFrom1To60SecondsAlone(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"10": 10 * time.Second, "1": time.Second, "60": time.Minute,
+		"": 0, "0": 0, "-5": 0, "61": 0, "3600": 0, "99999999999999999999": 0, "10s": 0, "1.5": 0, "ten": 0, "10, 20": 0,
+	} {
+		if got := redialMaxOf(http.Header{redialMaxHeader: {value}}); got != want {
+			t.Errorf("%q bounds the wait by %s, want %s", value, got, want)
+		}
+	}
+	if got := redialMaxOf(http.Header{}); got != 0 {
+		t.Errorf("an answer without the header bounds the wait by %s", got)
+	}
+}
+
+func TestAWaitOverTheServersLongestIsThatLessUpToAFifthAtRandom(t *testing.T) {
+	waits := map[time.Duration]bool{}
+	for range 200 {
+		for attempt := range 12 {
+			d := atMost(RedialDelay(attempt), 10*time.Second)
+			if d > 10*time.Second || (attempt >= 4 && d < 8*time.Second) {
+				t.Fatalf("attempt %d waits %s", attempt, d)
+			}
+			if attempt == 11 {
+				waits[d] = true
+			}
+		}
+	}
+	if len(waits) < 100 {
+		t.Fatalf("200 machines wait %d different times: they return together", len(waits))
+	}
+	if d := atMost(time.Minute, 0); d != time.Minute {
+		t.Fatalf("with no longest wait named, a minute's wait is %s", d)
+	}
+}
+
+// waitsOf runs attach with waits of a minute against a server whose answers name named, until it is refused for good, and
+// gives how long that took: refusals after the first socket are waited for at the bound it named.
+func waitsOf(t *testing.T, s *server, stopAfter time.Duration) (int, time.Duration, string) {
+	srv := s.start()
+	out := &lines{}
+	ctx, cancel := context.WithTimeout(context.Background(), stopAfter)
+	defer cancel()
+	cfg := Config{URL: wsURL(srv), Token: testToken, Socket: fakeInit(t), Steady: time.Minute, Delay: func(int) time.Duration { return time.Minute }}
+	cfg.Options = testOptions()
+	cfg.MaxMessage = 1 << 20
+	began := time.Now()
+	code := Run(ctx, cfg, log.New(out, "", 0))
+	took := time.Since(began)
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	return code, took, out.b.String()
+}
+
+func TestTheServersLongestWaitHoldsWhileItIsAwayAndA401StillEndsIt(t *testing.T) {
+	s := &server{t: t, named: []string{"Agentrun-Redial-Max: 1"}, sockets: []func(net.Conn, *bufio.Reader) int{greetThenClose(t, CloseGoingAway), refuse(http.StatusBadGateway), refuse(http.StatusServiceUnavailable), refuse(http.StatusUnauthorized)}}
+	code, took, log := waitsOf(t, s, 30*time.Second)
+	if code != ExitUnauthorized || s.dials.Load() != 4 || took < 3*800*time.Millisecond {
+		t.Fatalf("exit %d after %d dials in %s, want %d after 4, three waits of about 1 s: %s", code, s.dials.Load(), took, ExitUnauthorized, log)
+	}
+}
+
+func TestAServerThatNamesNoLongestWaitLeavesTheWaitsAsTheyAre(t *testing.T) {
+	s := &server{t: t, sockets: []func(net.Conn, *bufio.Reader) int{greetThenClose(t, CloseGoingAway), refuse(http.StatusUnauthorized)}}
+	code, _, log := waitsOf(t, s, 3*time.Second)
+	if code != ExitStopped || s.dials.Load() != 1 || !strings.Contains(log, "again in 1m0s") {
+		t.Fatalf("exit %d after %d dials: %s", code, s.dials.Load(), log)
+	}
+}
+
+func TestADialNobodyAnswersTakesNoLongerThanTheServersLongestWait(t *testing.T) {
+	s := &server{t: t, named: []string{"Agentrun-Redial-Max: 1"}, silent: map[int]bool{1: true}, sockets: []func(net.Conn, *bufio.Reader) int{greetThenClose(t, CloseGoingAway), nil, refuse(http.StatusUnauthorized)}}
+	code, took, log := waitsOf(t, s, 25*time.Second)
+	if code != ExitUnauthorized || s.dials.Load() != 3 || took > 20*time.Second {
+		t.Fatalf("exit %d after %d dials in %s, want %d after 3, the silent one given up after 1 s: %s", code, s.dials.Load(), took, ExitUnauthorized, log)
 	}
 }
 

@@ -29,11 +29,13 @@ import { backgroundWatched, exitCodeOf } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { CLAUDE_CLI, runAttachCliOf } from "../attach-clis.js";
+import { CLAUDE_CLI, followsRecord, runAttachCliOf } from "../attach-clis.js";
+import { type PiAttachHub, piAttachHub } from "./adapters/pi-attach.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
 import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
+import { claimSubagents, harnessSubagents } from "../subagents-setting.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
@@ -90,13 +92,14 @@ import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin } from "./host-model-login.js";
-import { endedOnModelLogin, withHostModelLogin } from "../model-access.js";
+import { loginEgressOf, missetEgress } from "./login-egress.js";
+import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { agentEntriesOf, entriesOf } from "./loop.js";
-import { KINDS, toolCalls } from "./journal-kinds.js";
+import { KINDS, toolCalls, loweringOf } from "./journal-kinds.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
@@ -122,6 +125,7 @@ import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { bindDirectWeb } from "../web-run.js";
 import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
+import { monidSaveOf } from "./monid-files.js";
 import { besideBuiltInWeb, builtInWebOn, pinLessLeftOut, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
@@ -534,11 +538,14 @@ const computerLines = new WeakMap<Claim, ReturnType<typeof onceNotice>>();
 /** The claim's model login its host supplies, asked of its runner (held.ts modelLogin) from this process alone: a run's
  *  own process, a user of its own (claimRefusal refused it anywhere else). A runner that reached here with its seal key
  *  holds the claim itself, where its private key would sit beside every other run's secrets: refused, never asked. */
-function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "testModelLoginBaseUrl">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
+function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLoginBaseUrl">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
   const seam = deps.sealKey === undefined ? runnerSeam() : undefined;
   if (!seam) throw new ClaimRefused("This run is on a model login its host supplies, which only a run's own process asks for and opens, and this claim runs in its runner.", { failure: "harness_signin" });
+  // Read again here, where the CLI starts: a value the claim's check never saw starts none.
+  const egress = loginEgressOf(deps.env ?? {}, access.egress);
+  if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
   const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
-  return deps.testModelLoginBaseUrl ? { ...login, testBaseUrl: deps.testModelLoginBaseUrl } : login;
+  return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
 }
 
 /**
@@ -970,7 +977,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
   // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
   // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
-  const built = await entry.adapter(env, { zone, redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
+  // a login its host supplies (model-access.ts).
+  const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
+  const built = await entry.adapter(env, { zone, ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -1010,9 +1020,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       options: {
         // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
         // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
-        // Claude Code's TUI refuses a `!command` itself: its screen takes none.
-        ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : {}),
-        ...(attachCli !== CLAUDE_CLI && tools.shell === "computer" && granted.includes("bash")
+        // Claude Code's TUI refuses a `!command` itself, and so do the commands behind Grok Build's and Muse Code's: their screens take none.
+        ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : followsRecord(attachCli) ? { screen: "pi" as const } : {}),
+        ...(attachCli !== CLAUDE_CLI && !followsRecord(attachCli) && tools.shell === "computer" && granted.includes("bash")
           ? {
               shell: computerShell(tools.hands, tools.cwd, async (command) => {
                 const callId = `user-shell-${randomUUID()}`;
@@ -1060,9 +1070,16 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       io.signal.addEventListener("abort", () => void tiers.close(), { once: true });
       // A client's stop is the session's interrupt of its turn: the turn ends interrupted, and the run holds for its clients.
       let closeFront: (() => Promise<void>) | undefined;
+      let hub: PiAttachHub | undefined;
       try {
+        // Grok Build's session and Muse Code's have no attach point of their own: their clients follow the run's record.
+        if (attached && followsRecord(attachCli)) {
+          hub = await piAttachHub(await run.harness.root(context), context, undefined, { model: chosen.model.modelId });
+          Object.assign(session, { attach: hub.attach, background: hub.background });
+        }
         closeFront = attached && attachable(session) ? await openFront(session, () => session.interrupt()) : undefined;
       } catch (error) {
+        await hub?.close().catch(() => undefined);
         await tiers.close().catch(() => undefined);
         await session.close().catch(() => undefined);
         throw error;
@@ -1074,11 +1091,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         turnEnd: async () => {
           const end = await turnEnd();
           // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
-          // mid-turn, its code first.
-          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && endedOnModelLogin(end.error)) ? { ...end, error: `${name}: ${end.error}` } : end;
+          // mid-turn, and its CLI's held network, their code first.
+          return end.error && end.error !== PLAN_LIMIT_WORDS && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
         },
         close: async () => {
           await closeFront?.();
+          await hub?.close().catch(() => undefined);
           await close();
           await tiers.close();
         },
@@ -1135,6 +1153,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
+        lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
@@ -1177,7 +1196,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     throw new Error("Protected direct tool route is unavailable.");
   }
   const monid = monidWhereHeld(visibleMonid, { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}),
-    ...(deps.sealKey ? { check: { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store: deps.store, sealKey: deps.sealKey!, data: deps.data, media: { env: deps.env } }), redact: held } } : {}) });
+    ...(deps.sealKey ? { check: { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store: deps.store, sealKey: deps.sealKey!, data: deps.data, media: { env: deps.env } }), redact: held } } : {}),
+    save: monidSaveOf(claimed, fakes?.web, deps.saveSlots) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, held)) });
   // A run whose web_search is the harness's own search (ownSearchRuns: native on its plane, Claude's WebSearch, Codex's
   // live search) is not handed the host's web_search beside it.
@@ -1380,6 +1400,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(direct !== undefined && { recoverDirectCuts: (steps, paid) => recoverDirectCuts(direct, paid, steps) }),
     // The run's own model key: a command row opens it again before the next model request (a message's new key).
     ...(runKey ? { modelKey: runKey } : {}),
+    ...(launch.onModelKeySpent === "wait" ? { waitsOnSpentKey: true as const } : {}),
     // The run's end-of-run step, when it learns (the spec's, preferred over the loop's deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
     ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),

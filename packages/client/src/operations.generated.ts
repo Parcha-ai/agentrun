@@ -603,6 +603,7 @@ export type RunSummary = {
     args_preview: string;
     summary?: string;
     asks_because?: string;
+    child?: string;
     requested_at: string;
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
@@ -646,6 +647,10 @@ export type RunSummary = {
       used_percent?: number;
       resets_at?: string;
     };
+  } | {
+    kind: "model_key_spent";
+    said: string;
+    at: string;
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -964,6 +969,7 @@ export type Run = {
   github?: "operator";
   egress?: "open";
   cap_pricing?: "expected";
+  on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
   waiting?: {
@@ -976,6 +982,7 @@ export type Run = {
     allowance: "none" | "short" | null;
     calls: number;
   }>;
+  after_message_id?: string | null;
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message: string;
@@ -1064,6 +1071,7 @@ export type Run = {
     args_preview: string;
     summary?: string;
     asks_because?: string;
+    child?: string;
     requested_at: string;
     price?: number | "not metered" | "priced by usage";
     destructive?: true;
@@ -1107,6 +1115,10 @@ export type Run = {
       used_percent?: number;
       resets_at?: string;
     };
+  } | {
+    kind: "model_key_spent";
+    said: string;
+    at: string;
   } | null;
   imported_from?: {
     source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -1321,6 +1333,7 @@ export type RunCreateInline = {
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
+  on_model_key_spent?: "wait" | "fail";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1383,6 +1396,8 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  max_cost_usd?: number;
+  after_message_id?: string | null;
   question_asked_at?: string;
   follow_up_after?: string;
   resolve_only?: true;
@@ -1392,6 +1407,11 @@ export type MessageCreate = {
   model_key?: string;
   model_access?: {
     kind: "model_key";
+  } | {
+    kind: "host_login";
+    provider: "claude";
+    connection_id: string;
+    generation: number;
   };
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
@@ -1411,6 +1431,7 @@ export type MessageResult = {
   status: RunStatus;
   state: RunState;
   poll_after_ms: number;
+  max_cost_usd?: number;
 };
 
 export type RunCreate = {
@@ -1457,6 +1478,7 @@ export type RunCreate = {
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
+  on_model_key_spent?: "wait" | "fail";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1924,6 +1946,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
@@ -1933,6 +1956,7 @@ export type Features = {
   github_operator?: boolean;
   model_login?: boolean;
   model_login_move?: boolean;
+  model_login_generation?: boolean;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
@@ -7182,6 +7206,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  after_message_id?: string | null;
   ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {

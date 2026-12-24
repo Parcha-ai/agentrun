@@ -517,6 +517,27 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
   });
 }
 
+// The operator's list of harnesses that may run their own sub-agents (subagents-setting.ts SUBAGENTS_HARNESSES_ENV) starts
+// empty: a claim then hands the adapter none, though a run asks for them. The entry here records what its adapter is handed.
+for (const [listed, launch, handed] of [
+  [undefined, {}, undefined],
+  ["", { subagents: { enabled: true } }, undefined],
+  ["other", { subagents: { enabled: true } }, undefined],
+  ["codex", { subagents: { enabled: false } }, undefined],
+  ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2, maxDepth: 1 }],
+  ["codex", { subagentsDefault: { enabled: false } }, undefined],
+]) {
+  test(`with sub-agents listed for ${listed === undefined ? "nothing" : JSON.stringify(listed)} and ${JSON.stringify(launch)}, a run's adapter is handed ${JSON.stringify(handed) ?? "none"}`, async (t) => {
+    const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
+    t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+    writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
+    await assert.rejects(
+      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch, prepare: (data) => linkHarnesses(data) }),
+      (error) => error.message === `handed ${JSON.stringify(handed ?? null)}` || assert.fail(error),
+    );
+  });
+}
+
 // web_search's default, auto, on codex: the session codex is handed lists agentrun's own web_search, on the plane the
 // server resolves for the run (tool-plane.ts planeFor), keyless Firecrawl with no Parallel key. Codex's own search is
 // off on that plane (web-search-auto-ours.test.mjs), so this tool is the session's one search.

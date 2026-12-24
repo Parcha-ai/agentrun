@@ -890,6 +890,23 @@ jobs:
         run: >-
           node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
           test/pack-stage.test.mjs
+      # The network of a Claude CLI on its host's model login, held by the jail built here to one forwarder: on the pinned
+      # CLI, with a stand-in for the provider. No jail that holds a network here is a failure, not a skip.
+      - name: A login's Claude CLI in the network-only jail (packages/run-adapters-claude-agent)
+        working-directory: packages/run-adapters-claude-agent
+        env:
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_LOGIN_EGRESS_REQUIRE_JAIL: '1'
+          AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY: '1'
+        run: node --test test/login-egress.test.mjs
+      - name: A run on its host's login, its CLI and its scripts jailed (packages/serve)
+        working-directory: packages/serve
+        env:
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TELEMETRY: '0'
+        run: >-
+          node --test --test-concurrency=2 --import=./test/fixtures/sqlite-guard-register.mjs
+          test/login-egress.test.mjs test/host-model-login.test.mjs
       # The Codex adapter's suite with Codex's code-mode host under the jail built here: the jail's wrapper written into the
       # installed Codex package, as the server's install writes it, and the setting required, so every code-mode model's
       # script runs in the jailed host or the session is refused. code-mode-host-jailed.test.mjs reads the jailed host

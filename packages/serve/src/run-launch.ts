@@ -5,7 +5,7 @@ import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
-import { type ModelAccess, modelAccessBody, modelAccessOf } from "./model-access.js";
+import { keptModelAccessOf, type ModelAccess, modelAccessBody } from "./model-access.js";
 // The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
 // to build the run spec with its input, placement, effort and spend cap.
 //
@@ -93,6 +93,8 @@ export interface RunLaunch {
    *  so a paid tool call its cap refuses for room answers the agent and the run goes on, never parked for a raise
    *  (paid-calls.ts Ledger.raises). Absent: such a call pauses the run for a raise, as ever. */
   readonly raises?: "never";
+  /** The start asked the run to wait, not end, when the gateway refuses its own model key (RunCreate `on_model_key_spent`). */
+  readonly onModelKeySpent?: "wait";
   /** "expected": the start said the run's cap prices its model requests at what their cache is expected to make them
    *  cost (RunCreate `cap_pricing`; kernel cap BeforeRequestOptions.capPricing). Absent: the worst case, as ever. */
   readonly capPricing?: "expected";
@@ -374,6 +376,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.maxCostUsd !== undefined ? { max_cost_usd: launch.maxCostUsd } : {}),
     ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
     ...(launch.raises ? { raises: launch.raises } : {}),
+    ...(launch.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
@@ -490,7 +493,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (paneMcpPin !== undefined && (!pane || !panePin(paneMcpPin))) return undefined;
   // A model access kept that can't be read (a corrupt row, another version's) makes the whole launch unreadable: read as
   // none, the run would go on a key in its host's login's place.
-  const modelAccess = modelAccessOf(stored.model_access);
+  const modelAccess = keptModelAccessOf(stored.model_access);
   if (stored.model_access !== undefined && !modelAccess) return undefined;
   return {
     input: stored.input,
@@ -512,6 +515,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(typeof stored.max_cost_usd === "number" ? { maxCostUsd: stored.max_cost_usd } : {}),
     ...(limits ? { limits } : {}),
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
+    ...(stored.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),

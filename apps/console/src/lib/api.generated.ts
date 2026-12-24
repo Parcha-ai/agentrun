@@ -672,7 +672,7 @@ export interface components {
       detail: string;
     }[];
   };
-  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy" | "script_jail_off" | "too_many_scripts" | "script_call_unasked" | "pane_limit" | "message_refused";
+  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "raise_superseded" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "trigger_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released" | "volume_in_use" | "volume_busy" | "push_refused" | "push_busy" | "script_jail_off" | "too_many_scripts" | "script_call_unasked" | "pane_limit" | "message_refused";
   ExternalRef: {
     source: string;
     kind: string;
@@ -748,6 +748,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
+    model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
@@ -757,6 +758,7 @@ export interface components {
     github_operator?: boolean;
     model_login?: boolean;
     model_login_move?: boolean;
+    model_login_generation?: boolean;
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
@@ -976,6 +978,8 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    max_cost_usd?: number;
+    after_message_id?: string | null;
     question_asked_at?: string;
     follow_up_after?: string;
     resolve_only?: true;
@@ -985,6 +989,11 @@ export interface components {
     model_key?: string;
     model_access?: {
       kind: "model_key";
+    } | {
+      kind: "host_login";
+      provider: "claude";
+      connection_id: string;
+      generation: number;
     };
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
@@ -1003,6 +1012,7 @@ export interface components {
     status: components["RunStatus"];
     state: components["RunState"];
     poll_after_ms: number;
+    max_cost_usd?: number;
   };
   Meter: "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
   NextAction: components["RequestAction"] | components["PersonAction"];
@@ -1226,6 +1236,7 @@ export interface components {
     github?: "operator";
     egress?: "open";
     cap_pricing?: "expected";
+    on_model_key_spent?: "wait";
     raises?: "never";
     idle_paused?: true;
     waiting?: {
@@ -1238,6 +1249,7 @@ export interface components {
       allowance: "none" | "short" | null;
       calls: number;
     }[];
+    after_message_id?: string | null;
     folder_sync_failed?: {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
@@ -1326,6 +1338,7 @@ export interface components {
       args_preview: string;
       summary?: string;
       asks_because?: string;
+      child?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
@@ -1369,6 +1382,10 @@ export interface components {
         used_percent?: number;
         resets_at?: string;
       };
+    } | {
+      kind: "model_key_spent";
+      said: string;
+      at: string;
     } | null;
     imported_from?: {
       source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -1545,6 +1562,7 @@ export interface components {
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
+    on_model_key_spent?: "wait" | "fail";
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1649,6 +1667,7 @@ export interface components {
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
+    on_model_key_spent?: "wait" | "fail";
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1989,6 +2008,7 @@ export interface components {
       args_preview: string;
       summary?: string;
       asks_because?: string;
+      child?: string;
       requested_at: string;
       price?: number | "not metered" | "priced by usage";
       destructive?: true;
@@ -2032,6 +2052,10 @@ export interface components {
         used_percent?: number;
         resets_at?: string;
       };
+    } | {
+      kind: "model_key_spent";
+      said: string;
+      at: string;
     } | null;
     imported_from?: {
       source: "claude-code" | "codex" | "pi" | "opencode" | "copilot" | "cursor";
@@ -8207,6 +8231,7 @@ export interface operations {
   };
   raiseRunCap: {
     body: {
+      after_message_id?: string | null;
       ceiling_usd?: number;
       max_cost_usd?: number;
       limits?: {

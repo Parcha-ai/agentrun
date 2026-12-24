@@ -20,6 +20,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import { RUN_PAUSED, wokenOf } from "./pane.mjs";
+import { inert } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
 export const CWD = "/workspace";
@@ -48,21 +49,7 @@ const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
 const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
 
-/** C0 and C1 control characters but newline and tab (ESC, BEL, CR, CSI, DEL and the rest of Unicode's Cc), and the
- *  invisible ones that change how a line reads: bidi marks (U+061C, U+200E-200F), embeddings, overrides and isolates
- *  (U+202A-202E, U+2066-2069), zero-width spaces and joiners (U+200B-200D) and the byte-order mark (U+FEFF). */
-// eslint-disable-next-line no-control-regex, no-misleading-character-class
-const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
-
-/** `value` with every string in it (a key or a value, at any depth) cut of its control characters, newline and tab kept.
- *  pi's components write a message's text to the terminal as it is, so a model's `ESC [2J` would clear the person's
- *  screen and an OSC would set its title; cut, each is drawn as the plain characters left. */
-export function inert(value) {
-  if (typeof value === "string") return value.replace(CONTROLS, "");
-  if (Array.isArray(value)) return value.map(inert);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [inert(key), inert(item)]));
-  return value;
-}
+export { inert };
 
 /** The keys of pi's interactive mode this TUI has, on pi's default keys. */
 const APP_KEYS = {
@@ -78,6 +65,18 @@ const HELP = [
   "Esc stops the turn. Ctrl+O shows tools' whole output. Ctrl+D or /quit leaves, and the run goes on.",
   "The run decides its model, thinking and context itself, and a new conversation is a new run: agentrun pi.",
 ].join("\n");
+
+/** A tool result's content as a person reads it. pi ends one with its own notes (a call that was stopped, an output cut
+ *  short) as a last text part, in the tags its model reads: `<harness>`, one `[severity] words` line each, `</harness>`.
+ *  That part alone becomes its words; a tool's own output, tags in it or not, stays as it is. So does the only part of
+ *  a call that worked: it is the tool's output (a file that holds just such lines). */
+export function plainNotes(content, isError) {
+  const last = Array.isArray(content) && (isError || content.length > 1) ? content.at(-1) : undefined;
+  const notes = last?.type === "text" && typeof last.text === "string" ? /^<harness>\n(\[(?:error|warn(?:ing)?|info)\](?=\s)[^]*)\n<\/harness>$/.exec(last.text)?.[1] : undefined;
+  if (notes === undefined) return content;
+  const text = notes.replace(/^\[(?:error|warn(?:ing)?|info)\](?: |$)/gm, "");
+  return [...content.slice(0, -1), { ...last, text }];
+}
 
 /** What a submitted line asks: `{ send }` a command for the run (`prompt`, `steer` while it works, `follow_up` with
  *  Alt+Enter), `{ local }` this TUI's own (help, quit), `{ refused }` the words for a command the run takes from no
@@ -475,7 +474,7 @@ export class PiScreen {
         return;
       }
       case "toolResult": {
-        this.tools.get(message.toolCallId)?.updateResult(message);
+        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
         this.tools.delete(message.toolCallId);
         return;
       }
@@ -514,7 +513,7 @@ export class PiScreen {
         return this.ui.requestRender();
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
-        tool.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+        tool.updateResult({ ...event.result, content: plainNotes(event.result?.content, event.isError), isError: event.isError, durationMs: event.durationMs });
         this.tools.delete(event.toolCallId);
         return this.ui.requestRender();
       }
@@ -590,6 +589,7 @@ export async function runPiTui({ runId, attach, terminal = new T.ProcessTerminal
   };
   pausing?.({
     asleep: () => screen.asleep,
+    told: (line) => screen.say(line, "error"),
     looking: () => {
       const at = turn;
       return (answer) => {

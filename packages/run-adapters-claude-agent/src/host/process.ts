@@ -103,6 +103,8 @@ export interface GatewayHandlerOptions {
   /** The provider refused the session's key: a paid request answered 401, with the provider's own words. No retry can
    *  pass, so the harness ends the turn at the first rather than let the CLI retry it for minutes. */
   onKeyRefused?: (detail: string) => void;
+  /** Settles once the sub-agent `id` is in the log; a request of its waits for it, and is refused if it rejects. */
+  childRecorded?: (id: string) => Promise<void>;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
 export interface GatewayHandler {

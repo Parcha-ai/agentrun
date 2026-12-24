@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
+import { cutShort } from "@/lib/cutShort.fixture";
 import { AnalyticsTab } from "./AgentAnalytics";
 import { ANALYTICS, statsWith } from "./AgentAnalytics.sample";
 import { agentFixture } from "@/fixtures";
@@ -20,8 +21,8 @@ const countText = (element: Element | null | undefined) => element?.querySelecto
 /** The tab over a server that answers `answer(from)` (the analytics' own filter says the `from` it was asked for).
  *  `first`: the page's own first answer, which the tab opens on. `runs`: the agent's runs (none by default), whose
  *  timelines `timeline` answers. `unknown(n)`: the served runs.status_unknown of the nth stats answer (0 by default). */
-type Extra = { first?: Stats; runs?: Run[]; byStatus?: Partial<Record<string, Run[]>>; timeline?: (id: string, o: { after?: number }) => Promise<TimelinePage>; unknown?: (n: number) => number };
-async function open(answer: (from?: string) => Analytics = () => ANALYTICS, { first, runs = [], byStatus, timeline, unknown = () => 0 }: Extra = {}) {
+type Extra = { first?: Stats; runs?: Run[]; byStatus?: Partial<Record<string, Run[]>>; short?: boolean; timeline?: (id: string, o: { after?: number }) => Promise<TimelinePage>; unknown?: (n: number) => number };
+async function open(answer: (from?: string) => Analytics = () => ANALYTICS, { first, runs = [], byStatus, short, timeline, unknown = () => 0 }: Extra = {}) {
   const asked: string[] = [];
   const runsAsked: string[] = [];
   const followed: string[] = [];
@@ -33,8 +34,9 @@ async function open(answer: (from?: string) => Analytics = () => ANALYTICS, { fi
       const s = statsWith({ ...a, filter: { ...a.filter, from: from ?? null } });
       return { ...s, runs: { ...s.runs, status_unknown: unknown(n++) } };
     },
-    listAgentRuns: async (_id: string, _limit: number, _cursor: string | null, filter?: { status?: string }) => {
+    listAgentRuns: async (_id: string, _limit: number, cursor: string | null, filter?: { status?: string }) => {
       runsAsked.push(filter?.status ?? "any");
+      if (short) return cutShort(byStatus?.[filter?.status ?? ""] ?? [], cursor);
       return { runs: byStatus ? byStatus[filter?.status ?? ""] ?? [] : filter?.status ? runs.filter((r) => r.status === filter.status) : runs, next_cursor: null };
     },
     getTimeline: async (id: string, o: { after?: number } = {}) => { if (o.after === undefined) followed.push(id); return (timeline ?? (async () => new Promise<TimelinePage>(() => {})))(id, o); },
@@ -323,6 +325,12 @@ describe("AnalyticsTab, read again", () => {
     const tab = await open(() => ANALYTICS, { byStatus: { input_required: [run("r-old-waiting", "input_required", "waiting")], any: [] } });
     expect(tab.runsAsked).toEqual(["queued", "working", "input_required", "paused"]);
     expect(tab.followed).toEqual(["r-old-waiting"]);
+  });
+
+  it("follows every one of them when the server cuts its pages of runs short", async () => {
+    const run = (id: string) => ({ run_id: id, agent_id: "invoice-checker", agent_version: 1, revision: "rv1", kind: "agentic", status: "working", state: "working", title: id, created_at: "2026-10-01T11:00:00Z", ended_at: null, result: null, error: null, cost: null, archived_at: null }) as unknown as Run;
+    const tab = await open(() => ANALYTICS, { short: true, byStatus: { working: [run("r-3"), run("r-2"), run("r-1")] } });
+    expect(tab.followed).toEqual(["r-3", "r-2", "r-1"]);
   });
 
   it("a range left and come back to before its answer settled reads it again: its unsettled answer is never taken as done", async () => {

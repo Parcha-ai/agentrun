@@ -1127,7 +1127,14 @@ export class DockerProvider implements ComputerProvider {
 	async connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
 		if (!NAME.test(ref.name)) return fail("invalid", `${ref.name} is not the name of a Docker computer (computer-<12 hex digits>)`);
 		const opened = await this.#open(ref);
-		if (!opened.ok) return opened;
+		if (!opened.ok) {
+			// docker exec fails the same way whatever is wrong, so inspect says whether the container stopped. An inspect that
+			// fails, or finds it in any other state, adds nothing: it may answer the next connect.
+			if (opened.error.code !== "vendor") return opened;
+			const found = await this.#inspect([ref.name], AbortSignal.timeout(HELLO_TIMEOUT_MS));
+			const status = found.ok ? found.value[0]?.State?.Status : undefined;
+			return status === "exited" || status === "dead" ? { ok: false, error: { ...opened.error, standing: "stopped" } } : opened;
+		}
 		const { kind, groups } = this.capabilities();
 		const found = helloDrift(opened.value.hello, { version: DAEMON_VERSION, kind, groups });
 		if (found.length === 0) return opened;

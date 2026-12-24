@@ -1358,6 +1358,68 @@ test("Modal's desktop configuration, as serve builds it over connect exec, makes
 	assert.equal(await sandbox.poll(), 0, "release terminated the sandbox");
 });
 
+/** A dial provider over sandboxes whose command, agentrun-dial, ends with `exit` (null: it runs on and never dials)
+ *  `afterMs` after its create, which waits `createMs` for it at most. */
+function endedSandboxes(exit, createMs, afterMs = 300) {
+	const dial = dialOf();
+	const sandboxes = new Map();
+	const { provider, rec } = setup({ connect: "dial", dial, kind: "desktop", timeouts: { ...TIMEOUTS, createMs, pollMs: 10, listedStableMs: 0 } });
+	rec.sdk.sandboxes = {
+		create: async (app, image, params) => {
+			const endsAt = Date.now() + afterMs;
+			const sandbox = { sandboxId: `sb-ends-${sandboxes.size + 1}`, params, terminated: 0, poll: async () => (sandbox.terminated > 0 ? 137 : Date.now() >= endsAt ? exit : null), getTags: async () => ({ ...params.tags }), terminate: async () => void sandbox.terminated++ };
+			sandboxes.set(sandbox.sandboxId, sandbox);
+			return sandbox;
+		},
+		fromId: async (id) => {
+			if (!sandboxes.has(id)) throw Object.assign(new Error("Sandbox not found"), { name: "NotFoundError" });
+			return sandboxes.get(id);
+		},
+		list: () => ({ async *[Symbol.asyncIterator]() { yield* sandboxes.values(); } }),
+	};
+	return { provider, dial, sandboxes };
+}
+
+test("connect dial: a sandbox whose agentrun-dial ended fails create at once in the words of its exit, not at createMs; no second start, its token revoked and the sandbox terminated", async () => {
+	for (const [exit, code, words, afterMs] of [
+		[4, "daemon_mismatch", /did not dial .*: agentrun-dial exited 4: /],
+		[3, "refused", /did not dial .*: agentrun-dial exited 3: /],
+		[0, "refused", /did not dial .*: agentrun-dial exited 0: /],
+		// Ended before the first read of it: gone, as at any host.
+		[4, "gone", /was gone before it ran/, 0],
+	]) {
+		const { provider, dial, sandboxes } = endedSandboxes(exit, 20_000, afterMs);
+		const began = Date.now();
+		const failed = await provider.create({ image: BOX_IMAGE, lifetimeMs: 600_000, network: "open" }, { requestId: `ended-${exit}-${code}` });
+		assert.ok(Date.now() - began < 5_000, `exit ${exit}: failed in ${Date.now() - began} ms, not at createMs`);
+		assert.equal(failed.ok, false);
+		assert.equal(failed.error.code, code, failed.error.message);
+		assert.match(failed.error.message, words);
+		assert.equal(sandboxes.size, 1, "one sandbox, never a second");
+		const [sandbox] = sandboxes.values();
+		assert.ok(sandbox.terminated >= 1, "terminated");
+		assert.equal(dial.tokens.check(sandbox.params.env.AGENTRUN_ATTACH_TOKEN), undefined, "its token is revoked");
+	}
+});
+
+test("connect dial: a sandbox that runs on and never dials is waited for until createMs, then terminated", async () => {
+	const { provider, sandboxes } = endedSandboxes(null, 600);
+	const began = Date.now();
+	const failed = await provider.create({ image: BOX_IMAGE, lifetimeMs: 600_000, network: "open" }, { requestId: "runs-on" });
+	assert.ok(Date.now() - began >= 600, "waited for");
+	assert.equal(failed.error?.code, "timeout", failed.error?.message);
+	assert.ok([...sandboxes.values()][0].terminated >= 1);
+});
+
+test("dialExit is a dial provider's alone, and says undefined while the sandbox runs", async () => {
+	assert.equal(setup({}).provider.host.dialExit, undefined, "on exec Modal's sandbox runs init, not agentrun-dial");
+	const { provider, rec } = setup({ connect: "dial", dial: dialOf() });
+	for (const [polled, exit] of [[null, undefined], [0, 0], [4, 4]]) {
+		rec.sdk.sandboxes.fromId = async (id) => ({ sandboxId: id, poll: async () => polled });
+		assert.equal(await provider.host.dialExit("sb-1", { timeoutMs: 1_000 }), exit);
+	}
+});
+
 test("the conformance module reads COMPUTER_MODAL_CONNECT as connect, and its dialKit refuses in words: this process is no public server", async () => {
 	const { MODAL_ENV, settingsFromEnv, dialKit } = await import("../dist/conformance/modal.js");
 	const env = { [MODAL_ENV.tokenId]: "ak-fake-test-key", [MODAL_ENV.tokenSecret]: "as-not-a-secret", [MODAL_ENV.app]: APP, [MODAL_ENV.connect]: "dial" };

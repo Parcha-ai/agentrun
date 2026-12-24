@@ -28,7 +28,7 @@ import type { CostParts } from "@parcha/agentrun-kernel";
 /** The sign-in read surface a run's served view needs: a run's handed-pointer cut reads only `peek` (the agent's saved
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
 export type SignInReader = ReturnType<typeof signInReads>;
-import { KINDS } from "./runner/journal-kinds.js";
+import { KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 
@@ -188,7 +188,8 @@ export type State = "working" | "waiting" | "idle";
 /** A tool call that waited for a person's approval, as the run's store has it (tool-gate.ts): `resolved` once the run's
  *  process acted on the answer. */
 /** `asks_because`: why the gate asked a call its setting allows (its ask's own `because`, never one of the call's arguments). */
-export type Approval = { id: string; tool: string; call_id: string; args_json: string; asks_because?: string; requested_at: string; price?: ApprovalPrice; destructive?: true; resolved?: true };
+/** `child`: the sub-agent that made the call, by the title its harness gave it. */
+export type Approval = { id: string; tool: string; call_id: string; args_json: string; asks_because?: string; child?: string; requested_at: string; price?: ApprovalPrice; destructive?: true; resolved?: true };
 /** `args_shown`: the call's arguments as the server shows them (shownArgs), which the gate's resume message names. */
 /** `by`: "message", a deny a person's message gave while the call waited (Runs.message); "setting", the allow or deny the tool's setting gave an ask that waited (the tool set to allow or deny since it asked). */
 /** `superseded`: the answer a stop or a cancel overrode before the run's process acted on it, or the person's allow a deny set since overrode, kept as it was given. */
@@ -205,7 +206,7 @@ export const withdrawn = (answer: ApprovalAnswer | undefined) => answer?.decisio
 // command names the call), so the card's id is the call's id. ---
 
 /** An `agentrun.ask` entry's data: the tool call the gate parked for a person, as the runner wrote it. */
-type AskEntry = { callId: string; tool: string; args: unknown; because?: string; requestedAt: string; price?: ApprovalPrice | null; destructive?: true };
+type AskEntry = { callId: string; tool: string; conversation?: string; args: unknown; because?: string; requestedAt: string; price?: ApprovalPrice | null; destructive?: true };
 /** An ask's price as its card shows it (tool-gate.ts ApprovalPrice); undefined for none, or one of no known shape. */
 const priceOfAsk = (price: unknown): ApprovalPrice | undefined => (typeof price === "number" || price === "not metered" || price === "priced by usage" ? price : undefined);
 /** An `agentrun.answer` entry's data: the person's answer the runner wrote, or a withdrawal when the run was stopped or
@@ -222,6 +223,8 @@ const dataOf = <T>(entry: JournalEntry): T => entry.data as T;
 export function asksOf(entries: readonly JournalEntry[]): Map<string, Approval> {
   const answered = new Set<string>();
   for (const entry of entries) if (entry.kind === KINDS.answer) { const d = dataOf<AnswerEntry>(entry); if (typeof d?.callId === "string") answered.add(d.callId); }
+  // The sub-agents a CLI harness started itself, by its id for each: an ask of one's names it by its title.
+  const titles = new Map(entries.flatMap((entry) => (entry.kind === KINDS.child ? [[dataOf<ChildData>(entry).id, dataOf<ChildData>(entry).title] as const] : [])));
   const map = new Map<string, Approval>();
   for (const entry of entries) {
     if (entry.kind !== KINDS.ask) continue;
@@ -235,6 +238,7 @@ export function asksOf(entries: readonly JournalEntry[]): Map<string, Approval> 
       args_json: JSON.stringify(d.args ?? {}) ?? "{}",
       ...(typeof d.because === "string" ? { asks_because: d.because } : {}),
       requested_at: d.requestedAt,
+      ...(d.conversation !== undefined && titles.has(d.conversation) ? { child: titles.get(d.conversation)! } : {}),
       ...(price !== undefined ? { price } : {}),
       ...(d.destructive === true ? { destructive: true as const } : {}),
       ...(answered.has(d.callId) ? { resolved: true as const } : {}),
@@ -321,10 +325,12 @@ function activeBudget(entries: readonly JournalEntry[]): BudgetEntry | undefined
 function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: string } | undefined {
   let park: { mark: BudgetEntry; id: string } | undefined;
   for (const entry of entries) {
+    // An end ends the park, a person's stop among them: a message that opens the run again starts a turn of its own.
+    if (entry.kind === KINDS.end) park = undefined;
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
     else if (entry.kind === KINDS.raise && park) {
-      const named = (entry.data as { pause?: unknown } | undefined)?.pause;
-      if (named !== undefined && String(named) === park.id) park = undefined;
+      const { pause: named, lowers } = (entry.data ?? {}) as { pause?: unknown; lowers?: unknown };
+      if (lowers !== undefined || (named !== undefined && String(named) === park.id)) park = undefined;
     }
   }
   return park;
@@ -433,6 +439,8 @@ export interface RunView {
   submitted: number;
   updatedAt: string;
   rows: readonly TimelineEvent[];
+  /** Whether a row is of a sub-agent its CLI harness started itself (store-reads/journal.ts childRow). */
+  ofChild?: (row: TimelineEvent) => boolean;
   turns: Pick<Turns, "end" | "open">;
   approvals?: ReadonlyMap<string, Approval>;
   /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
@@ -470,8 +478,8 @@ export type ComputerAsk = { readonly computer?: "desktop" | "phone"; readonly in
 /** Read only on a run's `rows`, which hold no QUIET row (take). */
 const shows = (r: TimelineEvent) => r.kind !== "usage" && r.kind !== "phase";
 /** The run's newest row that says where it stands: a person's own command (isPersonShellRow) never does, so one run while
- *  the run waits on its question leaves it waiting. */
-export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) => shows(r) && r.agent_label !== LEARNING_LABEL && !isPersonShellRow(r));
+ *  the run waits on its question leaves it waiting, and neither does a row of a CLI harness's own sub-agent (`ofChild`). */
+export const meaningful = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]) => rows.findLast((r) => shows(r) && !ofChild?.(r) && r.agent_label !== LEARNING_LABEL && !isPersonShellRow(r));
 
 // A run's messages are its message rows (isMessageRow): a person's, and those the server wrote, the message its turn took.
 export const usersOf = (rows: readonly TimelineEvent[]) => rows.filter(isMessageRow).length;
@@ -570,9 +578,9 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | null;
-export const pendingOf = (rows: readonly TimelineEvent[]): Pending => {
-  const last = meaningful(rows);
+export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | { kind: "model_key_spent"; said: string; at: string } | null;
+export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
+  const last = meaningful(rows, ofChild);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;
 };
 /** The run's pending approval (`pending`, kind approval): the call that waits; else undefined. */
@@ -595,7 +603,7 @@ function summaryOf(approval: Pick<Approval, "tool" | "args_json">, redact: (text
 }
 export const approvalOf = (run: Pick<RunView, "approvals" | "meta">, redact: (text: string) => string): PendingApproval | undefined => {
   const waiting = waitingApproval(run);
-  return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
+  return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), ...(waiting.child !== undefined ? { child: redact(waiting.child) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
 };
 /** A run whose agent asked for the person in its browser waits on their hand-back: what it asked them to do, when it is
  *  done, and when the ask expires. Never the session's tag or the live view's link. The two texts are the model's, so
@@ -649,7 +657,7 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // So does one whose agent asked for them on its desktop or phone (computer_request_handoff).
   if (facts.computerAsk?.()) return { status: "input_required", state: "waiting" };
   if (run.working) return { status: "working", state: "working" };
-  if (meaningful(run.rows)?.kind === "waiting") return { status: "input_required", state: "waiting" };
+  if (meaningful(run.rows, run.ofChild)?.kind === "waiting") return { status: "input_required", state: "waiting" };
   return { status: "working", state: "idle" };
 }
 
@@ -755,7 +763,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
   const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
-  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows) : null;
+  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
   return {
     id: run.id,
     agentId: run.agentId,

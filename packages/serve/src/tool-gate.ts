@@ -487,6 +487,8 @@ export type PendingApproval = {
   /** Why the call asks though its setting allows it (its tool's own ask, ToolEntry.asks), redacted as its arguments are;
    *  absent for a call that asks by its setting. Never among its arguments. */
   asks_because?: string;
+  /** The sub-agent that made the call, by the title its harness gave it, redacted; absent for the main agent's. */
+  child?: string;
   requested_at: string;
   price?: ApprovalPrice;
   /** Present, true, when the run's pin marks the tool destructive (toolEffect): an allow of it needs confirm_destructive. */

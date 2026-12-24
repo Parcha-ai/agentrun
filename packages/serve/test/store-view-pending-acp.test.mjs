@@ -17,7 +17,7 @@ const KEY = ["not-a-secret", "acp-key", randomBytes(8).toString("hex")].join("-"
 const deps = { origin: "https://run.test", serverSecrets: () => [KEY] };
 
 /** run-1, whose turn ended on the ACP gate's call `args` (run-adapters-acp's permissionGateCall), parked on its ask. */
-async function waitingOn(t, tool, args) {
+async function waitingOn(t, tool, args, told) {
   const { store } = await storeOn(t);
   await store.agents.create({ id: "alpha", name: "Alpha" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
   await store.runs.create({ id: "run-1", agentId: "alpha", revisionId: "rev-1" }, { body: { input: { message: "Help me." } } });
@@ -32,7 +32,8 @@ async function waitingOn(t, tool, args) {
   for (const entry of entries) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } });
   await commitWrites(journal, writes, context);
   await store.runs.update(claim, { state: "parked" });
-  await store.release(claim);
+  if (told) await store.command("run-1", { kind: "steer", body: { text: told, message_id: "m1" } });
+  await store.release(claim, told ? { messagesWait: true } : {});
   return store;
 }
 
@@ -53,6 +54,13 @@ test("an ACP agent's call with a command serves the agent's own input as its arg
     assert.doesNotMatch(pending.args_preview, GATE_WORDS, `${where}: none of the gate's wrapper`);
     assert.equal(pending.summary, "curl -H 'Authorization: Bearer [redacted]' https://example.test/a\nls -la", `${where}: its command, newlines kept`);
   }
+});
+
+test("a message its turn cannot take leaves the approval shown, and the run waiting on it", async (t) => {
+  const store = await waitingOn(t, "acp_execute", { title: "ls", kind: "execute", input: { command: "ls" }, toolCallId: "toolu_03abcdef" }, "one more thing");
+  const { view, summary } = await pendings(store);
+  assert.deepEqual([view?.kind, summary?.kind, (await viewOverStore(store, "run-1", deps)).status], ["approval", "approval", "input_required"]);
+  assert.deepEqual(await store.runs.claimable(), []);
 });
 
 test("an ACP agent's call with no input (Cursor's) serves empty arguments and its title as its summary", async (t) => {

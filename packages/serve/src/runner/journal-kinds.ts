@@ -10,6 +10,7 @@ import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
 
 /** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
@@ -75,6 +76,10 @@ export const KINDS = {
   answer: "agentrun.answer",
   /** On the root conversation: a CLI adapter's session key and the conversation that holds its resume log. */
   sessionKey: "agentrun.session.key",
+  /** On the root conversation: a sub-agent a CLI harness started itself (ChildData), as it started and at each change of
+   *  its state, its newest entry standing. Its own messages and calls are entries of its own conversation, which this
+   *  names, so nothing it says or does reads as the run's own. Neither a call nor a message: the reader passes over it. */
+  child: "agentrun.child",
   /** The loop's end commit: how the run ended (ended, stopped, failed). Its commit carries the run row's patch and any
    *  command it takes; neither a call nor a message, so the reader passes over it. */
   end: "agentrun.end",
@@ -214,6 +219,18 @@ export interface RaiseData {
   readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
   readonly ceilingUsd?: number;
   readonly keyUsd?: number;
+  /** A LOWER cap a message carried: the id of that message's steer command. It takes no raise row. */
+  readonly lowers?: number;
+}
+
+/** The lower cap a message set (its steer row's `max_cost_usd`, marked `cap_fence`) that no entry has journaled yet. */
+export function loweringOf(commands: readonly { readonly id: number; readonly kind: string; readonly body?: unknown }[], entries: readonly { readonly kind: string; readonly data?: unknown }[]): { readonly id: number; readonly capUsd: number } | undefined {
+  const message = commands.findLast((command) => {
+    const body = command.body as { cap_fence?: unknown; max_cost_usd?: unknown } | null | undefined;
+    return command.kind === "steer" && body?.cap_fence === true && typeof body.max_cost_usd === "number";
+  });
+  if (!message || entries.some((entry) => entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers === message.id)) return undefined;
+  return { id: message.id, capUsd: (message.body as { max_cost_usd: number }).max_cost_usd };
 }
 
 /** A KINDS.raise entry that raised the cap (above 0). */
@@ -247,7 +264,8 @@ export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
  *  (its launch's figure holds). */
 export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
-  const grown = entries.findLast((entry) => raisedEntry(entry) && figure((entry.data as RaiseData).keyUsd));
+  // A lowered cap drops what an earlier raise's host grew the key to.
+  const grown = entries.findLast((entry) => raisedEntry(entry) && (figure((entry.data as RaiseData).keyUsd) || (entry.data as RaiseData).lowers !== undefined));
   return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
 
@@ -278,6 +296,13 @@ export interface BudgetData {
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
    *  run's pause. */
   readonly node?: string | null;
+}
+
+/** A sub-agent of a CLI harness's own on the run's record (KINDS.child): the harness's id for it, the run's conversation
+ *  that holds what it said and did, and what the harness said of it (ChildEvent). */
+export interface ChildData extends Omit<ChildEvent, "type"> {
+  readonly conversation: number;
+  readonly at?: number;
 }
 
 export interface CallStartData {
@@ -398,6 +423,8 @@ export type ApprovalPrice = number | "not metered" | "priced by usage";
 export interface AskData {
   readonly callId: string;
   readonly tool: string;
+  /** The sub-agent whose call it is, by its harness's id for it; absent, the run's own. */
+  readonly conversation?: string;
   /** The call's input as the gate saw it; null when it had none. */
   readonly args?: unknown;
   /** Why a call its setting allows asks a person anyway (a tool's own ask, tools.ts ToolEntry.asks): the gate's alone,
@@ -539,6 +566,9 @@ export interface EndData {
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;
   readonly summary?: string;
+  /** A stopped end that waits on the run's model key: the gateway refused it for a spent budget or a block, in these
+   *  words, at this time. The run reads `pending` kind model_key_spent until a message continues it. */
+  readonly modelKeySpent?: { readonly said: string; readonly at: string };
   /** A failed end's class (failure-cause.ts FailureCause): which part of the run failed, beside its words (`summary`).
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */

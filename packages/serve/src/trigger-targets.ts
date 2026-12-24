@@ -9,7 +9,7 @@ import { RUN_EGRESS_OPEN } from "./run-egress.js";
 import { heldEgressOf, message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
-import { type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
+import { RunKeyNeeded, type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
 import type { AgentEntry } from "./agents-store.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
@@ -277,6 +277,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
+      // A run that waits for its caller's own key is none of the install's firings' to open: skipped, once, in the refusal's
+      // words. A host's delivery (`handed`) without a key keeps its 422.
+      if (!handed && error instanceof ApiError && error.message === new RunKeyNeeded().message) return { skipped: error.message };
       // It ended between its write turn's read and its door: read again, a run that completed opens again with the
       // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
       // before it: a run read completed, opened again since, took the queue's door and may have ended once more.

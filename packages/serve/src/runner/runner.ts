@@ -24,7 +24,7 @@ import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
-import { bookCutRequests, bookToolReceipts } from "./book-cut.js";
+import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut.js";
 import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
@@ -1543,6 +1543,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const bookedOf = async (claim: Claim, cutModels = true): Promise<EndCost> => {
     try {
       if (cutModels) await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
+      await bookOwedComputers(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush(), { intervals: store.computerIntervals, runId: claim.runId });
       const read = () => journalEntries(store.journal(claim), BACKGROUND_CONTEXT);
       // Retry only the queued claim's read, once inside the same deadline. Never repeat a cut.
       const entries = inLogOrder(await read().catch(error => {
@@ -1885,6 +1886,7 @@ export function startRunner(options: RunnerOptions): Runner {
       await release(claim, {
         // Parked again with nothing written (LoopEnd `again`): the release parks the row, its words left as they stood.
         ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
+        ...(end.state === "parked" && end.messagesWait ? { messagesWait: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
         : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }

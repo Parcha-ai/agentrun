@@ -2,7 +2,7 @@
 // claim checks in the box. Here, the field as a definition and a stored body take it: a sandbox's list of program names,
 // each once; another kind, an empty list, a path, a name with a space or a shell's metacharacter, a repeat or too many are
 // refused in words. It never names an image. And the words a run ends with when its box lacks one: what is missing, and
-// how to give the box an image that has it, by the provider's own setting.
+// what to do: a Docker box's image setting, or on a vendor's box what the agent's owner can do.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -56,17 +56,19 @@ test("a stored body keeps a sandbox's needs as given (up to 32, the API's cap), 
   assert.deepEqual(bodyOf({ kind: "agentic", instructions: "x", computer: { kind: "sandbox", provider: "docker", needs: most } }).body.computer.needs, most);
 });
 
-test("the words name what the box lacks and the fix in the provider's own setting: Docker's image, a provider's image setting, else the Docker box", async () => {
+test("the words name what the box lacks and the fix: Docker's image setting on this machine's box, and on a vendor's what the agent's owner can do, no server setting named", async () => {
   const { needsWords } = await import("../dist/computer-needs.js");
   const docker = needsWords({ missing: ["ffmpeg", "hyperframes"] }, MEDIA, { label: "Docker", local: true });
   assert.match(docker, /^This agent's sandbox on Docker lacks ffmpeg and hyperframes, which the agent needs \(computer\.needs\), so nothing ran\./);
   assert.match(docker, /Set AGENTRUN_DOCKER_IMAGE to an image that has them/);
   assert.match(docker, /docker build -t agentrun-media:<first 12 hex of its sha256> - < packages\/computer\/media\/Dockerfile/);
-  const hosted = needsWords({ missing: ["chrome"] }, MEDIA, { label: "Daytona", imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT" });
-  assert.match(hosted, /^This agent's sandbox on Daytona lacks chrome,/);
-  assert.match(hosted, /Set AGENTRUN_DAYTONA_SNAPSHOT to an image of Daytona's that has them/);
-  const other = needsWords({ missing: ["ffprobe"] }, MEDIA, { label: "Modal" });
-  assert.match(other, /on the Docker box, set AGENTRUN_DOCKER_IMAGE to such an image/);
+  for (const entry of [{ label: "Daytona", imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT" }, { label: "Render" }, undefined]) {
+    const vendor = needsWords({ missing: ["ffmpeg", "ffprobe"] }, MEDIA, entry);
+    assert.ok(vendor.startsWith(`This agent's sandbox${entry ? ` on ${entry.label}` : ""} lacks ffmpeg and ffprobe, which the agent needs (computer.needs), so nothing ran. Take them out of computer.needs and have the agent install them in its run`), vendor);
+    assert.doesNotMatch(vendor, /AGENTRUN_|restart|docker build/i, "no server setting");
+  }
+  const all = needsWords({ missing: MEDIA }, MEDIA, { label: "Daytona" });
+  assert.ok(all.indexOf(" On a server of your own") <= 300, "what the owner can do is said in the first 300 characters");
   const unasked = needsWords({ unchecked: "the connection to c1 ended." }, MEDIA, { label: "Docker", local: true });
   assert.equal(unasked, "This agent's sandbox on Docker could not be checked for what it needs (chrome, ffmpeg, ffprobe, hyperframes): the connection to c1 ended. Nothing ran.");
 });

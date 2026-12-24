@@ -80,7 +80,8 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  written (no one holds them after the turn); a plain JS caller that passes none lays no run key, and throws. A run whose
  *  model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner, a faux-pinned
  *  one) is laid no model key and no plan sign-in. A held run its model kept from running at its create (hold.refused) is
- *  laid no built-in harness's own key either (harness-table.ts BUILTIN_OWN_KEYS: Cursor's): its agent never starts. Its
+ *  laid no built-in harness's own key either (harness-table.ts BUILTIN_OWN_KEYS: Cursor's): its agent never starts. A run on
+ *  a model login its host supplies (onHostLogin) is laid no model key and no plan sign-in either: its login pays. Its
  *  tools' keys, its decision keys and its own tool keys are laid as any run's. The one tool key row that names
  *  a model key's name, TypeSafe's (key-words.ts; model.ts PROVIDER_KEYS typesafe), is a decision key (secrets.ts
  *  DECISION_KEYS): keysFor never names one, so the model key filter below never sees it, and decisionKeysFor lays it
@@ -89,6 +90,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const base = bindJev(withoutSecrets(deps.env ?? {}), hostedJev(deps.env ?? {}));
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
+  const hostLogin = onHostLogin(launch);
   const modelRefused = launch.hold?.refused !== undefined;
   // A run that sends no model key (sendsNoModelKey) lays none, so its claim reads none for the run: a key it never lays is
   // never read for it (the run's redactors still hold every sealed secret: store-secrets.ts holdStored). A run with
@@ -119,7 +121,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !((keyless || hostLogin) && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const browserComputer = revision.kind === "agentic" && revision.body.computer?.kind === "browser";
@@ -153,7 +155,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // a run that can reach a plan model: one pinned to a key's model (and its tiers on keys) never holds the sign-in, which
   // renews and spends the person's plan for any process that holds it.
   // With the loop's handBack, a renewal refused because the runner is closing hands the run back (handingBack).
-  const plan = keyless ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
+  const plan = keyless || hostLogin ? undefined : backed(await planReaderOf(deps.store, deps.sealKey), deps);
   return plan && reachesPlan(withPlan({ ...working }, plan), scoped, revision) ? withPlan(env, plan) : env;
 }
 
@@ -164,6 +166,12 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
  *  has no model of its own to send a key for. Such a run is laid no model key (claimSecrets), and its own process is
  *  handed none, a saved gateway's neither (run-child-host.ts). */
 export const sendsNoModelKey = (launch: Pick<RunLaunch, "model" | "hold">, env: NodeJS.ProcessEnv): boolean => launch.hold?.refused !== undefined || Boolean(env[FAUX_ENV]) || launch.model?.provider === FAUX_PROVIDER;
+
+/** Whether a run is on a model login its host supplies (model-access.ts): it goes on that login alone, so its claim lays it
+ *  no model key and its process is handed none, a saved gateway's neither (run-child-host.ts), whatever it asks. Its tools'
+ *  keys are laid as any run's, and the runner keeps the page check's (claimSecrets' keptKey). A run moved to a model key
+ *  (model-access-move.ts) has no such login on its launch, so its next claim is any run's on a key. */
+export const onHostLogin = (launch: Pick<RunLaunch, "modelAccess">): boolean => launch.modelAccess !== undefined;
 
 const onPlan = (model: string | undefined): boolean => model?.startsWith(`${PLAN_PROVIDER}/`) === true;
 

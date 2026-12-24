@@ -2,7 +2,7 @@
 // by side (#/races/<label>). The label is the race's only record: no table, no server change. A lane's own label
 // (`lane:<n>`) orders the lanes, never their start times, so the order says nothing about who started first.
 import { type Definition, defaultTools, type ToolOffer } from "./agentForm";
-import { type Client, ClientError } from "./client";
+import { type Client, ClientError, newestRuns } from "./client";
 import { runnerShellOf } from "./computers";
 import { tokensWords } from "./format";
 import { uuid } from "./idempotency";
@@ -21,10 +21,8 @@ export const MAX_LANES = 4;
 /** How long each lane's timeline read waits for news. The server speaks HTTP/1.1 and a browser keeps 6 connections per
  *  origin: four lanes on the usual 25 s wait would hold four of them, so a lane asks again every few seconds instead. */
 export const LANE_WAIT_MS = 3_000;
-/** How many runs one page of the race asks for, and how many pages one read of it follows at most (200 runs): a label
- *  reused past that is told as "at least". */
-const RACE_READ = 50;
-export const RACE_PAGES = 4;
+/** How many of a race's runs one read of it takes at most: a label reused past that is told as "at least". */
+export const RACE_RUNS = 200;
 
 /** GET /runs' label filter for race `label`. */
 export const raceFilter = (label: string) => `${RACE_KEY}:${label}`;
@@ -42,23 +40,13 @@ export function lanesOf(runs: readonly Run[]): Run[] {
 }
 
 /** Race `label`'s lanes, and how many of its runs past MAX_LANES are not shown. GET /runs lists the newest first, so
- *  every page is read (up to RACE_PAGES) before the lanes are chosen: an older run with a lower lane still makes the
- *  first four. `atLeast` when pages were left unread, so there may be more than it counted. Archived runs are not read
+ *  they are read to the end (up to RACE_RUNS) before the lanes are chosen: an older run with a lower lane still makes the
+ *  first four. `atLeast` when runs were left unread, so there may be more than it counted. Archived runs are not read
  *  (the runs list's default), so not counted. */
 export async function readRace(v2: Pick<Client, "listRuns">, label: string): Promise<{ lanes: Run[]; judges: Run[]; more: number; atLeast: boolean }> {
-  // By run id: GET /runs pages by offset, so a run started between two page reads shifts the next page onto a run
-  // already read, which counts once.
-  const runs = new Map<string, Run>();
-  let cursor: string | null = null;
-  for (let page = 0; page < RACE_PAGES; page++) {
-    const read: { runs: Run[]; next_cursor: string | null } = await v2.listRuns(RACE_READ, cursor, { label: raceFilter(label) });
-    for (const run of read.runs) if (!runs.has(run.run_id)) runs.set(run.run_id, run);
-    cursor = read.next_cursor;
-    if (!cursor) break;
-  }
-  const all = [...runs.values()];
+  const { runs: all, more } = await newestRuns((limit, cursor) => v2.listRuns(limit, cursor, { label: raceFilter(label) }), RACE_RUNS);
   const judges = all.filter((r) => r.labels?.[ROLE_KEY] !== undefined);
-  return { lanes: lanesOf(all), judges, more: Math.max(0, all.length - judges.length - MAX_LANES), atLeast: cursor !== null };
+  return { lanes: lanesOf(all), judges, more: Math.max(0, all.length - judges.length - MAX_LANES), atLeast: more };
 }
 
 /** A race starts with at least this many lanes. */

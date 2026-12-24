@@ -6,7 +6,8 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { putAgentAttach } from "../agent-attach.js";
 import { IDLE_PAUSE_MS, IDLE_PAUSED_WORDS } from "../idle-pause.js";
-import type { AttachCli, Claim } from "../store/store.js";
+import { type AttachCli, attachSlot } from "../attach-clis.js";
+import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
@@ -90,7 +91,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
   return {
     front: opened,
     close: async () => {
-      await (sealKey ? deps.store.agentAttaches.drop(claim, cli) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
+      await (sealKey ? deps.store.agentAttaches.drop(claim, attachSlot(cli)) : heldOrThrow("a Codex session's hand-over").codexAttachDrop()).catch(() => undefined);
       // A person's stop or cancel ends the run: its clients are told so (RUN_ENDED), and leave. A run that paused idle says
       // so (RUN_PAUSED), and they wait for a person before they attach again. Any other close (a pass
       // again, the runner's shutdown, a lost claim) leaves the run to go on: they are told the session stopped, and may

@@ -19,7 +19,7 @@ import { labelled, type Reflect, reflects } from "../reflect-range.js";
 import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
 import { joinedAnswers } from "../runner/output-continuation.js";
-import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
+import { type ChildData, endedAnswer, KINDS } from "../runner/journal-kinds.js";
 import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf, extraBatchItems, openRequestsOf, withoutOpenRequests } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
 import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js";
@@ -75,14 +75,54 @@ export function reflectOf(records: Pick<Records, "entries" | "submissions">): Pi
   return { after: newest.from - 1, ...(newest.until !== undefined ? { until: newest.until } : {}), ...(earlier.length ? { earlier } : {}) };
 }
 
+/** A run's sub-agents a CLI harness started itself, by the harness's id for each: the entries that say its start and its
+ *  newest facts, and the last thing it said since its newest work began (`since`). */
+type Child = { first: EntryLike; last: EntryLike; facts: ChildData; said: string; since: EntryLike };
+export function childrenOf(entries: readonly EntryLike[]): Map<string, Child> {
+  const children = new Map<string, Child>();
+  for (const entry of entries) {
+    if (entry.kind !== KINDS.child) continue;
+    const facts = entry.data as ChildData;
+    const before = children.get(facts.id);
+    children.set(facts.id, { first: before?.first ?? entry, last: entry, facts, said: "", since: facts.state === "running" && before?.facts.state !== "running" ? entry : before?.since ?? entry });
+  }
+  const at = new Map([...children.values()].map((child) => [child.facts.conversation, child]));
+  if (at.size) for (const entry of entries) {
+    const child = entry.kind === KINDS.message ? at.get(entry.conversationId ?? 0) : undefined;
+    if (child && (entry.id ?? 0) >= (child.since.id ?? 0)) child.said = String((entry.data as { text?: unknown }).text ?? "");
+  }
+  return children;
+}
+
+/** Whether a row is of a sub-agent a CLI harness started itself: its call, its rest, or a row of its own conversation. */
+export function childRow(entries: readonly EntryLike[]): (row: TimelineEvent) => boolean {
+  const children = childrenOf(entries);
+  const conversations = new Set([...children.values()].map((child) => child.facts.conversation));
+  return (row) => children.has(row.tool_use_id ?? "") || conversations.has(row.conversation_id ?? 0);
+}
+
+/** A sub-agent's record as pi's own `subagent` call is kept, on the conversation of the one that started it: a call under
+ *  the sub-agent's id, whose result is its last words once it rests (an error when its work failed), or that it was cut off. */
+function childShaped(entry: EntryLike, { first, last, facts, said }: Child, children: ReadonlyMap<string, Child>): EntryLike[] {
+  const { id, title, model, effort, state, failed, conversation } = facts;
+  const on = { ...entry, conversationId: (facts.parent && children.get(facts.parent)?.facts.conversation) || entry.conversationId! };
+  const at = (entry.data as ChildData).at;
+  const timestamp = at === undefined ? {} : { timestamp: at };
+  const call = { ...on, kind: "pi.assistant", recordedCall: true as const, spawns: conversation, model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id, name: "subagent", arguments: { task: title ?? id, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } }], ...timestamp }] };
+  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, ...(state === "idle" ? { details: { conversationId: conversation } } : {}), ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
+  return [...(entry === first ? [call] : []), ...(entry === last && state !== "running" ? [result] : [])];
+}
+
 /** The CLI record (a harness whose own records are resume log only, record "loop": runner/loop/cli-record.ts openCliRecord) as the
  *  pi-shaped entries the timeline renderer reads: a model message is an assistant turn, a person message a user turn, and a
  *  tool call its assistant tool-call and its result. So a claude-agent / codex / opencode run reads the same rows, words
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
  *  shaped) pass through unchanged, so a pi run is untouched. */
 export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
+  const children = childrenOf(entries);
   return entries.flatMap((entry) => {
     const data = (entry.data ?? {}) as Record<string, unknown>;
+    if (entry.kind === KINDS.child) return childShaped(entry, children.get((entry.data as ChildData).id)!, children);
     // When the record's entry was written (`at`), as pi's own message carries its timestamp: the Timeline dates the row by it.
     const timestamp = typeof data.at === "number" ? { timestamp: data.at } : {};
     if (entry.kind === KINDS.message) {
@@ -193,8 +233,9 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
 
 /** The call a run's turn ended on waiting for a person (timeline endedOnTurnEndingTool), over its root's entries as the
  *  run keeps them: a CLI harness's record read as pi's (piShaped), as its Timeline and its view read it, so the runner's
- *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run. */
-export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries) : entries);
+ *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
+ *  A sub-agent that starts or rests after the question is no step of that turn's. */
+export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
 
 /** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
  *  other as given. */
@@ -272,7 +313,9 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // (sideOf); a run whose cost is its booking's (costIsBooked) has its usage row from that booking (bookedUsage).
   const booked = costIsBooked(entries, cli) || pane !== undefined;
   const side = booked ? undefined : sideOf(entries);
-  const read = { ...options, ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
+  // A sub-agent's rows say whose they are, in words no label of the server's own is (the title is its model's).
+  const labels = new Map([...childrenOf(shown).values()].map(({ facts }) => [facts.conversation, `Sub-agent: ${options.redact?.(facts.title ?? facts.id) ?? facts.title ?? facts.id}`]));
+  const read = { ...options, ...(labels.size ? { agentLabel: (conv: number) => labels.get(conv) } : {}), ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).
@@ -753,7 +796,7 @@ function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptio
   const cut = given.redact && cutOfRedactor.get(given.redact);
   if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
-    if (name === "redact" || name === "holds" || name === "held" || (name === "path" && !given.path)) continue;
+    if (name === "redact" || name === "holds" || name === "held" || ((name === "path" || name === "agentLabel") && !given[name])) continue;
     if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
   }
   if (servedSince(store) !== cut.since) return undefined;

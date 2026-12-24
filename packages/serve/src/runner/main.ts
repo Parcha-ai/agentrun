@@ -896,8 +896,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
   // At 92% of its container's memory limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts
-  // memoryEnder): one run ended in words, before the OOM kill ends every run on it. Read every 5 s, every 250 ms from 75%,
-  // and at once when the kernel tells a charge that reached a limit or an OOM kill (memory.events).
+  // memoryEnder): one run ended in words, before the OOM kill ends every run on it. Read every 250 ms, and
+  // at once when the kernel tells a charge that reached a limit or an OOM kill (memory.events).
   // Where the OOM kill comes anyway, it takes a run's process, never the runner's (oom-score.ts): each run's processes
   // score higher. Said once, with whether the kernel kills the container's every process at once (memory.oom.group),
   // where no score keeps the runner; and each OOM kill the kernel tells after, as runner_oom_kill.

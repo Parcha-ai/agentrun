@@ -313,6 +313,9 @@
         "Limits.fal_quote_max_body_bytes",
         "Limits.sealed_model_login_max_bytes",
         "Limits.free_model_requests",
+        "MessageResult.max_cost_usd",
+        "MessageCreate.max_cost_usd",
+        "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
         "MessageCreate.follow_up_after",
         "MessageCreate.resolve_only",
@@ -359,6 +362,7 @@
         "RunCreate.model_access",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
+        "RunCreate.on_model_key_spent",
         "RunCreate.raises",
         "RunCreate.model_key",
         "RunCreate.keys",
@@ -410,10 +414,12 @@
         "Run.github",
         "Run.egress",
         "Run.cap_pricing",
+        "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
         "Run.waiting",
         "Run.paid_calls_refused",
+        "Run.after_message_id",
         "Run.folder_sync_failed",
         "Run.refused_messages",
         "Run.approvals",
@@ -556,6 +562,7 @@
         "Features.learning",
         "Features.caller",
         "Features.caller_revoke",
+        "Features.model_key_spent_wait",
         "Features.replay_only",
         "Features.tool_quotas",
         "Features.run_tool_denies",
@@ -565,6 +572,7 @@
         "Features.github_operator",
         "Features.model_login",
         "Features.model_login_move",
+        "Features.model_login_generation",
         "Features.model_login_store",
         "Features.operator_system",
         "Features.egress_open",
@@ -653,6 +661,7 @@
         "Meter.compute_time",
         "ErrorCode.name_taken",
         "ErrorCode.agent_archived",
+        "ErrorCode.raise_superseded",
         "ErrorCode.request_timeout",
         "ErrorCode.key_set_by_server",
         "ErrorCode.budget_reached",
@@ -1727,6 +1736,14 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "after_message_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.",
+                    "x-agentrun-serve": "lowercap/1"
+                  },
                   "ceiling_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -39724,7 +39741,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -63656,6 +63673,7 @@
           "unavailable",
           "name_taken",
           "agent_archived",
+          "raise_superseded",
           "request_timeout",
           "key_set_by_server",
           "budget_reached",
@@ -65631,6 +65649,11 @@
             "description": "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.",
             "x-agentrun-serve": "caller/1"
           },
+          "model_key_spent_wait": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `on_model_key_spent` (RunCreate `on_model_key_spent`). Absent on an earlier server, which refuses the field (422).",
+            "x-agentrun-serve": "keyspent/1"
+          },
           "replay_only": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.",
@@ -65653,7 +65676,7 @@
           },
           "message_check": {
             "type": "boolean",
-            "description": "Whether a person's message is put to the launch hook's host before it is written (AGENTRUN_MESSAGE_CHECK=1 with the launch hook): each turn a Codex, Claude Code or pi client sends on a run's session (GET /v2/runs/{run_id}/attach/codex, /attach/claude, /attach/pi), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, a 4xx or 5xx, or one that is no verdict is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while this is true and the host allows a probe for that person: 403 while it is false or the host refuses them, 503 while it does not answer. False on a server without it, where messages are written as they always were. Absent on an earlier server, which doesn't say.",
+            "description": "Whether a person's message is put to the launch hook's host before it is written (AGENTRUN_MESSAGE_CHECK=1 with the launch hook): each turn a Codex, Claude Code, Grok Build, Muse Code or pi client sends on a run's session (GET /v2/runs/{run_id}/attach/codex, /attach/claude, /attach/pi), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, a 4xx or 5xx, or one that is no verdict is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while this is true and the host allows a probe for that person: 403 while it is false or the host refuses them, 503 while it does not answer. False on a server without it, where messages are written as they always were. Absent on an earlier server, which doesn't say.",
             "x-agentrun-serve": "messagecheck/1"
           },
           "run_onepassword": {
@@ -65668,13 +65691,18 @@
           },
           "model_login": {
             "type": "boolean",
-            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field. On a server with no runner of its own (`--no-runner`) its live runners say how they keep runs apart; while none is there it is true, and the run queues for a runner, which checks again at its claim. False or absent elsewhere, where the field is refused (422, or 503 while a runner of an earlier build, or one that has not said how it keeps runs apart, is there).",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field and none leaves the network of a login's CLI less held than `AGENTRUN_LOGIN_EGRESS` asks. On a server with no runner of its own (`--no-runner`) its live runners say how they keep runs apart; while none is there it is true, and the run queues for a runner, which checks again at its claim. False or absent elsewhere, where the field is refused (422, or 503 while a runner of an earlier build, one that has not said how it keeps runs apart, or one that does not hold that network, is there).",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_move": {
             "type": "boolean",
-            "description": "Whether POST /runs/{run_id}/messages takes `model_access` `{\"kind\": \"model_key\"}` from a server token, which moves a run from its host's model login to the message's `model_key` (MessageCreate `model_access`). True where `model_login` is; absent on an earlier server, which refuses the field (422).",
+            "description": "Whether POST /runs/{run_id}/messages takes `model_access` `{\"kind\": \"model_key\"}` from a server token, which moves a run from its host's model login to the message's `model_key` (MessageCreate `model_access`). True where `model_login` is, and also while that is false only because the network of a login's CLI is not held: a run on a key needs no such network. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "modelloginmove/1"
+          },
+          "model_login_generation": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on (MessageCreate `model_access`). True where `model_login` is; absent on an earlier server, which refuses it (422).",
+            "x-agentrun-serve": "modellogingeneration/1"
           },
           "model_login_store": {
             "type": "boolean",
@@ -65758,7 +65786,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "The headless harnesses whose sub-agents follow it. Any harness or pane not listed starts no sub-agent of its own whatever the setting says (pi's own `subagent` tool is a grant, apart from this)."
+                "description": "The headless harnesses whose sub-agents follow it, each only where the operator lists it in `AGENTRUN_SUBAGENTS_HARNESSES`. They hold `max_threads`; how deep sub-agents nest is the harness's own to say (Codex's current models hold no depth). Any harness or pane not listed starts no sub-agent of its own whatever the setting says (pi's own `subagent` tool is a grant, apart from this)."
               }
             },
             "description": "Whether definitions and run starts take `subagents` (subagents/1), and which harnesses honour it. Absent on an earlier server, which refuses the field (422).",
@@ -69135,7 +69163,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of its Claude CLI can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
@@ -69150,6 +69178,14 @@
             "exclusiveMinimum": 0,
             "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. While the ceiling is above the cap, a model request the cap or that key would send with less output than it asks is not sent: the run parks for a raise to the least cap that sends it whole (`pending.least_cap_usd`), where without a ceiling, or with one below that least cap, it is sent with that less output and an answer it cuts fails the run (`cap_cut`). Requests sized to an output share (agy) are still sent cut under a ceiling, without parking. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422).",
             "x-agentrun-serve": "ceiling/1"
+          },
+          "on_model_key_spent": {
+            "enum": [
+              "wait",
+              "fail"
+            ],
+            "description": "What the run does when the model gateway refuses a request on its own `model_key` because the key's budget is spent, or the key or its team is blocked, before any provider was called. `fail`, the default: the run fails, as before. `wait`: the turn ends and the run waits, status input_required, state idle, `pending.kind` model_key_spent; the next message (with its new `model_key`) starts the next turn of the same run, its conversation, the run folder's files and finished steps kept. Such a run spends only its caller's keys, a completed one too: a message that starts a turn without `model_key` is 422 `model_key_required`, nothing written. The run's computer is let go while it waits, once the run folder is saved: anything on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes if that last save fails. Holds for the whole run. It acts on a run with a `model_key` of its own, on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media program, a backend SDK run and cursor (billed to its own plan) fail as before. An upstream provider's refusal (a 402, a rate limit), a revoked key and the run's own cap end the run as before. A server whose `capabilities.features.model_key_spent_wait` is not true refuses the field (422).",
+            "x-agentrun-serve": "keyspent/1"
           },
           "raises": {
             "enum": [
@@ -71295,6 +71331,13 @@
             "description": "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.",
             "x-agentrun-serve": "cappricing/1"
           },
+          "on_model_key_spent": {
+            "enum": [
+              "wait"
+            ],
+            "description": "On the run read alone, the start's answer included: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.",
+            "x-agentrun-serve": "keyspent/1"
+          },
           "raises": {
             "enum": [
               "never"
@@ -71375,6 +71418,14 @@
               }
             },
             "x-agentrun-serve": "paidrefused/1"
+          },
+          "after_message_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.",
+            "x-agentrun-serve": "lowercap/1"
           },
           "folder_sync_failed": {
             "type": "object",
@@ -71981,6 +72032,10 @@
                     "description": "Why the call asks though its setting allows it, a clause to say as \"Asks because <why>.\": its tool's own ask, email_send past 5 sends in a run (\"this run has sent 5 emails\"), to anyone outside the thread of the email that started the run (\"<address> is outside this email's thread\"), or, on a run a trigger started, to an address the account has never sent to (\"<address>: this account has never sent to them\", or \"its recipients couldn't be checked against this account's sent mail (<error>)\" when its Sent folder can't be read); several reasons are joined with \"; \". Redacted as args_preview is. Absent on a call that asks by its setting.",
                     "x-agentrun-serve": "email/1"
                   },
+                  "child": {
+                    "type": "string",
+                    "description": "The sub-agent that made the call, by the title its harness gave it; absent for the main agent's own call."
+                  },
                   "requested_at": {
                     "type": "string",
                     "format": "date-time"
@@ -72244,6 +72299,30 @@
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
                 "x-agentrun-serve": "stoppedpending/1"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "said",
+                  "at"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "model_key_spent"
+                  },
+                  "said": {
+                    "type": "string",
+                    "description": "The model gateway's words, secrets cut."
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "description": "The model gateway refused the run's own model key, its budget spent or it or its team blocked, on a run started with `on_model_key_spent: \"wait\"` (status input_required, state idle): it waits for a message with a new `model_key`, which starts its next turn. The run.needs_input webhook names the same kind.",
+                "x-agentrun-serve": "keyspent/1"
               },
               {
                 "type": "null"
@@ -74568,6 +74647,10 @@
                     "description": "Why the call asks though its setting allows it, a clause to say as \"Asks because <why>.\": its tool's own ask, email_send past 5 sends in a run (\"this run has sent 5 emails\"), to anyone outside the thread of the email that started the run (\"<address> is outside this email's thread\"), or, on a run a trigger started, to an address the account has never sent to (\"<address>: this account has never sent to them\", or \"its recipients couldn't be checked against this account's sent mail (<error>)\" when its Sent folder can't be read); several reasons are joined with \"; \". Redacted as args_preview is. Absent on a call that asks by its setting.",
                     "x-agentrun-serve": "email/1"
                   },
+                  "child": {
+                    "type": "string",
+                    "description": "The sub-agent that made the call, by the title its harness gave it; absent for the main agent's own call."
+                  },
                   "requested_at": {
                     "type": "string",
                     "format": "date-time"
@@ -74831,6 +74914,30 @@
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
                 "x-agentrun-serve": "stoppedpending/1"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "said",
+                  "at"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "model_key_spent"
+                  },
+                  "said": {
+                    "type": "string",
+                    "description": "The model gateway's words, secrets cut."
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "description": "The model gateway refused the run's own model key, its budget spent or it or its team blocked, on a run started with `on_model_key_spent: \"wait\"` (status input_required, state idle): it waits for a message with a new `model_key`, which starts its next turn. The run.needs_input webhook names the same kind.",
+                "x-agentrun-serve": "keyspent/1"
               },
               {
                 "type": "null"
@@ -75743,6 +75850,20 @@
             "description": "At most `limits.max_message_chars`. Not only whitespace.",
             "pattern": "\\S"
           },
+          "max_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.",
+            "x-agentrun-serve": "lowercap/1"
+          },
+          "after_message_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.",
+            "x-agentrun-serve": "lowercap/1"
+          },
           "question_asked_at": {
             "type": "string",
             "minLength": 1,
@@ -75790,17 +75911,53 @@
             "x-agentrun-serve": "runmodelkey/1"
           },
           "model_access": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "kind"
-            ],
-            "properties": {
-              "kind": {
-                "const": "model_key"
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "model_key"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "provider",
+                  "connection_id",
+                  "generation"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "host_login"
+                  },
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "claude"
+                    ]
+                  },
+                  "connection_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "description": "Moves a run on its host's model login to a newer sign-in of the same connection, after the person signed in again: `provider` and `connection_id` are the run's own and `generation` is higher. The run goes on in the same conversation, with its files, and from this message's turn on its host is asked for the new generation alone. As often as the person signs in again; nothing else ever changes a run's generation. Who may send it, when, and its refusals are the move to a model key's, with no `model_key` (422 `model_access_model_key`), and also 422 with a field `code` of `model_access_connection` (another connection or provider), `model_access_generation` (not higher than the run's: the message says when it is the same one), or a start's `model_login_unsupported` and `model_login_isolation`; 503 with `details.reason` `model_login_egress` where a start is. A run already on a model key stays on it (409, `details.reason` `model_access_moved`). Send it before any other message once the person signed in again: a turn whose generation the host refuses fails the run, which then takes no message. Taken where `capabilities.features.model_login_generation` is true.",
+                "x-agentrun-serve": "modellogingeneration/1"
               }
-            },
-            "description": "Moves a run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once, and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same Claude model. From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`: a run never moves to a login), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
+            ],
+            "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once, and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same Claude model. From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
             "x-agentrun-serve": "modelloginmove/1"
           },
           "mcp_auth": {
@@ -75930,6 +76087,11 @@
           "poll_after_ms": {
             "type": "integer",
             "minimum": 0
+          },
+          "max_cost_usd": {
+            "type": "number",
+            "description": "The run's whole-run cap in USD after the message, when the message sent `max_cost_usd`; absent otherwise.",
+            "x-agentrun-serve": "lowercap/1"
           }
         }
       },
@@ -77137,7 +77299,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or (failure cause `harness_signin`) where it has no way to fetch the login from its host: no runner of this release fetches one yet, so such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. The run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of its Claude CLI can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than claude-agent), `model_access_model` (a model other than Anthropic's own Claude), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "cap_pricing": {
@@ -77152,6 +77314,14 @@
             "exclusiveMinimum": 0,
             "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. While the ceiling is above the cap, a model request the cap or that key would send with less output than it asks is not sent: the run parks for a raise to the least cap that sends it whole (`pending.least_cap_usd`), where without a ceiling, or with one below that least cap, it is sent with that less output and an answer it cuts fails the run (`cap_cut`). Requests sized to an output share (agy) are still sent cut under a ceiling, without parking. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422).",
             "x-agentrun-serve": "ceiling/1"
+          },
+          "on_model_key_spent": {
+            "enum": [
+              "wait",
+              "fail"
+            ],
+            "description": "What the run does when the model gateway refuses a request on its own `model_key` because the key's budget is spent, or the key or its team is blocked, before any provider was called. `fail`, the default: the run fails, as before. `wait`: the turn ends and the run waits, status input_required, state idle, `pending.kind` model_key_spent; the next message (with its new `model_key`) starts the next turn of the same run, its conversation, the run folder's files and finished steps kept. Such a run spends only its caller's keys, a completed one too: a message that starts a turn without `model_key` is 422 `model_key_required`, nothing written. The run's computer is let go while it waits, once the run folder is saved: anything on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes if that last save fails. Holds for the whole run. It acts on a run with a `model_key` of its own, on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media program, a backend SDK run and cursor (billed to its own plan) fail as before. An upstream provider's refusal (a 402, a rate limit), a revoked key and the run's own cap end the run as before. A server whose `capabilities.features.model_key_spent_wait` is not true refuses the field (422).",
+            "x-agentrun-serve": "keyspent/1"
           },
           "raises": {
             "enum": [

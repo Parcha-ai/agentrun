@@ -139,6 +139,7 @@ export {
 	type ProviderOptions,
 	providers,
 } from "./providers.js";
+export { DAEMON_VERSION } from "./daemon-version.js";
 export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
 export { withConfiguredImage } from "./box-image.js";
 export {

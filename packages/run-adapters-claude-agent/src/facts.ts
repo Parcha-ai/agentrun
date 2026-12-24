@@ -32,6 +32,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   forwardsRoute: true,
   // Anthropic's ids hold no dot; OpenRouter names the same models with dots (anthropic/claude-sonnet-5.5).
   normalizeModel: (model: { provider: string; modelId: string }) => (model.provider === "anthropic" ? { ...model, modelId: model.modelId.replaceAll(".", "-") } : model),
+  // Its own sub-agents (the adapter's `subagents`): TaskStop stops one, and its settings hold how many work at once and how
+  // deep they nest.
+  subagents: Object.freeze({ stopsOne: true, limits: Object.freeze({ number: true, depth: true }) }),
   install: Object.freeze({ npmLine: CLAUDE_AGENT_SDK_INSTALL, spec: `@anthropic-ai/claude-agent-sdk@${CLAUDE_AGENT_SDK_VERSION}`, codes: Object.freeze({ install: "CLAUDE_AGENT_NOT_INSTALLED", pins: "CLAUDE_AGENT_PIN_MISMATCH" }) }),
   // The CLI drops a tool whose schema fails the kernel's check, or whose root holds anyOf, allOf or oneOf (measured on
   // the pinned CLI), without a word.

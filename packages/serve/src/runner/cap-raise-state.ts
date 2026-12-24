@@ -12,12 +12,15 @@ export function foldCapRaiseState(entries: readonly Pick<EntryRecord, "id" | "ki
   let budget: CapRaiseState["budget"];
   let lastRaise: CapRaiseState["lastRaise"];
   for (const entry of entries) {
+    // An end ends the park, as the run's view reads it (run-view activePark): a reopened run pauses anew or not at all.
+    if (entry.kind === KINDS.end) budget = undefined;
     if (entry.kind === KINDS.budget) {
       budget = { id: String(entry.id), data: entry.data as unknown as BudgetData };
     } else if (entry.kind === KINDS.raise) {
       const data = entry.data as unknown as RaiseData & { pause?: string };
       lastRaise = { to: data.capUsd, ...(data.pause ? { pause: data.pause } : {}) };
-      if (budget && data.pause === budget.id) budget = undefined;
+      // A message's lower cap starts a new turn: no earlier pause stands.
+      if (budget && (data.pause === budget.id || data.lowers !== undefined)) budget = undefined;
     }
   }
   return { budget, lastRaise };

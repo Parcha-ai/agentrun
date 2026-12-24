@@ -7,11 +7,11 @@ export { O200K_SHA256, O200K_VOCABULARY, o200kLoad, o200kModel, o200kTokens } fr
 export { CONVERSATION_HEADER, conversationLabel, COUNT_TIMEOUT_MS, STOP_COUNT_TIMEOUT_MS, COUNT_AHEAD_TIMEOUT_MS, countAheadOf, PROC_UNREADABLE, countedInputOf, CredentialUnavailable, cutBody, gatewayKeepsNoStop, stoppedInputOf, localInputOf, hostHeaderProblems, lastObjectOf, KEEPALIVE_MS, LOCAL_MODEL_STALL_MS, MODEL_REFUSED, MODEL_STALL_MS, OUTPUT_TOKENS_PER_SECOND_MOST, MODEL_STALLED, modelRefusalOf, modelRefusedWords, NATIVE_SEARCH_USD, openRouterGenerationOf, outputBeganIn, ProxyRefusal, ROUTE_ORIGIN, sameKey, servedHostOf, stalledWords, startModelProxy, STRICT_JSON_MAX_DEPTH, statesUsageCost, streamErrorOf, usageCostOf, wordsErrorOf } from "./proxy.js";
 export { OPENROUTER_APP, OPENROUTER_ATTRIBUTION_ENV, onOpenRouter, openRouterApp, openRouterAttribution } from "./openrouter-attribution.js";
 export type { CapCutSaid, CapRefusalSaid, InputCounter, ModelProxy, ModelProxyHooks, ModelProxyOptions, ModelUsageReport, AnsweredErrorRead, ProviderAnsweredError, ProviderError, ProviderHeard, ProviderInputRead, ProviderPolicy, ProxyRequest, ProxyRequestContext, ProxyRoute, ProxyUsage, ReasoningSeen, StoppedInputCounter, StreamError } from "./proxy.js";
-export { launcherPeers, PEER_CHECK_ENV, peerModeOf, trustHostPeers } from "./peer.js";
-export type { PeerMode, ProcessPin } from "./peer.js";
+export { holderNote, launcherPeers, PEER_CHECK_ENV, peerCheckable, peerModeOf, peerOf, pinOf, socketInodeNow, trustHostPeers } from "./peer.js";
+export type { PeerMode, PeerStep, PeerVerdict, ProcessPin, ProxyConnection } from "./peer.js";
 export { processAlive } from "./alive.js";
 export { serialWriter } from "./serial.js";
-export { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchFor, parentWatchHere, SETPRIV, SHIM_KEPT_PREFIX, SHIM_NODE_ENV, shellIsInert, shimChildEnv, watchedEnv, watchedProcessOf } from "./parent-death.js";
+export { childRunning, PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchFor, parentWatchHere, SETPRIV, SHIM_KEPT_PREFIX, SHIM_NODE_ENV, shellIsInert, shimChildEnv, watchedEnv, watchedProcessOf } from "./parent-death.js";
 export type { LaunchCommand, ParentWatch, ParentWatchOptions } from "./parent-death.js";
 export { BoxError } from "./box.js";
 export type { BoxErrorCode, BoxRecord } from "./box.js";

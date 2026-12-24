@@ -8,6 +8,7 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import { ApiError } from "../errors.js";
 import type { CommandReceipt, MutationKey, MutationResult } from "./mutation-receipt.js";
 import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -555,6 +556,8 @@ export interface CommandWrite extends LaunchSealedWrite {
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
   readonly wakesParked?: true;
   readonly after?: CommandAfter | readonly CommandAfter[];
+  /** What a message names as `after_message_id` (lastMessageId), checked in the write (CapFenced). */
+  readonly afterMessageId?: string | null;
 }
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.
@@ -1663,7 +1666,7 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -1682,6 +1685,9 @@ export interface Runs {
    *  write is fenced on epoch 0. Answers the runs it ended. What the server does with runs no runner here can claim
    *  (runner/presence.ts). */
   failUnclaimed(summary: string): Promise<string[]>;
+  /** The runs whose whole wait for a runner of the server's build passed with none taking them (new-runner-wait.ts), each
+   *  answered once: any runner takes one since, as it would with no wait. */
+  newRunnerWaitsOver(): Promise<string[]>;
   /** The runs a runner may claim, oldest first: queued; parked with an untaken command or its wake_at passed; running with
    *  no runner (released at a runner's shutdown: it stays running, a run that started keeps that fact) or its claim run
    *  out. A parked run whose computer is kept for another runner that is still there (its pin, KEPT_PREFIX) is that
@@ -2696,8 +2702,10 @@ export interface Store {
    *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
    *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
    *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
-   *  which the next claim of the turn counts as such (Claim.selfCloses). */
-  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+   *  which the next claim of the turn counts as such (Claim.selfCloses). `messagesWait`: the run waits for what no
+   *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
+   *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off. */
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
@@ -2927,6 +2935,25 @@ export interface StoreSchemaState {
   readonly runnerFloor: number | null;
   /** The version this build knows (its newest migration on Postgres, SCHEMA_VERSION on SQLite). */
   readonly known: number;
+}
+
+/** A raise or a message whose `after_message_id` is not the run's newest message (lastMessageId), or a raise without it
+ *  once a message lowered the run's cap: the run has gone on since its sender read it. Nothing is written. */
+export class CapFenced extends ApiError {
+  constructor() { super("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message lowered a run's cap, a raise must name it. Nothing was written."); }
+}
+
+/** A reopen that hands no launch secrets, of a run that asked to wait on a spent key: its end erased its caller's key, so
+ *  the turn would run on the server's. Nothing is written. */
+export class RunKeyNeeded extends Error {
+  constructor() { super("This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn."); }
+}
+
+/** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
+ *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 
 /** A command written on the newest command of its kind its writer read (CommandWrite `after`), when another of that kind

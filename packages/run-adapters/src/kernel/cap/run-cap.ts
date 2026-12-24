@@ -162,7 +162,7 @@ export interface RunTools {
    *  own model key, whose gateway bills it (ModelRequest.paid.on_model_key). `least`: the least it may be sent at
    *  and why (ModelRequest.paid.least): a price the cap does not hold is held at what is left when that holds the least;
    *  the admission's `fitUsd` says what was held, and the caller sends no more than that buys. */
-  admit(request: { readonly id: string; readonly ledgerId?: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly reserve?: true; readonly pending?: true; readonly pendingEstimate?: true; readonly pendingReceiptKey?: string; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
+  admit(request: { readonly id: string; readonly ledgerId?: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly reserve?: true; readonly pending?: true; readonly pendingEstimate?: true; readonly pendingReceiptKey?: string; readonly ref?: string; readonly under?: string; readonly within?: readonly string[]; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
   /** Settles it at what it charged (null: at its hold; 0: nothing was billed). `givenBack`: its hold let go unused,
    *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true; readonly trackOverage?: true; readonly awaitingCharge?: AwaitingCharge }): Promise<number | null>;
@@ -319,6 +319,7 @@ export function runCap(options: RunCapOptions): RunCap {
   const sessions = options.rateOf && !keyRate ? ratedSessions(options.sessions, options.rateOf, servedBy) : options.sessions;
   const reports = new PendingCharges();
   const reportSignal = options.reportSignal ?? options.stopped;
+  const calling = new Set<readonly string[]>();
   const before = runBooking(sessions, options.judged ? async (request) => {
     const answer = await judge(request);
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
@@ -330,7 +331,7 @@ export function runCap(options: RunCapOptions): RunCap {
       ...(servedBy && { servedBy }),
       key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
-    reports, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && servedBy ? { servedBy } : {}), ...(absorbs ? { absorbs } : {}) });
+    reports, calling, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && servedBy ? { servedBy } : {}), ...(absorbs ? { absorbs } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
@@ -357,7 +358,7 @@ export function runCap(options: RunCapOptions): RunCap {
         capHeldUsd: steps.capHeldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, ...(reportSignal && { stopped: reportSignal }), ...(rating ? { rating } : {}) }),
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, reports, calling, ...(reportSignal && { stopped: reportSignal }), ...(rating ? { rating } : {}) }),
   };
 }
 
@@ -409,17 +410,27 @@ export async function chargeWithin<T>(answer: Promise<T>): Promise<T> {
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
- *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges } = {}): Promise<RunTools> {
+ *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. `cutOnly`: of the steps an
+ *  earlier claim left open, the ones it takes (their runner.request) are booked cut, the others left as they are. */
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges; calling?: Set<readonly string[]>; cutOnly?: (request: unknown) => boolean } = {}): Promise<RunTools> {
   const reports = options.reports ?? new PendingCharges();
-  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating);
+  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating, options.cutOnly);
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
   let refs: Promise<Set<string>> | undefined;
   const refsOf = () => (refs ??= writer.read().then((records) => new Set(records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data as { ref?: unknown } | undefined)?.ref).filter((ref): ref is string => typeof ref === "string"))));
-  const book = (request: Parameters<RunTools["admit"]>[0]) =>
+  const bookNow = (request: Parameters<RunTools["admit"]>[0]) =>
     // A hold that is no figure (an unpriced browser provider's) goes to the rule as given, which refuses it for good.
-    steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.reserve ? { reserve: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.pendingReceiptKey ? { pendingReceiptKey: request.pendingReceiptKey } : {}), ...(request.pendingEstimate || (request.pending && request.pendingReceiptKey) ? { pendingEstimate: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.reported ? { reported: true as const } : {}), ...(request.onModelKey ? { on_model_key: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
+    steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.ledgerId && { ledgerId: request.ledgerId }), ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.reserve ? { reserve: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.pendingReceiptKey ? { pendingReceiptKey: request.pendingReceiptKey } : {}), ...(request.pendingEstimate || (request.pending && request.pendingReceiptKey) ? { pendingEstimate: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.within === undefined ? {} : { within: request.within }), ...(request.reported ? { reported: true as const } : {}), ...(request.onModelKey ? { on_model_key: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
+  const book = async (request: Parameters<RunTools["admit"]>[0]) => {
+    const chain = [...(request.within ?? [])];
+    if (chain.length) options.calling?.add(chain);
+    try {
+      return await bookNow(request);
+    } finally {
+      options.calling?.delete(chain);
+    }
+  };
   return {
     admit: async (request) => {
       // With a run cap, runBooking waits just before reading all sessions.
@@ -461,7 +472,7 @@ type StepRating = { pendingTickets?: RunCapOptions["pendingTickets"]; readonly a
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */
-async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating) {
+async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating, cutOnly?: (request: unknown) => boolean) {
   {
     /** The verdict of the step being admitted (admissions run one at a time on the booking), for its hold or refusal: set
      *  as its check begins and ends, and taken by its book once its admission ends, before the next one's check begins. A
@@ -486,7 +497,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
       ...rating,
     });
     // A step an earlier claim admitted and that never answered: booked cut, counted at its hold.
-    await booking.bookCut();
+    await booking.bookCut(cutOnly);
     // Each step admitted on this claim and not yet booked. One whose settle is asked counts in the booking's spend from
     // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
     // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).

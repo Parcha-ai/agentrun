@@ -114,8 +114,8 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
 });
 
-test("the attach route takes a Codex pane's CLI and a run's own TUI's (codex, claude, pi) alone", () => {
-  for (const cli of ["codex", "claude", "pi"]) assert.deepEqual(attachRoute(`/v2/runs/r1/attach/${cli}`), [`/v2/runs/r1/attach/${cli}`, "r1", cli]);
+test("the attach route takes a Codex pane's CLI and a run's own TUI's (codex, claude, pi, grok, muse) alone", () => {
+  for (const cli of ["codex", "claude", "pi", "grok", "muse"]) assert.deepEqual(attachRoute(`/v2/runs/r1/attach/${cli}`), [`/v2/runs/r1/attach/${cli}`, "r1", cli]);
   for (const cli of ["agy", "cursor", ""]) {
     assert.equal(attachRoute(`/v2/runs/r1/attach/${cli}`), undefined, cli);
   }

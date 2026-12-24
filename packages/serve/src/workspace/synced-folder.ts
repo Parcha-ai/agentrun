@@ -378,12 +378,26 @@ export const claimHolds = (run: (runId: string) => Promise<{ readonly epoch: num
  * `store` fenced by the run's claim (Q1): each write asks `holds` (claimHolds) first, and once a later claim has taken the
  * run it is refused in words and never sent; one whose check fails is not sent either. Reads are not fenced. What is left is
  * a write sent before the other claim landed in the store: it lands, at most one write's flight per write in flight.
+ * Writes asked while a check is out share the next one, begun after each was asked.
  */
 export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): FolderStore {
+  let checking: Promise<unknown> | undefined;
+  let next: Promise<boolean> | undefined;
+  /** `holds` begun after this was asked, one out at a time. */
+  const check = (): Promise<boolean> => {
+    if (next) return next;
+    const began: Promise<boolean> = (checking ?? Promise.resolve()).then(() => {
+      if (next === began) next = undefined;
+      return holds();
+    });
+    const over = began.then(() => undefined, () => undefined);
+    checking = over;
+    return (next = began);
+  };
   const fenced = async (write: () => Promise<Result<void>>): Promise<Result<void>> => {
     let held: boolean;
     try {
-      held = await holds();
+      held = await check();
     } catch (error) {
       return fail("refused", `the run's claim could not be read, so the write to the run's folder was not sent: ${message(error)}`);
     }
@@ -419,7 +433,12 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
         let listed = 0;
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const synced = await held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
+          const once = () => held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => void (held.moves = (held.moves ?? 0) + 1) });
+          // One whose connection died under it is made again, once: its calls wait for the connection first
+          // (computer-for-claim.ts lostAware's ownOf), and fail at once where the computer was lost.
+          const folder = held.folder;
+          let synced = await once();
+          if (!synced.ok && synced.error.code === "gone" && held.folder === folder) synced = await once();
           mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
           return synced;
         } catch (error) {
@@ -442,18 +461,29 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (ask
  *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
  *  run. `copy`: one made before the run's look-back, the computer still in use: a sync asked while it runs waits for it,
  *  as for any sync, and fails once its hook gave it up (`left`, told by the hook; past FINAL_SYNC_MAX_MS whatever it
- *  says), at once from then until it answers; the final one still waits behind it, to its own deadline. `made`: whether
- *  the final one was made, so the release after it makes none. */
+ *  says), at once from then until it answers; the final one still waits behind it, to its own deadline. `left` is told
+ *  when the final one is given up too: every sync asked before then and not answered fails as well, so nothing of the
+ *  run's end waits behind a copy its hook left. `made`: whether the final one was made, so the release after it makes
+ *  none. */
 export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; copy: () => Promise<Result<void>>; left: () => void; final: () => Promise<Result<void>>; made: () => boolean } {
   let made: Promise<Result<void>> | undefined;
   let answered = false;
   /** The last copy made: whether it answered, and, once it did or its hook gave it up, whether it was given up. */
   let copied: { answered: boolean; readonly late: Promise<boolean>; readonly leave: () => void } | undefined;
+  /** Each sync asked and not answered, let go in words. */
+  const waiting = new Set<() => void>();
+  /** `run`, answered as it answers, or as refused once a last copy was given up. */
+  const untilLeft = (run: Promise<Result<void>>): Promise<Result<void>> =>
+    new Promise((resolve, reject) => {
+      const leave = () => resolve(fail("refused", "the last copy of the run's folder was given up, so a sync asked before it is no longer waited for"));
+      waiting.add(leave);
+      run.then(resolve, reject).finally(() => waiting.delete(leave));
+    });
   return {
     sync: async (asked) => {
       const copy = copied;
       if (copy && !copy.answered && (await copy.late)) return fail("refused", "the last copy of the run's folder has not answered, so a sync after it would wait behind it");
-      return made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : sync(asked);
+      return made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : untilLeft(sync(asked));
     },
     copy: () => {
       const run = sync();
@@ -466,7 +496,11 @@ export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>)
       copied = asked;
       return run;
     },
-    left: () => copied?.leave(),
+    left: () => {
+      copied?.leave();
+      for (const leave of waiting) leave();
+      waiting.clear();
+    },
     final: () => (made ??= sync().finally(() => void (answered = true))),
     made: () => made !== undefined,
   };

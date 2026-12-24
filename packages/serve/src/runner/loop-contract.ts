@@ -146,8 +146,9 @@ export type LoopEnd =
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
-   *  parks the row again; else the loop's last commit parked it. */
-  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true };
+   *  parks the row again; else the loop's last commit parked it. `messagesWait`: parked for what no message
+   *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
@@ -282,6 +283,9 @@ export interface Loop {
   start(claim: Claim): Promise<LoopEnd>;
   /** steer, approve, deny, raise. Never stop: that comes as stop(). */
   command(command: Command): Promise<CommandOutcome>;
+  /** Whether the claim's session is open. Until it is, command() may answer only once it is or the claim is over, so the
+   *  dispatch holds the run's rows itself and a stop behind one still reaches the loop. Absent: always. */
+  opened?(): boolean;
   /** Aborts the in-flight turn; resolves once the loop will write nothing more. */
   stop(reason: StopReason): Promise<void>;
   /** Whether a person's stop `reason` ends only the agent, the run keeping its computer for its owner (a held computer,

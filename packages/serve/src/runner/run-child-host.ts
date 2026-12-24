@@ -27,6 +27,7 @@ import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
+import { handedMonid } from "./monid-files.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
@@ -84,7 +85,7 @@ import { keptBefore } from "./kept-folder.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken } from "../onepassword/lease.js";
-import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, onHostLogin, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
 import { GITHUB_OPERATOR, type OperatorGithubTokens, runOperatorGithub } from "./operator-github.js";
@@ -92,7 +93,7 @@ import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
-import { runAttachCliOf } from "../attach-clis.js";
+import { attachSlot, runAttachCliOf } from "../attach-clis.js";
 import { ATTACH_FD_ENV, attachCheck, attachMessage } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
@@ -136,7 +137,7 @@ import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from ".
 import { errRoom } from "../line-out.js";
 import { eachOutputLine } from "./output-lines.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
-import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
+import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, stopTreeNow, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -153,6 +154,7 @@ import { runnerSendDay } from "../browser-sends.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
 import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
+import { loginEgressProblem } from "./login-egress.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, RunRow, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -1329,8 +1331,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const modelRefused = launch.hold?.refused !== undefined;
   /** Whether the claim's run sends no model key (claim-secrets.ts sendsNoModelKey: a held run as above, any run on a --faux
    *  runner, a faux-pinned one; `deps.env` is the claim's environment): the runner answers its process no tier's model key.
-   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. */
-  const keyless = sendsNoModelKey(launch, deps.env ?? {});
+   *  A faux run still runs its learned steps on the faux model: only modelRefused refuses them. A run on a model login its
+   *  host supplies (onHostLogin) is answered none either. */
+  const keyless = sendsNoModelKey(launch, deps.env ?? {}) || onHostLogin(launch);
   const refusedSpend = (): ClaimRefused => new ClaimRefused("a held run its model kept from running asks its runner for no model spend: it routes no model and takes no learning step");
   /** What a learned workflow must never hold, as this runner sees it: every secret it holds (learning-seed.ts). */
   const shown = async () => secretsShown(runnerSecrets(deps.env, await storeSecrets(store, sealKey, deps.data)), { local: true });
@@ -1575,7 +1578,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (direct !== undefined) throw new ClaimRefused("Protected direct tool route is unavailable.");
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
-      // cut by the runner's redactor. A held run its model kept from running calls no tool.
+      // cut by the runner's redactor, and the links of the files it names (monid-files.ts handedMonid).
+      // A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
       const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid,
@@ -1597,7 +1601,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const answer = await call(String(name), sent.args, { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
       // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
       // files it whole (monid.ts monidText). The text is let go once its last piece is read.
-      let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
+      let text: string | undefined = JSON.stringify(handedMonid(dataOnly(answer), cut));
       if (text.length <= MONID_PART_CHARS) return { json: text };
       const parts = Math.ceil(text.length / MONID_PART_CHARS);
       return {
@@ -1718,7 +1722,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       cut.carry(claim.runId, [token]);
       return putAgentAttach(store, sealKey, claim, { cli: frontCli, port: reads.front.port, token, ...(reads.front.host !== undefined ? { host: reads.front.host } : {}) });
     },
-    codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, frontCli))),
+    codexAttachDrop: async () => void (frontCli && (await store.agentAttaches.drop(claim, attachSlot(frontCli)))),
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
@@ -2171,6 +2175,7 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
       modelKey: (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined,
       // This runner asks its server's launch hook for the login (heldFor modelLogin), so it has a source where the server
       // says it has a hook to ask (its learning_judge row's relay); a row that can't be read is none.
+      egress: await loginEgressProblem(deps.env ?? {}, launch.modelAccess.egress),
       source: await readLearningJudge(deps.store.settings).then((row) => row !== "unreadable" && row?.relay === true, () => false),
     });
     // Its login missing is the sign-in its harness needs: typed as every failure of the hand-off is (model_login_no_host,
@@ -2689,8 +2694,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
         // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
-        // a faux-pinned one).
-        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        // a faux-pinned one) or goes on a login its host supplies (onHostLogin).
+        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) && !onHostLogin(launch) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
         const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const handedKeys = SECRET_NAMES.flatMap((name) => {
           const value = handed(name);
@@ -3155,6 +3160,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     async endFor(cause: string): Promise<void> {
       if (endedFor !== undefined || !started) return;
       endedFor = cause;
+      // Its processes are stopped, then killed. Under uid isolation the slot's helper kills them at once.
+      const root = isolation.kind === "uid" || child?.exitCode !== null || child.signalCode !== null ? undefined : child.pid;
+      if (root !== undefined) stopTreeNow(root);
       await kill();
     },
     closing(): void {

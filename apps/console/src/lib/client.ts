@@ -303,7 +303,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     unarchiveRun: (id: string) => call<Run>("POST", `${run(id)}/unarchive`, { body: {} }),
     /** Raises an agentic run's spend cap (only a raise: above its current cap, else 422). A run paused at its cap goes on
      *  (`resumed`); an ended run is 409 not_continuable. */
-    raiseCap: (id: string, maxCostUsd: number) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd } }),
+    raiseCap: (id: string, maxCostUsd: number, afterMessageId?: string | null) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd, ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }),
     /** Grades an ended run's answer right or wrong (PUT /v2/runs/{id}/grade): a later grade replaces it. The answer says
      *  the feedback round it opened the run again on (`feedback`), if any. */
     gradeRun: (id: string, body: GradeBody) => call<GradeAnswer>("PUT", `${run(id)}/grade`, { body }),
@@ -598,6 +598,25 @@ export async function allPages<P extends { next_cursor: string | null }, T>(page
     cursor = p.next_cursor;
   }
   return out;
+}
+
+/** The most pages newestRuns reads: each page of runs gets at least one run further, so a server that keeps answering a
+ *  cursor ends here. */
+const RUN_PAGES_MOST = 40;
+
+/** The newest `want` runs of a list, each once, and whether the list has more. A page of runs can hold fewer than its
+ *  limit, or none, while more follow (the server ends a page early while it builds runs again), so this reads on by
+ *  `next_cursor` until it has them all. A run started between two reads shifts the next page onto one already read. */
+export async function newestRuns(page: (limit: number, cursor: string | null) => Promise<{ runs: Run[]; next_cursor: string | null }>, want: number): Promise<{ runs: Run[]; more: boolean }> {
+  const runs = new Map<string, Run>();
+  let cursor: string | null = null;
+  for (let i = 0; i < RUN_PAGES_MOST; i++) {
+    const read = await page(Math.min(want, 50), cursor);
+    for (const run of read.runs) if (!runs.has(run.run_id)) runs.set(run.run_id, run);
+    cursor = read.next_cursor;
+    if (!cursor || runs.size >= want) break;
+  }
+  return { runs: [...runs.values()].slice(0, want), more: !!cursor || runs.size > want };
 }
 
 /** Follows a run's timeline from its cursor until the server says the timeline is final and has no more rows (or
