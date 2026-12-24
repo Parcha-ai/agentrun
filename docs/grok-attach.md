@@ -27,7 +27,7 @@ Grok is always the exact release the harness runs. The command fetches it from i
 sha256, and keeps it in the user's cache. Another file is refused, and nothing of it is kept or run. AgentRun hosts no
 copy. There is no flag for another binary.
 
-It gets a home of its own, an empty folder, no key, no AgentRun token and none of the person's Grok settings. Updates,
+It gets a home of its own, an empty folder in the user's cache (not in a shared temp folder), no key, no AgentRun token and none of the person's Grok settings. Updates,
 usage reports and remote control are off. Its proxy is a closed port, so it reaches only the command.
 
 ## If the command dies

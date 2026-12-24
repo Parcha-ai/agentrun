@@ -5,13 +5,12 @@
 // came to it is cancelled, and leaving cancels nothing.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attachOf, closedWords, refusal } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal, QUIET, signalled, startingSignals } from "./codex.mjs";
 import { printable } from "./follow.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancelUnattached, endOf, goOn, ID, paneUp, REFUSED, sayCapKept, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
-import { PinError } from "./pin.mjs";
+import { cacheOf, PinError } from "./pin.mjs";
 import { inert } from "./run-line.mjs";
 
 /** How long the CLI reads a run whose socket closed, for its status's words alone. */
@@ -96,7 +95,11 @@ export async function runTui(tui, { values, env, io, cli }) {
     return { paused: read?.idle_paused === true, cap: atCap(read, runId, flags, "send your message here"), over: endOf(read) !== undefined, waits: waitingOn(read?.pending, (tool) => printable(inert(String(tool ?? ""))).slice(0, 100)) };
   };
   // Every file the TUI writes is in this folder, removed once the TUI has exited; the helper's socket is in it too.
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), `agentrun-${tui.name}-`)));
+  // Not under a temp folder: a TUI reads the settings of a project it finds in any folder above its own, and in a shared
+  // one another user of this machine could leave some.
+  const cache = cacheOf(env);
+  mkdirSync(cache, { recursive: true, mode: 0o700 });
+  const dir = realpathSync(mkdtempSync(join(cache, `${tui.name}-`)));
   const work = join(dir, "work");
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
   starting?.also(cleanup);

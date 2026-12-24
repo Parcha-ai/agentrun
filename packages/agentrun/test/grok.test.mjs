@@ -356,7 +356,7 @@ test("agentrun grok: a new run, Grok started as its client with nothing of the p
   assert.deepEqual([...new Set(seen.upgrades.map(({ url, authorization }) => `${url} ${authorization}`))], [`/v2/runs/run-7/attach/grok Bearer ${TOKEN}`]);
   const tui = saw();
   assert.deepEqual(tui.args.filter((arg) => !arg.startsWith("/")), ["--leader", "--leader-socket", "--sandbox", "off", "--resume", "run-7"]);
-  assert.ok(tui.cwd.startsWith(join(dir, "tmp", "agentrun-grok-")) && tui.env.HOME.startsWith(join(dir, "tmp", "agentrun-grok-")), "a folder and a home of its own");
+  assert.ok(tui.cwd.startsWith(join(dir, ".cache", "agentrun", "grok-")) && tui.env.HOME.startsWith(join(dir, ".cache", "agentrun", "grok-")), "a folder and a home of its own");
   assert.deepEqual([tui.env.XAI_API_KEY, tui.env.AGENTRUN_API_KEY, tui.env.HTTPS_PROXY], [undefined, undefined, "http://127.0.0.1:9"]);
   assert.match(out.err, /run-7 holds a short while for a client.*\n {2}To continue it later/);
   assert.equal(seen.cancels, 0);
