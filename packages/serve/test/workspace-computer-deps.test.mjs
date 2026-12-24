@@ -471,12 +471,9 @@ test("AGENTRUN_E2B_TEMPLATE is the image of an E2B sandbox and desktop and of no
   }
 });
 
-// A vendor-hosted computer that runs only on the vendor's own network (the cloud phone's provider declares ["open"]):
-// under a list, the server's default or the operator's own, it runs open, never refused for the list (this server's
-// list can't reach it); under an explicit none, the operator's word for no network at all, it is refused in words.
-const NO_NETWORK_PHONE = "This agent's computer is a Phone harness phone, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in Settings → Computers, or restart the server with AGENTRUN_BOX_ALLOW set to a host list.";
+const NO_NETWORK_PHONE = "This agent's computer is a Phone harness phone, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in Settings → Computers.";
 
-test("a cloud phone under a list, the server's default or the operator's, or with no box_allow, runs on the vendor's own network, and its provider's check takes the spec", async () => {
+test("a cloud phone under the default list or with no box_allow, runs on the vendor's own network, and its provider's check takes the spec", async () => {
   const spec = computerSpecOf({});
   const provider = await providerFor("phone-harness", { apiKey: "fake-test-key" });
   const { network: networks, maxLifetimeMs } = provider.capabilities();
@@ -486,6 +483,27 @@ test("a cloud phone under a list, the server's default or the operator's, or wit
     assert.deepEqual(provider.check(asked), [], `the phone's check takes the spec under box_allow ${JSON.stringify(boxAllow)}`);
   }
   assert.deepEqual(provider.check({ ...spec(entryOf("phone-harness"), "phone", { networks, maxLifetimeMs }), network: { allow: [...DEFAULT_BOX_ALLOW] } }).map((one) => one.field), ["network"], "the list the spec asked before is refused");
+});
+
+test("a saved or current operator list rules out vendor-only networks even with open egress", () => {
+  const proxy = entryOf("local-chrome");
+  const listed = computerSpecOf({ AGENTRUN_BOX_ALLOW: "example.org" });
+  assert.throws(() => listed(proxy, "browser", { networks: ["open"] }), /cannot enforce/, "the live provider supports only open");
+  assert.throws(() => listed(entryOf("browserbase"), "browser", { networks: proxy.network }), /cannot enforce/, "the descriptor supports only open");
+  for (const [id, kind] of [["phone-harness", "phone"], ["browserbase", "browser"], ["kernel", "browser"]]) {
+    const entry = entryOf(id);
+    for (const [env, launch] of [
+      [{}, { boxAllow: DEFAULT_BOX_ALLOW, boxAllowSet: true }],
+      [{ AGENTRUN_BOX_ALLOW: "example.org" }, { boxAllow: DEFAULT_BOX_ALLOW }],
+      [{ AGENTRUN_BOX_ALLOW: "example.org" }, {}],
+      [{ AGENTRUN_BOX_ALLOW: "none" }, { boxAllow: DEFAULT_BOX_ALLOW }],
+    ]) {
+      for (const egress of [undefined, "open"]) {
+        assert.throws(() => computerSpecOf(env)(entry, kind, { ...launch, networks: entry.network, egress }),
+          { code: "computer_unavailable", message: /AGENTRUN_BOX_ALLOW/ }, id);
+      }
+    }
+  }
 });
 
 test("a vendor that prepares its image (Agent37, Modal, E2B) names none in the spec, and the owner's Docker image and Docker's recipe are Docker's alone", () => {

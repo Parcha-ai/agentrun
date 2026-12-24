@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { PROTOCOL_VERSION } from "@parcha/agentrun-computer";
+import { AttachHub, PROTOCOL_VERSION } from "@parcha/agentrun-computer";
+import { pairedView } from "../dist/computer-attach.js";
 import { COMPUTER_SETTINGS_ROUTES, computerCapabilities, createComputerRoutes, settingsComputerRoute } from "../dist/computers.js";
 import { ApiError } from "../dist/errors.js";
 import { fakeFactories, KINDS, tools } from "./fixtures/computer-kinds.mjs";
@@ -35,12 +36,30 @@ test("listComputers answers the view; saveComputerKeys a provider's view; testCo
   assert.deepEqual(await settingsComputerRoute(computers, "testComputer", { provider: "phone-harness" }), { ok: true, detail: "phone-harness: 2 computers" });
 });
 
-test("listComputers for a request in a workspace lists none of the operator's paired computers, nor any as a provider of its kind", async (t) => {
+async function pairedRoutes(t, env = {}) {
   const { store } = await storeOn(t);
   const hello = { protocol: PROTOCOL_VERSION, version: "0.2.0", os: "macos", kind: "desktop", arch: "arm64", groups: ["apps", "ui", "screen", "input.pointer", "input.keys"] };
   const row = { id: "cmp-abc", name: "vesper-mac", hello, driver: "0.2.0", labels: {}, createdAt: 1, seenAt: null, revokedAt: null };
-  const paired = { rows: async () => [row], viewOf: async (one) => ({ id: one.id, name: one.name, online: true }) };
-  const computers = createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", paired });
+  const hub = new AttachHub();
+  const paired = { rows: async () => [row], viewOf: async (one, serves, why) => pairedView(one, hub, serves, why, undefined, true) };
+  return createComputerRoutes({ store, sealKey: randomBytes(32), kinds: KINDS, factories: fakeFactories().factories, tools, mode: "local", paired, env });
+}
+
+test("listComputers explains network refusals on the online paired card Settings displays", async (t) => {
+  for (const allow of ["example.org", "none", ""]) {
+    const computers = await pairedRoutes(t, { AGENTRUN_BOX_ALLOW: allow });
+    const view = await settingsComputerRoute(computers, "listComputers", {});
+    const [card] = view.paired;
+    const provider = view.kinds.flatMap((kind) => kind.providers).find((one) => one.id === card.id);
+    assert.equal(card.online, true);
+    assert.equal(provider.ready, !allow);
+    assert.equal(card.runs_refused, provider.why ?? null);
+    if (allow) assert.match(card.runs_refused, allow === "none" ? /AGENTRUN_BOX_ALLOW is none/ : /cannot enforce.*AGENTRUN_BOX_ALLOW/);
+  }
+});
+
+test("listComputers for a request in a workspace lists none of the operator's paired computers, nor any as a provider of its kind", async (t) => {
+  const computers = await pairedRoutes(t);
   const providers = (view) => view.kinds.flatMap((kind) => kind.providers.map((provider) => provider.id));
   const whole = await settingsComputerRoute(computers, "listComputers", {});
   assert.deepEqual(whole.paired.map((one) => one.id), ["cmp-abc"]);

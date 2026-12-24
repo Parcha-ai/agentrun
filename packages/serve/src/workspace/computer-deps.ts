@@ -40,9 +40,9 @@ import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
-import { claimNetwork } from "../computer-network.js";
+import { claimNetwork, NetworkRefused } from "../computer-network.js";
 import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry } from "./resolve-computer.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, networkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -283,6 +283,8 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
   const entries = listedImagesOf(env);
   const listed = entries.map((one) => one.image);
   return (entry, kind, run, configured) => {
+    // Check this before creation-only options. A returning computer can reuse its image, never a refused network.
+    const network = networkOf(entry, kind, run, current, currentSet);
     // A computer on this machine's container engine names no image in its configurations: one given is an agent's own
     // (kinds.ts imageChoice), started only when the operator lists it (AGENTRUN_DOCKER_IMAGES), by exact match. The
     // refusal never names the listed images: anyone who can author a run reads it, and a list may hold private registry
@@ -298,7 +300,7 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
       lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
-      network: networkOf(entry, kind, run, current, currentSet),
+      network,
       // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
       // listed image's size over it (listedImagesOf); a vendor's sizes itself.
       ...(entry.local ? { ...limits, ...(entries.find((one) => one.image === configured)?.limits ?? {}) } : {}),
@@ -306,31 +308,20 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
   };
 }
 
-/** The network a computer of `kind` on `entry` asks for: what the run allows (its box_allow), narrowed to "none" when its
- *  provider makes "none" but not what the run allows. A launch that names no box_allow (a row from before every launch
- *  was stamped with it) allows what this server allows now (`current`); a sandbox with none still has no
- *  network, as it always had. A hosted computer (Agent37's, E2B's, Modal's, Daytona's) takes the list as Docker's does,
- *  through the egress proxy its init starts; one whose capabilities' network is ["none"] alone (Orgo's) runs its
- *  programs in a network of their own with no way out, so it gets "none", which reaches less than the run allows, never
- *  more, and Settings says so (computers.ts NO_NETWORK_WORDS). Under "none", the operator's word for no network at all, a computer whose
- *  provider makes no "none" (a cloud phone, a hosted browser, Local Chrome) is refused in words (noNetworkRefusal), as
- *  the run's start refuses it (resolve-computer.ts computerReadiness). A vendor-hosted computer that runs only on the
- *  vendor's own network (its capabilities' network is ["open"]) is "open" under a list, the default or the operator's,
- *  since this server's list can't reach it, and Settings says so (computers.ts networkWords). A browser whose provider
- *  makes both "open" and "allow" (Local Chrome, behind its own egress proxy) is held to the operator's list
- *  (`boxAllowSet`, the launch's, or this server's now for a launch that names no box_allow) and is "open" under the
- *  default list, which is a sandbox's package-install list and no browsing policy. A desktop, whose browser is one, is
- *  "open" under the default list too, where its provider makes "open" (Docker's, Agent37's, E2B's, Modal's, Daytona's). */
+/** Keep the launch's network, including the offline default for an unstamped sandbox. A provider with only
+ *  an open network must satisfy both the saved request and the current operator setting, even on resume. */
 function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun, current: () => readonly string[] | "none", currentSet: () => boolean): ComputerSpec["network"] {
-  const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
-  const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
-  if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
-  // A run whose start opened its egress (run-launch.ts egress, a server token's alone) is open in place of a list, where
-  // its provider makes an open network; a provider that makes none keeps the list, which reaches less, never more. Under
-  // "none" the operator's no network stands, as the start's check (computerReadiness) and the host's addresses (read for
-  // a list alone) do. Open is the egress proxy's: private and local addresses, metadata and mail stay refused.
-  if (boxAllow !== "none" && run.egress === RUN_EGRESS_OPEN && run.networks?.includes("open")) return "open";
-  return claimNetwork(kind, run.networks, boxAllow, set);
+  // Either the descriptor or the live provider can rule out a host list. The provider may omit its forms.
+  const forms = vendorNetworkOnly(entry.network) ? entry.network : run.networks;
+  const vendorOnly = vendorNetworkOnly(forms);
+  const saved = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
+  const allow = vendorOnly && current() === "none" ? "none" : saved;
+  const explicit = run.boxAllowSet === true || ((run.boxAllow === undefined || vendorOnly) && currentSet());
+  const network = claimNetwork(kind, forms, allow, explicit);
+  if (network === undefined) throw new NetworkRefused(networkRefusal(entry.label, kind, allow));
+  // A server-authorized open run can widen a proxy list, never override a refusal or an offline computer.
+  if (allow !== "none" && run.egress === RUN_EGRESS_OPEN && forms?.includes("open")) return "open";
+  return network;
 }
 
 /** The run's timeline phase while its claim waits on its computer's image (computerForClaim's onImageWait): main's box

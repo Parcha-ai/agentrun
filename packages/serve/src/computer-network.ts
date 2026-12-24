@@ -1,7 +1,12 @@
 // Discovery and the runner select the same network. This is a projection of the server's setting,
 // never an input to a held start. The provider can narrow it, or manage its own open network.
 import type { ComputerSpec } from "@parcha/agentrun-computer";
-import { needsNetwork, vendorNetworkOnly } from "./workspace/resolve-computer.js";
+import { networkConflict, vendorNetworkOnly } from "./workspace/resolve-computer.js";
+
+/** A refused network must stop a claim even when a failed attachment would normally start a replacement. */
+export class NetworkRefused extends Error {
+  readonly code = "computer_unavailable";
+}
 
 type Allow = "none" | readonly string[];
 export type NetworkPolicy =
@@ -10,8 +15,9 @@ export type NetworkPolicy =
   | { mode: "none"; managed_by: "server" }
   | { mode: "open"; managed_by: "server" | "vendor" };
 
-/** The claim caller refuses a provider requiring a network under "none" before asking for its spec. */
-export function claimNetwork(kind: string, forms: readonly string[] | undefined, allow: Allow, explicit: boolean): ComputerSpec["network"] {
+/** Undefined when the provider cannot enforce the requested restriction. */
+export function claimNetwork(kind: string, forms: readonly string[] | undefined, allow: Allow, explicit: boolean): ComputerSpec["network"] | undefined {
+  if (networkConflict(forms, allow, explicit)) return undefined;
   if (vendorNetworkOnly(forms)) return "open";
   if (allow === "none") return "none";
   if (!explicit && forms?.includes("open") && (kind === "desktop" || (kind === "browser" && forms.includes("allow")))) return "open";
@@ -21,8 +27,9 @@ export function claimNetwork(kind: string, forms: readonly string[] | undefined,
 export function networkPolicy(kind: string, entry: { network?: readonly string[] } | undefined, allow: Allow | undefined, explicit: boolean): NetworkPolicy {
   if (!entry) return { mode: "unknown" };
   const forms = entry.network;
-  if (allow === undefined || (allow === "none" && needsNetwork(forms))) return { mode: "unknown" };
+  if (allow === undefined) return { mode: "unknown" };
   const network = claimNetwork(kind, forms, allow, explicit);
+  if (network === undefined) return { mode: "unknown" };
   const mode = typeof network === "object" ? "allow" : network;
   return savedNetwork(vendorNetworkOnly(forms) ? "vendor" : mode, allow);
 }

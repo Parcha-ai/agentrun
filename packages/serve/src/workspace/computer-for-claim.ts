@@ -91,6 +91,7 @@ import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endKept, finish
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
+import { NetworkRefused } from "../computer-network.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
@@ -2185,11 +2186,13 @@ export async function computerForClaim(
     };
   };
   /** Where a computer of `kind` from `provider` made under this launch reaches (ClaimComputer.reach): the spec's network,
-   *  read without its image. A spec this server refuses now says nothing. */
+   *  checked before attach can wake a machine. Other spec errors (such as an unavailable image) concern creation. */
   const reachSpec = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): Reach | undefined => {
+    const run = runOf(provider);
     try {
-      return reachOf(deps.spec(entry, kind, runOf(provider), configuration.image).network);
-    } catch {
+      return reachOf(deps.spec(entry, kind, run, configuration.image).network);
+    } catch (error) {
+      if (error instanceof NetworkRefused) throw error;
       return undefined;
     }
   };
@@ -2478,6 +2481,7 @@ export async function computerForClaim(
     try {
       if (back.daemon !== undefined) daemons.set(back.id, back.daemon);
       const provider = recordedDaemon(await vendorProvider(entry, keys, configuration), back.id, back.daemon);
+      const reach = reachSpec(entry, provider, back.kind, configuration);
       const taken = await keptLaunch(provider, back, signal, (confirm) => writes.ended(entry.id, back.id, confirm), attaches);
       if (!taken || "refused" in taken) {
         if (taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
@@ -2489,15 +2493,16 @@ export async function computerForClaim(
       deps.inheritMount?.();
       const again = waitedFor(back.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, back.kind)) : taken;
       keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
-      outcome = launchResult({ source: "left", kind: back.kind, reach: reachSpec(entry, provider, back.kind, configuration) });
+      outcome = launchResult({ source: "left", kind: back.kind, reach });
       const screen = back.kind === "sandbox" ? undefined : back.kind;
       made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, back.epoch), screen) } : {}) };
       madeBy = entry;
       const { os, osVersion, arch } = again.hello;
       deps.onConnected?.({ provider: entry.label, kind: back.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch } });
       return { ...again, epoch: back.epoch };
-    } catch {
+    } catch (error) {
       await back.drop().catch(() => undefined);
+      if (error instanceof NetworkRefused) throw error;
       return undefined;
     }
   };
@@ -2590,6 +2595,7 @@ export async function computerForClaim(
         if (recorded !== undefined) daemons.set(record.id, recorded);
         const provider = recordedDaemon(await vendorProvider(entry, keys, configuration), record.id, recorded);
         vendor = provider;
+        const reach = reachSpec(entry, provider, record.kind, configuration);
         const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => deps.onComputerNote?.(returningWords(record.kind)));
         if (!taken) signal?.throwIfAborted();
         if (!taken || "refused" in taken) {
@@ -2620,7 +2626,7 @@ export async function computerForClaim(
         const again = waitedFor(record.kind, taken) ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder, record.kind)) : taken;
         keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: record.epoch, disk: record.disk };
         // Use this claim's requested network even though the parked computer carries its earlier epoch.
-        outcome = launchResult({ source: "kept", kind: record.kind, reach: reachSpec(entry, provider, record.kind, configuration) });
+        outcome = launchResult({ source: "kept", kind: record.kind, reach });
         const screen = record.kind === "sandbox" ? undefined : record.kind;
         made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, record.epoch), screen) } : {}) };
         madeBy = entry;
@@ -2648,6 +2654,7 @@ export async function computerForClaim(
         // back while that runner is there, said so. Never taken (its clock read or its take threw): who is there was never
         // read, so the new one says neither.
         const there = await giveBack().catch(() => undefined);
+        if (error instanceof NetworkRefused) throw error;
         keptResult = keeperResult(keptResult, there);
         return undefined;
       }
