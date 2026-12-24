@@ -33,7 +33,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each request it sends and books it once it
 // answers, priced by the host's `price`, as every proxy-billed harness's proxy does.
 import { randomBytes } from "node:crypto";
-import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxySession } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -342,6 +342,7 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     // text the model reads. Meta's tokenizer is not o200k_base, so nothing is counted locally.
     serverInputOverhead: responsesInputOverhead,
     inputAfter: responsesInputAfter,
+    cachedAfter: responsesReportedCachedAfter,
     outputAsked: responsesOutputAsked,
     outputLeast: responsesOutputLeast,
     effortOf: responsesEffort,

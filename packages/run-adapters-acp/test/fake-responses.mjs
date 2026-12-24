@@ -70,6 +70,8 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       const plan = await step(body, n);
       const usage = typeof usageOf === 'function' ? usageOf(body, n) : usageOf;
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      // A step may hold its stream open after its events (`open`), until its client leaves.
+      if (plan.open) return void res.write(sse(plan.events));
       res.end(plan.raw ?? sse(plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })));
     });
   });
