@@ -3,7 +3,7 @@
 // used up stops it.
 //
 // To a newer sign-in of the same connection (`model_access` as a start takes it, its `generation` alone higher), as often
-// as the person signs in again: the launch body with that generation. A claim reads its launch once it holds the run, and a
+// as the person signs in again: the launch body with that generation, its CLI's network held as it was. A claim reads its launch once it holds the run, and a
 // message opens a run no claim holds, so each claim asks its host for one generation alone (model-login-claim.ts).
 //
 // To a model key (`model_access: {"kind": "model_key"}` with `model_key`), in one direction, once: a new launch body, written with the message that opens the run again (Runs.reopen `relaunch`): the body with
@@ -13,7 +13,7 @@
 // on their own journal entries (`billing: "plan"`), at zero.
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import type { Revision } from "./agent-rows.js";
-import { hostLoginModel, type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessBody, modelAccessOf } from "./model-access.js";
+import { hostLoginModel, type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, keptModelAccessOf, modelAccessBody, modelAccessOf } from "./model-access.js";
 import { gatewayRefusesKey } from "./model-gateway.js";
 import { MODEL_PROVIDER } from "./model.js";
 import { providerFor } from "./provider.js";
@@ -63,10 +63,11 @@ const notOnLogin = (moved: boolean): ApiError =>
   moved ? alreadyMoved() : invalid([issue(MODEL_ACCESS_CODES.moveNoLogin, "This run is not on a model login its host supplies, so there is nothing to move: send the message without model_access.")]);
 
 /** The move of the run whose launch body is `launch` to `access`, a newer sign-in of the connection it is on. The run's own
- *  login is read again from the body the message is written over, so a run never goes back to an earlier generation. */
+ *  login is read again from the body the message is written over, so a run never goes back to an earlier generation, and
+ *  one whose CLI's network is held (`egress`) stays held whatever `access` says. */
 export function signInMoveOf(launch: unknown, access: ModelAccess): AccessMove {
   const relaunch = (body: unknown): Json => {
-    const own = isObject(body) ? modelAccessOf(body.model_access) : undefined;
+    const own = isObject(body) ? keptModelAccessOf(body.model_access) : undefined;
     if (!isObject(body) || !own) throw notOnLogin(isObject(body) && body.model_access_moved !== undefined);
     if (access.provider !== own.provider || access.connectionId !== own.connectionId) {
       throw invalid([issue(MODEL_ACCESS_CODES.moveConnection, "This run is on another model login: a message moves it to a newer sign-in of its own provider and connection_id alone, never to another connection.")]);
@@ -76,7 +77,7 @@ export function signInMoveOf(launch: unknown, access: ModelAccess): AccessMove {
         ? `This run is already on generation ${own.generation}: send the message without model_access to go on with it.`
         : `This run is on generation ${own.generation}, and ${access.generation} is an earlier one: a run moves to a higher generation alone.`)]);
     }
-    return { ...body, model_access: modelAccessBody(access) };
+    return { ...body, model_access: modelAccessBody(own.egress ? { ...access, egress: own.egress } : access) };
   };
   relaunch(launch); // Every refusal comes before anything is written.
   return { relaunch };

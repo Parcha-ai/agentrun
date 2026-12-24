@@ -6951,6 +6951,9 @@ The server, the store's relay and the runner carry ciphertext alone.
      first word of the run's error (cause `harness_error`) when the forwarder's key is used by another process, the CLI
      asks for another host, the name resolves to an address that is not public, or the forwarder ends. A caller without
      the key, or of another user, is refused and the turn goes on.
+   - **At a newer sign-in** (item 9), and on any later message to a run its login stopped, the network stays held: the
+     run keeps it, whatever the server is set to by then. While it can't be held, `features.model_login_generation` is
+     false too, and the message that names a newer sign-in is refused as a start is, with nothing written.
    - **After a move to a model key** (item 8). The run no longer holds the login, so its next turn starts a new CLI on
      the runner's network, as every run on a key does, `required` or not. A runner that can't hold the network takes that
      turn too, and `features.model_login_move` stays true there while `features.model_login` is false.

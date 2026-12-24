@@ -46,7 +46,7 @@ import { chooseWorkflows, learnedSection, type LearningMode, learnsOf, RUN_LEARN
 import { MODEL_PROVIDER, thinkingLevel } from "./model.js";
 import { hostLoginModel, modelAccessOf, modelAccessRunIssues } from "./model-access.js";
 import { type AccessMove, alreadyMoved } from "./model-access-move.js";
-import { loginEgressOf } from "./runner/login-egress.js";
+import { heldAccess } from "./runner/login-egress.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
@@ -1742,7 +1742,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(from ? { inputOrigin: from } : {}),
     ...(pinnedModel ? { model: pinnedModel } : {}),
     // Held at every claim as this server holds it now: the runner that claims it may not be there yet, or be set otherwise.
-    ...(modelAccess ? { modelAccess: { ...modelAccess, ...(loginEgressOf(deps.planeEnv()).mode === "required" ? { egress: "required" as const } : {}) } } : {}),
+    ...(modelAccess ? { modelAccess: heldAccess(modelAccess, deps.planeEnv()) } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(pinWorkspace && checked?.paneDiskRegion && checked.paneDiskRegion !== archilDisk?.region ? { paneDiskRegion: checked.paneDiskRegion } : {}),
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).

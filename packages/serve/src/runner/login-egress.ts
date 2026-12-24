@@ -4,6 +4,7 @@
 // (run-adapters-claude-agent/src/host/egress.ts), or it does not start: a runner whose jail can't hold a network refuses
 // each such run at its claim, and says so where the server reads it (presence.ts), whose features.model_login is then
 // false. A value that is neither refuses too. No run is ever put on the forwarder alone, which a CLI could go around.
+import type { ModelAccess } from "../model-access.js";
 import { PANE_JAIL, paneNetwork } from "./pane-jail.js";
 
 export const LOGIN_EGRESS_ENV = "AGENTRUN_LOGIN_EGRESS";
@@ -19,6 +20,9 @@ export function loginEgressOf(env: NodeJS.ProcessEnv, asked?: "required"): Login
   if (off || value === "required") return { mode: "required", jail: env.AGENTRUN_SCRIPT_JAIL_PATH?.trim() || PANE_JAIL };
   return { mode: "misset", value };
 }
+
+/** `access` as a server on `env` writes it on a run, at its start or its move to a newer sign-in: held where it is set so. */
+export const heldAccess = (access: ModelAccess, env: NodeJS.ProcessEnv): ModelAccess => (loginEgressOf(env).mode === "required" ? { ...access, egress: "required" } : access);
 
 export const missetEgress = (value: string): string => `${LOGIN_EGRESS_ENV} is ${JSON.stringify(value.slice(0, 80))}, which is neither off nor required`;
 
