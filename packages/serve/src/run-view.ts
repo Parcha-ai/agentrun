@@ -325,6 +325,8 @@ function activeBudget(entries: readonly JournalEntry[]): BudgetEntry | undefined
 function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: string } | undefined {
   let park: { mark: BudgetEntry; id: string } | undefined;
   for (const entry of entries) {
+    // An end ends the park, a person's stop among them: a message that opens the run again starts a turn of its own.
+    if (entry.kind === KINDS.end) park = undefined;
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
     else if (entry.kind === KINDS.raise && park) {
       const named = (entry.data as { pause?: unknown } | undefined)?.pause;
