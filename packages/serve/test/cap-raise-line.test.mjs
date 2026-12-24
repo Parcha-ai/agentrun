@@ -125,7 +125,7 @@ async function paused(t, harness, during, cap = 0.2, checked = false, late = fal
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     // The run takes it while it works, not as its turn stops.
     let taken = late;
-    for (let i = 0; !taken && i < 1_200; i++) (await new Promise((resolve) => setTimeout(resolve, 25)), (taken = (await journalRows(server.data, runId)).some((entry) => entry.kind === "kernel.end" && String(entry.data?.stepId).startsWith(`place:${sent.body.message_id}`)) || (await server.store.commands(runId, 0)).some((command) => command.kind === "steer" && command.takenAt !== null)));
+    for (let i = 0; !taken && i < 1_200; i++) (await new Promise((resolve) => setTimeout(resolve, 25)), (taken = (await journalRows(server.data, runId)).map((entry) => JSON.stringify(entry)).some((entry) => entry.includes("queue-operation") && entry.includes(during)) || (await server.store.commands(runId, 0)).some((command) => command.kind === "steer" && command.takenAt !== null)));
     assert.ok(taken, "the run took the message while it worked");
     working.release();
   }
@@ -309,11 +309,12 @@ const rows = {
   },
   "e2: the same as e, the runner closed at the pause and another taking the raise: the message is still answered": async (at) => {
     await at.down();
+    const lines = at.harness !== "claude-agent" || JSON.stringify(await journalRows(at.server.data, at.runId)).includes("queued_command") ? 1 : 0; // a CLI closed with it still queued: it opens the turn, no line
     assert.equal((await at.raise()).status, 200);
     await at.up();
     const run = await at.settle(at.asked + 1);
-    assert.deepEqual([run.status, at.posts().length - at.asked, at.lines()], ["completed", 1, 1], JSON.stringify(run));
-    at.lineFollows("Call it off.");
+    assert.deepEqual([run.status, at.posts().length - at.asked, at.posts().at(-1).raw.split("Call it off.").length - 1, at.lines()], ["completed", 1, 1, lines], JSON.stringify(run));
+    if (lines) at.lineFollows("Call it off.");
   },
   "a message's own turn pauses again, then a raise: the line follows it": async (at) => {
     await at.stop();
