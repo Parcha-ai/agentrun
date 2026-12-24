@@ -969,6 +969,37 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
 /** The attach route's path for `cli` under the server's base path. */
 export const attachPath = (target, runId, cli) => `${new URL(target.base).pathname.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/attach/${cli}`;
 
+/** The command that opens a run on each harness, by its tool's name. */
+const TERMINALS = {
+  codex: { tool: "Codex", command: "codex" },
+  "claude-agent": { tool: "Claude Code", command: "claude" },
+  grok: { tool: "Grok Build", command: "grok" },
+  muse: { tool: "Muse Code", command: "muse" },
+  pi: { tool: "pi", command: "pi" },
+};
+
+/** What a 403 the server gave no words for is told when run `runId`'s agent runs another tool than `name`'s command opens:
+ *  that tool, and its command. The server answers such a run as one that is missing, so it is read here, with the caller's
+ *  own token. A run started as a pane names its tool itself, and only a Codex pane still opens. Any other run takes it from
+ *  its agent, only while the agent is still at the run's own revision, and pi's only on a sandbox (the one computer its
+ *  terminal opens on). Undefined (the plain line) for a run or an agent that token may not read, and for any other cause. */
+async function otherTool({ cli, target, io, runId, name, flags, signal }) {
+  const read = async (path) => (await call(cli, target, io, "GET", path, undefined, { signal: AbortSignal.any([AbortSignal.timeout(READ_MS), ...(signal ? [signal] : [])]) }).catch(() => undefined))?.answer;
+  const run = await read(`/runs/${encodeURIComponent(runId)}`);
+  let harness = run?.pane;
+  if (harness !== undefined && harness !== "codex") return undefined;
+  if (harness === undefined) {
+    if (typeof run?.agent_id !== "string" || typeof run.revision !== "string") return undefined;
+    const agent = await read(`/agents/${encodeURIComponent(run.agent_id)}`);
+    if (agent?.revision !== run.revision || agent.definition === null || typeof agent.definition !== "object") return undefined;
+    harness = harnessOf(agent);
+    if (harness === "pi" && run.computer?.kind !== "sandbox") return undefined;
+  }
+  const runs = Object.hasOwn(TERMINALS, harness) ? TERMINALS[harness] : undefined;
+  if (!runs || runs.command === name) return undefined;
+  return `This run is on ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
+}
+
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
@@ -992,7 +1023,7 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
     if (refusal(status)) {
       // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
       await refused?.();
-      throw cli.fail(1, attachRefusal(status, message));
+      throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
     }
     if (Date.now() - readAt < READ_MS) {
       await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
