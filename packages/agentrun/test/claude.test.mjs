@@ -422,24 +422,26 @@ test("a message typed here that a stop withdrew: said in the TUI, once, while th
   await Promise.all([goesOn(), endsWithIt(0), endsWithIt(3)]);
 });
 
-test("a call a stop cut is drawn as interrupted once the run reads idle, and not while the run works or waits for an approval", { timeout: 60_000 }, async (t) => {
+test("a call a stop cut is drawn as interrupted once the run reads idle, and not while the run works, waits for an approval or has ended", { timeout: 60_000 }, async (t) => {
   const history = { history: [{ type: "assistant", uuid: "a-1", message: { id: "m-1", role: "assistant", content: [{ type: "tool_use", id: "t-1", name: "mcp__hands__bash", input: { command: "sleep 45" } }] } }], open: false };
-  const attached = async (state, status = "working") => {
-    const { dir, claude, env } = setUp(`claude-cut-${state}`);
-    const { base, seen } = await standIn(t, { first: { status, state }, history });
+  const attached = async (state, status = "working", then) => {
+    const { dir, claude, env } = setUp(`claude-cut-${status}-${state}`);
+    const run = { status, state };
+    const { base, seen } = await standIn(t, { first: run, history });
     const reads = join(dir, "reads.txt");
     const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_STAY_MS: "40000" }, stdio: "ignore" });
     const closed = once(job, "close");
     t.after(() => job.kill("SIGKILL"));
     await until(() => existsSync(reads));
+    Object.assign(run, then);
     const before = seen.requests.length;
-    await until(() => seen.requests.length > before + 1);
+    await until(() => seen.requests.length > before + (then ? 0 : 1));
     await sleep(1_000);
-    assert.equal(readFileSync(reads, "utf8").includes('"non_execution_kind":"cancelled"'), state === "idle", state);
+    assert.equal(readFileSync(reads, "utf8").includes('"non_execution_kind":"cancelled"'), state === "idle", then ? "ended" : state);
     job.kill("SIGTERM");
     await closed;
   };
-  await Promise.all([attached("idle"), attached("working"), attached("waiting", "input_required")]);
+  await Promise.all([attached("idle"), attached("working"), attached("waiting", "input_required"), attached("working", "working", { status: "completed", state: "idle" })]);
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {
