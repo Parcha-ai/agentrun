@@ -183,6 +183,8 @@ export class FakeArchilDisk {
   /** When set, an exec whose mount another exec holds waits for it, up to that mount's queueMs (its own in `queues`,
    *  else the request's), as the service queues a mount; unset, it is refused at once. */
   queueMounts = false;
+  /** A test's: called right after a folder's entries are listed and before each entry (`full`, `key`) is read in `#absorb`. */
+  beforeAbsorbRead = undefined;
   /** The paths each running exec holds. */
   #held = new Set();
   /** Each mount's write delegation (delegate): { path }, one per mount. */
@@ -521,18 +523,37 @@ export class FakeArchilDisk {
     return written.sort();
   }
 
-  /** The subdirectory replaced by what `mount` holds: links kept as links, never followed; the rest of the disk kept. */
+  /** The subdirectory replaced by what `mount` holds: links kept as links, never followed; the rest of the disk kept.
+   *  An entry removed between the listing and its read (e.g. git's background maintenance.lock) counts as not there;
+   *  any other read error still fails. */
   #absorb(mount, sub) {
     const base = `${sub}/`;
     for (const map of [this.files, this.links]) for (const key of [...map.keys()]) if (key.startsWith(base)) map.delete(key);
     for (const dir of [...this.dirs]) if (dir.startsWith(base)) this.dirs.delete(dir);
     const walk = (abs, rel) => {
-      for (const name of readdirSync(abs)) {
+      let names;
+      try {
+        names = readdirSync(abs);
+      } catch (error) {
+        if (abs !== mount && error?.code === "ENOENT") {
+          this.dirs.delete(rel);
+          return;
+        }
+        throw error;
+      }
+      for (const name of names) {
+        const full = join(abs, name);
         const key = `${rel}/${name}`;
-        const stats = lstatSync(join(abs, name));
-        if (stats.isSymbolicLink()) this.links.set(key, readlinkSync(join(abs, name)));
-        else if (stats.isDirectory()) { this.dirs.add(key); walk(join(abs, name), key); }
-        else if (stats.isFile()) this.files.set(key, readFileSync(join(abs, name)));
+        try {
+          this.beforeAbsorbRead?.(full, key);
+          const stats = lstatSync(full);
+          if (stats.isSymbolicLink()) this.links.set(key, readlinkSync(full));
+          else if (stats.isDirectory()) { this.dirs.add(key); walk(full, key); }
+          else if (stats.isFile()) this.files.set(key, readFileSync(full));
+        } catch (error) {
+          if (error?.code === "ENOENT") continue;
+          throw error;
+        }
       }
     };
     walk(mount, sub);
