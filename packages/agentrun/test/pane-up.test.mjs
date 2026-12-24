@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { runLocal } from "../lib/cli.mjs";
 import { endRead, paneUp, refusedMessages } from "../lib/pane.mjs";
 import { scratch } from "./support.mjs";
@@ -223,7 +224,7 @@ test("the messages a run did not take: the first read says none, each new one is
   assert.doesNotMatch(read({ refused_messages: [one("d\u001b[2J", "a\u001b]0;t\u0007\nb")] })[0], /[\u0000-\u001f]/);
 });
 
-test("a closed session's run is read again only while it was closed as ended and its read says neither its end nor its cap, for 5 s at most; no answer is not asked for again", { timeout: 20_000 }, async () => {
+test("a closed session's run is read again only while it was closed as ended and its read says neither its end nor its cap, for 5 s at most with a slow server too; no answer is not asked for again", { timeout: 20_000 }, async () => {
   const reads = async (answers, over) => {
     let n = 0;
     const answer = await endRead(async () => answers[Math.min(n++, answers.length - 1)], over);
@@ -234,7 +235,12 @@ test("a closed session's run is read again only while it was closed as ended and
   assert.deepEqual(await reads([going, end], false), ["running", 1], "another close");
   assert.deepEqual(await reads([{ status: "input_required", pending: { kind: "budget" } }, end], true), ["input_required", 1]);
   assert.deepEqual(await reads([undefined, end], true), [undefined, 1]);
-  const from = Date.now();
-  assert.equal((await reads([going], true))[0], "running");
-  assert.ok(Date.now() - from >= 5_000 && Date.now() - from < 7_500);
+  const lasted = async (read) => {
+    const from = Date.now();
+    assert.equal((await endRead(read, true))?.status, "running");
+    return Date.now() - from;
+  };
+  // A server that answers at once, and one that takes 1.9 s for each read, the last of them given up.
+  const slowly = (signal) => sleep(1_900, going, { signal }).catch(() => undefined);
+  for (const took of await Promise.all([lasted(async () => going), lasted(slowly)])) assert.ok(took >= 4_700 && took < 5_500, `${took} ms`);
 });

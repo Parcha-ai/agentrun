@@ -13,8 +13,6 @@ import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, cancel
 import { cacheOf, PinError } from "./pin.mjs";
 import { inert } from "./run-line.mjs";
 
-/** How long the CLI reads a run whose socket closed, for its status's words alone. */
-const END_READ_MS = 2_000;
 /** How long the TUI has to connect to its helper, and to exit once its connection has ended: past either it is a TUI with
  *  no run behind it, and is ended. */
 const REGISTER_MS = 20_000;
@@ -201,7 +199,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   // A session closed for good: a run that waits at its cap when its read says so, else the run's end, by its read or
   // that close.
   const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
-  const read = closed && (await endRead(() => readRun(AbortSignal.timeout(END_READ_MS)), runEnded));
+  const read = closed && (await endRead(readRun, runEnded));
   for (const line of [...unsaid, ...refused(read)]) io.stderr.write(`${line}\n`);
   const waits = atCap(read, runId, flags);
   if (closed && !waits) {

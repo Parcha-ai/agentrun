@@ -61,15 +61,21 @@ export function refusedMessages() {
 /** How long a run whose session the server closed as ended is read for that end, and how often. */
 const END_WRITTEN_MS = 5_000;
 const END_AGAIN_MS = 250;
-/** The answer of `read()` (GET /runs/{id}) for a run whose session has closed. The server closes the session first and
- *  writes the end, with the messages the run did not take, after: closed as ended (`over`), the run is read again until
- *  it says its end or waits at its cap. One that says neither within END_WRITTEN_MS is taken as it is, and a server that does
- *  not answer the first read is not asked again. */
+/** How long a read of a run's end may take: a server slow to answer (one restarting) never holds the shell. */
+export const END_READ_MS = 2_000;
+/** The answer of `read(signal)` (GET /runs/{id}) for a run whose session has closed. The server closes the session first
+ *  and writes the end, with the messages the run did not take, after: closed as ended (`over`), the run is read again
+ *  until it says its end or waits at its cap. One that says neither is taken as last read, END_WRITTEN_MS after the call
+ *  at the latest: no read starts later, and one still out then is given up. A server that does not answer the first read
+ *  is not asked again. Each read is given END_READ_MS. */
 export async function endRead(read, over) {
-  let answer = await read();
-  for (const until = Date.now() + END_WRITTEN_MS; over && answer && !endOf(answer) && answer.pending?.kind !== "budget" && Date.now() < until; ) {
+  const until = Date.now() + END_WRITTEN_MS;
+  const left = () => until - Date.now();
+  const next = () => read(AbortSignal.timeout(Math.max(1, Math.min(END_READ_MS, left()))));
+  let answer = await next();
+  while (over && answer && !endOf(answer) && answer.pending?.kind !== "budget" && left() > END_AGAIN_MS) {
     await sleep(END_AGAIN_MS);
-    answer = (await read()) ?? answer;
+    answer = (await next()) ?? answer;
   }
   return answer;
 }
