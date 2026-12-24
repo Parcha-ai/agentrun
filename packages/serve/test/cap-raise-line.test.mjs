@@ -57,7 +57,7 @@ async function paused(t, harness, during, cap = 0.2, checked = false) {
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "10,20" }, NAMES);
   const server = await serve(t, { faux: undefined, runner: false, ...checking });
   let runner;
-  const up = async () => void (runner = await startInProcessRunner(server.data, { faux: undefined, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation } }));
+  const up = async (watchRunnerStore) => void (runner = await startInProcessRunner(server.data, { faux: undefined, watchRunnerStore, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation } }));
   const down = async () => { await runner?.(); runner = undefined; };
   const lost = [];
   const frozen = [];
@@ -179,6 +179,43 @@ async function onlyTheMessage(at, { requests, spent, lines = 0, words }) {
   assert.match(at.posts().at(-1).raw, words);
   // One request at the stand-in's usage (19,900 in, 10 out at $10 and $20 a million).
   assert.ok(Math.abs(run.cost.usd - spent - 0.1992) < 1e-4, `${spent} -> ${run.cost.usd}`);
+}
+
+/** The run completes with the two waiting messages, once each and in their order, and no line of the server's. */
+async function bothInOrder(at) {
+  const done = await at.settle(at.asked + 1);
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.deepEqual([done.status, at.lines()], ["completed", 0], JSON.stringify(done));
+  const raw = at.posts().at(-1).raw;
+  const found = ["First of the two.", "Second of the two."].map((words) => [raw.split(words).length - 1, raw.indexOf(words)]);
+  assert.ok(found[0][0] === 1 && found[1][0] === 1 && found[0][1] < found[1][1], `${JSON.stringify(found)} ${at.posts().length - at.asked}`);
+}
+
+/** A raise to $0.21 is too small: the run parks under it, the message untaken, and a good raise runs it once. */
+async function waitsUnderTooSmall(at) {
+  await at.until(async () => (await at.read()).pending?.cap_usd === 0.21 && (await at.state()) === "parked", "at the cap under the new figure");
+  const [sent] = (await at.server.store.commands(at.runId, 0)).filter((command) => command.kind === "steer");
+  assert.deepEqual([sent.takenAt, at.posts().length], [null, at.asked]);
+  assert.equal((await at.raise()).status, 200);
+  await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+}
+
+/** A raise to `usd` sent while the claim's put-back pause is being written: after its look at the cap, before the park. */
+async function raiseInThePark(at, usd) {
+  await at.stop(), await at.down(), await at.send("Call it off.");
+  let reached, release;
+  const [writing, released] = [new Promise((resolve) => (reached = resolve)), new Promise((resolve) => (release = resolve))];
+  await at.up((opened) => {
+    const journalOf = opened.journal.bind(opened);
+    opened.journal = (claim) => {
+      const journal = journalOf(claim), commit = journal.commit.bind(journal);
+      journal.commit = async (batches, ...rest) => (JSON.stringify(batches).includes(`"kind":"${KINDS.budget}"`) && (reached(), await released), commit(batches, ...rest));
+      return journal;
+    };
+  });
+  await writing;
+  assert.equal((await at.raise(usd)).status, 200);
+  await new Promise((resolve) => setTimeout(resolve, 3_000)), release();
 }
 
 /** The timeline's rows of the person's words are `words`, once each: the server's line is never one of them. */
@@ -325,12 +362,20 @@ const rows = {
     const { body } = await at.server.api("GET", `/runs/${at.runId}/timeline`);
     assert.deepEqual((body.data ?? body.rows).map((each) => each.summary).filter((summary) => /at the run's cap|to raise the cap/.test(summary)), ["Paused at the run's cap", "Waiting for you to raise the cap"]);
     assert.equal((await at.raise()).status, 200);
-    const done = await at.settle(at.asked + 1);
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
-    assert.deepEqual([done.status, at.lines()], ["completed", 0], JSON.stringify(done));
-    const raw = at.posts().at(-1).raw;
-    const found = ["First of the two.", "Second of the two."].map((words) => [raw.split(words).length - 1, raw.indexOf(words)]);
-    assert.ok(found[0][0] === 1 && found[1][0] === 1 && found[0][1] < found[1][1], `${JSON.stringify(found)} ${at.posts().length - at.asked}`);
+    await bothInOrder(at);
+  },
+  "BEFORE THE CLAIM: two messages and a raise sent before any runner claims run both, once each, in order, no line": async (at) => {
+    await at.stop(), await at.down();
+    for (const words of ["First of the two.", "Second of the two."]) await at.send(words);
+    assert.equal((await at.raise()).status, 200);
+    await at.up();
+    await bothInOrder(at);
+  },
+  "BEFORE THE CLAIM, TOO SMALL: the run parks under the new figure, the message untaken, and a good raise runs it once": async (at) => {
+    await at.stop(), await at.down(), await at.send("Call it off.");
+    assert.equal((await at.raise(0.21)).status, 200);
+    await at.up();
+    await waitsUnderTooSmall(at);
   },
   "LOST AT THE REPEAT: a runner lost at the repeated pause leaves one, and the raise runs the message alone": async (at) => {
     await at.stop();
@@ -365,6 +410,14 @@ const rows = {
     assert.equal(at.posts().length, at.asked);
     assert.equal((await at.raise()).status, 200);
     await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "IN THE PARK: a raise that arrives as the pause is put back is taken by the next claim, and the message runs once": async (at) => {
+    await raiseInThePark(at, 5);
+    await onlyTheMessage(at, { requests: at.asked, spent: at.spent, words: /Call it off\./ });
+  },
+  "IN THE PARK, TOO SMALL: that raise leaves the message waiting, and the next good raise runs it once": async (at) => {
+    await raiseInThePark(at, 0.21);
+    await waitsUnderTooSmall(at);
   },
   "GOOD CAP: a message naming a cap that is room enough runs at once, with no line": async (at) => {
     await at.stop();

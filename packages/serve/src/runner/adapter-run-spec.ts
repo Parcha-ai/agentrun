@@ -1,5 +1,5 @@
 import { drainReportsFor } from "./end-reports.js";
-import { loweringOf, raiseSentOf } from "./journal-kinds.js";
+import { loweringOf } from "./journal-kinds.js";
 import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
 // tools, model route, spend cap and end metrics to the adapter loop.
@@ -1323,7 +1323,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         checkRaise,
         followUpOf: (raised: number, unread?: boolean) => followUpOf(raised, unread),
         lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
-        raiseSent: async () => raiseSentOf(await deps.store.commands(claim.runId, 0)),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };

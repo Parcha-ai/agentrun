@@ -99,7 +99,7 @@ import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { agentEntriesOf, entriesOf } from "./loop.js";
-import { KINDS, toolCalls, loweringOf, raiseSentOf } from "./journal-kinds.js";
+import { KINDS, toolCalls, loweringOf } from "./journal-kinds.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
@@ -1154,7 +1154,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         checkRaise,
         followUpOf: (raised: number, unread?: boolean) => followUpOf(raised, unread),
         lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
-        raiseSent: async () => raiseSentOf(await deps.store.commands(claim.runId, 0)),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };

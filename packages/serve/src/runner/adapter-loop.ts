@@ -277,8 +277,6 @@ export interface AdapterRunSpec {
     /** A cap a message carried that `entries` has not journaled yet (journal-kinds.ts loweringOf, over the run's
      *  command rows). Absent: the harness takes no such message. */
     lowering?(entries: Parameters<typeof loweringOf>[1]): Promise<ReturnType<typeof loweringOf>>;
-    /** The cap of the newest raise sent and not yet taken. */
-    raiseSent?(): Promise<number | undefined>;
     park(refusal: { message: string; forGood: boolean; figures?: Refusal["figures"] }, capUsd: number): { outcome: "parked"; pending: BudgetData["pending"]; words: string } | { outcome: "failed"; error: string };
     /** The kernel cap's raise rule (checkRaise), as E2 hands it in: the loop never imports the cap. Absent: a raise is
      *  refused, the run having no cap rule to raise by. */
@@ -1061,6 +1059,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The pause this claim's reopen finds unraised: a message has no room there, so its row is left untaken and the run
    *  parks at its cap again. */
   let heldAtCap: BudgetData | undefined;
+  /** Whether `cap` still leaves the step the pause refused without room. */
+  const short = (cap: number, { pending }: BudgetData): boolean => !(cap > pending.cap_usd && cap >= pending.least_cap_usd - CAP_TOLERANCE);
   /** While this claim waits on its raise: the messages handed to it, the first of which opens the turn in the line's place. */
   let raiseWaiting: Command[] | undefined;
   /** The `reopen` such a message opens the turn by: sent as the line is, over the paused turn a session still reads open. */
@@ -1259,6 +1259,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const check = specNow?.cap?.checkRaise;
     if (!check) return { refused: "This run has no cap to raise: a cap is named when a run starts." };
     raising.state ??= await raiseStateOf();
+    if (pausing) return { later: "the run is parking at its cap: the raise resumes it on its next claim" };
     const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
     const answer = check(raising.state, typeof usd === "number" ? usd : Number.NaN);
     if (answer.refused !== undefined) return { refused: answer.refused };
@@ -1373,7 +1374,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       turnInput.enqueue(command, placeSteer);
       return { taken: true };
     }
-    if (heldAtCap) return { later: "the run waits at its cap: the message is sent once it is raised" };
     if (raiseWaiting) {
       raiseWaiting.push(command);
       return { taken: true };
@@ -3455,12 +3455,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (restarts === 0 && endBeforeReopen && reopen) {
           // A message that named a cap with room for the refused step runs; one naming less waits, under the cap it set.
           const paused = stoppedAtCap(foundEntries);
-          // A raise accepted before this claim is not journaled yet: it counts here, and raise() takes it.
-          const cap = paused && Math.max(raisedCapUsd ?? paused.pending.cap_usd, (await spec.cap?.raiseSent?.()) ?? 0);
-          if (paused && !(cap! > paused.pending.cap_usd && cap! >= paused.pending.least_cap_usd - CAP_TOLERANCE)) heldAtCap = { ...paused, pending: { ...paused.pending, cap_usd: cap! } };
+          if (paused && short(raisedCapUsd ?? paused.pending.cap_usd, paused)) heldAtCap = paused;
         }
-        // A claim woken by a raise, or one taking over after the raise's entry with no turn started since.
-        if (restarts === 0 && (raising.resuming || (lastRootStep(foundEntries)?.kind === KINDS.raise))) raiseWaiting = [];
+        // Messages that wait on a raise are collected (a take is only staged, so a park leaves them untaken): a claim held,
+        // or woken by a raise, or one taking over after the raise's entry with no turn started since.
+        if (restarts === 0 && (heldAtCap || raising.resuming || lastRootStep(foundEntries)?.kind === KINDS.raise)) raiseWaiting = [];
         opened();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
         settleCalls();
@@ -3491,11 +3490,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let followedUp = feedbackNow !== undefined;
         if (heldAtCap) {
           await deps.delivered;
-          const held = heldAtCap;
-          heldAtCap = undefined;
           const { reason } = loopStop.snapshot;
           if (reason?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(reason.cancel), [reason.commandId], await cutRows(claim, spec, "stopped"));
-          return await parkAtCap(harness, root, gate, { ...held, again: true }, "cap");
+          // A raise sent before this claim is in by now: judged again. From here a raise row waits for the next claim.
+          const cap = raising.capUsd ?? raisedCapUsd ?? heldAtCap.pending.cap_usd;
+          if (short(cap, heldAtCap)) {
+            pausing = true;
+            return await parkAtCap(harness, root, gate, { ...heldAtCap, pending: { ...heldAtCap.pending, cap_usd: cap }, again: true }, "cap");
+          }
         }
         /** A waiting message opened this claim's turn, so no line of the server's does. */
         let openedByMessage = false;
@@ -3506,7 +3508,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!first) return false;
           // As at the line's send: a CLI's paused turn, its runner closed before it wrote the end, is settled first.
           if (cliRecord && session!.state === "open_turn") await session!.settleOpenTurn();
-          reopen = raiseOpens = {};
+          raiseOpens = reopen = reopen && !reopen.sent ? reopen : {};
           await placeSteer(first);
           for (const next of rest) await placeSteer(next);
           return (openedByMessage = true);
@@ -3525,7 +3527,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const { reason: stopReason } = loopStop.snapshot;
           if (stopReason?.kind === "command") {
             // A message handed over goes into the paused turn first, as any does: the Stop keeps what the run accepted.
-            for (const each of raiseWaiting ?? []) await placeSteer(each);
+            // Not under a pause put back: no turn has begun there, and the Stop withdraws the message in words.
+            for (const each of raising.budget?.again ? [] : (raiseWaiting ?? [])) await placeSteer(each);
             return await writeEnd(harness, root, gate, stopEnd(stopReason.cancel), [stopReason.commandId], await cutRows(claim, spec, "stopped"));
           }
           const paused = raising.budget;
@@ -3535,14 +3538,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // included, waits for the run's next claim (raise), never taken by a claim that is parking, which would leave the
           // run parked with nothing to wake it.
           // A raise still short of the refused step leaves a waiting message waiting: the pause is put back under it.
-          const short = paused && raiseWaiting?.length && resumes && raising.capUsd! < paused.pending.least_cap_usd - CAP_TOLERANCE ? raising.capUsd : undefined;
-          if (paused && (short !== undefined || !resumes || raising.capUsd === undefined || !spec.cap?.followUpOf)) pausing = true;
+          const under = paused && raiseWaiting?.length && resumes && short(raising.capUsd!, paused) ? raising.capUsd : undefined;
+          if (paused && (under !== undefined || !resumes || raising.capUsd === undefined || !spec.cap?.followUpOf)) pausing = true;
           await takeRaises();
           if (paused) {
             // No raise resumed it (each refused, or a retry of one before): its pause stands as it was, its budget entry
             // unanswered, so it parks again on that entry with nothing written, never a second entry at the same cap.
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
-            if (short !== undefined) return await parkAtCap(harness, root, gate, { ...paused, pending: { ...paused.pending, cap_usd: short }, again: true }, "cap");
+            if (under !== undefined) return await parkAtCap(harness, root, gate, { ...paused, pending: { ...paused.pending, cap_usd: under }, again: true }, "cap");
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
             if (!(await openWithWaiting())) followedUp = await sendRaiseLine(harness, root, raising.capUsd, raising.state?.lastRaise?.pause, true);
           }
