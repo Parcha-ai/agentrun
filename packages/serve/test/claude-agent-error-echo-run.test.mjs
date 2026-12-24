@@ -15,7 +15,7 @@ import { fakeSdk } from "@parcha/agentrun-harness-claude/testing";
 import { closeOpenSessions, MODEL } from "./conformance-claude-agent.mjs";
 import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { productionCliHarness } from "./production-cli-adapter.mjs";
-import { serve } from "./support.mjs";
+import { journalOf, serve } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -37,6 +37,7 @@ const WORDS = /Prompt is too long|No response requested\.|Reading the files now\
 function scripted(plan, opts = {}) {
   const inner = fakeSdk({ mirrorLagMs: 10, script: opts.script ?? (() => undefined), reply: () => "done" });
   const id = (prefix) => `${prefix}${Math.random().toString(36).slice(2, 8)}`;
+  let spent = false;
   return {
     ...inner,
     query(params) {
@@ -55,8 +56,9 @@ function scripted(plan, opts = {}) {
             yield m;
             continue;
           }
-          if (armed && !replaced && (m.type === "stream_event" || m.type === "assistant")) {
+          if (armed && !replaced && !(opts.once && spent) && (m.type === "stream_event" || m.type === "assistant")) {
             replaced = true;
+            spent = true;
             for (const step of plan) {
               if (step.syn !== undefined) {
                 const message = { id: id("msg_syn"), model: "<synthetic>", role: "assistant", content: [{ type: "text", text: step.syn }] };
@@ -103,7 +105,7 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, drive } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -131,7 +133,7 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
   };
   const callsNode = (text) => (text.includes("Read the whole repository.") ? "call node {}" : undefined);
   const sdk = plan
-    ? scripted(plan, booked ? { afterToolResult: true, script: callsNode } : {})
+    ? scripted(plan, booked ? { afterToolResult: true, script: callsNode } : { once: attached !== undefined })
     : fakeSdk({ mirrorLagMs: 10, script: () => undefined, reply: () => "done" });
   const harness = await productionCliHarness("claude-agent", {
     model: MODEL,
@@ -141,11 +143,13 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
     sdk,
   });
   t.after(() => harness.close());
+  let session;
   const loop = createAdapterLoop(
     async (_claim, r) => {
       atBuild = r.ledger?.models("learned_workflow");
       return {
-        adapter: harness.adapter,
+        adapter: { ...harness.adapter, open: async (...args) => (session = await harness.adapter.open(...args)) },
+        ...(attached ? { attached: { held: () => true, used: () => {}, idle: () => false, ...attached } } : {}),
         facts: claudeFacts,
         record: harness.record,
         session: { key: "root", label: "root", system: ["Go."], tools: booked ? [node] : [], context: "fresh" },
@@ -160,6 +164,7 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
   if (command) command.stop = () => server.command("run-1", { kind: "stop" });
   runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING, ...(commandPollMs ? { commandPollMs } : {}) });
   if (stopAt) await stopAt.then(() => server.command("run-1", { kind: "stop" }));
+  await drive?.({ server, dir, interrupt: () => session.interrupt() });
   const deadline = Date.now() + 60_000;
   let row;
   for (;;) {
@@ -329,4 +334,90 @@ test("stopped after a message the CLI made itself, unmarked: its step shows no s
   assert.ok(timeline.rows.some((row) => row.kind === "phase" && row.summary === "The key is [redacted] here."), JSON.stringify(timeline.rows));
   assert.ok(!JSON.stringify(timeline).includes(made));
   assert.ok(stream.includes("The key is [redacted] here.") && !stream.includes(made), stream.replaceAll(made, "<made>"));
+});
+
+/** A run a client holds, its turn interrupted while the CLI's own message is held back (an attached client's Escape): the
+ *  run stays open. `then` goes on from there, and the run is stopped after it. Returns the run's end, and its page and
+ *  stream read by a server of their own. */
+async function escaped(t, then, { attached = {}, before, open = "running", end = "stopped" } = {}) {
+  const made = ["sk", "ant", "api03", "Zq7".repeat(30)].join("-");
+  let hang;
+  const hung = new Promise((resolve) => (hang = resolve));
+  const page = {};
+  const out = await run(t, [{ syn: `Request refused for ${made}.`, error: "unknown" }, { hang: () => hang() }], {
+    attached,
+    drive: async ({ server, dir, interrupt }) => {
+      const written = async () => {
+        const entries = await journalOf(dir, "run-1");
+        return {
+          steps: entries.filter((e) => e.kind === "agentrun.phase" && e.data.summary.startsWith("Request refused")).length,
+          said: entries.filter((e) => e.data?.role === "model").map((e) => e.data.text),
+          errors: entries.filter((e) => e.kind === "pi.assistant" && e.model[0].stopReason === "error").length,
+        };
+      };
+      const until = async (check, what) => {
+        for (const end = Date.now() + 30_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) if (check(await written())) return;
+        assert.fail(`${what}: ${JSON.stringify(await written())}`);
+      };
+      await hung;
+      await before?.({ server, dir });
+      await interrupt();
+      await until((now) => now.steps === 1, "the step, while the run is open");
+      const held = await server.runs.get("run-1");
+      assert.equal(held.state, open, JSON.stringify(held));
+      await then({ server, until });
+      if (end === "stopped") await server.command("run-1", { kind: "stop" });
+    },
+    read: async (dir) => {
+      const app = await serve(t, { data: dir, runner: false });
+      page.rows = (await app.api("GET", "/runs/run-1/timeline")).body.rows;
+      const res = await fetch(`${app.baseUrl}/runs/run-1/timeline`, { headers: { accept: "text/event-stream", authorization: `Bearer ${app.token}` }, signal: AbortSignal.timeout(20_000) });
+      const reader = res.body.getReader();
+      let stream = "";
+      while (!(stream.includes("event: rows") && stream.endsWith("\n\n"))) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stream += Buffer.from(value).toString("utf8");
+      }
+      await reader.cancel();
+      await app.close();
+      page.stream = stream;
+    },
+  });
+  assert.equal(out.state, end);
+  assert.deepEqual(out.rows.errors, []);
+  assert.ok(!out.rows.text.join("\n").includes("Request refused"), JSON.stringify(out.rows.text));
+  assert.deepEqual(out.rows.phases.filter((summary) => summary.startsWith("Request refused")), ["Request refused for [redacted]."]);
+  assert.equal(page.rows.filter((row) => JSON.stringify(row).includes("Request refused")).length, 1, JSON.stringify(page.rows));
+  assert.equal(page.stream.split("Request refused").length - 1, 1, page.stream.replaceAll(made, "<made>"));
+  assert.ok(!page.stream.includes(made) && !JSON.stringify(page.rows).includes(made));
+  return out;
+}
+
+test("interrupted with a client holding the run: the CLI's error is one step, no answer, also after the next message", { timeout: 120_000 }, async (t) => {
+  const out = await escaped(t, async ({ server, until }) => {
+    await server.command("run-1", { kind: "steer", body: { text: "go on", message_id: "message-2" } });
+    await until((now) => now.said.some((said) => said.endsWith("go on")), "the next message's answer");
+  });
+  assert.ok(out.rows.text.some((said) => said.endsWith("go on")), JSON.stringify(out.rows.text));
+});
+
+test("interrupted with a client holding the run, then stopped with no new turn: the words are there once, as the step", { timeout: 120_000 }, async (t) => {
+  await escaped(t, async () => {});
+});
+
+// With a client holding the run and with none left by the time the turn ends: the waiting message is the next turn.
+for (const held of [true, false]) test(`interrupted with a message already waiting (${held ? "a client holds the run" : "no client left"}): the CLI's error is one step`, { timeout: 120_000 }, async (t) => {
+  const before = async ({ server, dir }) => {
+    await server.command("run-1", { kind: "steer", body: { text: "go on", message_id: "message-2" } });
+    for (const end = Date.now() + 30_000; !(await journalOf(dir, "run-1")).some((e) => e.kind === "kernel.submission" && e.data.kind === "steer"); ) {
+      assert.ok(Date.now() < end, "the message was never placed in the turn");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  await escaped(t, async ({ until }) => until((now) => now.said.some((said) => said.endsWith("go on")), "the waiting message's answer"), { before, attached: { held: () => held }, end: held ? "stopped" : "ended" });
+});
+
+test("interrupted on a run that then pauses idle: the CLI's error is one step", { timeout: 120_000 }, async (t) => {
+  await escaped(t, async () => {}, { attached: { held: () => false, idle: () => true }, open: "parked", end: "parked" });
 });

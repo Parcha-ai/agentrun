@@ -47,6 +47,9 @@ export interface CliRecord {
   /** The error of a turn cut before it could end in it (a notice marked `error`), no turn started or ended and nothing
    *  said or called since: the error row of a run that ends on that cut. */
   cutError(): string | undefined;
+  /** The run goes on after that cut: the error is written once, as a step of the run, in the words `clean` leaves, and is
+   *  no longer the run's end's to say. */
+  sayCut(clean: (said: string) => string): Promise<void>;
   /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
    *  input entry with its origin when someone other than the person wrote it, carrying the request id, once per request
    *  id (a claim taken over after it was written writes none). Its commit is the one the follow-up's command row is taken
@@ -437,6 +440,14 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     },
     openTurn: () => turnsOpen > 0,
     cutError: () => cutError,
+    sayCut(clean) {
+      // Taken now: a run's end written while this waits its turn says nothing of it.
+      const said = cutError;
+      cutError = undefined;
+      return inTurn(async () => {
+        if (said !== undefined) await harness.commit((tx) => tx.appendEntry(root.id, { kind: HOST_PHASE, data: { summary: clean(said), at: now() } as unknown as JsonValue }), context);
+      });
+    },
     async sending(commandId) {
       let again = false;
       await inTurn(async () => {

@@ -1062,6 +1062,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  the resume. Placed now, it would start a turn the seal then cuts, its row taken and the run parked with nothing to
    *  wake it, the message lost. */
   let askParking = false;
+  /** A CLI turn cut before it could end in its error, on a run that goes on (its clients hold it, or it parks): the
+   *  CLI's words are a step of the run, cleaned as its error row would be. */
+  const sayCut = async (): Promise<void> => cliRecord?.sayCut((said) => cutWhole(deps.redact(said), TURN_ERROR_MAX));
   /** The claim parks on its question: no message is placed from here (askParking). */
   const parkingOnAsk = (): undefined => {
     askParking = true;
@@ -3951,12 +3954,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             turn = sendAfterTurn(gate, afterTurn.shift()!);
             continue;
           } else if (heldMarked && record && !loopStop.snapshot.reason && !deps.signal.aborted && (stoppedSteer = steerAfterStop()) !== undefined) {
+            await sayCut();
             holding = false;
             turn = cliSteerAnswered(session!, stoppedSteer);
             continue;
-          } else if (outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, heldMarked ? undefined : () => void markHeld().catch(() => undefined))) || heldClosed || (!loopStop.snapshot.reason && !deps.signal.aborted && (record ? (stoppedSteer = steerAfterStop()) !== undefined : steeredIn.length > 0)))) {
+          } else if (outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached && ((await holdForClients(harness.closed, () => {
+            void sayCut().catch(() => undefined);
+            if (!heldMarked) void markHeld().catch(() => undefined);
+          })) || heldClosed || (!loopStop.snapshot.reason && !deps.signal.aborted && (record ? (stoppedSteer = steerAfterStop()) !== undefined : steeredIn.length > 0)))) {
             // On either record's path: a CLI's, or pi's own, whose turn its session's stop cut ends interrupted only with
             // clients attached (PiSessionIO.attached).
+            // A message already waiting is the next turn, with no hold before it: the cut is said here.
+            if (!heldClosed) await sayCut();
             // The session closed under the hold: as after a completed turn's hold (afterHold), a pass again on a kernel
             // fault, else the run ends as a closed session does; nothing taken is sent on it.
             if (heldClosed) {
@@ -4644,6 +4653,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // spent, and lets nothing go parked.
     const never = specNow?.neverWaits;
     if (never !== undefined && root) return writeEnd(on, root, theGate, { state: "failed", summary: `${never}: it would wait on ${WAITS_ON[cause]}`, cause: "refused" }, []);
+    await sayCut();
     await releaseHost(on);
     await drainParkAdmissions(modelPass);
     await keepAtPark(on, cause);
