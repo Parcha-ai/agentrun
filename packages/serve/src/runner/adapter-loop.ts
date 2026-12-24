@@ -4964,7 +4964,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // An end that keeps the job's takes it too, and stays the job's.
     // The record of the refusal this end says: the one its turn's latest request heard, when the end says its sentence;
     // null when the turn heard none and this claim had all of it; none when it can't be told.
-    const gatewayRefusal = specNow?.keepsRefusal ? turnRefusals.record((sentence) => !!(base.summary?.includes(sentence) || base.modelKeySpent?.said.includes(sentence)), sawWholeTurn) : undefined;
+    // pi's end that gave no answer says why only in its model error, which the run read shows (store-view endErrorOf).
+    const why = specNow?.keepsRefusal && specNow.record !== "loop" && base.summary !== undefined && isNoAnswerEnd(base.summary) ? piModelError(await entriesOf(theGate.journal, conversation.id, context)) : undefined;
+    const gatewayRefusal = specNow?.keepsRefusal ? turnRefusals.record(why === undefined ? base : { ...base, summary: why }, sawWholeTurn) : undefined;
     const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
     // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).

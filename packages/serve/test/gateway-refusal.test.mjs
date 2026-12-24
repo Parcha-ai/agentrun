@@ -75,7 +75,7 @@ async function behindGateway(t, harness, { definition = {}, kind = "litellm", ..
   return { ...server, api, host, scoped, state, gw, start, settle };
 }
 
-for (const [harness, where, options] of [["claude-agent", "", {}], ["claude-agent", " in a run's own process", { childRuns: {} }]]) {
+for (const [harness, where, options] of [["claude-agent", "", {}], ["claude-agent", " in a run's own process", { childRuns: {} }], ["codex", "", {}], ["pi", "", {}]]) {
   test(`${harness}${where}: the host's read of a run ended by a spent key carries the facts, and nothing else names them`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
     const printed = [];
     for (const stream of [process.stdout, process.stderr]) {
@@ -290,6 +290,15 @@ test("claude-agent: the mark is the turn's that a taken message opens", { timeou
   assert.equal(await mark(), true, "a marked sender's turn");
   await settled();
 
+  const own = await send(false, { refusal_asked: true });
+  assert.equal(own.status, 422, JSON.stringify(own.body));
+  assert.equal(await mark(), true, "a caller's own body sets nothing");
+  for (const path of [`/runs/${runId}/export`, `/runs/${runId}/timeline`, `/runs/${runId}`]) {
+    const read = await at.api("GET", path);
+    assert.equal(read.status, 200, `${path} ${JSON.stringify(read.body)}`);
+    assert.ok(!JSON.stringify(read.body).includes("refusal_asked"), path);
+  }
+
   const gate = hold(at.state);
   at.state.refusal = SPENT;
   assert.equal((await send(true)).status, 202);
@@ -305,11 +314,15 @@ test("claude-agent: the mark is the turn's that a taken message opens", { timeou
 
 test("a turn's refusal is cleared by a later answer of the same conversation alone", () => {
   const [main, child] = [gatewayRefusalOf("Budget has been exceeded! Key=main"), gatewayRefusalOf("Budget has been exceeded! Key=child")];
-  const says = (words) => (sentence) => words.includes(sentence);
+  const says = (words, state = "failed") => ({ state, summary: words });
   const turn = (...steps) => { const refusals = refusalsOfTurn(); for (const step of steps) step(refusals); return refusals; };
   const sent = (conversation) => (refusals) => refusals.sent(conversation);
   const heard = (refusal, conversation) => (refusals) => refusals.heard(refusal, conversation);
   const ended = says(`Failed: ${REFUSAL_OVER}`);
+  const completed = says(`The helper answered: ${REFUSAL_OVER}`, "ended");
+  assert.deepEqual(turn(heard(main, "child")).record(completed, true), { refusal: null }, "a completed run that quotes the sentence");
+  assert.equal(turn(heard(main, "child")).record(completed, false), undefined);
+  assert.deepEqual(turn(heard(main)).record({ state: "stopped", modelKeySpent: { said: REFUSAL_OVER } }, true), { refusal: main });
   assert.deepEqual(turn(sent(), heard(main), sent("child")).record(ended, true), { refusal: main }, "main refused, a sub-agent's request after");
   assert.deepEqual(turn(heard(main), heard(child, "child"), sent("child")).record(ended, true), { refusal: main });
   assert.equal(turn(heard(main), sent()).record(ended, true), undefined, "nothing held, and the end says a refusal");
@@ -410,4 +423,30 @@ test("claude-agent: a message still waiting when its turn ends opens the next tu
     assert.equal((await at.store.runs.get(runId)).state, "running", "opened again");
     assert.equal(await at.store.settings.get(`gateway_refusal_asked:${runId}`), expected, JSON.stringify(sender));
   }
+});
+
+test("claude-agent: an answer leaves a waiting run's mark, and a message to a spent wait brings its sender's", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "claude-agent", { definition: { tools: ["ask_person"] } });
+  const workspace = { "AgentRun-Workspace": "org-1" };
+  const unmarked = client(at.baseUrl, at.scoped);
+  const send = async (runId, content) => assert.equal((await unmarked("POST", `/runs/${runId}/messages`, { content, model_key: KEY }, workspace)).status, 202);
+  const mark = (runId) => at.store.settings.get(`gateway_refusal_asked:${runId}`);
+  const ask = (request) => {
+    const name = request.body.tools?.map((tool) => tool.name).find((one) => one.endsWith("ask_person"));
+    at.state.call = undefined;
+    return name ? { name, input: { question: "Which bird?" } } : undefined;
+  };
+  at.state.call = ask;
+  const asking = await at.start({}, workspace);
+  assert.equal((await at.settle(asking)).status, "input_required");
+  await send(asking, "A heron.");
+  assert.equal(await mark(asking), true, "an answer");
+  await follow(at.api, asking, ["completed", "failed"], { deadlineMs: 150_000 });
+
+  at.state.refusal = SPENT;
+  const spent = await at.start({ on_model_key_spent: "wait" }, workspace);
+  assert.equal((await at.settle(spent)).pending?.kind, "model_key_spent");
+  at.state.refusal = undefined;
+  await send(spent, "Go on.");
+  assert.equal(await mark(spent), undefined, "a message to a spent wait");
 });

@@ -1257,3 +1257,17 @@ test("a turn's request the cap refuses reaches the host as the turn's own answer
     assert.ok(asked.outputShare, 'sized to its share either way');
   }
 });
+
+// A host that keeps a gateway's refusal as data answers a sentence of its own in its place (ModelProxyHooks.refusalWords):
+// the run has to end in that sentence, whatever the gateway's status.
+for (const [name, status, type, words] of [['a spent budget', 400, 'budget_exceeded', 'Budget has been exceeded!']]) {
+  test(`${name} a host names in its own sentence ends agy's run in that sentence`, async (t) => {
+    const halted = [];
+    const models = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => said && 'the fixed sentence' };
+    const fetch = async () => new Response(JSON.stringify({ error: { message: words, type } }), { status, headers: { 'content-type': 'application/json' } });
+    const proxy = await geminiProxy({ model: MODEL, provider: { origin: 'https://gateway.invalid', gateway: 'litellm', credential: () => PROVIDER_KEY }, price, fetch })({ models, tools: ['echo'], server: 'agentrun', halt: (reason) => halted.push(reason.message) });
+    t.after(() => proxy.close());
+    await (await globalThis.fetch(`${proxy.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'x-goog-api-key': proxy.env.GEMINI_API_KEY, 'content-type': 'application/json' }, body: JSON.stringify(agyBody()) })).text();
+    assert.equal(halted[0], 'the fixed sentence', JSON.stringify(halted));
+  });
+}
