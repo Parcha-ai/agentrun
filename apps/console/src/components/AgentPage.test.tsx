@@ -454,7 +454,7 @@ describe("AgentPage freshness and pagination", () => {
     expect(page.host.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it("reads on past a page the server cut short, or left empty, and a refresh cut short keeps the history until the next one", async () => {
+  it("reads on past a page the server cut short, or left empty, and a refresh whose pages are cut short reads on to the oldest run shown", async () => {
     const base = runsOf("invoice-checker")[0];
     const listed: Run[] = [6, 5, 4, 3, 2, 1].map((number) => ({ ...base, run_id: `run-${number}`, title: `Job ${number}`, created_at: new Date(Date.UTC(2026, 0, 1, 0, number)).toISOString() }));
     // How many runs the page at each offset holds: a server that builds its runs again ends a page early, with a cursor.
@@ -475,9 +475,6 @@ describe("AgentPage freshness and pagination", () => {
     sizes = { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1 };
     listed.splice(4, 1);
     listed.unshift({ ...base, run_id: "run-7", title: "Job 7", created_at: new Date(Date.UTC(2026, 0, 1, 0, 7)).toISOString() });
-    await page.focus();
-    expect(shown()).toEqual(["6", "5", "4", "3", "1"]);
-    sizes = {};
     await page.focus();
     expect(shown()).toEqual(["7", "6", "5", "4", "3", "1"]);
     expect(page.host.querySelector('[role="alert"]')).toBeNull();
