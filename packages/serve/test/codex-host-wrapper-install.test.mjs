@@ -73,15 +73,17 @@ test("with the script jail off or unset, an install without the wrapper is whole
   }
 });
 
-test("a wrapper that is not the pinned one makes the install not whole where the jail is required, and finish replaces it", { skip }, (t) => {
-  const { dir, wrapper } = tree(t);
-  writeFileSync(wrapper, "#!/bin/sh\nexec \"$@\"\n", { mode: 0o755 });
-  withJail(t, "required", () => {
-    assert.equal(CODEX.lacking(dir, pins), "its code-mode host's jail wrapper");
-    CODEX.finish(dir, pins);
-    assert.equal(sha256(wrapper), CODE_MODE_HOST_WRAPPER_SHA256);
-    assert.equal(CODEX.lacking(dir, pins), undefined);
-  });
+test("a wrapper that is not the pinned one (an earlier version's) makes the install not whole, whatever the script jail's setting, and finish replaces it", { skip }, (t) => {
+  for (const value of ["required", "off", undefined]) {
+    const { dir, wrapper } = tree(t);
+    writeFileSync(wrapper, "#!/bin/sh\nexec \"$@\"\n", { mode: 0o755 });
+    withJail(t, value, () => {
+      assert.equal(CODEX.lacking(dir, pins), "its code-mode host's jail wrapper", `AGENTRUN_SCRIPT_JAIL=${value}`);
+      CODEX.finish(dir, pins);
+      assert.equal(sha256(wrapper), CODE_MODE_HOST_WRAPPER_SHA256);
+      assert.equal(CODEX.lacking(dir, pins), undefined);
+    });
+  }
 });
 
 test("a Codex package with no package layout, or no code-mode host, gets no wrapper and is whole", { skip }, (t) => {

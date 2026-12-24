@@ -278,13 +278,14 @@ const CODEX: HarnessInstallEntry = {
   package: CODEX_PACKAGE,
   lock: fileURLToPath(serveFile("harnesses/codex/package-lock.json")),
   // The launcher at the pin, and this platform's package at the pin with its binary; and where the script jail is
-  // required, the code-mode host's jail wrapper in it (an install made before the wrapper was is not whole there).
+  // required, the code-mode host's jail wrapper in it (an install made before the wrapper was is not whole there). A
+  // wrapper that is not this version's (an install an earlier one made) is not whole in any mode: the adapter refuses it.
   lacking: (dir, pins) => {
     if (versionIn(dir, CODEX_PACKAGE) !== pins.version) return `${CODEX_PACKAGE}@${pins.version}`;
     const binary = codexBinaryIn(dir, pins);
     if (!binary) return `its binary for ${pins.platform}`;
     const at = process.platform === "linux" ? hostWrapperOf(binary.path) : undefined;
-    if (at && isFileAt(at.host) && codeModeHostJailOf(process.env).mode === "required" && !isHostWrapper(at.wrapper)) return "its code-mode host's jail wrapper";
+    if (at && isFileAt(at.host) && !isHostWrapper(at.wrapper) && (codeModeHostJailOf(process.env).mode === "required" || isFileAt(at.wrapper))) return "its code-mode host's jail wrapper";
     return undefined;
   },
   // The code-mode host's jail wrapper, where Codex looks for its host first (@parcha/agentrun-harness-codex's host-jail):
