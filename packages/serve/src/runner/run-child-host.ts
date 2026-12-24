@@ -27,6 +27,7 @@ import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints
 import { helperEnv } from "../helper-env.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
+import { handedMonid } from "./monid-files.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
@@ -1577,7 +1578,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (direct !== undefined) throw new ClaimRefused("Protected direct tool route is unavailable.");
       // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
       // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
-      // cut by the runner's redactor. A held run its model kept from running calls no tool.
+      // cut by the runner's redactor, and the links of the files it names (monid-files.ts handedMonid).
+      // A held run its model kept from running calls no tool.
       if (modelRefused) throw refusedSpend();
       const pinOf = () => (monidPin ??= store.agents.revision(run.revisionId).then((read) => read?.monidPin ?? undefined));
       const call = await (monid ??= (async () => monidCaller(await pinOf(), claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid,
@@ -1599,7 +1601,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const answer = await call(String(name), sent.args, { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}), ...(checked.spend ? { sending: checked.spend } : {}), ...(checked.release ? { unsent: checked.release } : {}) });
       // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
       // files it whole (monid.ts monidText). The text is let go once its last piece is read.
-      let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
+      let text: string | undefined = JSON.stringify(handedMonid(dataOnly(answer), cut));
       if (text.length <= MONID_PART_CHARS) return { json: text };
       const parts = Math.ceil(text.length / MONID_PART_CHARS);
       return {

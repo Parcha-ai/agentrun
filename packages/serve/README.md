@@ -4168,7 +4168,13 @@ provider's 504 page reads "the provider's gateway timed out (504); retry later" 
 counted at its hold). An async run whose reads keep failing (no answer, a 429 or a 5xx) for 30 s is asked to stop then,
 not waited on to the two minutes; a stop monid does not take (a 409) reads the run once more, and one that has ended
 answers as it ended, its output and cost. The model reads each answer as JSON cut at
-60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. An answer carries what monid
+60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. A file an answer names (a
+`download_link` in its output, on monid's own storage) is saved in the run's files under `media/` before the link expires,
+with no shell needed: images, audio, video and `.glb` models, at most 16 an answer and two minutes in all, by the download
+`web_save` makes (public addresses alone, on every redirect, and its size limit). The answer then begins with
+`saved_files` (`file`, `path`, `bytes`, `content_type`) and, for a file that was not saved, `unsaved_files` (`file`, and
+why as `refused` or `error`); `file` is its place among the answer's download links, from 1, and neither list repeats a
+link; a save that fails never fails the call, and nothing is sent to monid again or charged for it. An answer carries what monid
 charged (`cost`, in dollars), and that charge is the run's spend: booked once in the run's own records as a tool cost
 (`agentrun.tool_cost`: `tool` the endpoint's name, `charged_by` `"monid"`, `usd`), shown in its timeline on a line of its
 own (`Tool cost: monid charged $0.0260 for monid:apollo/people/match`) and summed into its cost, the total its
