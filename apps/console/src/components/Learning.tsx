@@ -21,7 +21,7 @@ import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGra
 import { Banner } from "@/components/ui/banner";
 import { Textarea } from "@/components/ui/field";
 import { type Agent, editBody, learningOn, learningWriteError } from "@/lib/agentForm";
-import { type Client, ClientError } from "@/lib/client";
+import { type Client, ClientError, newestRuns } from "@/lib/client";
 import { markdown, runLabel, when, runTitle as shownTitle } from "@/lib/format";
 import {
   type AgentLearning, APPROVE_SIGN_IN, type Approval, approval, bytesOf, CHANGED, changeWords, correctionLines, corrections, counted, dropKind, dropWords,
@@ -107,7 +107,7 @@ function LearningView({ agent, v2, server, onAgent, onChanged }: LearningProps) 
     const current = () => live.current && n === asked.current && (mode === "write" || !refreshHolds.items.size);
     const learning = v2.agentLearning(agent.agent_id).then((r) => { if (current()) setView(r); }, (e) => { if (current()) setError(e ?? new Error("unknown")); });
     // The agent's latest runs: the titles a draft's source is named by, and the drops.
-    v2.listAgentRuns(agent.agent_id, 50, null, !!agent.archived_at).then((r) => { if (current()) setRuns(r.runs); }, () => {});
+    newestRuns((limit, cursor) => v2.listAgentRuns(agent.agent_id, limit, cursor, !!agent.archived_at), 50).then((r) => { if (current()) setRuns(r.runs); }, () => {});
     // A client without the read (a fake in a test) is a failed read, never a thrown render.
     Promise.resolve().then(() => v2.learningPromotions(agent.agent_id)).then((r) => { if (current()) { setPromotions(r.promotions); setServing(r.serving); } }, () => {});
     Promise.resolve().then(() => v2.learningLoop(agent.agent_id)).then((r) => { if (current()) setLoop(r); }, () => {});

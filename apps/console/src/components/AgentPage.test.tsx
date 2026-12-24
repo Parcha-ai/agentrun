@@ -454,6 +454,32 @@ describe("AgentPage freshness and pagination", () => {
     expect(page.host.querySelector('[role="alert"]')).toBeNull();
   });
 
+  it("reads on past a page the server cut short, or left empty, and a refresh whose pages are cut short reads on to the oldest run shown", async () => {
+    const base = runsOf("invoice-checker")[0];
+    const listed: Run[] = [6, 5, 4, 3, 2, 1].map((number) => ({ ...base, run_id: `run-${number}`, title: `Job ${number}`, created_at: new Date(Date.UTC(2026, 0, 1, 0, number)).toISOString() }));
+    // How many runs the page at each offset holds: a server that builds its runs again ends a page early, with a cursor.
+    let sizes: Record<number, number> = { 0: 3, 3: 1, 4: 0 };
+    const page = await open(agentFixture("invoice-checker"), { read: async (cursor) => {
+      const start = Number(cursor ?? 0), size = sizes[start] ?? 3, end = start + (size || 1);
+      return { runs: listed.slice(start, start + size), next_cursor: end < listed.length ? String(end) : null };
+    } });
+    const shown = () => page.rows().map((row) => row.querySelector("a")?.getAttribute("href")?.replace("#/runs/run-", ""));
+    expect(shown()).toEqual(["6", "5", "4"]);
+    await page.click("Load more");
+    expect(shown()).toEqual(["6", "5", "4", "3"]);
+    await page.click("Load more");
+    expect(shown()).toEqual(["6", "5", "4", "3"]);
+    await page.click("Load more");
+    expect(shown()).toEqual(["6", "5", "4", "3", "1"]);
+    expect(page.button("Load more")).toBeUndefined();
+    sizes = { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1 };
+    listed.splice(4, 1);
+    listed.unshift({ ...base, run_id: "run-7", title: "Job 7", created_at: new Date(Date.UTC(2026, 0, 1, 0, 7)).toISOString() });
+    await page.focus();
+    expect(shown()).toEqual(["7", "6", "5", "4", "3", "1"]);
+    expect(page.host.querySelector('[role="alert"]')).toBeNull();
+  });
+
   it("stops at the old time boundary when its run was archived, without loading the rest of history", async () => {
     const base = runsOf("invoice-checker")[0];
     let listed: Run[] = Array.from({ length: 20 }, (_, i) => ({ ...base, run_id: `run-${20 - i}`, title: `Job ${20 - i}`, created_at: new Date(Date.UTC(2026, 0, 1, 0, 20 - i)).toISOString(), status: "working", ended_at: null }));

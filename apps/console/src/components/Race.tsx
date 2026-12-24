@@ -41,7 +41,7 @@ export function Race({ v2, label, harnesses = [], rereadMs = RACE_REREAD_MS }: {
   // One clock for every lane, so their running times tick together.
   const [now, setNow] = useState(() => Date.now());
   // Every read of the race, the first and each again, goes through one guard: only the newest begun may land, and a
-  // tick that comes while a read still waits (up to RACE_PAGES pages, or a server that is down) starts none, so reads
+  // tick that comes while a read still waits (up to RACE_RUNS runs, page by page, or a server that is down) starts none, so reads
   // never pile up and an older answer never puts back the lanes a newer one showed.
   const raceReads = useRef(latest()).current;
   const waiting = useRef(false);

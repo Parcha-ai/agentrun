@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ClientError, allPages, createClient, follow } from "./client";
+import { ClientError, allPages, createClient, follow, newestRuns } from "./client";
 import type { TimelinePage } from "./v2";
 import page412 from "../fixtures/error.definition-stale-etag.json";
 import running from "../fixtures/run.working.working.1.timeline.json";
@@ -404,6 +404,39 @@ describe("follow's pace", () => {
     const gaps = at.slice(1).map((t, i) => t - at[i]);
     expect(gaps.length).toBe(4);
     for (const g of gaps) expect(g).toBeGreaterThanOrEqual(35);
+  });
+});
+
+describe("newestRuns", () => {
+  // `total` runs, newest first, `size` of them on each page however many are asked for; the cursor is an offset.
+  const list = (total: number, size: number) => {
+    const asked: [number, string | null][] = [];
+    const page = async (limit: number, cursor: string | null) => {
+      asked.push([limit, cursor]);
+      const from = Number(cursor ?? 0), end = from + Math.min(size, limit);
+      return { runs: Array.from({ length: Math.max(0, Math.min(end, total) - from) }, (_, i) => ({ run_id: `r${from + i}` })) as never[], next_cursor: end < total ? String(end) : null };
+    };
+    return { page, asked };
+  };
+  it("reads on over short pages until it has the runs wanted, or the list ends", async () => {
+    const short = list(30, 3);
+    const read = await newestRuns(short.page, 10);
+    expect(read.runs.map((r) => r.run_id)).toEqual(Array.from({ length: 10 }, (_, i) => `r${i}`));
+    expect([read.more, short.asked.length]).toEqual([true, 4]);
+    const all = await newestRuns(list(8, 3).page, 10);
+    expect([all.runs.length, all.more]).toEqual([8, false]);
+  });
+  it("reads full pages as before: one for a page's worth, two for 100", async () => {
+    const one = list(500, 50), two = list(500, 50);
+    await newestRuns(one.page, 10); await newestRuns(two.page, 100);
+    expect([one.asked, two.asked]).toEqual([[[10, null]], [[50, null], [50, "50"]]]);
+  });
+  it("goes on past an empty page, counts a shifted run once, and ends with a server that never stops answering a cursor", async () => {
+    const pages = [{ runs: [{ run_id: "a" }], next_cursor: "1" }, { runs: [], next_cursor: "2" }, { runs: [{ run_id: "a" }, { run_id: "b" }], next_cursor: null }];
+    expect((await newestRuns(async () => pages.shift() as never, 10)).runs.map((r) => r.run_id)).toEqual(["a", "b"]);
+    let reads = 0;
+    expect((await newestRuns(async () => (reads++, { runs: [], next_cursor: "same" }), 10)).more).toBe(true);
+    expect(reads).toBe(40);
   });
 });
 
