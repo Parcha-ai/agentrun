@@ -7,7 +7,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { test } from "node:test";
-import { REFUSAL_BLOCKED, REFUSAL_OVER, gatewayRefusalOf, keepsRefusalOf, refusalsOfTurn } from "../dist/gateway-refusal.js";
+import { REFUSAL_BLOCKED, REFUSAL_OVER, gatewayRefusalOf, keepsRefusalOf, refusalRecordOf, refusalsOfTurn } from "../dist/gateway-refusal.js";
+import { piTurnError } from "../dist/runner/adapter-loop.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { noAnswerEnd } from "../dist/runner/loop-contract.js";
 import { storeCall } from "../dist/runner/run-child-host.js";
 import { keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -332,6 +335,43 @@ test("a turn's refusal is cleared by a later answer of the same conversation alo
   assert.equal(turn(sent()).record(ended, false), undefined, "a resumed turn that heard none");
   assert.equal(turn(heard(main), sent()).record(says("another error"), false), undefined);
   assert.deepEqual(turn(heard(main)).record(ended, false), { refusal: main });
+});
+
+test("an end with no words of its own is judged on this turn's model error, and no record is made where it can't be read", async () => {
+  const main = gatewayRefusalOf("Budget has been exceeded! Key=main");
+  const noAnswer = { state: "failed", summary: noAnswerEnd("failed") };
+  const heard = () => { const refusals = refusalsOfTurn(); refusals.heard(main); return refusals; };
+  assert.deepEqual(await refusalRecordOf(heard(), noAnswer, true, async () => REFUSAL_OVER), { refusal: main });
+  assert.deepEqual(await refusalRecordOf(heard(), noAnswer, true, async () => "another error"), { refusal: null });
+  assert.equal(await refusalRecordOf(heard(), noAnswer, true, async () => { throw new Error("the journal did not read"); }), undefined);
+  const error = (errorMessage) => ({ kind: "pi.assistant", model: [{ stopReason: "error", errorMessage }] });
+  assert.equal(piTurnError([error("first"), { kind: KINDS.end }]), undefined, "an earlier turn's error");
+  assert.equal(piTurnError([error("first"), { kind: KINDS.end }, error("second")]), "second");
+  assert.equal(piTurnError([error("job's"), { kind: KINDS.jobEnd }, error("after it")]), "job's");
+  assert.equal(piTurnError([error("retried"), { kind: "pi.assistant", model: [{ stopReason: "stop" }] }]), undefined, "answered since");
+});
+
+test("pi: a turn refused, then a later one that ends on another error with no words of its own, has null", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  assert.ok((await at.settle(runId)).gateway_refusal);
+  at.state.refusal = { status: 400, type: "invalid_request_error", message: "made-up upstream failure" };
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY })).status, 202);
+  await follow(at.api, runId, ["completed", "failed"], { deadlineMs: 150_000 });
+  const done = (await at.api("GET", `/runs/${runId}`)).body;
+  assert.ok(done.error.message.includes("made-up upstream failure"), JSON.stringify(done));
+  assert.equal(done.gateway_refusal, null);
+});
+
+test("pi: a turn refused, that goes on to an answer and then fails at the provider, has null", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  let asked = 0;
+  at.state.refusal = () => [{ status: 429, type: "budget_exceeded", message: WORDS }, undefined][asked++] ?? (asked > 2 ? { status: 400, type: "invalid_request_error", message: "made-up upstream failure" } : undefined);
+  at.state.call = () => { at.state.call = undefined; return { name: "bash", input: { command: "true" } }; };
+  const run = await at.settle(await at.start());
+  assert.ok(asked > 2 && run.error.message.includes("made-up upstream failure"), `${asked} ${JSON.stringify(run)}`);
+  assert.equal(run.gateway_refusal, null);
 });
 
 test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {

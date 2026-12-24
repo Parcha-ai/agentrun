@@ -68,6 +68,18 @@ export function refusalsOfTurn() {
   };
 }
 
+/** `refusals`' record of an end, judged on the words the run read shows for it: `why` reads them where the end's summary
+ *  does not say them. A read that fails makes no record, so the field stays absent, never null. */
+export async function refusalRecordOf(refusals: ReturnType<typeof refusalsOfTurn>, end: Parameters<ReturnType<typeof refusalsOfTurn>["record"]>[0], sawWholeTurn: boolean, why?: () => Promise<string | undefined>): Promise<{ refusal: GatewayRefusal | null } | undefined> {
+  if (!why) return refusals.record(end, sawWholeTurn);
+  try {
+    const said = await why();
+    return refusals.record(said === undefined ? end : { ...end, summary: said }, sawWholeTurn);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Whether the run's mark is set. A read that fails leaves the run as any other. */
 export async function keepsRefusalOf(settings: Store["settings"], runId: string): Promise<boolean> {
   try {

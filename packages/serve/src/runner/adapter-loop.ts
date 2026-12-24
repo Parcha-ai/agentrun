@@ -11,7 +11,7 @@
 //   beforeResult point), on the host-tool path every adapter's calls take;
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
-import { gatewayRefusalOf, refusalSentence, refusalsOfTurn } from "../gateway-refusal.js";
+import { gatewayRefusalOf, refusalSentence, refusalRecordOf, refusalsOfTurn } from "../gateway-refusal.js";
 import { held as heldSeam, setProcessHolds } from "./held.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
@@ -722,6 +722,15 @@ const PI_ASSISTANT = "pi.assistant";
 const piModelError = (entries: readonly unknown[]): string | undefined => {
   const answer = (entries as readonly { kind?: string; model?: readonly unknown[] }[]).filter((entry) => entry.kind === PI_ASSISTANT).map((entry) => entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined).at(-1);
   return answer?.stopReason === "error" && typeof answer.errorMessage === "string" ? answer.errorMessage : undefined;
+};
+
+/** pi's model error of the turn its end closes: none of an earlier turn's, before this one's last end, and none written
+ *  after a job's kept end (the turns that follow it are not the job's). */
+export const piTurnError = (entries: readonly unknown[]): string | undefined => {
+  const all = entries as readonly { kind?: string }[];
+  const turn = all.slice(all.findLastIndex((entry) => entry.kind === KINDS.end) + 1);
+  const kept = turn.findLastIndex((entry) => entry.kind === KINDS.jobEnd);
+  return piModelError(kept < 0 ? turn : turn.slice(0, kept));
 };
 
 /** Whether pi's newest answer in `entries` is its provider's refusal of the answer: pi-ai's error stop on the provider's
@@ -4965,8 +4974,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The record of the refusal this end says: the one its turn's latest request heard, when the end says its sentence;
     // null when the turn heard none and this claim had all of it; none when it can't be told.
     // pi's end that gave no answer says why only in its model error, which the run read shows (store-view endErrorOf).
-    const why = specNow?.keepsRefusal && specNow.record !== "loop" && base.summary !== undefined && isNoAnswerEnd(base.summary) ? piModelError(await entriesOf(theGate.journal, conversation.id, context)) : undefined;
-    const gatewayRefusal = specNow?.keepsRefusal ? turnRefusals.record(why === undefined ? base : { ...base, summary: why }, sawWholeTurn) : undefined;
+    const why = specNow?.record !== "loop" && base.summary !== undefined && isNoAnswerEnd(base.summary) ? async () => piTurnError(await entriesOf(theGate.journal, conversation.id, context)) : undefined;
+    const gatewayRefusal = specNow?.keepsRefusal ? await refusalRecordOf(turnRefusals, base, sawWholeTurn, why) : undefined;
     const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
     // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).
