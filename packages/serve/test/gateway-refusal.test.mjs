@@ -12,6 +12,7 @@ import { piTurnError } from "../dist/runner/adapter-loop.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { noAnswerEnd } from "../dist/runner/loop-contract.js";
 import { openStore } from "../dist/store/open.js";
+import { openCodeBinary } from "../dist/harness-opencode/binary.js";
 import { storeCall } from "../dist/runner/run-child-host.js";
 import { keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
 import { RunStorage } from "../dist/store/journal/storage.js";
@@ -24,6 +25,7 @@ const KEY = `not-a-secret-${"refusal-key"}-3b9d`;
 const WORDS = "Budget has been exceeded! Key=made-up-alias (sk-...Zz9q) Current cost: 7.3141, Max budget: 7.25";
 const PRIVATE = ["made-up-alias", "Zz9q", "7.3141", "7.25"];
 const SPENT = { status: 400, type: "budget_exceeded", message: WORDS };
+const noOpenCode = !openCodeBinary() && "no OpenCode binary installed here";
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 const none = (body, what) => assert.deepEqual(PRIVATE.filter((part) => JSON.stringify(body).includes(part)), [], what);
 
@@ -64,7 +66,7 @@ async function behindGateway(t, harness, { definition = {}, kind = "litellm", ..
   const state = { refusal: undefined };
   const gw = await startFauxGateway({ text: "Answered.", call: (request) => state.call?.(request), wait: () => state.wait?.(), refuse: () => (typeof state.refusal === "function" ? state.refusal() : state.refusal) });
   t.after(() => gw.close());
-  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex", AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_GATEWAY_KIND: kind, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, [...NAMES, "AGENTRUN_SERVE_HARNESSES"]);
+  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode", AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_GATEWAY_KIND: kind, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, [...NAMES, "AGENTRUN_SERVE_HARNESSES"]);
   const [host, scoped] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
   const server = await serve(t, { faux: undefined, apiOnly: true, tokens: [{ id: "host", token: host }, { id: "scoped", token: scoped }], workspaceTokens: ["scoped"], ...options });
   const api = client(server.baseUrl, host);
@@ -481,7 +483,7 @@ for (const harness of ["claude-agent", "codex", "pi"]) {
 }
 
 for (const [what, options, refusal, workspaceSender, field] of [
-  ["a provider's own 401", {}, { status: 401, type: "auth_error", message: "litellm.AuthenticationError: Authentication Error, Team=made-up-team is blocked." }, false, null],
+  ["a provider's own 401", {}, { status: 401, type: "auth_error", message: "litellm.AuthenticationError: Authentication Error, Team=made-up-team is blocked. A second sentence (gateway_refusal)" }, false, null],
   ["an unmarked run", {}, BLOCKED_TEAM, true, undefined],
   ["a gateway that is not LiteLLM", { kind: "" }, BLOCKED_TEAM, false, null],
 ]) {
@@ -493,9 +495,32 @@ for (const [what, options, refusal, workspaceSender, field] of [
     await follow(at.api, runId, ["completed", "failed"], { deadlineMs: 150_000 });
     const run = (await at.api("GET", `/runs/${runId}`)).body;
     assert.ok(run.error.message.includes("Authentication Error, Team=made-up-team is blocked"), run.error.message);
-    assert.ok(!run.error.message.includes("(gateway_refusal)"), run.error.message);
+    assert.doesNotMatch(run.error.message, /second sentence|\(gateway_refusal\)/i, "its first sentence alone, as any provider's 401");
     assert.equal(run.gateway_refusal, field, JSON.stringify(run));
   });
+}
+
+// What Grep reads of a refused run: the whole fixed sentence in a failed run's error, a run_failed one that is no
+// workflow's, or in what a waiting run's wait said.
+for (const harness of ["claude-agent", "codex", "pi", "opencode"]) {
+  for (const [what, refusal, sentence, state] of [["a spent budget", SPENT, REFUSAL_OVER, "over"], ["a blocked key", BLOCKED_TEAM, REFUSAL_BLOCKED, "blocked"]]) {
+    for (const wait of [false, true]) {
+      test(`${harness}: ${what}, ${wait ? "waiting" : "not waiting"}, reads as Grep's reader asks`, { timeout: 400_000, skip: noSetpriv || (harness === "opencode" && noOpenCode) }, async (t) => {
+        const at = await behindGateway(t, harness);
+        at.state.refusal = refusal;
+        const run = await at.settle(await at.start(wait ? { on_model_key_spent: "wait" } : {}));
+        if (wait) {
+          assert.equal(run.status, "input_required", JSON.stringify(run));
+          assert.ok(run.pending.said.includes(sentence), run.pending.said);
+        } else {
+          assert.deepEqual([run.status, run.error.code], ["failed", "run_failed"], JSON.stringify(run));
+          assert.notEqual(run.error.details?.reason, "workflow_failed");
+          assert.ok(run.error.message.includes(sentence), run.error.message);
+        }
+        assert.equal(run.gateway_refusal?.state, state, JSON.stringify(run));
+      });
+    }
+  }
 }
 
 test("claude-agent: a turn refused, then resumed after its runner died, has no key", { timeout: 400_000, skip: noSetpriv }, async (t) => {
