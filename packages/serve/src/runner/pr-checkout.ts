@@ -122,7 +122,10 @@ const REMOVAL_SCRIPT = `rm -rf -- "${PRIVATE_DIR}\${2:?}" || exit 1; [ "$(cat "\
  *  deadline, a full disk) leaves a folder the checkout's removal still knows as this claim's. */
 /** GIT_PRELUDE's git calls, `g` and `net`, with git's environment pinned (described below): the agent's repository
  *  (agent-repo.ts) calls git the same way. */
-export const GIT_CALLS = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+// The computer may retain an account home from an earlier session. Git's helpers (including curl)
+// must not discover user settings or credentials there even when Git itself ignores global config.
+export const GIT_CALLS = `export HOME=/dev/null XDG_CONFIG_HOME=/dev/null
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
 g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never "$@"; }
 net() {
   if [ -n "\${auth:-}" ]; then GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$scope.extraheader" GIT_CONFIG_VALUE_0="$auth" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"

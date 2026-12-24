@@ -805,7 +805,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), paneLedger, paneUnder),
               gate: paneGated,
               ...(servers.length ? { servers: bookedServers(servers, paneLedger, paneUnder) } : {}),
-              // On a workspace disk, desk_write: the server writes desk/ and the agent's own AGENTS.md for the pane, whose /ws is
+              // On a workspace disk, desk_write: the server writes shared notes for the pane, whose /ws is
               // read-only (workspace/desk-write.ts).
               ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),
               journal: (kind, data) => append(kind, data),
@@ -1156,7 +1156,6 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               },
               ...(secrets ? { secrets } : {}),
               makeBox,
-              ...(openPane ? { openEgress: true } : {}),
               dir: join(home, "private"),
               ...(paneSlot ? { paneSlot } : {}),
               hooks,

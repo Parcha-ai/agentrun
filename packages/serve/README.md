@@ -2474,7 +2474,7 @@ the default refusal. While its launch can't be read, an answer with a note is a 
 (whose feedback round would reopen the run for a turn on it) is the server token's alone on such a run: any other
 caller gets 409 (`not_continuable`, reason `open_egress`) and nothing is written, or a retryable 503 while the launch
 can't be read; a grade without one goes through. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
-run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. An open Codex pane reads no project doc (AGENTS.md, AGENTS.override.md or a nested or fallback one) and loads no `.codex/config.toml` from its working folder, at its start or after a wake: its folder is untrusted and `project_doc_max_bytes` is 0, as Claude Code, pi and agy panes read none there. A listed Codex pane is unchanged. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
+run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. Codex panes on every network treat the working folder as untrusted on start and wake. They skip `.codex/config.toml` and set `project_doc_max_bytes` to zero to skip project instructions, including nested and fallback files. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
 retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
 422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
 run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
@@ -4391,10 +4391,20 @@ changes the list. An agent's own grant of a name wins over one to every agent.
 
 On a workspace with its own disk (EXPERIMENTAL, `POST /v2/workspace/disk`), a pane's computer holds its agent's
 workspace at `/workspace` and reads the disk's `desk/` and `repos/` at `/ws`, read-only, and no other folder: no other
-agent's workspace and no run's files. It writes `desk/` and its agent's own `AGENTS.md` through `desk_write`, nothing
-else. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
+agent's workspace and no run's files. It can share notes through `desk_write`. To propose a change
+to pane instructions, save a note such as `desk/proposal.md`. A workspace editor can review it and update
+`desk/AGENTS.md` or `agents/<agent>/AGENTS.md` through the workspace disk files API. The tool also reserves
+the `CLAUDE.md` fallback in both folders. Review existing instruction files before reusing a disk from an earlier
+version. Every pane reads `desk/`, so such a pane cuts every granted value, whichever agent's, from what it shows; its
 commands are still given only its own agent's names. A computer made before the server was upgraded to this keeps the
 whole disk at `/ws` until it is released.
+
+On each computer acquisition the Codex pane starts its installer and execution server with a new home and
+temporary directory outside `/workspace`. A person's `!` command runs under `bash -c` without login scripts.
+The runner supplies the pane's own configuration and MCP servers. Files in the computer remain editable, including
+project instructions and startup files. Commands run **inside** the sandbox can still read or execute those files.
+Treat the whole folder and any exported Git history as untrusted until reviewed. See
+[project checkpoints](../../docs/source-sync.md#project-changes-and-sync-conflicts) for what a new managed run receives.
 
 In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
