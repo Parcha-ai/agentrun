@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { CODE_MODE_HOST_WRAPPER_SHA256 } from "@parcha/agentrun-harness-codex";
 import { HARNESS_INSTALLS } from "../dist/harness-install.js";
 import { codexTarget } from "../../run-adapters-codex/dist/binary.js";
+import { CODE_MODE_HOST_WRAPPER } from "../../run-adapters-codex/dist/host-jail.js";
 
 const PIN = "0.179.0";
 const TARGET = codexTarget();
@@ -79,6 +80,23 @@ test("a wrapper that is not the pinned one, another release's, makes the install
     writeFileSync(wrapper, "#!/bin/sh\nexec \"$@\"\n", { mode: 0o755 });
     withJail(t, value, () => {
       assert.equal(CODEX.lacking(dir, pins), "its code-mode host's jail wrapper", `AGENTRUN_SCRIPT_JAIL=${value}`);
+      CODEX.finish(dir, pins);
+      assert.equal(sha256(wrapper), CODE_MODE_HOST_WRAPPER_SHA256);
+      assert.equal(CODEX.lacking(dir, pins), undefined);
+    });
+  }
+});
+
+test("a wrapper an earlier release wrote, with another memory limit, without the flag that holds stop signals, or both, is replaced whatever the jail's setting", { skip }, (t) => {
+  const data = (text) => text.replace("--data 1610612736", "--data 4294967296");
+  const stops = (text) => text.replace(" --hold-stops", "");
+  const earlier = { "another memory limit": data(CODE_MODE_HOST_WRAPPER), "no --hold-stops": stops(CODE_MODE_HOST_WRAPPER), both: data(stops(CODE_MODE_HOST_WRAPPER)) };
+  assert.equal(new Set([CODE_MODE_HOST_WRAPPER, ...Object.values(earlier)]).size, 4, "each differs from this release's and from the others");
+  for (const [what, text] of Object.entries(earlier)) for (const value of ["required", "off", undefined]) {
+    const { dir, wrapper } = tree(t);
+    writeFileSync(wrapper, text, { mode: 0o755 });
+    withJail(t, value, () => {
+      assert.equal(CODEX.lacking(dir, pins), "its code-mode host's jail wrapper", `${what}, AGENTRUN_SCRIPT_JAIL=${value}`);
       CODEX.finish(dir, pins);
       assert.equal(sha256(wrapper), CODE_MODE_HOST_WRAPPER_SHA256);
       assert.equal(CODEX.lacking(dir, pins), undefined);

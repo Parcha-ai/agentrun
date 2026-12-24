@@ -30,7 +30,8 @@ export type Tie = { kind: "tied"; exec: string } | { kind: "held"; exec: string 
 /** What a rollout line says of a script: its `exec` line opened it (`input`, the script; `yieldMs`, how long Codex waits on
  *  it before it yields); it yielded (`cell`: its exec's output, or a `wait`'s, said "Script running with cell ID N"); a `wait`
  *  on its cell began (`yieldMs`, that wait's); or an output finished it (`output`, that output's text; `failed`, the script
- *  failed, as its status header says; `unrun`, Codex's own words when no script status came back, SCRIPT_STATUS). */
+ *  failed, as its status header says, or was lost with its runtime, LOST_SCRIPT; `unrun`, Codex's own words when no script
+ *  status came back, SCRIPT_STATUS, and the script is not one lost that the model is told of). */
 export type ScriptEvent =
   | { kind: "opened"; exec: string; input: string; yieldMs: number }
   | { kind: "yielded"; exec: string; cell: string }
@@ -88,6 +89,25 @@ export const EXEC_MISTAKES: readonly string[] = Object.freeze([
 export const scriptStatusSaid = (status: string): boolean =>
   SCRIPT_STATUS.some((header) => status.startsWith(header) && /^(?:\s|$)/.test(status.slice(header.length))) || EXEC_MISTAKES.some((words) => status.startsWith(words));
 
+/** Codex's answers when the host's process ended once its session was open, to the exec or to a wait on its cell: Codex reads the
+ *  host on several streams at once, and the one that breaks first words it. One that never opened its session is none of them,
+ *  and one that answers that it will not run the script is none. */
+const HOST_ENDED = /^(?:gRPC code-mode (?:execution(?: starting event)? failed: .*(?:transport|h2 protocol|connection)|(?:execution outcome|wait|session lease|tool subscription) failed: |(?:session lease|tool subscription) closed unexpectedly|session closed)|exec runtime ended unexpectedly)/;
+/** Codex's answer to the first exec or wait after the host's process ended: nothing of it ran, and the next exec has a new host. */
+const HOST_REPLACED = /^The exec runtime was replaced\./;
+/** What the model reads for HOST_ENDED, in place of a transport error it can do nothing with (host/policy.ts). */
+export const LOST_SCRIPT = [
+  "The script did not finish: its runtime ended first, most often because the script held too much data in memory at once (about 1 GB is the most).",
+  "Stored values are gone. Tool calls the script had made may have completed: check their results before you make them again.",
+  "To go on, send a new exec that works through the data in smaller parts and keeps only what it needs. The first exec after this may answer that the runtime was replaced: send it again.",
+].join(" ");
+/** The words the model reads for an answer of Codex's to an exec, or to a wait on one's cell, whose script was lost with its
+ *  runtime: its own for the runtime it replaced, LOST_SCRIPT for the one that ended. Undefined for every other answer. */
+export const lostScript = (answer: string): string | undefined => (HOST_ENDED.test(answer) ? LOST_SCRIPT : HOST_REPLACED.test(answer) ? answer : undefined);
+/** The most of those answers in a row, with no script in between that the host ran to a status: the model is told each and goes
+ *  on, and one more is a host that runs nothing (CodeModeDeps.hostFailed). Two scripts lost, each with the answer after it. */
+export const LOST_IN_A_ROW = 4;
+
 /** How long Codex waits on an `exec` before it yields when the script's first-line pragma names no `yield_time_ms` (the pinned
  *  Codex's default: a script that never ends yields at about 30 s), and on a `wait` that names none (its tool's description:
  *  10000 ms). */
@@ -117,9 +137,13 @@ export class Scripts {
   /** The cell each `wait` call in the rollout resumes. */
   private readonly waitsOn = new Map<string, string>();
 
+  /** The answers of lostScript since a script last had a status, or a Codex turn began. */
+  private lost = 0;
+
   /** Reads one rollout line: what it says of a script, if anything. A script opened (its `exec` line, with its input, the
    *  script) or finished (Codex's answer that ended it: its own, or the `wait`'s on its cell). What it notified says nothing. */
   note(line: string): ScriptEvent | undefined {
+    if (line.includes("task_started") && parseLine(line)?.payload?.type === "task_started") this.lost = 0;
     if (!line.includes("call_id")) return undefined;
     const p = parseLine(line)?.payload;
     if (!p || typeof p.call_id !== "string") return undefined;
@@ -160,7 +184,13 @@ export class Scripts {
     const exec = this.open.splice(at, 1)[0]!.exec;
     this.done.add(exec);
     const status = statusOf(output);
-    return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status), ...(scriptStatusSaid(status) ? {} : { unrun: status }) };
+    if (scriptStatusSaid(status)) {
+      if (SCRIPT_STATUS.some((header) => status.startsWith(header))) this.lost = 0;
+      return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status) };
+    }
+    const words = lostScript(status);
+    if (words !== undefined && (this.lost += 1) <= LOST_IN_A_ROW) return { kind: "finished", exec, output: words, failed: true };
+    return { kind: "finished", exec, output: textOf(output), failed: false, unrun: status };
   }
 
   /** The unfinished `exec` that yielded on cell `cell`, if any. */

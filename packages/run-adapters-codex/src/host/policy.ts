@@ -34,6 +34,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
+import { lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
 import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
@@ -364,6 +365,20 @@ function cellRunning(input: readonly unknown[]): boolean {
   return cells.size > 0;
 }
 
+/** The request's input with the answers of Codex's that lost a script (scripts.ts lostScript: its runtime ended while it ran) in
+ *  words the model can act on. An exec's answer or a wait's alone: never what a script notified (it carries a name) or another
+ *  tool's output. The same answer reads the same in every request, so the history a provider caches stays as it was. */
+function lostScriptsTold(input: readonly unknown[]): unknown[] {
+  const waits = new Set(input.flatMap((item) => (isPlain(item) && item.type === "function_call" && item.name === "wait" && typeof item.call_id === "string" ? [item.call_id] : [])));
+  return input.map((item) => {
+    if (!isPlain(item) || item.name !== undefined) return item;
+    if (item.type !== "custom_tool_call_output" && !(item.type === "function_call_output" && typeof item.call_id === "string" && waits.has(item.call_id))) return item;
+    const said = statusText(item);
+    const words = lostScript(said);
+    return words === undefined || words === said ? item : { ...item, output: words };
+  });
+}
+
 /** The code-mode runtime a request may carry: Codex's `exec` (a custom tool) and `wait` (a function), in the `functions`
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
  *  refused. A namespace left with no tool goes, and an item left with none (undefined): a thread resumed on another Codex
@@ -646,6 +661,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       out.input = out.input.map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
         ? { ...item, tools: item.tools.map(catalogOffer) } : item);
     }
+    if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input);
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);

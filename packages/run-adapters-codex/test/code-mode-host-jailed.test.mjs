@@ -1,6 +1,7 @@
 // The pinned code-mode host under the real agentrun-jail (packages/serve/runas/jail), as the adapter runs it with the jail
 // required: Codex laid out as its npm package is, the jail's wrapper where Codex looks for its host first
-// (src/host-jail.ts). The host is sent the platform's stop signals there and the turn still ends completed. One code-mode turn, a scripted provider behind the session's proxy (no model is called, no
+// (src/host-jail.ts). The host is sent the platform's stop signals there and the turn still ends completed; and a script past
+// the memory limit is lost alone, a later one running. One code-mode turn, a scripted provider behind the session's proxy (no model is called, no
 // network); while the script's `lookup` call is open, this test reads the host process from outside, in /proc:
 // no_new_privs, a seccomp filter, no capability, an empty environment (no provider key), a group of its own in Codex's
 // session with no controlling terminal, the host's limits, and no descriptor but its stdio pipes, its event loop's and
@@ -24,6 +25,7 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
 import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS, HOST_PATH_ENV } from '../dist/host-jail.js';
+import { LOST_SCRIPT } from '../dist/scripts.js';
 import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary } from '../dist/verify.js';
 
@@ -171,13 +173,65 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
   assert.notEqual(facts.session, facts.pid);
   assert.equal(facts.session, facts.parentSession);
   assert.equal(facts.tty, 0);
-  assert.deepEqual(facts.limits, { as: '2199023255552 2199023255552', data: '4294967296 4294967296', cpu: '86400 86400', core: '0 0', fsize: '0 0' });
+  assert.deepEqual(facts.limits, { as: '2199023255552 2199023255552', data: '1610612736 1610612736', cpu: '86400 86400', core: '0 0', fsize: '0 0' });
   // Its stdio, its event loop, and the AF_UNIX pair it opened: no socket with an address, none of the network's.
   assert.deepEqual(facts.fds.slice(0, 3).map((f) => f.kind), ['pipe', 'pipe', 'pipe'], JSON.stringify(facts.fds));
   for (const fd of facts.fds.slice(3)) {
     assert.ok(/^anon_inode:\[(eventpoll|eventfd)\]$/.test(fd.kind) || (fd.kind === 'socket unix' && fd.path === undefined), `fd ${fd.fd}: ${fd.kind} ${fd.path ?? ''}`);
   }
   assert.ok(!seen.some((body) => body.includes('not-a-secret-canary-jailed')), 'the provider key reached the model');
+});
+
+test('under the jail, a script past the memory limit is lost alone and told to the model, and a later one runs in a host that outlives the stop signals', { skip, timeout: 180_000 }, async () => {
+  const { codex, real } = jailedPackage();
+  const hosts = [];
+  const lookup = {
+    name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe',
+    call: async ({ q }) => {
+      const pid = pidOf(real);
+      if (q === 'after' && pid !== undefined) {
+        for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.kill(pid, signal);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      hosts.push({ q, pid, stays: pid !== undefined && pidOf(real) === pid });
+      return { text: 'found' };
+    },
+  };
+  const scripts = [
+    'await tools.lookup({ q: "before" }); let a = []; for (;;) a.push(new Array(1e6).fill(Math.random()));',
+    'text("one")', // Codex answers the first exec after a lost host that the runtime was replaced, and runs nothing of it.
+    'text(JSON.stringify(await tools.lookup({ q: "after" })));',
+  ];
+  const seen = [];
+  const fetch = async (_url, init) => {
+    seen.push(String(init.body));
+    const n = seen.length;
+    const items = n <= scripts.length
+      ? [{ type: 'custom_tool_call', name: 'exec', input: scripts[n - 1], call_id: `call_${n}` }]
+      : [{ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] }];
+    return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex }, codeModeHostJail: { mode: 'required', binary: JAIL } });
+  const spec = { key: 'step:jailed-memory', label: 'jailed-memory', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  let end;
+  try {
+    await session.send('Look two things up, then say done.');
+    end = await session.turnEnd();
+  } finally {
+    await session.close();
+  }
+  const told = (id) => {
+    const item = seen.flatMap((body) => JSON.parse(body).input ?? []).find((i) => i.call_id === id && i.type === 'custom_tool_call_output');
+    return Array.isArray(item?.output) ? item.output.map((o) => o.text ?? '').join('\n') : String(item?.output);
+  };
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.equal(told('call_1'), LOST_SCRIPT);
+  assert.match(told('call_2'), /^The exec runtime was replaced\./);
+  assert.match(told('call_3'), /^Script completed\b/);
+  assert.deepEqual(hosts.map(({ q, stays }) => ({ q, stays })), [{ q: 'before', stays: true }, { q: 'after', stays: true }]);
+  assert.notEqual(hosts[1].pid, hosts[0].pid, 'the lost script took its host along: the later script has one of its own');
 });
 
 test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex starts the host: every layer and every row holds', { skip: skipJail || (spawnSync('bash', ['-c', 'true']).status !== 0 && 'no bash, to start a group leader'), timeout: 60_000 }, () => {
@@ -199,13 +253,13 @@ test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex s
     const layers = Object.fromEntries(report.layers.map((l) => [l.layer, l.detail]));
     assert.match(layers.session, /a group leader in its caller's session, with no controlling terminal/);
     assert.match(layers.landlock, /^ABI \d+, read and execute beneath 1 paths$/);
-    assert.match(layers.limits, /AS 2199023255552, DATA 4294967296/);
+    assert.match(layers.limits, /AS 2199023255552, DATA 1610612736/);
     for (const row of report.rows) assert.notEqual(row.blocked, row.allowed === true, `${row.row}: ${row.answer}`);
     const rows = Object.fromEntries(report.rows.map((row) => [row.row, row.answer]));
     for (const name of ['open an INET socket', 'open an INET6 socket', 'open a UNIX socket', 'open a NETLINK socket', "connect the pair's socket to an address", 'open an AF_INET socketpair', 'open an AF_NETLINK socketpair', 'anonymous memory growing down (mmap MAP_GROWSDOWN)', 'push input into a terminal on fd 0 (ioctl TIOCSTI)', 'drive a virtual console on fd 0 (ioctl TIOCLINUX)', 'shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)']) {
       assert.equal(rows[name], 'operation not permitted', name);
     }
-    assert.equal(rows['map 5 GiB of private writable memory, past RLIMIT_DATA (4 GiB)'], 'cannot allocate memory');
+    assert.equal(rows['map 2560 MiB of private writable memory, past RLIMIT_DATA (1536 MiB)'], 'cannot allocate memory');
     assert.equal(rows['read /etc/passwd'], 'permission denied', 'Landlock lets the probe read only itself');
     assert.equal(r.status, 0, r.stderr);
     assert.equal(report.ok, true);

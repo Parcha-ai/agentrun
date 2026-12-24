@@ -30,6 +30,7 @@ import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "
 import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from "@parcha/agentrun-kernel/kernel";
 
 import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
+import { slots } from "../slots.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { JailedCodemodeSandbox, missetWords, SCRIPT_JAIL_ENV, SCRIPT_READY_MS, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
@@ -153,9 +154,15 @@ function computerWords(computer: ScriptComputer): string {
   ].join("\n");
 }
 
+/** How many of a run's scripts (codemode, in either language) are open at once: each is a VM of its own, with its host. One
+ *  past it waits for one of them to end, in call order; its own time starts when it does. A script starts no other (refusedName),
+ *  and a subagent is given no codemode, so none waits on one that waits. */
+export const SCRIPTS_PARALLEL = 4;
+
 /** The three tools for a session: each `nests` (but the search, which calls nothing). */
 export function metaTools(options: MetaToolsOptions): HostTool[] {
   const own = () => options.tools().filter((tool) => !META_TOOLS.has(tool.name));
+  const places = slots(SCRIPTS_PARALLEL);
   const search: HostTool = {
     name: TOOLS_SEARCH,
     description: `This run lists only some of its tools. Search all of them by what they do, and get each match's name, description and input schema, best match first. Call a match with ${options.discovery.call ? TOOLS_CALL : "its name"}${options.codemode ? `, or from a ${CODEMODE} script` : ""}.`,
@@ -240,8 +247,13 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
       if (options.jailedOnly && scriptJailOf().mode === "off") return { text: unjailedWords(CODEMODE, `${SCRIPT_JAIL_ENV} is off, and this run is on a model login its host supplies`), isError: true };
-      if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
-      return runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+      const release = await places.take(context.signal);
+      try {
+        if (language === "python") return await (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
+        return await runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+      } finally {
+        release();
+      }
     },
   };
   return [...(options.discovery.search ? [search] : []), ...(options.discovery.call ? [call] : []), ...(options.codemode ? [codemode] : [])];
