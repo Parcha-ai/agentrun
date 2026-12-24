@@ -1395,7 +1395,8 @@ function createProjector(options: TimelineOptions) {
       const at = obj(entry.data)?.at;
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
-      if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+      // A step can carry a harness's own words (a notice): redacted as an answer is, before the first line is taken of it.
+      if (summary) add(make("phase", conv, base, { summary: firstLine(redactText(summary)) }));
     } else if (entry.kind === USER_SHELL) {
       // A person's command and its output, as the model's record has them: redacted by the host once more before any cut,
       // as a person's message is. Its rows are a call's pair, the person's, so a client shows it as a command that ran.

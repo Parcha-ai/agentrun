@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { timelineOf, timelineReducer } from "../dist/timeline/index.js";
-import { custom, user } from "./timeline-lib-support.mjs";
+import { custom, inConv, user } from "./timeline-lib-support.mjs";
 
 /** A held key, made at runtime: no credential-shaped literal for the source export. */
 const KEY = ["not-a-secret", "phase-row", "0123456789ab"].join("-");
@@ -31,4 +31,22 @@ test("the same two rows, live: no held key", () => {
   const rows = reducer.rows();
   assert.ok(rows.some((row) => row.summary === "Context reset"), JSON.stringify(rows.map((row) => row.summary)));
   assert.ok(!holds(JSON.stringify(rows)), JSON.stringify(rows));
+});
+
+const step = (summary) => custom("agentrun.phase", { summary, at: Date.UTC(2026, 9, 15, 20, 15, 0) });
+const summaries = (rows) => rows.filter((row) => row.kind === "phase").map((row) => row.summary);
+
+test("a sub-agent's step holds no held key", () => {
+  const rows = timelineOf([user("Go on."), inConv(step(`The key is ${KEY} here.`), 2)], { redact });
+  assert.deepEqual(rows.filter((row) => row.kind === "phase").map((row) => [row.conversation_id, row.summary]), [[2, "The key is [redacted] here."]]);
+});
+
+test("a held key with a line break in it is cut before the step's first line is taken", () => {
+  const two = `${KEY}\n${KEY}-second`;
+  const rows = timelineOf([user("Go on."), step(`The key is ${two}`)], { redact: (text) => text.split(two).join("[redacted]") });
+  assert.deepEqual(summaries(rows), ["The key is [redacted]"]);
+});
+
+test("an ordinary step's words are unchanged: its first line, as written", () => {
+  assert.deepEqual(summaries(timelineOf([user("Go on."), step("Calling the node.\nThen more.")], { redact })), ["Calling the node."]);
 });

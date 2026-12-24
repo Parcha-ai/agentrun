@@ -15,6 +15,7 @@ import { fakeSdk } from "@parcha/agentrun-harness-claude/testing";
 import { closeOpenSessions, MODEL } from "./conformance-claude-agent.mjs";
 import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { productionCliHarness } from "./production-cli-adapter.mjs";
+import { serve } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -102,13 +103,13 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt, commandPollMs, command } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
   t.after(async () => {
-    await runner?.close();
+    await runner?.close().catch(() => {});
     await store.close().catch(() => {});
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -188,6 +189,13 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command } =
     mentions = records.map((r) => (JSON.stringify(r.data).match(WORDS) ?? []).join("+")).filter(Boolean);
   } finally {
     await reader.close(ctx);
+  }
+  // `read` reads the store as a server of its own would, once this run's runner and stores are closed.
+  if (read) {
+    await runner.close();
+    await store.close();
+    await server.close();
+    await read(dir);
   }
   return { state: row.state, usage, requests: upstream.length, mentions, rows };
 }
@@ -295,4 +303,30 @@ test("stopped after the turn has failed and before the run's end is written: the
   assert.equal(out.state, "stopped");
   assert.deepEqual(out.rows.text, []);
   assert.deepEqual(out.rows.errors, []);
+});
+
+test("stopped after a message the CLI made itself, unmarked: its step shows no secret-shaped value, on the page or the stream", { timeout: 120_000 }, async (t) => {
+  // Made at run time: no credential-shaped literal for the source export.
+  const made = ["sk", "ant", "api03", "Zq7".repeat(30)].join("-");
+  let timeline;
+  let stream = "";
+  await stopped(t, [{ syn: `The key is ${made} here.` }], {
+    read: async (dir) => {
+      const app = await serve(t, { data: dir, runner: false });
+      timeline = (await app.api("GET", "/runs/run-1/timeline")).body;
+      // A stopped run can be continued, so its stream stays open: read to its first page of rows.
+      const res = await fetch(`${app.baseUrl}/runs/run-1/timeline`, { headers: { accept: "text/event-stream", authorization: `Bearer ${app.token}` }, signal: AbortSignal.timeout(20_000) });
+      const reader = res.body.getReader();
+      while (!(stream.includes("event: rows") && stream.endsWith("\n\n"))) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stream += Buffer.from(value).toString("utf8");
+      }
+      await reader.cancel();
+      await app.close();
+    },
+  });
+  assert.ok(timeline.rows.some((row) => row.kind === "phase" && row.summary === "The key is [redacted] here."), JSON.stringify(timeline.rows));
+  assert.ok(!JSON.stringify(timeline).includes(made));
+  assert.ok(stream.includes("The key is [redacted] here.") && !stream.includes(made), stream.replaceAll(made, "<made>"));
 });
