@@ -53,10 +53,10 @@ import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, write
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
- *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), and a person's own command's
- *  row (USER_SHELL), which is no turn: read past when a claim asks whether the run's root ends on its end (a fresh
- *  reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN]);
+ *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
+ *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
+ *  run's root ends on its end (a fresh reopen). */
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending]);
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
  *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
@@ -90,7 +90,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, isNoAnswerEnd, NO_ANSWER_WORDS, noAnswerEnd, OUTPUT_LIMIT, stopEnd, type StopReason, RELEASE_MARGIN_MS } from "./loop-contract.js";
 import { withModelError } from "./loop-trace.js";
-import { createReleaseWindow, type SettleHook } from "./loop/release.js";
+import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
@@ -425,11 +425,11 @@ export interface AdapterRunSpec {
 export interface HostLifecycle {
   readonly onConversation: readonly ((tx: Tx, conversationId: number) => void | Promise<void>)[];
   readonly beforeResume: readonly ((harness: Harness) => void | Promise<void>)[];
-  readonly beforeRelease: readonly ((harness: Harness) => void | Promise<void>)[];
+  readonly beforeRelease: readonly ((harness: Harness, room?: ReleaseRoom) => void | Promise<void>)[];
   /** Run before a job's end is kept for the run's look-back (keepJobEnd), after which every reader serves the run as
    *  ended while the look-back still runs: a computer's folder copied (runner/final-sync.ts registerComputerRelease).
    *  Never run for a run with no look-back, whose beforeRelease comes before its end is written. */
-  readonly beforeJobEnd?: readonly ((harness: Harness) => void | Promise<void>)[];
+  readonly beforeJobEnd?: readonly ((harness: Harness, room?: ReleaseRoom) => void | Promise<void>)[];
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
@@ -1577,6 +1577,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
       taken.catch(() => undefined);
       reopen.sent = (async () => {
+        // A CLI is handed the text before its row is taken, so its intent mark is stored and flushed first (as sendAfterTurn
+        // does): a stop in between refuses the row as "may have started", and a runner lost in between sends it again, said.
+        if (theRecord && command.id !== undefined) {
+          await theRecord.sending(command.id);
+          await deps.flush();
+        }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
         // A CLI's record: the original input as its writer's (the launch's origin, else the person's), then the message.
         if (first?.input.trim()) {
@@ -4212,8 +4218,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The folder is copied before that, so a reader told the run ended is told too of a copy that failed. A stop taken
         // during the copy ends the run stopped, as during the waits above.
         if (!lookingBack && !feedbackNow && spec.endOfRun) {
+          // A stop, a shutdown or a lost claim taken meanwhile leaves a copy still moving to the release's own, behind it.
+          const room: ReleaseRoom = { extend: () => undefined, leaving: () => loopStop.snapshot.reason !== undefined || deps.signal.aborted };
           for (const copy of spec.lifecycle?.beforeJobEnd ?? [])
-            await Promise.resolve(copy(harness)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
+            await Promise.resolve(copy(harness, room)).catch((error: unknown) => console.warn(`[runner] the run's folder could not be copied before its look-back: ${said(error)}`));
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted) return await interrupted(cut?.kind ?? "its claim's signal aborted");
@@ -5025,6 +5033,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (command.kind === "pause" || command.kind === "resume") return { refused: AGENTIC_PAUSE_REFUSED };
       return { refused: `an adapter loop takes no ${command.kind} command` };
     },
+    opened: () => claimPhase.isOpen,
     keepsComputer: keeps,
     async stop(reason) {
       stopControl.move({ type: "stop", reason });

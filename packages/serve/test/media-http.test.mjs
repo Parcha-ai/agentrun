@@ -95,7 +95,7 @@ for (const max of [0.5, 1]) {
     assert.equal(run.error.code, "media_failed");
     assert.equal(run.error.limit, undefined);
     // The run's own budget refused it: the caller's limit, which says how to make room.
-    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again. Media calls the program made before this one keep their charges, and running the program again makes them again.`);
+    assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step. Raise the run's cost cap (max_cost_usd) to make room for it, and run it again. Media calls the program made before this one may still be charged, and running the program again makes them again.`);
     assert.deepEqual(run.error.details, { reason: "limit" });
   });
 }
@@ -512,7 +512,7 @@ test("a media run whose gateway is down ends as catalog_unavailable, retryable, 
   assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
   assert.equal(run.error.retryable, true, JSON.stringify(run.error));
   assert.match(run.error.message, /The model catalog did not answer, so nothing was sent or charged for this call/);
-  assert.match(run.error.message, /before this one keep their charges/);
+  assert.match(run.error.message, /before this one may still be charged/);
   assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
   assert.notEqual(end?.cause, "internal", JSON.stringify(end));
   assert.equal(end?.mediaFailure?.kind, "catalog_unavailable", JSON.stringify(end));
@@ -562,8 +562,8 @@ for (const { name, code, answer, kind, says, retryable = true } of [
     assert.match(run.error.message, says);
     assert.match(run.error.message, /nothing was sent or charged for this call/i);
     if (retryable) {
-      // Retryable, but never as if the whole program were free: earlier media calls keep their charges.
-      assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one keep their charges/);
+      // Retryable, but never as if the whole program were free: earlier media calls may still be charged.
+      assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one may still be charged/);
     } else {
       assert.doesNotMatch(run.error.message, /run again/i);
     }

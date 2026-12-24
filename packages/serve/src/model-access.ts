@@ -65,6 +65,12 @@ export const MODEL_ACCESS_CODES = {
   subagents: "model_access_subagents",
   paidTool: "model_access_paid_tool",
   noSource: "model_login_unavailable",
+  // A message's move to a model key (model-access-move.ts).
+  moveKey: "model_access_key_missing",
+  moveTurn: "model_access_turn",
+  moveModel: "model_access_key_model",
+  moveNoLogin: "model_access_no_login",
+  moved: "model_access_moved",
 } as const;
 
 /** Why a turn on its host's login got no token (runner/host-model-login.ts, learning-judge.ts modelLoginOf), or was

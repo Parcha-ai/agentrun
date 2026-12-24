@@ -1103,6 +1103,7 @@ __all__ = [
     "McpServersResource",
     "MessageCreate",
     "MessageCreateMcpAuthValue",
+    "MessageCreateModelAccess",
     "MessageCreateTriggerFiring",
     "MessageResult",
     "Meter",
@@ -1349,6 +1350,8 @@ __all__ = [
     "RunListWorkingItemSpendTimeLinesItem",
     "RunListWorkingItemSpendTools",
     "RunListWorkingItemSpendToolsLinesItem",
+    "RunModelPayer",
+    "RunModelPayerMoved",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -7944,6 +7947,7 @@ class Run(_RunRequired, total=False):
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
+    model_payer: RunModelPayer
     plan_limit: RunPlanLimit
     github: Literal["operator"]
     egress: Literal["open"]
@@ -8173,6 +8177,20 @@ class RunWebRanking(TypedDict):
     enabled: Literal[False]
     reason: Literal["host_login"]
     message: str
+
+
+class _RunModelPayerRequired(TypedDict):
+    now: Literal["host_login", "model_key"]
+
+
+class RunModelPayer(_RunModelPayerRequired, total=False):
+    moved: RunModelPayerMoved
+
+
+class RunModelPayerMoved(TypedDict):
+    after_turn: str
+    message_id: str
+    at: str
 
 
 class _RunPlanLimitRequired(TypedDict):
@@ -10883,10 +10901,15 @@ class MessageCreate(_MessageCreateRequired, total=False):
     said: str
     learn: bool
     model_key: str
+    model_access: MessageCreateModelAccess
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
+
+
+class MessageCreateModelAccess(TypedDict):
+    kind: Literal["model_key"]
 
 
 class MessageCreateMcpAuthValue(TypedDict):
@@ -11753,6 +11776,7 @@ class Features(_FeaturesRequired, total=False):
     run_onepassword: bool
     github_operator: bool
     model_login: bool
+    model_login_move: bool
     model_login_store: bool
     operator_system: bool
     egress_open: bool

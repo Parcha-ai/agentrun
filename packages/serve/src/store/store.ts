@@ -37,6 +37,18 @@ export function endedReason(state: FinalRunState): string {
   return `the run ${how} before this command was taken`;
 }
 
+/** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
+ *  and the person may send it again. */
+export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
+
+/** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
+ *  row still untaken): the tool may already have it, so it is never run a second time. */
+export const STOPPED_WHILE_SENDING = "the run was stopped as this message was being sent: it may have started, send it again if you still want it";
+
+/** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
+ *  person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
+export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING));
+
 /** A runner's hold on a run: the epoch every write it makes for the run carries, until `until` (ms) unless renewed. `from`:
  *  the run's state before this claim (queued; parked: woken by a command or its wake_at; running: released, or its last
  *  claim lapsed). */
@@ -517,6 +529,8 @@ export type LaunchSealed = Uint8Array | ((current: Uint8Array | null) => Uint8Ar
 export interface LaunchSealedWrite {
   readonly launchSealed?: LaunchSealed;
 }
+/** A run's launch body as the message that opens the run again leaves it (runs.reopen), from the body it has and the end it opens. */
+export type Relaunch = (body: unknown, end: { readonly epoch: number; readonly endedAt: number; readonly now: number }) => unknown;
 export interface TurnReopen {
   readonly expectedTurnId: string;
   readonly acknowledge: (cut: import("./usage-snapshots.js").PinnedUsageCut) => CommandReceipt["answer"];
@@ -1646,8 +1660,10 @@ export interface Runs {
    *  trigger's update and store.triggers.message keep); a firing that is gone, or neither due nor taken by its launch
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
    *  again never opens the run twice. Its
-   *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+   *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
+   *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
+   *  writes nothing. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a

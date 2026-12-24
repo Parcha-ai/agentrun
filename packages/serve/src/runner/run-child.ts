@@ -183,6 +183,8 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         ...(init.releaseBoundMs === undefined ? {} : { releaseBoundMs: init.releaseBoundMs }),
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),
         releaseBy: () => releaseBy?.(),
+        // Its runner's grace for a stop moves by as much (run-child-host.ts).
+        releaseHeld: (ms) => channel.post("runner", "releaseHeld", [ms]),
       };
       // A carried name it was not handed fails closed (carriedRecordCut refuses every native journal write of the run);
       // said here, by name only.

@@ -428,6 +428,12 @@ export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, 
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
 }
 
+/** Refuses a run's move from its host's login to a model key (model-access-move.ts) while such a runner is there: what the
+ *  login's turns used is on their journal entries as the plan's, which it does not read, so it could count it as paid. */
+export async function refuseLoginMoveWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and count what its login used as paid for");
+}
+
 /** Whether every runner seen within RUNNER_STALE_MS knows `model_access` (knowsModelLogin), or none is there: half of
  *  features.model_login. */
 export async function modelLoginKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {

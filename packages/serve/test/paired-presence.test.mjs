@@ -37,8 +37,9 @@ function ends(t) {
   return (stop) => void stops.push(stop);
 }
 
-/** Two servers over one store, their dials sent to `next.to`, else to each in turn; `sockets` counts each one's dials. */
-async function pair(t) {
+/** Two servers over one store, their dials sent to `next.to`, else to each in turn; `sockets` counts each one's dials.
+ *  `onActions` is what the computer does with a run's input before it answers. */
+async function pair(t, onActions) {
   const after = ends(t);
   const store = await openSqliteStore({ file: join(await scratch(t), "store.sqlite") });
   after(() => store.close());
@@ -73,7 +74,7 @@ async function pair(t) {
   const { code } = await servers.a.routes.createPairing();
   // Paired through one server, a computer is the store's: the other takes its dials.
   const { computer, token } = await servers.b.routes.pair({ code, name: "desk-1", hello: DRIVER_HELLO }, "127.0.0.1");
-  const driver = attachDriver({ address, token, scale: 0.02 });
+  const driver = attachDriver({ address, token, scale: 0.02, onActions });
   after(() => driver.stop());
   return { after, store, sealKey, address, ...servers, next, computer, driver };
 }
@@ -164,17 +165,25 @@ test("a server's stop hands its paired computers over: the others count one as o
   await until("b's row", async () => (await rowOf(store, computer))?.server === "b");
 });
 
-test("a server whose word of a computer's move does not land still relays its dial", { timeout: 60_000 }, async (t) => {
+test("a server moves a computer only once the others are told, trying again at its next tick; a dial is relayed even if they are not", { timeout: 60_000 }, async (t) => {
   const all = await pair(t);
   const { store, a, b, next, computer, driver } = all;
   const relay = await runnerOf(all, "runner-a");
   next.to = "b";
   driver.start();
   await until("the computer on b", () => b.hub.online(computer));
-  for (const server of [a, b]) server.presence.moving = () => Promise.reject(new Error("the store did not answer"));
+  let failed = 0;
+  const { moving } = b.presence;
+  b.presence.moving = (...args) => (++failed <= 3 ? Promise.reject(new Error("the store did not answer")) : moving.apply(b.presence, args));
+  a.presence.moving = () => Promise.reject(new Error("the store did not answer"));
+  // What the others read as it closes: told first, so none calls it missing.
+  let toldFirst;
+  const watch = setInterval(async () => { if (toldFirst === undefined && driver.closes.length) toldFirst = failed; }, 1);
+  t.after(() => clearInterval(watch));
   next.to = "a";
   assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner: "runner-a", incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
   await until("b lets it go and a relays it", () => relay.dial.hub.online(computer) && a.routes.relayedTo(computer) === "runner-a");
+  assert.equal(toldFirst, 4, "closed by the try that told them");
 });
 
 test("a dial that ends while its server tells the others is no dial: the route is noted as not attached", { timeout: 60_000 }, async (t) => {
@@ -200,6 +209,37 @@ test("a dial that ends while its server tells the others is no dial: the route i
     return replaceRoute(store.settings, computer, seen, { ...route, refused: null });
   });
   await until("the route noted", async () => /not attached/.test((await readRoute(store.settings, computer)).refused ?? ""), 5_000);
+});
+
+test("a server that goes away while a run acts on its paired computer: the action fails as gone and is never sent again, and the run goes on through the other server", { timeout: 60_000 }, async (t) => {
+  let finish;
+  const all = await pair(t, () => new Promise((resolve) => (finish = resolve)));
+  const { store, a, b, next, computer, driver } = all;
+  const relay = await runnerOf(all, "runner-a");
+  const sent = (text) => driver.calls.filter((call) => call.method === "input.actions" && call.params.actions[0].text === text).length;
+  const typing = (text) => run.client.call("input.actions", { actions: [{ type: "text", text }] });
+  next.to = "a";
+  driver.start();
+  assert.equal((await takeRoute({ settings: store.settings, runners: store.runners }, computer, { runner: "runner-a", incarnation: relay.incarnation, run: "run-1", until: Date.now() + 3_600_000 })).taken, true);
+  await until("a relays the computer to the run's runner", () => relay.dial.hub.online(computer) && a.routes.relayedTo(computer) === "runner-a");
+  const run = relay.dial.hub.connection(computer);
+
+  const acting = typing("pay the invoice");
+  await until("the computer has the action in hand", () => sent("pay the invoice") === 1);
+  next.to = "b";
+  a.socket.destroy();
+  assert.equal((await acting).error?.code, "gone", "the run is told, not left to guess");
+  finish();
+
+  await until("b relays it to the same runner", () => relay.dial.hub.online(computer) && b.routes.relayedTo(computer) === "runner-a");
+  // What the run saw before the drop may be out of date, so its next call is refused before it is sent.
+  assert.equal((await typing("look first")).error?.code, "gone");
+  assert.equal(sent("look first"), 0);
+  const after = typing("go on");
+  await until("the computer has the next action", () => sent("go on") === 1);
+  finish();
+  assert.equal((await after).ok, true);
+  assert.equal(sent("pay the invoice"), 1, "done once");
 });
 
 test("PairedPresence: a row counts until its end, is renewed by its server alone, and a newer socket elsewhere wins it", async (t) => {
@@ -234,6 +274,14 @@ test("PairedPresence: a row counts until its end, is renewed by its server alone
   now += PRESENCE_MS / 2;
   await a.renew();
   assert.equal((await b.elsewhere("cmp-4"))?.state, "attached");
+  // Nor is a server's own word that the computer was on its way a newer connection's.
+  await a.moving("cmp-5", 60_000);
+  store.settings.put = () => Promise.reject(new Error("the store did not answer"));
+  await assert.rejects(a.attached("cmp-5", true, () => true));
+  store.settings.put = put;
+  now += PRESENCE_MS / 2;
+  assert.deepEqual(await a.renew(), []);
+  assert.deepEqual([(await b.elsewhere("cmp-5"))?.state, (await b.elsewhere("cmp-5"))?.relayed], ["attached", true]);
   await a.attached("cmp-3", false, () => true);
   await a.moving("cmp-3", 5_000);
   await a.gone("cmp-3");
