@@ -7,10 +7,10 @@
 // session: `x.ai/queue/changed` names the prompt that runs, whoever sent it, `session/update` carries what it does, and
 // its end is the answer to the TUI's own `session/prompt`, or `x.ai/session/prompt_complete` for anybody else's.
 //
-// `agentrun grok` (grok.mjs) starts the run and opens the line; grok-guard.mjs starts the TUI and ends it with the command.
-import { createHash, randomUUID } from "node:crypto";
+// `agentrun grok` (grok.mjs) starts the run and opens the line; tui-guard.mjs starts the TUI and ends it with the command.
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
-import { startRunLine } from "./run-line.mjs";
+import { isObject, partsOf, startRunLine, textOf, unseen } from "./run-line.mjs";
 
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Ctrl+C";
 export const NEW_RUN = "agentrun: a new conversation is a new run: start one with agentrun grok";
@@ -25,30 +25,7 @@ const SETTLED_MS = 60_000;
 /** AgentRun's tools by the kind Grok draws each as. */
 const KINDS = { bash: "execute", read: "read", write: "edit", edit: "edit", glob: "search", grep: "search", web_search: "search", web_fetch: "fetch" };
 
-const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-const partsOf = (content) => (typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content.filter(isObject) : []);
-const textOf = (content) => partsOf(content).filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
 const textBlock = (text) => ({ type: "text", text });
-/** What tells one message of the conversation from another, the same live and in a history. */
-const keyOf = (message) => (message.role === "toolResult" ? `result ${message.toolCallId}` : createHash("sha256").update(JSON.stringify([message.role, message.content, message.errorMessage])).digest("base64"));
-
-/** The messages of `history` after the last one in `shown`, or undefined when none of it follows what was shown. Both are
- *  the conversation up to some point, their starts perhaps left out, so the longest end of `shown` that `history` starts
- *  with is where they meet: words said twice are told apart by all that came before them. */
-export function unseen(history, shown) {
-  if (!shown.length) return history;
-  const fresh = history.map(keyOf);
-  const had = shown.map(keyOf);
-  for (let from = 0; from < had.length; from++) if (had.length - from <= fresh.length && had.slice(from).every((key, i) => key === fresh[i])) return history.slice(had.length - from);
-  // Something of it was shown another way: its last messages alone.
-  const tail = had.slice(-8);
-  for (let end = fresh.length; end > 0; end--) {
-    const from = Math.max(0, end - tail.length);
-    if (fresh.slice(from, end).every((key, i) => key === tail[tail.length - (end - from) + i])) return history.slice(end);
-  }
-  return undefined;
-}
-
 /** A tool call as Grok draws one: a command by itself, any other tool by its name and what it is given. */
 function callOf(name, args) {
   const input = isObject(args) ? args : {};

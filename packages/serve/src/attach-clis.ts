@@ -8,7 +8,7 @@ import type { InputIssue } from "./errors.js";
 import type { AttachCli as AttachSlot } from "./store/store.js";
 
 /** A CLI whose TUI a run takes. The store keeps a hand-over under one of its own names (attachSlot). */
-export type AttachCli = AttachSlot | "grok";
+export type AttachCli = AttachSlot | "grok" | "muse";
 
 /** The server's switch for the experiment, read by the server (a run create's `pane` and the attach route) and the runner. */
 export const CODEX_TUI_FLAG = "AGENTRUN_EXPERIMENTAL_CODEX_TUI";
@@ -34,13 +34,18 @@ export const CLAUDE_HARNESS = claudeFacts.id;
 export const AGY_CLI: AttachCli = "agy";
 /** Grok Build's attach CLI: its harness's id (harness-grok.ts GROK_ID). Its stock TUI is a client of a regular grok run. */
 export const GROK_CLI = "grok" satisfies AttachCli;
-/** The name the store keeps `cli`'s hand-over under: its own, but Grok Build's, kept as pi's, whose frames it speaks. A run
- *  has one harness, so no run has both. */
-export const attachSlot = (cli: AttachCli): AttachSlot => (cli === GROK_CLI ? "pi" : cli);
+/** Muse Code's attach CLI: its harness's id (harness-muse.ts MUSE_ID). Its stock TUI is a client of a regular muse run. */
+export const MUSE_CLI = "muse" satisfies AttachCli;
+/** Whether `cli`'s runs have no attach point of their own: their clients follow the run's record, as pi's frames
+ *  (runner/adapters/record-attach.ts). */
+export const followsRecord = (cli: AttachCli | undefined): cli is "grok" | "muse" => cli === GROK_CLI || cli === MUSE_CLI;
+/** The name the store keeps `cli`'s hand-over under: its own, or pi's for one that speaks pi's frames (followsRecord). A
+ *  run has one harness, so no run has two. */
+export const attachSlot = (cli: AttachCli): AttachSlot => (followsRecord(cli) ? "pi" : cli);
 /** The harness each pane CLI's process is: what this server must offer (harness-allow.ts) for a pane of it to start and to
  *  be claimed, whatever the agent's own harness is. agy's pane is the agy harness's pinned CLI, Claude Code's is
  *  claude-agent's, and Codex's and pi's are their harnesses'. */
-export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: codexFacts.id, [PI_CLI]: PI_CLI, [CLAUDE_CLI]: CLAUDE_HARNESS, [AGY_CLI]: AGY_CLI, [GROK_CLI]: GROK_CLI } as Record<AttachCli, string>;
+export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: codexFacts.id, [PI_CLI]: PI_CLI, [CLAUDE_CLI]: CLAUDE_HARNESS, [AGY_CLI]: AGY_CLI, [GROK_CLI]: GROK_CLI, [MUSE_CLI]: MUSE_CLI } as Record<AttachCli, string>;
 /** The harness a pane of `cli` runs (PANE_HARNESS). */
 export const paneHarnessOf = (cli: string): string => PANE_HARNESS[requireAttachCli(cli)];
 
@@ -57,11 +62,11 @@ export function paneModelRevision<R extends Revision>(revision: R, pane: string 
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
 
 /** The CLIs whose TUI is a client of a regular run of its harness, through the run's front (runner/codex-run-front.ts):
- *  Codex's on a codex run, Claude Code's on a claude-agent run, Grok Build's on a grok run, pi's on a pi run whose
- *  computer is a sandbox (runAttachCliOf). None of them is a pane: a run's `pane` takes ATTACH_CLIS alone. */
-export const RUN_ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, CLAUDE_CLI, PI_CLI, GROK_CLI];
+ *  Codex's on a codex run, Claude Code's on a claude-agent run, Grok Build's on a grok run, Muse Code's on a muse run, pi's on a
+ *  pi run whose computer is a sandbox (runAttachCliOf). None of them is a pane: a run's `pane` takes ATTACH_CLIS alone. */
+export const RUN_ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, CLAUDE_CLI, PI_CLI, GROK_CLI, MUSE_CLI];
 /** The harness whose runs take `cli`'s TUI as a client (RUN_ATTACH_CLIS), or undefined. */
-export const runAttachHarnessOf = (cli: string): string | undefined => (cli === CODEX_CLI ? codexFacts.id : cli === CLAUDE_CLI ? CLAUDE_HARNESS : cli === PI_CLI || cli === GROK_CLI ? cli : undefined);
+export const runAttachHarnessOf = (cli: string): string | undefined => (cli === CODEX_CLI ? codexFacts.id : cli === CLAUDE_CLI ? CLAUDE_HARNESS : cli === PI_CLI || cli === GROK_CLI || cli === MUSE_CLI ? cli : undefined);
 /** The CLI whose TUI a run takes as a client, or undefined: the one rule every place that decides it reads (the run's
  *  create, which lets such a run start blank; its runner's listening socket and hand-over; its spec's front; the attach
  *  route). A run of `harness`, on its revision's `body`, with its launch's `place`: Codex's on a codex run, Claude Code's

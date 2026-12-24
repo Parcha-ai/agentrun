@@ -32,7 +32,7 @@ usage reports and remote control are off. Its proxy is a closed port, so it reac
 
 ## If the command dies
 
-Without its leader, Grok starts an agent of its own on the person's machine. `packages/agentrun/lib/grok-guard.mjs`
+Without its leader, Grok starts an agent of its own on the person's machine. `packages/agentrun/lib/tui-guard.mjs`
 stands between them so it can't:
 
 - It holds a line to the command. When the command ends in any way, SIGKILL included, the guard kills Grok, restores the

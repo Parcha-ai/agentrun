@@ -1,6 +1,6 @@
 // The conversation of a run whose record the loop keeps (runner/loop/cli-record.ts, KINDS entries on the root), read as
 // pi's messages, so the hub that serves a pi session's clients (pi-attach.ts) serves such a run's too: Grok Build's
-// terminal is a client of one. A person's message and the model's are pi's user and assistant messages, a call's start is
+// terminal and Muse Code's are clients of one. A person's message and the model's are pi's user and assistant messages, a call's start is
 // an assistant message that makes the call, and its end is the call's result. The rest of the record (phases, asks, the
 // end-of-run turn, the session's keys) is the host's own, and no client is sent it.
 import type { EntryRecord } from "@earendil-works/pi-durable";

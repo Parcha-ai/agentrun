@@ -1,4 +1,4 @@
-// Grok Build's terminal on a grok run (GET /v2/runs/{run_id}/attach/grok): the hub that serves a run's clients from the
+// Grok Build's terminal on a grok run and Muse Code's on a muse run (GET /v2/runs/{run_id}/attach/grok, /attach/muse): the hub that serves a run's clients from the
 // record the loop keeps (runner/adapters/record-attach.ts), on a real run of a scripted CLI; and the route, whose
 // hand-over the store keeps under pi's name.
 import assert from "node:assert/strict";
@@ -112,25 +112,25 @@ test("the record's other entries: a trigger's message without its sender, a fail
   assert.deepEqual([KINDS.turnStart, KINDS.turnEnd, KINDS.message].map((kind) => recordTurnOf({ kind, data: { status: "interrupted" } })), ["open", { aborted: true }, undefined]);
 });
 
-test("a grok run attaches at /attach/grok alone, its hand-over kept under pi's name and never read at pi's route; off unless the server's list names it", { timeout: 60_000 }, async (t) => {
-  assert.ok(RUN_ATTACH_CLIS.includes("grok"));
-  assert.deepEqual([runAttachCliOf("grok", {}, { mode: "runner" }), attachSlot("grok"), attachSlot("pi"), attachSlot("claude")], ["grok", "pi", "pi", "claude"]);
+test("a grok run attaches at /attach/grok alone and a muse run at /attach/muse, each hand-over kept under pi's name and never read at pi's route; off unless the server's list names it", { timeout: 60_000 }, async (t) => {
+  for (const cli of ["grok", "muse"]) assert.deepEqual([RUN_ATTACH_CLIS.includes(cli), runAttachCliOf(cli, {}, { mode: "runner" }), attachSlot(cli)], [true, cli, "pi"]);
+  assert.deepEqual([attachSlot("pi"), attachSlot("claude")], ["pi", "claude"]);
   const key = randomBytes(32);
-  withEnv(t, { AGENTRUN_SEAL_KEY: key.toString("base64"), AGENTRUN_SERVE_HARNESSES: "grok,pi" });
+  withEnv(t, { AGENTRUN_SEAL_KEY: key.toString("base64"), AGENTRUN_SERVE_HARNESSES: "grok,muse,pi" });
   const token = secret();
   const { store, url } = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "admin", token }] });
   const session = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(session, "listening");
   t.after(() => session.close());
   session.on("connection", (peer) => peer.on("message", (bytes) => peer.send(bytes)));
-  for (const [id, harness] of [["g", "grok"], ["p", "pi"]]) {
+  for (const [id, harness] of [["g", "grok"], ["m", "muse"], ["p", "pi"]]) {
     await store.agents.create({ id, name: id }, { id: `${id}-rev`, kind: "agentic", body: { instructions: "Answer.", harness } });
     await store.runs.create({ id: `run-${id}`, agentId: id, revisionId: `${id}-rev` }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "sandbox", box: "docker" } }) });
     const claim = await store.claim(`run-${id}`, "runner", { leaseMs: 60_000 });
     assert.equal(await putAgentAttach(store, key, claim, { cli: harness, port: session.address().port, token: secret() }), true);
   }
   assert.equal((await readAgentAttach(store, key, "run-g", "grok")).port, session.address().port);
-  assert.deepEqual([await paneAttach(store, key, "run-g", "pi"), await paneAttach(store, key, "run-p", "grok")], [undefined, undefined], "the other's session is never handed over");
+  assert.deepEqual([await paneAttach(store, key, "run-g", "pi"), await paneAttach(store, key, "run-p", "grok"), await paneAttach(store, key, "run-m", "grok"), await paneAttach(store, key, "run-g", "muse")], Array(4).fill(undefined), "the other's session is never handed over");
   const dial = (run, cli) => new Promise((resolve, reject) => {
     const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${run}/attach/${cli}`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 10_000 });
     t.after(() => ws.terminate());
@@ -138,10 +138,10 @@ test("a grok run attaches at /attach/grok alone, its hand-over kept under pi's n
     ws.once("open", () => (ws.send("hello"), ws.once("message", (reply) => (ws.close(), resolve(String(reply))))));
     ws.once("unexpected-response", (_req, res) => text(res).then(() => resolve(res.statusCode), reject));
   });
-  assert.equal(await dial("run-g", "grok"), "hello");
+  assert.deepEqual([await dial("run-g", "grok"), await dial("run-m", "muse")], ["hello", "hello"]);
   const missing = await dial("no-such-run", "grok");
-  assert.deepEqual([await dial("run-g", "pi"), await dial("run-p", "grok"), missing >= 403], [missing, missing, true]);
-  // Off again: a server that serves others offers Grok only when its list names it.
+  assert.deepEqual([await dial("run-g", "pi"), await dial("run-p", "grok"), await dial("run-m", "grok"), await dial("run-g", "muse"), missing >= 403], [missing, missing, missing, missing, true]);
+  // Off again: a server that serves others offers each only when its list names it.
   delete process.env.AGENTRUN_SERVE_HARNESSES;
-  assert.equal(await dial("run-g", "grok"), 409);
+  assert.deepEqual([await dial("run-g", "grok"), await dial("run-m", "muse")], [409, 409]);
 });
