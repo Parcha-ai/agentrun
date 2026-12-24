@@ -86,6 +86,13 @@ test("a wrapper that is not the pinned one, another release's, makes the install
   }
 });
 
+test("the package's own host in codex-resources/ too is whole with the script jail off or unset, and lacks the wrapper with it required", { skip }, (t) => {
+  const { dir, wrapper } = tree(t);
+  writeFileSync(wrapper, readFileSync(join(wrapper, "..", "..", "bin", HOST)), { mode: 0o755 });
+  for (const value of [undefined, "off"]) withJail(t, value, () => assert.equal(CODEX.lacking(dir, pins), undefined, `AGENTRUN_SCRIPT_JAIL=${value}`));
+  withJail(t, "required", () => assert.equal(CODEX.lacking(dir, pins), "its code-mode host's jail wrapper"));
+});
+
 test("a Codex package with no package layout, or no code-mode host, gets no wrapper and is whole", { skip }, (t) => {
   for (const shape of [{ layout: false }, { host: false }]) {
     const { dir, wrapper } = tree(t, shape);
