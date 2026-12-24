@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 import { REFUSAL_BLOCKED, REFUSAL_OVER, gatewayRefusalOf, keepsRefusalOf, refusalRecordOf, refusalsOfTurn } from "../dist/gateway-refusal.js";
 import { piTurnError } from "../dist/runner/adapter-loop.js";
@@ -14,11 +15,14 @@ import { noAnswerEnd } from "../dist/runner/loop-contract.js";
 import { openStore } from "../dist/store/open.js";
 import { openCodeBinary } from "../dist/harness-opencode/binary.js";
 import { storeCall } from "../dist/runner/run-child-host.js";
-import { keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
+import { gatewayRefusalAskedKey, keepGatewayRefusal } from "../dist/store/gateway-refusal-mark.js";
 import { RunStorage } from "../dist/store/journal/storage.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { client, follow, serve, withEnv } from "./support.mjs";
+import { client, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { hookServer } from "./trigger-support.mjs";
+const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_GATEWAY_KIND", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 const KEY = `not-a-secret-${"refusal-key"}-3b9d`;
@@ -539,6 +543,80 @@ test("claude-agent: a turn refused, then resumed after its runner died, has no k
   const run = await at.settle(runId);
   assert.equal(run.status, "completed", JSON.stringify(run));
   assert.ok(!("gateway_refusal" in run), JSON.stringify(run));
+});
+
+// pi writes no turn start: its turn opens with its message's own entry (pi.user, or the host's input entry).
+test("pi: a refused turn whose runner is lost before its end has the facts or no key, never null", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "pi", { runnerTiming: { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500 } });
+  // The runner that heard the refusal dies at its end's own commit, its refused answer journaled before it.
+  const commit = RunStorage.prototype.commit;
+  let lost = false, asked = 0, before;
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    if (lost || !JSON.stringify(batches).includes('"agentrun.end"')) return commit.call(this, batches, ...rest);
+    lost = true;
+    before = asked;
+    await at.crashRunner();
+    throw new Error("the runner died");
+  });
+  at.state.refusal = () => (asked++, SPENT);
+  const runId = await at.start();
+  const run = await at.settle(runId);
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  assert.ok(run.error.message.includes(REFUSAL_OVER), run.error.message);
+  t.diagnostic(`model requests: ${before} before the runner was lost, ${asked - before} after`);
+  assert.ok(!("gateway_refusal" in run) || run.gateway_refusal !== null, `${asked} model requests: ${JSON.stringify(run)}`);
+});
+
+const ORDINARY = { status: 400, type: "invalid_request_error", message: "made-up upstream failure" };
+
+test("pi: a fresh turn's ordinary failure reads an explicit null", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = ORDINARY;
+  const run = await at.settle(await at.start());
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  assert.ok(run.error.message.includes("made-up upstream failure"), run.error.message);
+  assert.equal(run.gateway_refusal, null, JSON.stringify(run));
+});
+
+// No door a trigger's turn comes through marks it, so the test sets the mark, before any runner claims the run.
+test("pi: a fresh trigger turn's ordinary failure reads an explicit null", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  let api, opened;
+  const signing = mintSecret();
+  const hook = await hookServer(t, async (res, sent) => {
+    opened = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 1, model_key: KEY, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+    res.writeHead(opened.status < 300 ? 202 : 500, { "content-type": "application/json" }).end("{}");
+  });
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const data = join(await scratch(t), "agents");
+  const launchHook = { url: hook.url, secret: signing };
+  // The agent and its trigger are saved on a server with no workspace list; its event is taken by the marked one.
+  const first = await behindGateway(t, "pi", { data, launchHook, apiOnly: false, tokens: undefined, workspaceTokens: undefined, faux: undefined });
+  const open = client(first.baseUrl, first.token);
+  const saved = await open("POST", "/agents", { definition: { id: "fired", name: "fired", instructions: "Answer.", tools: [], harness: "pi" } });
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const created = await open("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "fired", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  await first.close();
+  const [host, scoped] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
+  const at = await serve(t, { data, launchHook, faux: undefined, runner: false, apiOnly: true, tokens: [{ id: "host", token: host }, { id: "scoped", token: scoped }], workspaceTokens: ["scoped"] });
+  api = client(at.baseUrl, host);
+  const { id, signing_secret: secret } = created.body;
+  first.state.refusal = ORDINARY;
+  const body = JSON.stringify({ conversation: "T01:C02:1", text: "First." });
+  const [msg, stamp] = [`msg_${randomBytes(8).toString("hex")}`, Math.floor(Date.now() / 1000)];
+  const sent = await fetch(`${at.baseUrl}/hooks/${id}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": msg, "webhook-timestamp": String(stamp), "webhook-signature": new Webhook(secret).sign(msg, new Date(stamp * 1000), body) }, body });
+  assert.ok(sent.ok, `${sent.status} ${await sent.text()}`);
+  while (opened === undefined) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(opened.status, 202, JSON.stringify(opened.body));
+  await at.store.settings.put(gatewayRefusalAskedKey(opened.body.run_id), true);
+  t.after(await startInProcessRunner(data, { faux: undefined }));
+  await follow(api, opened.body.run_id, ["completed", "failed"], { deadlineMs: 150_000 });
+  const run = (await api("GET", `/runs/${opened.body.run_id}`)).body;
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  const db = await rawStore(at);
+  t.after(() => db.close());
+  assert.ok((await db.all("SELECT record FROM pi_entries")).some(({ record }) => record.includes('"agentrun.input"')), "the turn opened with the host's input entry");
+  assert.equal(run.gateway_refusal, null, JSON.stringify(run));
 });
 
 const RECORD = { owner: "key", state: "over", name: "made-up-alias", max: 7.25, at: "2026-01-02T03:04Z" };

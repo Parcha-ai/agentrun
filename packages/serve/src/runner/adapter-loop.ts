@@ -23,7 +23,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { heldForClients } from "../store-view.js";
+import { heldForClients, startsTurn } from "../store-view.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
@@ -3266,7 +3266,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
-        if (restarts === 0) sawWholeTurn = !foundEntries.slice(foundEntries.findLastIndex((entry) => entry.kind === KINDS.end) + 1).some((entry) => entry.kind === KINDS.turnStart);
+        if (restarts === 0) sawWholeTurn = !foundEntries.slice(foundEntries.findLastIndex((entry) => entry.kind === KINDS.end) + 1).some((entry) => startsTurn(entry.kind));
         falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
