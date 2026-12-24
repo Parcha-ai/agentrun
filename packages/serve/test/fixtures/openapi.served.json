@@ -565,6 +565,7 @@
         "Features.github_operator",
         "Features.model_login",
         "Features.model_login_move",
+        "Features.model_login_generation",
         "Features.model_login_store",
         "Features.operator_system",
         "Features.egress_open",
@@ -65676,6 +65677,11 @@
             "description": "Whether POST /runs/{run_id}/messages takes `model_access` `{\"kind\": \"model_key\"}` from a server token, which moves a run from its host's model login to the message's `model_key` (MessageCreate `model_access`). True where `model_login` is; absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "modelloginmove/1"
           },
+          "model_login_generation": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on (MessageCreate `model_access`). True where `model_login` is; absent on an earlier server, which refuses it (422).",
+            "x-agentrun-serve": "modellogingeneration/1"
+          },
           "model_login_store": {
             "type": "boolean",
             "description": "Whether a host keeps a sealed model login per connection on the workspace's own disk, with a server token: PUT, GET and DELETE /workspace/disk/model-logins/{connection_id}. True only while this server keeps workspace disks (Archil on); whether this workspace's disk is made is GET /workspace/disk's to say. Apart from `model_login`, which says a run may use a login. Absent on an earlier server, which has no such route (404).",
@@ -75798,17 +75804,53 @@
             "x-agentrun-serve": "runmodelkey/1"
           },
           "model_access": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "kind"
-            ],
-            "properties": {
-              "kind": {
-                "const": "model_key"
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "model_key"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "provider",
+                  "connection_id",
+                  "generation"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "host_login"
+                  },
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "claude"
+                    ]
+                  },
+                  "connection_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "description": "Moves a run on its host's model login to a newer sign-in of the same connection, after the person signed in again: `provider` and `connection_id` are the run's own and `generation` is higher. The run goes on in the same conversation, with its files, and from this message's turn on its host is asked for the new generation alone. As often as the person signs in again; nothing else ever changes a run's generation. Who may send it, when, and its refusals are the move to a model key's, with no `model_key` (422 `model_access_model_key`), and also 422 with a field `code` of `model_access_connection` (another connection or provider), `model_access_generation` (not higher than the run's: the message says when it is the same one), or a start's `model_login_unsupported` and `model_login_isolation`. A run already on a model key stays on it (409, `details.reason` `model_access_moved`). Send it before any other message once the person signed in again: a turn whose generation the host refuses fails the run, which then takes no message. Taken where `capabilities.features.model_login_generation` is true.",
+                "x-agentrun-serve": "modellogingeneration/1"
               }
-            },
-            "description": "Moves a run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once, and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same Claude model. From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`: a run never moves to a login), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
+            ],
+            "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once, and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same Claude model. From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
             "x-agentrun-serve": "modelloginmove/1"
           },
           "mcp_auth": {
