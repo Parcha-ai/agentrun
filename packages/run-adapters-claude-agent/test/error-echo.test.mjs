@@ -71,14 +71,15 @@ test('an answer the CLI made itself is said as before when it is no echo: other 
   assert.equal(then.live[0]?.type, 'text', 'said first, before anything of the call');
 });
 
-test('a turn the drive stops before its result says what the CLI said itself, as before: nothing decided it was an echo', () => {
+test('a turn the drive stops before its result writes no answer the CLI made itself: it is told as a notice, marked when it reports an error', () => {
   const written = [];
   const live = [];
   const builder = new TranscriptBuilder({ message: (entry) => written.push(entry), live: (event) => live.push(event) });
-  builder.observe(cli('m1', TOO_LONG));
+  builder.observe(cli('m1', 'No response requested.'));
+  builder.observe({ ...cli('m2', TOO_LONG), error: 'unknown' });
   builder.endTurn({ status: 'interrupted' });
-  assert.deepEqual(texts(live), [TOO_LONG]);
-  assert.deepEqual(written, [{ type: 'message', role: 'assistant', text: TOO_LONG }, { type: 'turn', status: 'interrupted' }]);
+  assert.deepEqual(live, [{ type: 'notice', text: 'No response requested.' }, { type: 'notice', text: TOO_LONG, error: true }]);
+  assert.deepEqual(written, [{ type: 'turn', status: 'interrupted' }]);
 });
 
 test('an answer the model said is its own, even in the error\'s words', () => {

@@ -20,6 +20,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -58,7 +59,12 @@ function scripted(plan, opts = {}) {
             for (const step of plan) {
               if (step.syn !== undefined) {
                 const message = { id: id("msg_syn"), model: "<synthetic>", role: "assistant", content: [{ type: "text", text: step.syn }] };
-                yield { type: "assistant", parent_tool_use_id: null, uuid: id("u"), session_id: sessionId, message };
+                yield { type: "assistant", parent_tool_use_id: null, uuid: id("u"), session_id: sessionId, message, ...(step.error ? { error: step.error } : {}) };
+              } else if (step.hang !== undefined) {
+                const signal = params.options.abortController.signal;
+                step.hang();
+                await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true })));
+                throw signal.reason;
               } else if (step.stream !== undefined) {
                 const mid = id("msg_r");
                 yield { type: "stream_event", parent_tool_use_id: null, session_id: sessionId, event: { type: "message_start", message: { id: mid, role: "assistant", content: [] } } };
@@ -94,7 +100,7 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false } = {}) {
+async function run(t, plan, { booked = false, stopAt } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -149,6 +155,7 @@ async function run(t, plan, { booked = false } = {}) {
     { restartLimit: MAX_RESTARTS },
   );
   runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING });
+  if (stopAt) await stopAt.then(() => server.command("run-1", { kind: "stop" }));
   const deadline = Date.now() + 60_000;
   let row;
   for (;;) {
@@ -164,13 +171,22 @@ async function run(t, plan, { booked = false } = {}) {
     ctx,
   );
   let mentions;
+  let rows;
   try {
+    // What the run's record shows: the model's text messages, its error rows, and its phase steps.
+    const { entries } = await journalRecords(store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+    const answers = entries.filter((e) => e.kind === "pi.assistant").map((e) => e.model[0]);
+    rows = {
+      text: entries.filter((e) => e.data?.role === "model").map((e) => e.data.text),
+      errors: answers.filter((a) => a.stopReason === "error").map((a) => a.errorMessage),
+      phases: entries.filter((e) => e.kind === "agentrun.phase").map((e) => e.data.summary),
+    };
     const records = await journalSessions(reader, ctx, store).read("root");
     mentions = records.map((r) => (JSON.stringify(r.data).match(WORDS) ?? []).join("+")).filter(Boolean);
   } finally {
     await reader.close(ctx);
   }
-  return { state: row.state, usage, requests: upstream.length, mentions };
+  return { state: row.state, usage, requests: upstream.length, mentions, rows };
 }
 
 test("a run the CLI failed locally says its error once and reads $0 known", { timeout: 120_000 }, async (t) => {
@@ -225,3 +241,31 @@ for (const [name, words] of [
     assert.deepEqual(out.mentions, [words]);
   });
 }
+
+/** A run stopped between the CLI's own message and the result that would have said whether it was the turn's error. */
+async function stopped(t, steps) {
+  let hang;
+  const stopAt = new Promise((resolve) => (hang = resolve));
+  return run(t, [...steps, { hang }], { stopAt });
+}
+
+test("stopped after the CLI's own error message: one error row, and no answer", { timeout: 120_000 }, async (t) => {
+  const out = await stopped(t, [{ syn: API_ERROR, error: "unknown" }]);
+  assert.equal(out.state, "stopped");
+  assert.deepEqual(out.rows.text, []);
+  assert.deepEqual(out.rows.errors, [API_ERROR]);
+  assert.ok(!out.rows.phases.includes(API_ERROR), JSON.stringify(out.rows.phases));
+});
+
+test("stopped after the model's words and then that message: the words stay the answer, the error is one row", { timeout: 120_000 }, async (t) => {
+  const out = await stopped(t, [{ stream: "Reading the files now." }, { syn: API_ERROR, error: "unknown" }]);
+  assert.deepEqual(out.rows.text, ["Reading the files now."]);
+  assert.deepEqual(out.rows.errors, [API_ERROR]);
+});
+
+test("stopped after a message the CLI made that reports no error: a step of the run, no answer and no error", { timeout: 120_000 }, async (t) => {
+  const out = await stopped(t, [{ syn: "No response requested." }]);
+  assert.deepEqual(out.rows.text, []);
+  assert.deepEqual(out.rows.errors, []);
+  assert.ok(out.rows.phases.includes("No response requested."), JSON.stringify(out.rows.phases));
+});

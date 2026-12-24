@@ -44,6 +44,9 @@ export interface CliRecord {
   refusedRequest(stop: TurnStop): Promise<void>;
   /** Whether a turn the record opened has not ended: the run's end closes it in its own commit (writeEnd). */
   openTurn(): boolean;
+  /** The error of a turn cut before it could end in it (a notice marked `error`), the model having said or called nothing
+   *  since: the error row of a run that ends on that cut. */
+  cutError(): string | undefined;
   /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
    *  input entry with its origin when someone other than the person wrote it, carrying the request id, once per request
    *  id (a claim taken over after it was written writes none). Its commit is the one the follow-up's command row is taken
@@ -247,6 +250,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   /** A message boundary (text_end, a call) came in the end-of-run turn: its next text starts the answer anew. A partial
    *  stream the CLI asked again for whole is never read with the whole answer after it. */
   let answerCut = false;
+  let cutError: string | undefined;
   /** Whether the turn in flight was cut at its model's output limit (its turn_end's stop reason "length"): kept on the
    *  turn's end (TurnRecordData.cut), where a turn that said nothing has no model message to carry it. */
   let turnCut = false;
@@ -309,6 +313,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         }
         return;
       }
+      if (event.type === "text" || event.type === "tool_start") cutError = undefined;
       if (event.type === "text") {
         if (answer === undefined) {
           if (stopped === undefined) text += event.delta;
@@ -328,6 +333,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         turnCutSaid = turnCut ? { ...(event.outputTokens === undefined ? {} : { outputTokens: event.outputTokens }), ...(event.capCut === undefined ? {} : { capCut: { capUsd: event.capCut.capUsd, raiseToUsd: event.capCut.raiseToUsd } }) } : {};
         void flushText(event).catch(() => undefined);
       }
+      else if (event.type === "notice" && event.error) cutError = event.text;
       else if (event.type === "notice") {
         // The adapter's own words (the ACP mirror past its budget): a phase row after what the model said before it.
         void flushText().catch(() => undefined);
@@ -422,6 +428,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       });
     },
     openTurn: () => turnsOpen > 0,
+    cutError: () => cutError,
     async sending(commandId) {
       let again = false;
       await inTurn(async () => {

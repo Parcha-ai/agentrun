@@ -601,8 +601,9 @@ export type AdapterEvent =
    *  its host records the message where the model read it. */
   | { type: "message_taken"; ids: readonly string[] }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
-   *  host shows it as a step of the run, never as the model's text. */
-  | ({ type: "notice"; text: string } & InConversation);
+   *  host shows it as a step of the run, never as the model's text. `error`: the words are an error the harness reported
+   *  on a turn cut before it could end in it, which a host that ends the run on that cut shows as the run's error. */
+  | ({ type: "notice"; text: string; error?: true } & InConversation);
 
 /** An event as a host receives it: the adapter's, the runner's own, and the node each belongs to. */
 export type HarnessEvent = (AdapterEvent
