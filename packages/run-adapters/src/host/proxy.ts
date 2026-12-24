@@ -766,6 +766,9 @@ export interface ModelProxyHooks {
    *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when one of them
    *  is answered, as a refusal before that answer no longer stands. */
   keySpent?(said?: string): void;
+  /** Told the same words, on a LiteLLM gateway, by a host that keeps the refusal as data: what it answers is said to the
+   *  client in their place, under the gateway's status. Told nothing (undefined) when a turn's request is answered. */
+  refusalWords?(said?: string): string | undefined;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
    *  (thinking included) to that many tokens, written into its body by the policy's `limitOutput` before it is sent. */
@@ -2872,6 +2875,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (upstream.ok && turnsOwn) {
         try {
           hooks.keySpent?.(undefined);
+          hooks.refusalWords?.(undefined);
         } catch (error) {
           say(`model proxy (${policy.id}): keySpent threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -2911,16 +2915,24 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
       // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
       // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
-      if (!upstream.ok && (policy.finalError || hooks.keySpent || upstream.status === 400 || upstream.status === 404)) {
-        const text = await upstream.text();
+      if (!upstream.ok && (policy.finalError || hooks.keySpent || hooks.refusalWords || upstream.status === 400 || upstream.status === 404)) {
+        let text = await upstream.text();
         let final: { message: string; code: string } | undefined;
         try {
           // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
-          const refusedKey = hooks.keySpent && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
-          if (refusedKey !== undefined) {
-            final = { message: credential ? refusedKey.split(credential).join("[redacted]") : refusedKey, code: "model_key_spent" };
-            hooks.keySpent!(final.message);
-          } else final = policy.finalError?.(upstream.status, text, { answering });
+          const refusedKey = (hooks.keySpent || hooks.refusalWords) && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
+          const said = credential && refusedKey !== undefined ? refusedKey.split(credential).join("[redacted]") : refusedKey;
+          const own = said !== undefined && options.gateway === "litellm" ? hooks.refusalWords?.(said) : undefined;
+          if (said !== undefined && hooks.keySpent) {
+            final = { message: own ?? said, code: "model_key_spent" };
+            hooks.keySpent(final.message);
+          } else {
+            final = policy.finalError?.(upstream.status, text, { answering });
+            if (own !== undefined) {
+              if (final) final = { message: own, code: final.code };
+              else text = JSON.stringify({ type: "error", error: { type: providerErrorOf(text).type, message: own } });
+            }
+          }
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }

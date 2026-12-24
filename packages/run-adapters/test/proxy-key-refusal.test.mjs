@@ -108,3 +108,23 @@ test("an answer to the turn takes back a refusal before it, so a harness that go
   assert.deepEqual([ended.length, side.includes('agentrun_proxy')], [before, false], "a side call's refusal ends no turn");
   assert.equal(asked, 3, 'nothing is asked again');
 });
+
+test("a host that names a refusal is asked for the turn's own, on a LiteLLM gateway alone: a side call and any other provider keep the words they got", async (t) => {
+  const told = [];
+  const spent = body('Budget has been exceeded!', 'budget_exceeded');
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => (told.push(said), said && 'the fixed sentence') };
+  const start = async (gateway) => {
+    const p = await startModelProxy({ policy: { ...policy, modelOf: (sent) => sent.model }, model: 'm', ...(gateway ? { gateway } : {}), origin: 'https://gateway.invalid', credential: () => CREDENTIAL, hooks, price: () => 1, log: () => {}, fetch: async () => new Response(spent, { status: 400, headers: { 'content-type': 'application/json' } }) }, KEY);
+    t.after(() => p.close());
+    return async (model) => {
+      const res = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model }) });
+      return [res.status, await res.text()];
+    };
+  };
+  const gateway = await start('litellm');
+  assert.deepEqual(await gateway('a-small-model'), [400, spent]);
+  assert.deepEqual(await (await start())('m'), [400, spent]);
+  assert.deepEqual(told, []);
+  assert.deepEqual(await gateway('m'), [400, JSON.stringify({ type: 'error', error: { type: 'budget_exceeded', message: 'the fixed sentence' } })]);
+  assert.deepEqual(told, ['Budget has been exceeded!']);
+});

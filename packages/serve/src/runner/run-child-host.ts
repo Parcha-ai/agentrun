@@ -41,6 +41,7 @@ import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { gatewayRefusalAskedKey, gatewayRefusalKey } from "../store/gateway-refusal-mark.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -725,6 +726,7 @@ const ownSettings = (bound: Bound): ReadonlySet<string> => new Set([
   keptKeyOf(bound.claim.runId),
   waitEndedKey(bound.claim.runId),
   browserHoldKey(bound.claim.runId),
+  gatewayRefusalAskedKey(bound.claim.runId),
   `archil.agent.${bound.agentId}`,
 ]);
 
@@ -780,8 +782,10 @@ const answerBound = (method: string, answer: unknown, bound: Bound): boolean => 
 export async function storeCall(store: object, method: string, args: unknown[], bound: Bound, log: (line: string) => void, cap?: PageCap): Promise<unknown> {
   if ((method === "settings.put" || method === "settings.remove") && args[0] === waitEndedKey(bound.claim.runId))
     throw new ClaimRefused("a run's process must use its browser wait binding to write its wait notice");
+  // The one setting it writes: the facts of the claim's own end (gateway-refusal.ts).
+  const ownFacts = method === "settings.put" && args.length === 2 && args[0] === gatewayRefusalKey(bound.claim.runId);
   const check = STORE_CALLS.get(method);
-  if (!check || !check(args, bound)) {
+  if (!ownFacts && (!check || !check(args, bound))) {
     // The method is the process's own text: quoted, so where it starts and ends is plain (the runner's log hands the
     // line its run, so its record is that run's whatever it says).
     log(`run ${bound.claim.runId}: its process asked the store for ${JSON.stringify(method)}, which a run's process may not`);

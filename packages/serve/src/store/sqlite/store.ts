@@ -4,6 +4,7 @@
 // with more than one statement is one transaction (connection.transaction, BEGIN IMMEDIATE): all of it or none of it.
 // The domain code below (the SqliteStore class, storeOver) is written once for SQLite and Postgres (a Postgres store opens
 // it on its own connection): what differs, and the locks Postgres's many writers take, is the connection's Dialect (store/dialect.ts).
+import { gatewayRefusalAskedKey, gatewayRefusalKey } from "../gateway-refusal-mark.js";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync, watch, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1146,6 +1147,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await dropTimeEvidence(tx, runId);
   await tx.run("DELETE FROM settings WHERE key = ?", "fal-submissions." + runId);
   await tx.run("DELETE FROM settings WHERE key LIKE 'usage-browser.%' AND value = ?", JSON.stringify({ runId }));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?)", gatewayRefusalAskedKey(runId), gatewayRefusalKey(runId));
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
   await tx.run("DELETE FROM idempotency WHERE scope IN (?, ?)", messageScope(runId), turnScope(runId));
   await markHeldKeyUsed(tx, runId, at);

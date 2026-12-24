@@ -277,6 +277,8 @@ export interface ModelPortOptions {
   cutRequest?: (text: string) => string;
   /** The host waits on a gateway's refusal of the run's own key (ModelPort.keySpent). */
   keySpent?: (said?: string) => void;
+  /** The host keeps a gateway's refusal as data (ModelPort.refusalWords). */
+  refusalWords?: (said?: string) => string | undefined;
   /** The port ends the attempt (the turn limit, the host's refusal, a cost it could not record): the error it throws. */
   stop?: (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string) => Error;
   /** The clock a request's record is stamped with (`at`, when it left), in ms since the epoch (default: Date.now). */
@@ -920,6 +922,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     ...(options.noteReturned ? { noteReturned: options.noteReturned } : {}),
     ...(options.cutRequest ? { cutRequest: options.cutRequest } : {}),
     ...(options.keySpent ? { keySpent: options.keySpent } : {}),
+    ...(options.refusalWords ? { refusalWords: options.refusalWords } : {}),
     beforeRequest: (request: ModelRequest) => {
       const admitted = admitting.then(() => admit(request));
       admitting = admitted.catch(() => {});

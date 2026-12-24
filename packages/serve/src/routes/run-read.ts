@@ -1,4 +1,5 @@
 // The run reads behind dispatch. Scope, purge and access checks stay in the router.
+import { type GatewayRefusal, shownGatewayRefusal } from "../gateway-refusal.js";
 import type { ServerResponse } from "node:http";
 import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -128,7 +129,12 @@ export function runReadRoutes({
     return waiting ? { ...run, waiting } : run;
   }
 
-  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
+  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean, refusalAsker: boolean) {
+    // The refusal's facts ride this read alone, added to each answer past what is kept and shared.
+    const withRefusal = async <T extends object>(run: T): Promise<T & { gateway_refusal?: GatewayRefusal }> => {
+      const refusal = refusalAsker ? await shownGatewayRefusal(readSources.store, id, run) : undefined;
+      return refusal ? { ...run, gateway_refusal: refusal } : run;
+    };
     let host_scope: HostScope | undefined;
     if (trusted) {
       const row = await readSources.store.runs.launch(id).catch(error => {
@@ -159,7 +165,7 @@ export function runReadRoutes({
               } }
             : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending) });
+          return send(res, 200, await withRefusal({ ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending) }));
         }
       } catch (error) {
         if (error instanceof UsageCutUnavailable) throw usageUnavailable();
@@ -173,12 +179,13 @@ export function runReadRoutes({
         return { body: run, final: run.poll_after_ms === 0 };
       });
       // The kept bytes are shared with delegated callers. Add scope only to this response.
+      if (refusalAsker) return send(res, 200, await withRefusal({ ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}) }));
       return host_scope ? send(res, 200, { ...JSON.parse(kept.toString()), host_scope }) : sendJson(res, 200, kept);
     }
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const run = await withWaiting(read);
-    return send(res, 200, host_scope ? { ...run, host_scope } : run);
+    return send(res, 200, await withRefusal(host_scope ? { ...run, host_scope } : run));
   }
 
   async function getRunGraph(res: ServerResponse, id: string) {

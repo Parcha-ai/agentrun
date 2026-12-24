@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gatewayRefusalAskedKey } from "./store/gateway-refusal-mark.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
@@ -927,6 +928,8 @@ export interface StartOptions {
    *  has open egress (RunCreate `egress`), as only it can open one. Absent: any other caller, and every start of the
    *  server's own. */
   readonly serverToken?: true;
+  /** The run keeps a model gateway's refusal of its request as data (gateway-refusal.ts). */
+  readonly refusalAsked?: true;
 }
 
 /** A no-op redactor, when the server gives none: no secret is cut (the switch wires the real shown for a learning run). */
@@ -1161,7 +1164,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, refusalAsked }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1206,6 +1209,8 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const runId = (deps.newRunId ?? uuidv7)();
   const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
+  // Before the run is made, so the runner that claims it reads it.
+  if (refusalAsked) await store.settings.put(gatewayRefusalAskedKey(runId), true);
   // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
   // the settings of (agent-run-learning.ts), BEFORE it is made: its own settings key, no other start's read or written,
   // so starts never contend. The store writes no settings row in the run's own transaction, so a name that fails to
@@ -1407,7 +1412,7 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  agent already mapped to the reference is the run's (its id, its learning), so a run of a later version learns from the
  *  earlier ones. A different definition under a version already run is 409 external_body_conflict, nothing written; under
  *  `origin`, a key that already started a run gets that run, as startRun's. */
-export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless" | "workspace"> = {}): Promise<RunRow> {
+export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless" | "workspace" | "refusalAsked"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
   // A reference's first starts that overlap, on any server of the store, share one agent id: each prepares its launch, and
   // in Mode 2 places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's
@@ -1442,7 +1447,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The setting that holds the agent id the first starts of reference `ref` in `workspace` share (startInline). */
 export const firstAgentKey = (ref: string, workspace: string | null | undefined): string => `inline.agent.${createHash("sha256").update(JSON.stringify([ref, workspace ?? null])).digest("hex")}`;
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace, refusalAsked }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace" | "refusalAsked">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -1478,6 +1483,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
   const labels = labelsOf(body.labels);
+  // The mark is in before the run is: its first turn can be refused at once. A start that fails leaves a key no run reads.
+  if (refusalAsked) await store.settings.put(gatewayRefusalAskedKey(runId), true);
   try {
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
       agent: { id: entry.agent.id, name: inline.name, description: inline.description, ref, ...(agentWorkspace !== undefined ? { workspace: agentWorkspace } : {}) },
