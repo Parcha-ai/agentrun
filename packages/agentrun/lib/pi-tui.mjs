@@ -66,6 +66,17 @@ const HELP = [
   "The run decides its model, thinking and context itself, and a new conversation is a new run: agentrun pi.",
 ].join("\n");
 
+/** A tool result's content as a person reads it. pi ends one with its own notes (a call that was stopped, an output cut
+ *  short) as a last text part, in the tags its model reads: `<harness>`, one `[severity] words` line each, `</harness>`.
+ *  That part alone becomes its words; a tool's own output, tags in it or not, stays as it is. */
+export function plainNotes(content) {
+  const last = Array.isArray(content) ? content.at(-1) : undefined;
+  const notes = last?.type === "text" && typeof last.text === "string" ? /^<harness>\n(\[(?:error|warn|info)\] [^]*)\n<\/harness>$/.exec(last.text)?.[1] : undefined;
+  if (notes === undefined) return content;
+  const text = notes.replace(/^\[(?:error|warn|info)\] /gm, "");
+  return [...content.slice(0, -1), { ...last, text }];
+}
+
 /** What a submitted line asks: `{ send }` a command for the run (`prompt`, `steer` while it works, `follow_up` with
  *  Alt+Enter), `{ local }` this TUI's own (help, quit), `{ refused }` the words for a command the run takes from no
  *  terminal, or undefined for nothing. A slash command of no one's here goes as typed, text for the model (a path, a
@@ -462,7 +473,7 @@ export class PiScreen {
         return;
       }
       case "toolResult": {
-        this.tools.get(message.toolCallId)?.updateResult(message);
+        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content) });
         this.tools.delete(message.toolCallId);
         return;
       }
@@ -501,7 +512,7 @@ export class PiScreen {
         return this.ui.requestRender();
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
-        tool.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+        tool.updateResult({ ...event.result, content: plainNotes(event.result?.content), isError: event.isError, durationMs: event.durationMs });
         this.tools.delete(event.toolCallId);
         return this.ui.requestRender();
       }

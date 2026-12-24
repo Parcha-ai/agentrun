@@ -88,8 +88,9 @@ const SENT_AGAIN = "Your message was sent again after the runner restarted";
 /** One tool's run through a runner: its stores and tool, the claim's computer (counted; from `hold` on, its start waits for
  *  the test, and ends only on the claim's signal or `letGo`), and `start(name)` for a runner of its own. `lose`: a hook
  *  that makes the runner's commit of a message entry (the take of a CLI's follow-up) fail once, as a lost runner leaves it.
- *  `chosen`: while `hold` is on, a message is handed over once the loop is chosen and its computer is starting. */
-async function world(t, harness, { lose = false, chosen = false } = {}) {
+ *  `chosen`: while `hold` is on, a message is handed over once the loop is chosen and its computer is starting. `before`:
+ *  how many messages are handed over before the loop is chosen, without `chosen`. */
+async function world(t, harness, { lose = false, chosen = false, before = 1 } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-before-turn-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -162,8 +163,13 @@ async function world(t, harness, { lose = false, chosen = false } = {}) {
       const loop = dispatch(loopDeps);
       const command = loop.command.bind(loop);
       loop.command = async (row) => {
-        if (row.kind === "steer") handed();
-        if (row.kind !== "steer" || !chosen || !state.hold) return command(row);
+        if (row.kind === "steer" && state.hold && !chosen) {
+          // Counted once the dispatch has it: the loop is chosen after the last of `before`.
+          const answer = command(row);
+          if (++state.handed === before) handed();
+          return answer;
+        }
+        if (row.kind !== "steer" || !state.hold) return command(row);
         await until(() => state.startingNow, "the loop is chosen and its computer starts");
         state.handed += 1;
         return command(row);
@@ -295,6 +301,37 @@ for (const harness of Object.keys(TOOLS)) for (const kind of ["stop", "cancel"])
     assert.equal(w.tool.requests(), asked, "no model request");
     assert.deepEqual([w.computers.starting, w.computers.released], [1, w.computers.made], "no further computer, none left");
     if (kind === "stop") await answeredOnce(w, stopped, asked);
+  });
+}
+
+// Three messages sent one after another to an ended run: two are handed over before the loop is chosen, the third while its
+// computer starts. The third waits behind the two the dispatch still holds, so the tool has them in the order they were sent.
+for (const harness of Object.keys(TOOLS)) {
+  test(`${harness}: three quick messages, the last one sent while the computer starts, reach the tool once each and in the order they were sent`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness, { before: 2 });
+    const runnerA = w.start("runner-a");
+    const first = await w.settled("the first turn's end");
+    await runnerA.close();
+    w.state.hold = true;
+    const texts = ["Quick one.", "Quick two.", "Quick three."];
+    await w.server.runs.reopen(RUN, { kind: "steer", body: { text: texts[0], message_id: "q1" } });
+    await w.server.command(RUN, { kind: "steer", body: { text: texts[1], message_id: "q2" } });
+    await w.server.flush?.();
+    w.start("runner-b");
+    await until(() => w.computers.starting === 1, "the loop is chosen and its computer starts");
+    assert.equal(w.state.handed, 2, "two messages came before the loop was chosen");
+    await w.server.command(RUN, { kind: "steer", body: { text: texts[2], message_id: "q3" } });
+    await w.server.flush?.();
+    await until(() => w.state.handed === 3, "the third message is handed over while the computer starts");
+    w.letGo();
+    const end = await w.settled("the three messages' end", first.endedAt ?? 0);
+    assert.equal(end.state, "ended", JSON.stringify(end));
+    const shown = (await runTimeline(w.server, RUN, ctx)).filter((one) => one.kind === "user_message").map((one) => one.text ?? one.summary).filter((text) => texts.includes(text));
+    assert.deepEqual(shown, texts, "the run's timeline: once each, in order");
+    // Codex's stand-in answers a message steered into its turn with no request of its own, so its last one is on the timeline alone.
+    const inRequests = harness === "codex" ? texts.slice(0, 2) : texts;
+    const firstAsked = inRequests.map((text) => w.tool.asked().findIndex((one) => one.includes(text)));
+    assert.ok(firstAsked.every((at, n) => at >= (firstAsked[n - 1] ?? 0)), `the model saw them in order: ${firstAsked}`);
   });
 }
 
