@@ -246,10 +246,10 @@ for (const [name, words] of [
 }
 
 /** A run stopped between the CLI's own message and the result that would have said whether it was the turn's error. */
-async function stopped(t, steps) {
+async function stopped(t, steps, options) {
   let hang;
   const stopAt = new Promise((resolve) => (hang = resolve));
-  return run(t, [...steps, { hang }], { stopAt });
+  return run(t, [...steps, { hang }], { stopAt, ...options });
 }
 
 test("stopped after the CLI's own error message: one error row, and no answer", { timeout: 120_000 }, async (t) => {
@@ -258,6 +258,20 @@ test("stopped after the CLI's own error message: one error row, and no answer", 
   assert.deepEqual(out.rows.text, []);
   assert.deepEqual(out.rows.errors, [API_ERROR]);
   assert.ok(!out.rows.phases.includes(API_ERROR), JSON.stringify(out.rows.phases));
+});
+
+test("stopped after one paid call, then the CLI's own error: the call's figure stays, one error row, and no answer", { timeout: 120_000 }, async (t) => {
+  const out = await stopped(t, [{ syn: API_ERROR, error: "unknown" }], { booked: true });
+  assert.equal(out.state, "stopped");
+  assert.deepEqual(out.usage.total, { usd: 0.01 });
+  assert.equal(out.usage.lines.length, 1);
+  assert.equal(out.usage.lines[0].usd, 0.01);
+  assert.equal(out.usage.lines[0].requests, 1);
+  assert.equal(out.requests, 1);
+  // What the model said before its call stays; the CLI's words are the one error row and no text.
+  assert.deepEqual(out.rows.text, ["Calling node."]);
+  assert.ok(!out.rows.text.join("\n").includes(API_ERROR), JSON.stringify(out.rows.text));
+  assert.deepEqual(out.rows.errors, [API_ERROR]);
 });
 
 test("stopped after the model's words and then that message: the words stay the answer, the error is one row", { timeout: 120_000 }, async (t) => {

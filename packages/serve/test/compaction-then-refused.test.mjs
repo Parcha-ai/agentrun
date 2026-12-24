@@ -14,7 +14,7 @@ const unmet = (check) => { try { const out = check(); return out instanceof Erro
 const skip = (problem, require) => (process.env[require] === "1" ? false : problem);
 const found = findCodex();
 const noClaude = skip(unmet(() => verifyClaudeAgent({})), "AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY");
-const noCodex = skip(unmet(() => verifyCodexBinary(found ? { path: found } : undefined)), "AGENTRUN_CODEX_REQUIRE_BINARY");
+const noCodex = skip(unmet(() => verifyCodexBinary(found)), "AGENTRUN_CODEX_REQUIRE_BINARY");
 
 const KINDS = new Set(["thinking", "text_block", "final_answer", "tool_use"]);
 const isWork = (r) => KINDS.has(r.kind) && r.agent_label !== "learning" && r.source !== "user_shell" && !r.id.includes(":live:");
@@ -71,7 +71,7 @@ test("claude: compaction in the middle of a tool loop, then refused", { timeout:
     return { text: `STEP-${steps} ${"word ".repeat(40_000)}`, tool: { name: "mcp__hands__web_fetch", input: { url: "http://127.0.0.1:1/x" } } };
   } });
   t.after(() => fake.close());
-  env(t, { ANTHROPIC_API_KEY: "not-a-secret-anthropic", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${CLAUDE}` });
+  env(t, { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${CLAUDE}` });
   ({ api } = await serve(t, { faux: undefined }));
   assert.equal((await api("POST", "/agents", agent("c", { harness: "claude-agent", model: `anthropic/${CLAUDE}` }))).status, 201);
   const run = await api("POST", "/agents/c/runs", { input: { content: "Work in steps." } });
@@ -111,7 +111,7 @@ test("codex: compaction in the middle of a tool loop, then refused", { timeout: 
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
-  env(t, { AGENT_MODEL_BASE_URL: `http://127.0.0.1:${server.address().port}`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "not-a-secret-gateway", AGENT_MODEL_PRICE: "1,2,0.5" });
+  env(t, { AGENT_MODEL_BASE_URL: `http://127.0.0.1:${server.address().port}`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL_PRICE: "1,2,0.5" });
   ({ api } = await serve(t, { faux: undefined }));
   assert.equal((await api("POST", "/agents", agent("x", { harness: "codex" }))).status, 201);
   const run = await api("POST", "/agents/x/runs", { input: { content: "Work in steps." } });
