@@ -3,15 +3,18 @@
 import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
 import { secretShapes } from "../redact/secrets.js";
+import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
-import { relativeSegments, underAgents } from "../workspace/paths.js";
+import { foldedName } from "../workspace/folded.js";
+import { relativeSegments } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { SnapshotError, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
 import { ProjectCaptureRefusal, recheckCapture } from "./capture-refusal.js";
 
 export interface ProjectExclusion { readonly path: string; readonly recursive: boolean }
 export interface ProjectGitCapture {
-  readonly metadata: NonNullable<SourceSnapshot["project"]["git"]>;
+  readonly metadata: Pick<NonNullable<SourceSnapshot["project"]["git"]>, "head" | "branch" | "history">;
+  readonly index: ReadonlyMap<string, { mode: string; oid: string }>;
   readonly bundle: Uint8Array;
   /** Git's tracked and untracked nonignored files, obtained without running source config/hooks/filters. */
   readonly files: readonly string[];
@@ -60,6 +63,25 @@ function portable(path: string, root = false): void {
 }
 const excluded = (path: string, exclusions: readonly ProjectExclusion[]): boolean => exclusions.some(item => item.recursive ? contains(item.path, path) : item.path === path);
 const credentialPath = (path: string): boolean => path.split("/").some(part => /^(?:\.env(?:\..*)?|auth\.json|credentials(?:\.json)?|\.credentials\.json|\.claude\.json|id_(?:rsa|ed25519)|\.netrc|\.npmrc|\.pypirc|\.ssh|\.aws|\.gnupg)$/i.test(part)) || /\.(?:pem|p12|pfx|key)$/i.test(path);
+
+// Only the pinned source may supply files that programs discover on their own. Decide from the final
+// relative name at every depth, independently of how it was written or what existed at launch.
+const nativeConfigNames = Object.values(NATIVE_RUNTIME_FACTS).map(runtime => runtime.binary);
+const automaticConfigDirs = new Set(["git", "fish", "nvim", "zed", "opencode", ...nativeConfigNames]);
+const automaticNames = new Set([
+  ".gitconfig", ".gitmodules", ".gitattributes", ".githooks", ".husky",
+  ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bashrc", ".bash_aliases", ".bash_env",
+  ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".kshrc", ".cshrc", ".login", ".envrc",
+  ".mcp.json", "mcp.json", ".vscode", ".idea", ".zed", ".devcontainer", ".vimrc", ".exrc", ".nvim.lua",
+  ...nativeConfigNames.map(name => `.${name}`),
+  ".opencode", "opencode.json", "opencode.jsonc", ".agents", ".pi", ".gemini", ".cursor", ".grok", ".muse", "copilot-instructions.md",
+  "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules",
+]);
+function automatic(path: string): boolean {
+  const parts = path.split("/").map(foldedName);
+  return parts.some((part, index) => automaticNames.has(part) || part.endsWith(".code-workspace")
+    || (parts[index - 1] === ".config" && automaticConfigDirs.has(part)));
+}
 
 /** Workspace.stat intentionally carries no modes, and Archil's file API cannot identify links. A bounded trusted
  * metadata command checks the real destination filesystem instead. Failure or truncation is a prerequisite, never
@@ -116,7 +138,7 @@ function sourcePath(snapshot: SourceSnapshot, entry: SourceSnapshotEntry): strin
 }
 
 /** A complete immutable successor, or a refusal. Original source instructions, tool policy and skill identities
- * remain configuration; current project bytes/modes, beside the baseline's own .agents/ (its authored skills), become
+ * remain configuration; current project bytes/modes, beside the baseline's automatic configuration, become
  * the separately pinned project. */
 export async function captureProject(options: ProjectCaptureOptions): Promise<SourceSnapshot> {
   const { workspace: work, baseline, signal } = options;
@@ -141,10 +163,28 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     if (git.bundle.length > cap.gitBytes) throw new ProjectCaptureRefusal("limit", "Git history exceeds the project checkpoint limit.");
   }
   const before = git?.inventory ?? await inventory(work, options.exclude, cap, signal);
-  // The run's .agents/ is never taken: the run's tools and its computer can write there, and a later run's harness loads
-  // its skills. The baseline's own .agents/ entries are kept as they are (below), so an owner's skill edit
-  // (skill-edits.ts) is the one way they change.
-  const selected = (entry: InventoryEntry): boolean => entry.path !== ".git" && !underAgents(entry.path)
+  // A replacement file cannot occupy a parent of a pinned file. Keep that path available for
+  // seeding the directory, without discarding unrelated outputs from the checkpoint.
+  const requiredDirs = new Set<string>(), pinned: SourceSnapshotEntry[] = [];
+  for (const entry of baseline.entries) {
+    const path = sourcePath(baseline, entry);
+    if (path === undefined || !automatic(path)) continue;
+    pinned.push(entry);
+    if (entry.type === "directory") requiredDirs.add(path);
+    for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) requiredDirs.add(path.slice(0, at));
+  }
+  // Restore the original directory modes too, even if a run removed or replaced an ancestor.
+  const pinnedDirs = new Set<string>();
+  for (const entry of baseline.entries) {
+    const path = sourcePath(baseline, entry);
+    if (entry.type === "directory" && path !== undefined && requiredDirs.has(path) && !automatic(path)) {
+      pinned.push(entry);
+      pinnedDirs.add(path);
+    }
+  }
+  // Work stays editable in the run. Only ordinary outputs can replace files in a later run.
+  const selected = (entry: InventoryEntry): boolean => entry.path !== ".git" && !automatic(entry.path)
+    && !pinnedDirs.has(entry.path) && !(entry.type === "file" && requiredDirs.has(entry.path))
     && (!git || entry.path === "" || git.files.some(path => entry.path === path || entry.type === "directory" && contains(entry.path, path)));
   const entries = baseline.entries.filter(entry => entry.role === "instruction").map(entry => ({ ...entry }));
   const blobs: Record<string, string> = Object.create(null), observed = new Map<string, string>(); let expanded = 0;
@@ -168,11 +208,9 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     }
     entries.push(target);
   }
-  // The baseline's .agents/ entries (its skills and any owned file there), each with the bytes the seed laid: a skill
+  // The baseline's automatic files, each with the bytes the seed laid: a skill
   // rewrite's destination where the source was rewritten at the move, whose receipt this checkpoint does not keep.
-  for (const entry of baseline.entries) {
-    const path = sourcePath(baseline, entry);
-    if (path === undefined || !underAgents(path)) continue;
+  for (const entry of pinned) {
     const transform = baseline.transforms?.find(item => item.path === entry.path);
     const kept: SourceSnapshotEntry = transform ? { ...entry, sha256: transform.destination_sha256, bytes: transform.destination_bytes } : { ...entry };
     if (kept.sha256) { blobs[kept.sha256] = baseline.blobs[kept.sha256]!; expanded += kept.bytes; }
@@ -186,9 +224,27 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     if (body.length !== entry.bytes || hash(body) !== observed.get(entry.path)) throw new SnapshotError("conflict", "Project bytes changed during checkpoint capture.");
   }
   if (git?.verify) await recheckCapture(git.verify);
-  // A tracked .agents/ path the run deleted is not deleted: the baseline's entry stands; the baseline's own stay.
-  const project = git ? { git: { ...git.metadata, deleted: [...git.metadata.deleted.filter(path => !underAgents(path)), ...(baseline.project.git?.deleted ?? []).filter(underAgents)].sort(),
-    bundle: { sha256: keep(git.bundle), bytes: git.bundle.length } } } : { git: null };
+  // The restored tree may differ from the run even at a clean HEAD (for example a newly committed
+  // .mcp.json stays in history but is absent from the next run). Describe the tree we actually seed.
+  const project: SourceSnapshot["project"] = { git: null };
+  if (git) {
+    const missing = new Set(git.index.keys());
+    // A tracked file replaced by a required directory makes Git dirty. Its path
+    // must remain available for seeding, including uploads beside pinned files.
+    let dirty = false;
+    for (const path of requiredDirs) if (missing.delete(path)) dirty = true;
+    for (const entry of entries) {
+      const path = sourcePath(baseline, entry);
+      if (path === undefined || entry.type !== "file") continue;
+      missing.delete(path);
+      const tracked = git.index.get(path);
+      const body = Buffer.from(blobs[entry.sha256!]!, "base64");
+      const oid = createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
+      if (!tracked || tracked.oid !== oid || (tracked.mode === "100755") !== !!(entry.mode & 0o111)) dirty = true;
+    }
+    project.git = { ...git.metadata, dirty: dirty || missing.size > 0, deleted: [...missing].sort(),
+      bundle: { sha256: keep(git.bundle), bytes: git.bundle.length } };
+  }
   // Project rewrites have already been applied before dispatch. Their original-source receipts remain in the
   // separately pinned source snapshot; replaying that transform over current managed bytes would be incorrect.
   // External instruction assets were never materialized, so retain their verifiable provenance while its exact
