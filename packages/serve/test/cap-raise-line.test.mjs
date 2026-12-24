@@ -309,12 +309,13 @@ const rows = {
   },
   "e2: the same as e, the runner closed at the pause and another taking the raise: the message is still answered": async (at) => {
     await at.down();
-    const lines = at.harness !== "claude-agent" || JSON.stringify(await journalRows(at.server.data, at.runId)).includes("queued_command") ? 1 : 0; // a CLI closed with it still queued: it opens the turn, no line
+    const lines = at.harness !== "claude-agent" || (await journalRows(at.server.data, at.runId)).some((entry) => /(?=.*queued_command)(?=.*Call it off\.)/.test(JSON.stringify(entry))) ? 1 : 0; // a CLI closed with it still queued: it opens the turn, no line
     assert.equal((await at.raise()).status, 200);
     await at.up();
     const run = await at.settle(at.asked + 1);
     assert.deepEqual([run.status, at.posts().length - at.asked, at.posts().at(-1).raw.split("Call it off.").length - 1, at.lines()], ["completed", 1, 1, lines], JSON.stringify(run));
     if (lines) at.lineFollows("Call it off.");
+    await personRows(at, ["Remember the word heron.", "Call it off."]);
   },
   "a message's own turn pauses again, then a raise: the line follows it": async (at) => {
     await at.stop();
