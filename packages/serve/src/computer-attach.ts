@@ -502,7 +502,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const sockets = new Set<WebSocket>();
   let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_LINE_BYTES, clientTracking: false, handleProtocols: (asked) => attachSubprotocolOf([...asked]) ?? false });
-  /** The upgrades of machines made for a run: their answer says how long such a machine waits between two dials at most. */
+  /** The upgrades of hosted machines, made for a run or not: their answer says how long such a machine waits between two dials at most. */
   const machineDials = new WeakSet<IncomingMessage>();
   wss.on("headers", (headers, req) => {
     if (machineDials.has(req)) headers.push(`${ATTACH_REDIAL_MAX_HEADER}: ${ATTACH_MACHINE_REDIAL_MAX_MS / 1000}`);

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { DAEMON_VERSION } from "@parcha/agentrun-computer";
 import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { PgConnection, SQLITE } from "../dist/store/index.js";
 import { postgresDialect } from "../dist/store/postgres/dialect.js";
@@ -14,7 +15,8 @@ import { PG_URL, postgresOnly, raw, schemaOf } from "./store-target.mjs";
 const runId = "run-1";
 const batchLock = " FOR UPDATE SKIP LOCKED";
 const selection = "SELECT id, state, runner, started_at FROM runs";
-const digest = (calls) => createHash("sha256").update(JSON.stringify(calls)).digest("hex");
+// The daemon version a claim binds (new-runner-wait.ts) rises on its own: it is no part of the digest.
+const digest = (calls) => createHash("sha256").update(JSON.stringify(calls).replaceAll(JSON.stringify(DAEMON_VERSION), '"daemon"')).digest("hex");
 
 // Record both production dialects with their own clocks. Return the batch
 // UPDATE rows backwards so a claim must match each epoch and lease by id.
@@ -71,11 +73,11 @@ async function record(dialect) {
   return calls;
 }
 
-// Captured before extracting the writes. Include SQL whitespace, locks,
+// Captured before extracting the writes, and again with the wait for a runner of this build (its clause, and its row's delete at a claim). Include SQL whitespace, locks,
 // parameters in bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "a8e441b8e74d7227c2c41cb4390949a7bfa551bb7e2771a87a6f89b03fb3fe6c"],
-  [postgresDialect("ownership"), "ddf0373eb8ef41437aa144ffab453cfda85a19c2eb94f341a3357aead9a7719b"],
+  [SQLITE, "1da790aeb7808de337ff3535106e3bf4538c3c5a05eec6c0101a2c8972483d87"],
+  [postgresDialect("ownership"), "f7e10354ee09027e5bd5fa7edbf28dcba5a8da3e2d792b7ee8091ce23d35e63f"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);

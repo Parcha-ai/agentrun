@@ -71,7 +71,7 @@ test("a minted token: kept as its SHA-256, it dials the attach socket as its mac
 
   // Minted as another kind than its hello says: closed with 4400, and it dials no more.
   const told = await server.dial.tokens.mint("computer-00000000000d", { ...MINT, expiresAt: inMs(60_000) });
-  assert.deepEqual(await dial(server, told), { open: true, redialMax: "10" }, "the answer names the longest wait of a machine a run made");
+  assert.deepEqual(await dial(server, told), { open: true, redialMax: "10" }, "the answer names a hosted machine's longest wait");
   const other = await server.dial.tokens.mint("computer-00000000000b", { ...MINT, kind: "linux", expiresAt: inMs(60_000) });
   const wrong = attachDriver({ address, token: other, scale: 0.01 });
   t.after(() => wrong.stop());
