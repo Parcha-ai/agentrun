@@ -352,7 +352,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
     }
     gone.delete(name);
     stamps.set(name, { url: row.url, auth: row.auth, changedAt: row.credentialChangedAt });
-    const entry = (extra: { headers?: Record<string, string>; unopened?: string; query?: Record<string, string>; at?: string; tool_prefix?: string }) => {
+    const entry = (extra: Omit<McpCredentials[string], "url">) => {
       // Held by the run's redactor before anything else: a value opened is a value to cut, sent or not.
       if (extra.headers) options.hold?.(credentialValues(extra.headers));
       if (extra.query) options.hold?.(Object.values(extra.query));
@@ -360,7 +360,7 @@ export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
       // Headers and a run's account go only to the URL the run was pinned to: a server moved since is refused per call by
       // the gateway.
       const pinned = row.url === pinnedUrl;
-      credentials[name] = { url: row.url, ...(extra.at ? { at: extra.at, gateway: true as const, ...(extra.tool_prefix ? { tool_prefix: extra.tool_prefix } : {}) } : {}), ...(extra.unopened ? { unopened: extra.unopened } : { ...(extra.headers && pinned ? { headers: extra.headers } : {}), ...(extra.query && pinned ? { query: extra.query } : {}) }) };
+      credentials[name] = { url: row.url, ...(extra.scope ? { scope: extra.scope, expires_at: extra.expires_at ?? 0 } : {}), ...(extra.at ? { at: extra.at, gateway: true as const, ...(extra.tool_prefix ? { tool_prefix: extra.tool_prefix } : {}) } : {}), ...(extra.unopened ? { unopened: extra.unopened } : { ...(extra.headers && pinned ? { headers: extra.headers } : {}), ...(extra.query && pinned ? { query: extra.query } : {}) }) };
     };
     // A GitHub App's server keeps no credential: its token is minted for this run (awaited, so the claim is confirmed
     // after it), kept fresh mid-run, and never stored.
