@@ -482,6 +482,9 @@ export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
 
+/** The calls that end a program and see it ended: what a run that is stopping makes of its programs. */
+const ENDING = new Set<DaemonMethod>(["process.signal", "process.wait", "process.read"]);
+
 /**
  * A computerd client whose every call that may change the folder (files.write, move, remove and mkdir; tar.push.begin,
  * which makes the destination and the folders above it, so a push never ended leaves none unsynced; tar.push.end, and
@@ -493,9 +496,12 @@ const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remo
  * once, not waiting for the sync, which rides the same transport; a timeout the daemon answered waits). A caller whose signal fires stops waiting, answered "aborted" in words
  * (or its own error), while the shared sync goes on for every other caller. A tar.push.begin answered with such an error
  * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name. Each sync is
- * told what asked it (SyncAsked), for its step mark alone.
+ * told what asked it (SyncAsked), for its step mark alone. `stopping` fires once the run is stopping: from then a call
+ * that ends a program or sees it ended (ENDING), one already waiting included, answers its own answer without waiting for
+ * the sync, which still goes on. Its caller makes a last copy of the folder after its programs have ended, and says when
+ * that one did not land.
  */
-export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>): ComputerClient {
+export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
 	// run to its follower happens in one step, inside the run's own settling, so no call can land between them.
 	let running: Promise<Result<void>> | undefined;
@@ -552,14 +558,20 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			// transport: the caller gets its timeout now, and the sync it asked for goes on for the others. A timeout the
 			// daemon answered came over a live transport, after the call may have run in part: that one waits for the sync.
 			if (!result.ok && unanswered(result.error)) return result;
-			const synced = signal === undefined ? await shared : await new Promise<Result<void> | "stopped">((resolve) => {
+			const ending = ENDING.has(method) ? stopping : undefined;
+			if (ending?.aborted) return result;
+			const synced = signal === undefined && ending === undefined ? await shared : await new Promise<Result<void> | "stopped" | "ending">((resolve) => {
 				const onAbort = () => resolve("stopped");
-				signal.addEventListener("abort", onAbort, { once: true });
+				const onEnding = () => resolve("ending");
+				signal?.addEventListener("abort", onAbort, { once: true });
+				ending?.addEventListener("abort", onEnding, { once: true });
 				shared.then((value) => {
-					signal.removeEventListener("abort", onAbort);
+					signal?.removeEventListener("abort", onAbort);
+					ending?.removeEventListener("abort", onEnding);
 					resolve(value);
 				});
 			});
+			if (synced === "ending") return result;
 			if (synced === "stopped") return result.ok ? stopped() : result;
 			if (!result.ok || synced.ok) return result;
 			await endBegun();

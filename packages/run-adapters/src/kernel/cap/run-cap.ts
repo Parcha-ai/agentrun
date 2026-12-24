@@ -410,10 +410,11 @@ export async function chargeWithin<T>(answer: Promise<T>): Promise<T> {
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
- *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges; calling?: Set<readonly string[]> } = {}): Promise<RunTools> {
+ *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. `cutOnly`: of the steps an
+ *  earlier claim left open, the ones it takes (their runner.request) are booked cut, the others left as they are. */
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal; reports?: PendingCharges; calling?: Set<readonly string[]>; cutOnly?: (request: unknown) => boolean } = {}): Promise<RunTools> {
   const reports = options.reports ?? new PendingCharges();
-  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating);
+  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating, options.cutOnly);
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
   let refs: Promise<Set<string>> | undefined;
@@ -471,7 +472,7 @@ type StepRating = { pendingTickets?: RunCapOptions["pendingTickets"]; readonly a
 
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */
-async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating) {
+async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating, cutOnly?: (request: unknown) => boolean) {
   {
     /** The verdict of the step being admitted (admissions run one at a time on the booking), for its hold or refusal: set
      *  as its check begins and ends, and taken by its book once its admission ends, before the next one's check begins. A
@@ -496,7 +497,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
       ...rating,
     });
     // A step an earlier claim admitted and that never answered: booked cut, counted at its hold.
-    await booking.bookCut();
+    await booking.bookCut(cutOnly);
     // Each step admitted on this claim and not yet booked. One whose settle is asked counts in the booking's spend from
     // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
     // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).

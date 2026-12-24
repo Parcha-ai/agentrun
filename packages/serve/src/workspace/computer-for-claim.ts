@@ -388,7 +388,7 @@ export interface ClaimComputer {
    *  The release after it makes none. Absent: the claim's computer holds no synced folder. `copy`: the folder's delta
    *  landed now, the computer still in use and the final sync still to come (made before a job's end is kept for the
    *  run's look-back, from when readers serve the run as ended); undefined as for `sync`. `copyLeft`: its caller stopped waiting for
-   *  `copy`, so a call that syncs no longer waits behind it. `moves`: how often either got
+   *  `copy`, or for the final sync, so nothing that syncs waits behind it any longer. `moves`: how often either got
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). */

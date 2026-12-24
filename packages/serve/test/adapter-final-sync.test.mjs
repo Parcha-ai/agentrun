@@ -205,6 +205,57 @@ test("a failed copy's note the store could not take at once is written again in 
   assert.equal(landed.read.folder_sync_failed?.reason, "failed");
 });
 
+test("once the final copy is given up, a sync asked before it and not answered fails too, and one that answered keeps its answer", async () => {
+  const { syncOf, finalGuarded } = await import("../dist/workspace/synced-folder.js");
+  const answers = [];
+  const guarded = finalGuarded(syncOf({ folder: { sync: () => new Promise((resolve) => answers.push(() => resolve({ ok: true, value: { put: 0, mkdir: 0 } }))) } }));
+  const turns = async () => { for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve)); };
+  const landed = guarded.sync();
+  await turns();
+  answers[0]();
+  let before;
+  const slow = guarded.sync().then((synced) => (before = synced));
+  let last;
+  void guarded.final().then((synced) => (last = synced));
+  await turns();
+  assert.deepEqual([before, last], [undefined, undefined], "both wait");
+  guarded.left();
+  await slow;
+  assert.equal(before.ok, false);
+  assert.match(before.error.message, /given up/);
+  assert.equal((await landed).ok, true);
+  assert.equal(last, undefined, "the copy itself goes on");
+  answers[1]();
+  await turns();
+  answers[2]();
+  await turns();
+  assert.equal(last.ok, true);
+});
+
+test("a copy's writes share the reads of the run's claim: one out at a time, each write's begun after it was asked, a claim lost meanwhile sending none of those", async () => {
+  const { fencedStore } = await import("../dist/workspace/synced-folder.js");
+  const reads = [];
+  const sent = [];
+  const store = fencedStore({ put: async (path) => (sent.push(path), { ok: true, value: undefined }) }, () => new Promise((resolve) => reads.push(resolve)));
+  const turns = () => new Promise((resolve) => setImmediate(resolve));
+  const first = store.put("a", Buffer.from("a"));
+  await turns();
+  const rest = ["b", "c", "d"].map((path) => store.put(path, Buffer.from(path)));
+  await turns();
+  assert.equal(reads.length, 1, "those asked while a read is out wait for the next one");
+  reads[0](true);
+  assert.equal((await first).ok, true);
+  await turns();
+  assert.deepEqual([reads.length, sent], [2, ["a"]], "one read for the three, and none sent on the one before them");
+  reads[1](false);
+  assert.deepEqual((await Promise.all(rest)).map(({ ok }) => ok), [false, false, false]);
+  assert.deepEqual(sent, ["a"]);
+  const after = store.put("e", Buffer.from("e"));
+  await turns();
+  reads[2](true);
+  assert.equal((await after).ok, true, "a later write asks again");
+});
+
 test("a sync asked while the copy before the look-back runs waits for it; past the first deadline too; once the copy was given up a sync fails at once, until the copy answers, and the final one waits its turn", async (t) => {
   const { syncOf, finalGuarded, FINAL_SYNC_MAX_MS, FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
   const answers = [];
