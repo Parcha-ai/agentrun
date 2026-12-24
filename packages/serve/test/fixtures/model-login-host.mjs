@@ -9,8 +9,11 @@
 // connection_id:
 //   conn-ok        the first token (MARKER_A); after a refusal of it (refused_fingerprint), the second (MARKER_B)
 //   conn-same      MARKER_A, even after a refusal of it
+//   conn-again     a connection signed in again: MARKER_A at generation 5 and MARKER_B at any later one, each even after a
+//                  refusal; once it was asked for a later generation, {"error": "generation_stale"} for an earlier
 //   conn-cut       MARKER_A; after a refusal of it, the connection closed with no answer
 //   conn-revoked   {"error": "connection_revoked"}
+//   conn-lost      MARKER_A for the first claim that asks, after a refusal of it too; "connection_revoked" for each later one
 //   conn-old       422 {"code": "unknown_kind"}, as a host from before the kind answers
 //   conn-expired   MARKER_A, already expired
 //   conn-elsewhere MARKER_A sealed for another run
@@ -54,6 +57,11 @@ function seal(token, binding) {
 const fingerprint = (token) => `sha256:${createHash("sha256").update(token, "utf8").digest("hex")}`;
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
 
+/** The epoch of the first claim conn-lost was asked by. */
+let first;
+/** The newest generation conn-again was asked for. */
+let newest = 0;
+
 const server = createServer((req, res) => {
   // No ask: a machine's own port watcher may GET every port that opens.
   if (req.method !== "POST") return void res.writeHead(404).end();
@@ -77,10 +85,16 @@ const server = createServer((req, res) => {
         return answerWith(ask.refused_fingerprint === fingerprint(MARKER_A) ? MARKER_B : MARKER_A);
       case "conn-same":
         return answerWith(MARKER_A);
+      case "conn-again":
+        newest = Math.max(newest, ask.generation);
+        return ask.generation < newest ? send(200, { error: "generation_stale" }, "stale") : answerWith(ask.generation > 5 ? MARKER_B : MARKER_A);
       case "conn-cut":
         if (!ask.refused_fingerprint) return answerWith(MARKER_A);
         say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered: "cut" });
         return void req.socket.destroy();
+      case "conn-lost":
+        first ??= ask.epoch;
+        return ask.epoch === first ? answerWith(MARKER_A) : send(200, { error: "connection_revoked" }, "revoked");
       case "conn-revoked":
         return send(200, { error: "connection_revoked" }, "error");
       case "conn-old":

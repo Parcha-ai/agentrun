@@ -1004,13 +1004,17 @@ before.
 A server whose event loop is held says what held it, in two log lines. `server_loop_stall`, after each hold of
 `AGENTRUN_LIVE_STALL_MS` or more, names the requests and builds under way. `server_stall_profile` names the code: once the
 loop is held for 500 ms a worker thread profiles the server's thread for 10 s, at most once in 10 minutes, and the line
-gives the three busiest functions with their callers. It opens no port, and holds function names and line numbers, never a
-value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
+gives the three busiest functions with their callers. It opens no port, and its profile is function names and line numbers,
+never a value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
 A runner says the same in `runner_stall_profile`, with the steps its runs had open before the hold. When the hold is
-still going after the profile, the worker thread writes the line itself, marked `still_held=1` with `held_ms` so far. A
+still going after the profile, the worker thread writes the line itself after a line break, marked `still_held=1` with `held_ms` so far. A
 supervisor that kills a runner over a stale heartbeat still gets the line. A hold in one native call, which the profiler
-can't sample, is written as `profile=unanswered`. That's one line per hold, at most 2 KiB.
+can't sample, is written as `profile=unanswered`, on Linux with where the kernel has the thread: `thread_state`,
+`thread_wait` (the kernel function it waits in) and `thread_syscall` (the system call's number). That's one line per hold,
+at most 2 KiB. A server's worker does the same, so a hold that never ends still leaves its line. A server's line also names
+the requests and builds under way before the hold and, once it's over, after it (`before_doing`, `after_doing`): each
+request's method and route template, never its path. A thread state that can't be read is `unknown`.
 
 A server that falls behind refuses reads before it starts them, so a run's start, message, stop and cancel, and the
 health, liveness and capabilities checks, still answer while clients poll more than it can serve. Only a read (a GET or
@@ -1852,6 +1856,26 @@ the releases' and the one not ready naming the provider (the build is this serve
 or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mismatch`, said as no retry helps until
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
+
+**A sandbox whose connection was cut.** A dead connection is not a lost sandbox: a restart of the server closes the
+connection of every machine that dials it, and a network can drop one, while the machine runs on. So the run connects to
+the same sandbox again, for up to 90 s from when it found the connection dead, and goes on there with its files and
+programs. The tool call that was running answers with code `gone` that the connection was cut while it ran and that it
+was not run again; it is never sent twice. A call made meanwhile waits, runs once the sandbox is back, and keeps its
+whole time limit. All of the run's calls share the one wait, and a stop ends it. The run's timeline says that it waits,
+and how that ended. The same sandbox is used again only when its provider still reads it as this run's, its folder reads
+back as before and the machine has not started again meanwhile. It is lost at once when its provider no longer has it or says it
+failed or stopped, and after the 90 s otherwise: it is deleted, and the next tool call starts a new one as above. One
+that is no longer this run's, or that another run holds, is left alone and never deleted. A sandbox that holds a copy of
+the run's folder may lose what was written since the last copy, and the words of the loss say so. While the sandbox does not answer, its time is not charged: it
+is charged once, as before, when it comes back, and only up to its last answer when it does not. That time still counts
+against the run's spending limit. At the run's end a dead connection is tried again within the last copy's own time, so the
+files are copied before the sandbox is deleted. Each try is one line on the runner's log (`computer_reconnect`). This holds while
+the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
+A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
+was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
+sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
+and no new one starts: each later call of it says so, and the run goes on.
 
 **A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
 While the server's ledger has a live or pending session, `computers_providers` skips that provider and
@@ -6772,7 +6796,7 @@ The server, the store's relay and the runner carry ciphertext alone.
    hook's secret never leaves the server.
 
    Before it asks the host, and again before it hands the answer on, the server checks the ask against its own records:
-   the claim that asks still holds the run, the run was started on that connection and generation, and the worker key is
+   the claim that asks still holds the run, the run is on that connection and generation, and the worker key is
    the first one that claim asked with. An ask from a runner that lost its claim, for a run that ended, or with a second
    key in one claim is refused (`model_login_unanswered`, the reason in its words); so is one the server can't check. A
    run whose runner restarted is a new claim: it asks with a new key and gets its login. This is a consistency check. It
@@ -6829,8 +6853,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    - `model_login_model_unavailable`: HTTP 404 for the model. There is no such model, or this login has no access to it.
 
    **Two of these stop the turn and not the run**: `model_login_plan_limit` and `model_login_token_refused`. Waiting, or
-   signing in again on the same connection at the same `generation` (the run keeps asking for the one it started with),
-   mends them. The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
+   signing in again on the same connection, mends them. The run keeps asking for the `generation` it is on until a message
+   names a newer one ("A newer sign-in" below). The run reads `input_required` and `idle`, as after a person's stop, and its runner and computer are let
    go. It has no `error`: `pending` is `{"kind": "stopped", "reason": "<the code>", "message": "..."}`, with
    `plan_limit` for a reached limit. A person's stop has no `reason`. The `run.needs_input` webhook carries
    `pending.kind` and `pending.reason`. A message starts the next turn on the kept conversation, and a tool call that
@@ -6848,11 +6872,16 @@ The server, the store's relay and the runner carry ciphertext alone.
    never in the run's start environment or an argument, and holds it in its own redactors, so the run's native journal
    is cut of it. The runner holds no key that opens an envelope and puts nothing of one in its redactor. The runner
    never renews a token itself. The token goes when the claim is let go, with the worker's process.
+   - **No model key beside it.** The worker is handed none of this server's model keys: not one from the environment or
+     saved in Settings, nor a saved gateway's key, nor this server's own ChatGPT sign-in. It has its tools' keys, as any
+     run does. The key of the page check stays with the runner, which makes the check.
    - **Between turns.** Each turn starts a new CLI, and the worker asks for a new token first when the one it holds has
      under a minute left.
    - **During a turn.** When Anthropic answers a request with HTTP 401, the worker ends that CLI, asks the host once with
      the refused token's fingerprint, and goes on with the same turn in a new CLI on the new token. The host must then
      hand another token. A turn can do this as often as its tokens expire, as long as the model answered on each one.
+     If the 401 comes while the worker already asks for a new token (the old one near its end), the host was not told of
+     it. If it then answers with the refused token again, the worker asks once more, with the fingerprint.
      A tool call that ran is not run again, and each answer is counted once. No other status does this: a 402, 403, 429
      or 529 ends the turn (item 5 has the codes) or is tried again on the same token.
 7. **Scripts.** The worker holds the token, so no `codemode` script runs in it: on a runner without
@@ -6882,6 +6911,60 @@ The server, the store's relay and the runner carry ciphertext alone.
    - **Who paid.** `GET /runs/{id}` has `model_payer`: `{"now": "host_login"}`, or once moved `{"now": "model_key",
      "moved": {"after_turn", "message_id", "at"}}`. Every turn up to and with `after_turn` (its `completed_turn`) ran on
      the login. The usage lines of those turns have `billing` `plan` and `usd` 0.
+
+9. **A newer sign-in.** When the person signed in again and the host holds the connection at a higher `generation`, a
+   message moves the run to it (`features.model_login_generation`):
+
+   ```sh
+   curl -sX POST "$AGENTRUN_BASE_URL/runs/$RUN_ID/messages" -H "authorization: Bearer $AGENTRUN_API_KEY" \
+     -H "content-type: application/json" -H "idempotency-key: $KEY" \
+     -d '{"content": "Go on.", "model_access": {"kind": "host_login", "provider": "claude",
+          "connection_id": "<the connection it is on>", "generation": 8}}'
+   ```
+
+   It is the same run: its conversation, files and usage so far stay. From this message's turn on the host is asked for
+   this generation alone. It may happen as often as the person signs in again, and nothing else changes a run's
+   generation: not a retry, a restarted runner or a refusal.
+   - **Who and when.** As for a move to a model key: a server token, a run that waits for a message or is done, and the
+     same answers otherwise (403, 412, 409).
+   - **What is refused**, with nothing written: another connection or provider (422 `model_access_connection`), a
+     generation that is the run's own or lower (422 `model_access_generation`), a `model_key` beside it (422
+     `model_access_model_key`), and a run that already moved to a model key (409 `model_access_moved`).
+   - **Send it first.** The host must send the new generation with the first message to each run after a new sign-in. A
+     turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
+
+10. **Network.** `AGENTRUN_LOGIN_EGRESS=required` (Linux) holds the network of the run's Claude Code CLI to
+   `api.anthropic.com:443`. Unset or `off` (the default) leaves the CLI on the runner's network. Set it on every runner
+   and on the server; any other value is refused as one that can't be held.
+   - **How.** The CLI starts in the network-only jail (`agentrun-jail`, the binary scripts run in;
+     `AGENTRUN_SCRIPT_JAIL_PATH` names another). The kernel lets it open TCP to one loopback port and nothing else: no
+     other host, no UDP, so no DNS. That port is a forwarder in the run's own process, on a key made for that CLI alone.
+     It takes a connection only from the CLI's process, only for that host, and only to a public address. It opens no TLS
+     and sees no token. A new CLI (a new turn, a restart, a refused token) gets a new jail, forwarder and key.
+   - **Needs.** Landlock's network rules (ABI 4, Linux 6.7) and a runner that is not root. A runner that can't hold the
+     network never starts the CLI on the forwarder alone, or on the open network: it refuses such a run at its claim
+     (`claim-refused`, cause `refused`, code `model_login_egress`).
+   - **At the start.** `features.model_login` is false, and a start with `model_access` is `503 unavailable` with
+     `details.reason` `model_login_egress`, while a runner that claims says it can't hold the network, or while the
+     server is set `required` and a runner that claims has not said that it does. A runner of an earlier build, or one
+     without the setting, never says so: move the runners first, then set the server.
+   - **While queued.** A start the server took under `required` keeps that on the run, so each runner that claims it holds
+     the CLI's network or refuses the run, whatever its own setting. A runner of a build before the setting can't read
+     such a run's launch and fails the claim.
+   - **During a turn.** The CLI's own retries can't pass a refusal, so the turn ends with `model_login_egress` as the
+     first word of the run's error (cause `harness_error`) when the forwarder's key is used by another process, the CLI
+     asks for another host, the name resolves to an address that is not public, or the forwarder ends. A caller without
+     the key, or of another user, is refused and the turn goes on.
+   - **At a newer sign-in** (item 9), and on any later message to a run its login stopped, the network stays held: the
+     run keeps it, whatever the server is set to by then. While it can't be held, `features.model_login_generation` is
+     false too, and the message that names a newer sign-in is refused as a start is, with nothing written.
+   - **After a move to a model key** (item 8). The run no longer holds the login, so its next turn starts a new CLI on
+     the runner's network, as every run on a key does, `required` or not. A runner that can't hold the network takes that
+     turn too, and `features.model_login_move` stays true there while `features.model_login` is false.
+   - **Not used.** The runner's own outbound proxy (`HTTPS_PROXY`): the forwarder connects to Anthropic directly, as the
+     CLI does with the setting off.
+
+   What it does not hold is in [docs/multi-tenant-runners.md](../../docs/multi-tenant-runners.md#what-is-not-covered).
 
 #### A sealed model login kept on the workspace's disk
 

@@ -1103,7 +1103,8 @@ __all__ = [
     "McpServersResource",
     "MessageCreate",
     "MessageCreateMcpAuthValue",
-    "MessageCreateModelAccess",
+    "MessageCreateModelAccess1",
+    "MessageCreateModelAccess2",
     "MessageCreateTriggerFiring",
     "MessageResult",
     "Meter",
@@ -10901,15 +10902,22 @@ class MessageCreate(_MessageCreateRequired, total=False):
     said: str
     learn: bool
     model_key: str
-    model_access: MessageCreateModelAccess
+    model_access: MessageCreateModelAccess1 | MessageCreateModelAccess2
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
 
 
-class MessageCreateModelAccess(TypedDict):
+class MessageCreateModelAccess1(TypedDict):
     kind: Literal["model_key"]
+
+
+class MessageCreateModelAccess2(TypedDict):
+    kind: Literal["host_login"]
+    provider: Literal["claude"]
+    connection_id: str
+    generation: int
 
 
 class MessageCreateMcpAuthValue(TypedDict):
@@ -11777,6 +11785,7 @@ class Features(_FeaturesRequired, total=False):
     github_operator: bool
     model_login: bool
     model_login_move: bool
+    model_login_generation: bool
     model_login_store: bool
     operator_system: bool
     egress_open: bool

@@ -11,12 +11,16 @@
 //    and runs no close, leaves no CLI behind;
 //  - the model proxy (@parcha/agentrun-kernel/host, with the Anthropic policy) starts with the machine and stops with it,
 //    and checks that the session's key comes from a process this machine started, not from one of its children;
-//    a machine whose CLI runs on a person's own login (login.ts) has none.
+//    a machine whose CLI runs on a person's own login (login.ts) has none;
+//  - with `egress`, a login's CLI runs in the network-only jail and reaches its provider alone, through a forwarder that
+//    starts and stops with the machine (egress.ts).
 import { spawn as spawnChild, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import { constants } from "node:os";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { parentWatched, peerModeOf, watchedEnv, watchedProcessOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch, type ProxyRequest } from "@parcha/agentrun-kernel/host";
+import { EgressRefused, type Forwarder, jailRefused, type LoginEgress, startForwarder } from "./egress.js";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { anthropicPolicy, type AnthropicPolicyOptions, withWebSearches } from "./policy.js";
@@ -79,6 +83,9 @@ export interface LocalMachineOptions {
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
     stallMs?: number;
   };
+  /** Hold the CLI's network to its provider (egress.ts). Only without `proxy`: on a login, the CLI calls its provider itself. */
+  egress?: LoginEgress;
+  log?: (message: string, detail?: Record<string, unknown>) => void;
   /** For tests: the process environment the allowlist reads. Default `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
 }
@@ -118,18 +125,24 @@ export function launchCommand(child: ChildCommand, confine: ConfineChild | undef
 /** Start a child of the session: `env` beyond the allowlist, in its own process group, killed whole, and ended when
  *  this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository above the
  *  session, in a parent the model could write. */
-export function startChild(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling?: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void): MachineChild {
-  const run = launchCommand({ command: options.command, args: options.args ?? [] }, confine, watch);
+export function startChild(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling?: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number | Promise<number | undefined>) => void, forwarder?: Forwarder): MachineChild {
+  const command = { command: options.command, args: options.args ?? [] };
+  const env = { ...childEnv(from, options.env), ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}), ...(forwarder ? { HTTPS_PROXY: forwarder.url } : {}) };
+  // The jail is itself the watch on this process (egress.ts), in place of parentWatched's.
+  const run = forwarder ? confined(forwarder.jailed(command, env), confine) : launchCommand(command, confine, watch);
   const child = spawnChild(run.command, run.args, {
     cwd: options.cwd ?? cwd,
-    env: watchedEnv({ ...childEnv(from, options.env), ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}) }, watch),
+    env: forwarder ? env : watchedEnv(env, watch),
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
   // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything: the
   // process the CLI runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child under
   // the shim).
-  if (child.pid !== undefined) admit?.(watchedProcessOf(child.pid, watch));
+  if (child.pid !== undefined) {
+    if (forwarder) forwarder.admit(child.pid, options.command);
+    else admit?.(watchedProcessOf(child.pid, watch));
+  }
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {
@@ -145,7 +158,8 @@ export function startChild(options: MachineSpawn, from: Readonly<Record<string, 
     });
     child.once("close", (code, signal) => {
       done = true;
-      resolve({ code, signal });
+      // The jail says its CLI's end by a signal as a shell does: the kernel's kill reads as one (oom.ts).
+      resolve(forwarder && code === 128 + constants.signals.SIGKILL ? { code: null, signal: "SIGKILL" } : { code, signal });
     });
   });
   const kill = (signal: KillSignal = "SIGTERM") => {
@@ -180,6 +194,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
   return async ({ ctx, model }) => {
     if (options.proxy && !model) throw new Error("agentrun-harness-claude: the harness gave the machine no model route");
     if (!options.proxy && model) throw new Error("agentrun-harness-claude: a machine with no model proxy takes no model route");
+    if (options.egress && options.proxy) throw new Error("agentrun-harness-claude: a machine takes a model proxy or a login's egress, not both");
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("agentrun-harness-claude: the session directory must be an absolute path");
     mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -250,14 +265,21 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       // the host that runs the SDK. Enforced, unless the host's environment asks for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(from), session: ctx.runId },
     }, key);
+    // Each drive has a forwarder, a key and a jail of its own: a CLI started again holds nothing the one before could use.
+    const forwarder = options.egress && (await startForwarder(options.egress, (error) => ctx.halt?.(error), options.log));
     const lost = new AbortController();
     const children = new Set<MachineChild>();
     let closed = false;
     const start = (spawnOptions: MachineSpawn): MachineChild => {
       if (closed) throw new Error("agentrun-harness-claude: the session machine is closed");
-      const proc = startChild(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, proxy ? (pid) => proxy.admitProcess(pid) : undefined);
+      const ca = options.egress?.test?.ca;
+      const proc = startChild(ca ? { ...spawnOptions, env: { ...spawnOptions.env, NODE_EXTRA_CA_CERTS: ca } } : spawnOptions, from, root, ceiling, options.confine, options.parentWatch, proxy ? (pid) => proxy.admitProcess(pid) : undefined, forwarder);
       children.add(proc);
-      void proc.exited.then(() => children.delete(proc));
+      void proc.exited.then((exit) => {
+        children.delete(proc);
+        const refused = forwarder && jailRefused(exit, proc.stderrTail());
+        if (refused) ctx.halt?.(new EgressRefused(`its jail started nothing (${refused})`));
+      });
       return proc;
     };
 
@@ -280,6 +302,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         await Promise.all([...children].map((p) => p.exited));
         lost.abort();
         await proxy?.close();
+        await forwarder?.close();
       },
     };
     return brandMachine(machine);

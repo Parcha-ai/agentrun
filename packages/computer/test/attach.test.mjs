@@ -228,6 +228,32 @@ test("a run's connection outlives a redial: gone while the computer is away; the
 	driver.close();
 });
 
+test("a connection told to stay sends nothing on a later socket, two calls at once and a second redial included; one not told goes on over it as before, and a new connection reaches it", async () => {
+	const driver = new Mac();
+	const hub = new AttachHub();
+	const paired = pairedFor(driver);
+	await dial(hub, paired, driver);
+	const [stays, goesOn, late] = [hub.connection(paired.id), hub.connection(paired.id), hub.connection(paired.id)];
+	stays.stay();
+	assert.equal((await stays.client.call("ping", {})).ok, true, "on its own socket it sends");
+	for (let redials = 1; redials <= 2; redials++) {
+		await dial(hub, paired, driver);
+		const refused = await Promise.all([stays.client.call("ping", {}), stays.client.call("ping", {})]);
+		assert.deepEqual(refused.map((one) => [one.error?.code, one.error?.goneReason]), [["gone", "not_connected"], ["gone", "not_connected"]], `redial ${redials}`);
+		assert.equal((await stays.client.call("ping", {})).ok, false, "nor any later one");
+		const both = await Promise.all([goesOn.client.call("ping", {}), goesOn.client.call("ping", {})]);
+		assert.deepEqual(both.map((one) => one.ok), [false, true], "a person's paired computer, not told to stay: the first is refused, the next goes on");
+	}
+	assert.equal((await late.client.call("ping", {})).ok, false);
+	assert.equal((await late.client.call("ping", {})).ok, true);
+	late.stay();
+	assert.equal((await late.client.call("ping", {})).ok, false, "told only once it had moved: it is held to the socket it was made on");
+	const fresh = hub.connection(paired.id);
+	fresh.stay();
+	assert.equal((await fresh.client.call("ping", {})).ok, true);
+	driver.close();
+});
+
 test("the subprotocol serve answers a driver's upgrade with: its own when asked for it, else the first it asked for at 0.2 or a later 0.x; none of 0.1, another major or shape", async () => {
 	const { attachSubprotocolOf } = await import("../dist/index.js");
 	assert.equal(ATTACH_SUBPROTOCOL, "agentrun.computer.0.2");
