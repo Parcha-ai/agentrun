@@ -123,8 +123,9 @@ test("a host that names a refusal is asked for the turn's own, on a LiteLLM gate
   };
   const gateway = await start('litellm');
   assert.deepEqual(await gateway('a-small-model'), [400, spent]);
+  assert.deepEqual(told, [], 'a side call is not told of at all');
   assert.deepEqual(await (await start())('m'), [400, spent]);
-  assert.deepEqual(told, []);
+  assert.deepEqual(told.splice(0), [undefined], 'sent, and no words named');
   assert.deepEqual(await gateway('m'), [400, JSON.stringify({ type: 'error', error: { type: 'budget_exceeded', message: 'the fixed sentence' } })]);
-  assert.deepEqual(told, ['Budget has been exceeded!']);
+  assert.deepEqual(told, [undefined, 'Budget has been exceeded!'], 'each of the turn\'s requests clears, then hears its own');
 });

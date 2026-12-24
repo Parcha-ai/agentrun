@@ -488,6 +488,9 @@ export interface RunPatch {
    *  repair began finds it at its next start (runner/end-repair.ts). `runner`, whose repair it is; `cost` and `metrics`,
    *  what is unknown. Ignored on a patch that does not end the run. */
   readonly endRepair?: { readonly runner: string; readonly cost: boolean; readonly metrics: boolean; readonly forMs: number };
+  /** A final patch's record of the refusal its end says, or null for none (store/gateway-refusal-mark.ts), written in
+   *  this same commit, for a run whose mark is set. Ignored on a patch that does not end the run. */
+  readonly gatewayRefusal?: { readonly refusal: unknown };
 }
 
 /** The row runs.update answers. When the patch wrote `signInHanded` (the runner's bind at its claim), `save` rides with it:

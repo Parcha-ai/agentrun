@@ -767,7 +767,7 @@ export interface ModelProxyHooks {
    *  is answered, as a refusal before that answer no longer stands. */
   keySpent?(said?: string): void;
   /** Told the same words, on a LiteLLM gateway, by a host that keeps the refusal as data: what it answers is said to the
-   *  client in their place, under the gateway's status. Told nothing (undefined) when a turn's request is answered. */
+   *  client in their place, under the gateway's status. Told nothing (undefined) as each of the turn's requests is sent. */
   refusalWords?(said?: string): string | undefined;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
@@ -2865,17 +2865,18 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // From here a paid request may be paid, so every way out below books it exactly once.
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
+      const turnsOwn = answering && host === undefined && !route.free && asked === model;
+      // A turn that goes on past a refusal has heard none since, however this request ends.
+      if (turnsOwn) hooks.refusalWords?.(undefined);
       downstream.waitProvider();
       move({ kind: "send", at: clock() });
       if (options.gateway === "litellm") stopCount?.start();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       downstream.waitProvider();
-      const turnsOwn = answering && host === undefined && !route.free && asked === model;
       if (upstream.ok && turnsOwn) {
         try {
           hooks.keySpent?.(undefined);
-          hooks.refusalWords?.(undefined);
         } catch (error) {
           say(`model proxy (${policy.id}): keySpent threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }

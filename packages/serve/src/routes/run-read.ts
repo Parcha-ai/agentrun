@@ -131,9 +131,9 @@ export function runReadRoutes({
 
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean, refusalAsker: boolean) {
     // The refusal's facts ride this read alone, added to each answer past what is kept and shared.
-    const withRefusal = async <T extends object>(run: T): Promise<T & { gateway_refusal?: GatewayRefusal }> => {
-      const refusal = refusalAsker ? await shownGatewayRefusal(readSources.store, id, run) : undefined;
-      return refusal ? { ...run, gateway_refusal: refusal } : run;
+    const withRefusal = async <T extends object>(run: T): Promise<T & { gateway_refusal?: GatewayRefusal | null }> => {
+      const refusal = refusalAsker ? await shownGatewayRefusal(readSources.store, id) : undefined;
+      return refusal !== undefined ? { ...run, gateway_refusal: refusal } : run;
     };
     let host_scope: HostScope | undefined;
     if (trusted) {
