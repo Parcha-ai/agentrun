@@ -51,6 +51,8 @@ setTimeout(() => process.exit(0), Number(process.env.FAKE_STAY_MS || 0));
 if (process.env.FAKE_LEAVES) ask("POST", "/client/presence", '{"client_id":"c","clear":true}');
 // FAKE_READS: the session's events read as the TUI reads them, again and again, the last answer kept in that file.
 if (process.env.FAKE_READS) setInterval(() => ask("GET", "/events?limit=500&sort_order=desc", "", (text) => text && writeFileSync(process.env.FAKE_READS, text)), 500);
+// FAKE_SENDS: a message typed, under the id typed-1, once the TUI is up; the file it names is written then.
+if (process.env.FAKE_SENDS) setTimeout(() => (ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: "typed-1", message: { role: "user", content: "fix the tests" } } }] })), setTimeout(() => writeFileSync(process.env.FAKE_SENDS, "x"), 500)), 500);
 function ask(method, path, body, answered = () => {}) {
   const proxy = new URL(process.env.HTTPS_PROXY);
   const socket = connect(Number(proxy.port), "127.0.0.1", () => socket.write("CONNECT api.anthropic.com:443 HTTP/1.1\\r\\nProxy-Authorization: Basic " + Buffer.from(proxy.username + ":" + proxy.password).toString("base64") + "\\r\\n\\r\\n"));
@@ -81,10 +83,12 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
- *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404. */
+ *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
+ *  `staleReads` the reads after it still answered as before (an end written just after the close). */
 async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, cloud } = {}) {
   const seen = { requests: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [] };
   let status = first;
+  let stale = [];
   const sockets = new Set();
   const server = createServer(async (req, res) => {
     let body = "";
@@ -109,7 +113,8 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     if (agent && req.method === "POST") return seen.creates.push({ agent: agent[1], body: JSON.parse(body) }), json(201, { run_id: "run-7", status: "queued" });
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && stall) return seen.stalled.push(res);
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && runAnswers.length) return json(runAnswers.shift(), { error: { code: "internal", message: "stand-in" } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, { run_id: "run-7", ...(typeof status === "string" ? { status } : status) });
+    const read = req.method === "GET" && req.url === "/v2/runs/run-7" && (stale.shift() ?? status);
+    if (read) return json(200, { run_id: "run-7", ...(typeof read === "string" ? { status: read } : read) });
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
@@ -132,7 +137,7 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     else if (!historyWith101) setTimeout(() => socket.writable && socket.write(history), historyAfterMs);
     if (closeWith) setTimeout(async () => {
       while (closeWith.once !== undefined && !existsSync(closeWith.once) && socket.writable) await sleep(20);
-      if (endsWith) status = endsWith;
+      if (endsWith && status !== endsWith) (stale = Array(closeWith.staleReads ?? 0).fill(status)), (status = endsWith);
       if (typeof endsWith === "object") refused = { status: 404 };
       if (socket.writable) socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
     }, closeWith.afterMs);
@@ -382,6 +387,39 @@ test("a paused run woken straight to its cap: the TUI stays and is told the cap 
   assert.equal(job.exitCode, null, "the TUI stays");
   job.kill("SIGTERM");
   await closed;
+});
+
+test("a message typed here that a stop withdrew: said in the TUI, once, while the run goes on; after the TUI when the run ended with it; another's is never named", { timeout: 60_000 }, async (t) => {
+  const reason = "the run was stopped before this message was taken, so it did not run: send it again";
+  const refused_messages = ["typed-1", "typed-elsewhere"].map((message_id) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" }));
+  const goesOn = async () => {
+    const { dir, claude, env } = setUp("claude-withdrawn");
+    const { base, seen } = await standIn(t, { first: { status: "running", refused_messages } });
+    const reads = join(dir, "reads.txt");
+    const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "40000" }, stdio: "ignore" });
+    const closed = once(job, "close");
+    t.after(() => job.kill("SIGKILL"));
+    const said = () => (existsSync(reads) ? readFileSync(reads, "utf8") : "").split("agentrun: your message").length - 1;
+    await until(() => said() > 0);
+    const before = seen.requests.length;
+    await until(() => seen.requests.length > before + 1);
+    await sleep(1_000);
+    assert.equal(said(), 1);
+    assert.ok(readFileSync(reads, "utf8").includes(JSON.stringify(`agentrun: your message "fix the tests": ${reason}`)));
+    job.kill("SIGTERM");
+    await closed;
+  };
+  // The session closes before the run's end is written: the first reads after it may still say the run goes on.
+  const endsWithIt = async (staleReads) => {
+    const { dir, claude, env } = setUp(`claude-withdrawn-end-${staleReads}`);
+    const sent = join(dir, "sent");
+    const { base } = await standIn(t, { first: "running", closeWith: { code: 1000, reason: "the run ended", afterMs: 300, once: sent, staleReads }, endsWith: { status: "input_required", pending: { kind: "stopped" }, refused_messages } });
+    const out = await cli({ ...env, FAKE_SENDS: sent, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.equal(out.err.split("your message").length, 2, out.err);
+    assert.ok(out.err.includes(`agentrun claude: your message "fix the tests": ${reason}\nagentrun claude: run run-7 ended (stopped)`), out.err);
+  };
+  await Promise.all([goesOn(), endsWithIt(0), endsWithIt(3)]);
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {

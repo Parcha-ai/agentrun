@@ -138,8 +138,10 @@ export function closedWords({ code, reason, error }) {
   return `the server closed the run's connection (${code}${reason ? `: ${printable(reason).slice(0, 300)}` : ""}).`;
 }
 
-/** How long the CLI reads a run whose socket closed, for its status's words alone. */
+/** How long the CLI reads a run whose socket closed, for its words alone. The server writes a run's end just after it
+ *  closes the session for it, so a run whose session closed so is read again until it says its end, for END_WRITTEN_MS. */
 const END_READ_MS = 2_000;
+const END_WRITTEN_MS = 5_000;
 
 export const CLAUDE = {
   command: ["claude"],
@@ -239,7 +241,10 @@ export const CLAUDE = {
       const status = endOf(answer);
       // A paused run a message woke: the shim dials it again, and the TUI shows it.
       if (!status && shim.paused && wokenOf(answer)) shim.woken();
-      if (status && !exited && !closed && !ended) (ended = { status }), close();
+      if (!answer || exited || closed || ended) return;
+      // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
+      if (status) (ended = { status, refused: answer.refused_messages }), close();
+      else for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
     }, WATCH_MS);
     // Its exit, never only a spawn error: a TUI that started is gone before its folder is removed.
     const { code, signal, unstarted } = await new Promise((resolve) => {
@@ -267,11 +272,15 @@ export const CLAUDE = {
     const back = againCommand(say, values, runId, agent);
     // A session closed for good: a run that waits at its cap when its read says so (read for its words alone,
     // END_READ_MS), whose session the server may close as a run's end; else the run's end, by its read or that close.
-    const read = closed && (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
+    const endRead = async () => (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer;
+    const runEnded = closed?.code === 1000 && closed.reason === "the run ended";
+    let read = closed && (await endRead());
+    for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
+    for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
     if (closed && !waits) {
       const status = endOf(read);
-      if (status || (closed.code === 1000 && closed.reason === "the run ended")) ended = { status };
+      if (status || runEnded) ended = { status };
     }
     if (ended) {
       io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, runId, targetFlags(values))}\n`);

@@ -526,6 +526,52 @@ test("a refused turn shows the run's words (422, which the TUI prints); `/clear`
   assert.match((await post(turn("offline"))).json.error.message, /not connected/);
 });
 
+// A message the run refused after it had it (a stop came before its turn), as the run's read names it.
+const WITHDRAWN = "the run was stopped before this message was taken, so it did not run: send it again";
+const refusal = (message_id, reason = WITHDRAWN) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" });
+/** Types `content` under `uuid` and has the run take it. */
+const typedIn = async ({ hub, post }, uuid, content) => {
+  const sent = hub.got.length;
+  const answered = post({ type: "user", uuid, message: { role: "user", content } });
+  await until(() => hub.got.length > sent);
+  hub.send({ ack: hub.got.at(-1).ack });
+  assert.equal((await answered).status, 200);
+};
+
+test("a refused message is named only when it was typed here: an older server's read, an id not known here and another client's message say nothing", async (t) => {
+  const on = await shimOf(t);
+  await typedIn(on, "typed-1", "fix the tests");
+  on.hub.send({ message: { type: "user", uuid: "elsewhere-1", message: { role: "user", content: "typed in the console" } } });
+  for (const read of [undefined, null, {}, "typed-1", [], [null, "typed-1", 7], [{}], [{ message_id: "typed-1" }], [{ message_id: "typed-1", reason: "\u001b" }], [refusal("cmd-41")], [refusal(undefined)], [refusal("elsewhere-1")]]) assert.deepEqual(on.shim.refusedHere(read), [], JSON.stringify(read));
+  // Beside one of those, the message typed here is still named, alone and by its own words.
+  assert.deepEqual(on.shim.refusedHere([refusal("cmd-41"), refusal("typed-1"), refusal("elsewhere-1")]), [`your message "fix the tests": ${WITHDRAWN}`]);
+});
+
+test("a refused message read again is said once; two waiting are each named, in the run's words and on one line", async (t) => {
+  const on = await shimOf(t);
+  await typedIn(on, "typed-1", "fix the tests");
+  await typedIn(on, "typed-2", [{ type: "text", text: `and\nthen \u001b[31m${"x".repeat(100)}` }]);
+  assert.deepEqual(on.shim.refusedHere([refusal("typed-1"), refusal("typed-1")]), [`your message "fix the tests": ${WITHDRAWN}`]);
+  const unsure = "the run was stopped as this message was being sent: it may have started";
+  const both = [refusal("typed-1"), refusal("typed-2", unsure)];
+  assert.deepEqual(on.shim.refusedHere(both), [`your message "and then [31m${"x".repeat(47)}...": ${unsure}`]);
+  assert.deepEqual(on.shim.refusedHere(both), []);
+});
+
+test("a message said as refused is not sent again by itself: not then, not on a new connection, and one whose answer was lost is said too", async (t) => {
+  const on = await shimOf(t);
+  const lost = on.post({ type: "user", uuid: "typed-1", message: { role: "user", content: "fix the tests" } });
+  await until(() => on.hub.got.length === 1);
+  on.hub.drop(1006);
+  assert.equal((await lost).status, 422);
+  await until(() => on.hub.sockets.length === 2);
+  assert.equal(on.shim.refusedHere([refusal("typed-1")]).length, 1);
+  on.hub.drop(1006);
+  await until(() => on.hub.sockets.length === 3);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(on.hub.got.length, 1, "sent once, by the person");
+});
+
 test("a body over 16 MiB: 413, and nothing of it reaches the run", async (t) => {
   const { call, hub } = await shimOf(t);
   const big = JSON.stringify({ events: [{ payload: { type: "user", uuid: "u-big", message: { role: "user", content: "x".repeat(16 << 20) } } }] });
@@ -620,7 +666,7 @@ const PINNED = (() => {
 const has = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
 const CONTRACT_SKIP = process.platform !== "linux" ? "the netns contract runs on Linux" : !PINNED ? "no pinned Claude Code binary (the SDK's platform package)" : !has("tmux", ["-V"]) ? "no tmux on this machine" : !has("unshare", ["-rn", "true"]) ? "unshare -rn is not allowed here (no unprivileged user namespaces)" : !has("unshare", ["-rn", "ip", "link", "set", "lo", "up"]) ? "no ip command to bring loopback up" : false;
 
-test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a turn typed in a pause with a slow wake, a refusal, /clear, and Esc", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
+test("the pinned TUI through the shim, loopback only: history, a turn, live messages, a message the run refused after it had it, a turn typed in a pause with a slow wake, a refusal, /clear, and Esc", { skip: CONTRACT_SKIP, timeout: 120_000 }, () => {
   const steps = [
     ["wait", "please run the tests", 40_000],
     ["wait", "Bash\\(npm test\\)"],
@@ -633,6 +679,8 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
     ["wait", "All 12 tests pass[\\s\\S]*All 12 tests pass"],
     ["sleep", 1000],
     ["cap", "turn"],
+    ["withdraw", "hello from the tui"],
+    ["wait", "agentrun: your message \"hello from the tui\": a stop came first \\(stand-in\\)"],
     ["pause", 4_000],
     ["wait", "paused after 10 minutes"],
     ["type", "hello after the pause"],
