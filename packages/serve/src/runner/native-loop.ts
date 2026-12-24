@@ -1,3 +1,4 @@
+import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
 import { RemoteConnectors, checkedPrepared, openRemoteSession, remoteResult } from '../native/remote.js';
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -203,6 +204,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     // A local connection runs its CLI here as the server's user: only on a runner that can show its server serves no one
     // else (the shared rule on its server's facts; told nothing, it is apart and refuses), whatever the run's start
     // checked. Before the CLI is launched or a session opened.
+    if (!binding.remote && strictProcesses(host.env)) throw new Error(CLI_UNCONFINED);
     const servesOthers=binding.remote?undefined:await servesOthersRefusal(host.serverFacts,host.env??process.env);
     if(servesOthers!==undefined)throw new Error(nativeLocalServesOthers(servesOthers));
     const broker=binding.remote?new RemoteConnectors(host.store):undefined;
