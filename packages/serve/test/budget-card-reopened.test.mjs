@@ -32,9 +32,9 @@ const until = async (done, what) => {
 
 /** One run of a $5 cap whose every answered request costs $4.98, so the request after it has no room. No runner is up
  *  but the one `up` starts: `holdPause` makes it wait before it records a pause; `asItParks` runs as it lets go a claim parked at the cap. */
-async function setup(t) {
+async function setup(t, { input = 166_000, wait } = {}) {
   await serverStore();
-  const gateway = await startFauxGateway({ text: "Answered.", usage: { input: 166_000, output: 2 } });
+  const gateway = await startFauxGateway({ text: "Answered.", usage: { input, output: 2 }, ...(wait ? { wait } : {}) });
   t.after(() => gateway.close());
   withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "30,100" },
     ["AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
@@ -42,7 +42,7 @@ async function setup(t) {
   const { api, store } = server;
 
   let current;
-  const up = async ({ holdPause = false, asItParks, timing } = {}) => {
+  const up = async ({ holdPause = false, asItParks, timing, beside = false } = {}) => {
     let release, pausing = false, ran;
     const held = new Promise((resolve) => (release = resolve));
     const watchRunnerStore = (opened) => {
@@ -67,7 +67,9 @@ async function setup(t) {
         },
       });
     };
-    const close = await startInProcessRunner(server.data, { faux: undefined, watchRunnerStore, ...(timing ? { runnerTiming: timing } : {}) });
+    const close = await startInProcessRunner(server.data, { faux: undefined, watchRunnerStore, ...(timing ? { runnerTiming: timing } : {}),
+      // The runner beside the server, by its identity: the server takes a lower cap only where it knows every runner's build.
+      ...(beside ? { runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation } } : {}) });
     let closed;
     const runner = { release, pausing: () => pausing, kill: close.kill, down: () => (closed ??= (release(), close())) };
     t.after(runner.down);
@@ -103,7 +105,9 @@ async function setup(t) {
 
   const send = (content) => api("POST", `/runs/${runId}/messages`, { content, model_key: KEY });
   const raise = async (usd) => {
-    const answer = await api("PATCH", `/runs/${runId}`, { max_cost_usd: usd });
+    // After a message lowered a cap, a raise names the newest message the run took (`after_message_id`).
+    const after = (await read()).after_message_id;
+    const answer = await api("PATCH", `/runs/${runId}`, { max_cost_usd: usd, ...(after ? { after_message_id: after } : {}) });
     assert.equal(answer.status, 200, JSON.stringify(answer.body));
     return answer.body;
   };
@@ -267,3 +271,44 @@ test("the view and the runner end a pause at the run's end, however it ended, an
   // A sub-agent's turn and tool call ending, on a conversation of its own.
   assert.deepEqual(both({ id: 3, conversationId: 4, kind: KINDS.turnEnd, data: { status: "completed" } }, { id: 5, conversationId: 4, kind: KINDS.callEnd, data: { status: "refused" } }), ["2", "2"]);
 });
+
+for (const when of ["before the claim", "after the new pause"]) {
+  test(`a cap a message lowered, then a stop and another message: a raise below the launch cap is taken ${when}`, { timeout: 200_000 }, async (t) => {
+    // The second request is held, so the stop cuts it: a run a person stopped takes a lower cap with its next message.
+    let letGo, held = 0;
+    const cut = new Promise((resolve) => (letGo = resolve));
+    t.after(() => letGo());
+    const at = await setup(t, { input: 30_000, wait: (request) => (request.method === "POST" && ++held === 2 ? cut : undefined) });
+    await at.up({ beside: true });
+    await at.completed();
+    assert.equal((await at.send("cut ask")).status, 202);
+    await until(() => at.posts().length === 2, "the second request sent");
+    await at.stop();
+    const spent = (await at.read()).cost.usd;
+    const lower = Math.ceil(spent * 100 + 2) / 100;
+    assert.ok(lower + 1 < 5, `room below the launch cap: ${spent}`);
+    let sent;
+    for (let tries = 0; tries < 100; tries++) {
+      sent = await at.api("POST", `/runs/${at.runId}/messages`, { content: "lower", model_key: KEY, max_cost_usd: lower }, { "idempotency-key": "lower-once" });
+      if (sent.status !== 503) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await at.parked();
+    assert.equal((await at.read()).pending.cap_usd, lower);
+    await at.stop();
+    const early = when === "before the claim";
+    if (early) await at.running().down();
+    const pauses = await at.pauses();
+    assert.equal((await at.send("third ask")).status, 202);
+    if (early) assert.deepEqual(await at.reads(), at.AT_WORK);
+    else await until(async () => (await at.pauses()) > pauses && (await at.read()).pending?.kind === "budget", "paused anew");
+    assert.equal(at.posts().length, 2, "nothing sent past the lowered cap");
+    await at.raise(lower + 1);
+    if (early) await at.up();
+    await at.completed();
+    assert.equal(at.posts().length, 3);
+    assert.equal((await at.read()).cost.cap_usd, lower + 1);
+    for (const content of ["lower", "third ask"]) assert.equal(count(at.asked(), content), 1, content);
+  });
+}
