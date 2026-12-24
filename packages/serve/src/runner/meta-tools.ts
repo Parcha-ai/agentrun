@@ -111,6 +111,7 @@ const NO_NESTED = (caller: string) => `${caller} can't run here: this harness gi
 const answered = (result: NestedResult) => ({ text: result.text, ...(result.isError ? { isError: true } : {}), ...(result.images?.length ? { images: result.images } : {}), ...(result.structured !== undefined ? { structured: result.structured } : {}), ...(result.refused ? { refused: true as const } : {}) });
 
 export interface MetaToolsOptions {
+  readonly shared?: boolean;
   /** The run's tools as the session gives them, the three left out (each call reads them now). */
   tools: () => readonly HostTool[];
   /** Whether a tool is granted to search: its setting is not deny. */
@@ -246,11 +247,11 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
       if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
-      if (options.jailedOnly && scriptJailOf().mode === "off") return { text: unjailedWords(CODEMODE, `${SCRIPT_JAIL_ENV} is off, and this run is on a model login its host supplies`), isError: true };
+      if (options.jailedOnly && scriptJailOf(process.env, options.shared).mode === "off") return { text: unjailedWords(CODEMODE, `${SCRIPT_JAIL_ENV} is off, and this run is on a model login its host supplies`), isError: true };
       const release = await places.take(context.signal);
       try {
-        if (language === "python") return await (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
-        return await runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+        if (language === "python") return await (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { shared: options.shared, ...(options.computer ? { computer: options.computer } : {}) });
+        return await runScript(script, own(), context.nested, context.signal, { shared: options.shared, ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
       } finally {
         release();
       }
@@ -365,7 +366,7 @@ export async function scriptStart(tools: readonly HostTool[], nested: NestedCall
  *  `until`: the script's deadline as a time (Date.now()), set before its engine started, `ms` before it: the engine's
  *  start counts in it (a jailed child's can take seconds cold), and the script gets what is left (timeLeft). Absent:
  *  `ms` from once the engine is up. */
-export type ScriptOptions = { readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true; readonly onScriptError?: ScriptErrorSink };
+export type ScriptOptions = { readonly shared?: boolean; readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true; readonly onScriptError?: ScriptErrorSink };
 /** Told only when the script's own code threw or failed to parse: never for its time, its engine, its jail or a host
  *  fault, so a caller can tell the caller's program failing from the runner failing. `name` is its error's class where
  *  the engine gives one; `message` is the script's own words, which may quote caller data. */
@@ -387,9 +388,9 @@ export const MAX_IN_FLIGHT = 16;
  * first one that runs now ends the script with its outcome (Codex's rule), as does any refusal or interrupted call.
  * `concurrent` (ScriptOptions) answers each call as it ends instead, for a caller with nothing to replay.
  */
-export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent, onScriptError }: ScriptOptions = {}): Promise<ScriptAnswer> {
+export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { shared, hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent, onScriptError }: ScriptOptions = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: the VM runs in a jailed child (script-jail.ts), or the script doesn't run.
-  const jail = scriptJailOf();
+  const jail = scriptJailOf(process.env, shared);
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
   let child: ScriptChild | undefined;
   if (jail.mode === "required") {

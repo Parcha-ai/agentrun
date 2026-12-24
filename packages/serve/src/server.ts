@@ -30,6 +30,7 @@ import { learningModelOf, servedLearningModel, serverLearningModelOf, type Serve
 import { RemoteConnectors } from './native/remote.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
 import { launchNative } from "./native/connection.js";
+import { CLI_UNCONFINED, strictProcesses } from "./process-confinement.js";
 import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
@@ -3604,6 +3605,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const execution = nativeExecutionOverrides(revision.body);
       if (execution.length) throw new ApiError("agent_not_runnable", NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, { fields: execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })) });
       if (((revision.body as { maxToolCalls?: number }).maxToolCalls ?? 0) > 0) throw new ApiError("agent_not_runnable", NATIVE_TOOL_BUDGET_UNSUPPORTED, { fields: [{ field: "definition.max_tool_calls", reason: "not_an_option", message: NATIVE_TOOL_BUDGET_UNSUPPORTED }] });
+      if (!native.remote && strictProcesses(env)) throw new ApiError("agent_not_runnable", CLI_UNCONFINED);
       if (!native.remote && servesOthers) throw new ApiError("agent_not_runnable", "Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL.");
       if (capped) throw new ApiError("agent_not_runnable", NATIVE_CAP_UNSUPPORTED);
       if(native.remote)await new RemoteConnectors(store).assertReady(native);else await launchNative(native); return;
@@ -5404,7 +5406,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
+  const mcp = mcpEndpoint({ shared: () => servesOthersOf(serverFacts()), route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
 
   const { liveRoute, upgradeViewer } = liveViewRoutes({
     authFailed, needRun, viewers,

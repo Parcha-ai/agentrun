@@ -39,7 +39,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, GRANT_MS, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { checkPaneFiles, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { checkPaneFiles, requiresPaneJail, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneGithub } from "./pane-bridge.js";
@@ -613,8 +613,9 @@ export function paneShellExclude(names: readonly string[]): string[] {
  *  that model's defaults as they were, so a session that sets no effort sends no effort and no verbosity, and has
  *  summaries of the thinking. Undefined for any other model, which runs on Codex's own catalog, and when the binary gives
  *  none, which is logged. */
-export async function paneCatalog(binary: string, model: string, path: string, log?: (line: string) => void): Promise<string | undefined> {
-  if (!RAN_UNLISTED.has(bareModel(model))) return undefined;
+export async function paneCatalog(binary: string, model: string, path: string, log?: (line: string) => void, confined = false): Promise<string | undefined> {
+  // This optional lookup executes the binary directly. Confined panes use the jailed CLI’s own defaults.
+  if (confined || !RAN_UNLISTED.has(bareModel(model))) return undefined;
   const dir = await mkdtemp(join(tmpdir(), "agentrun-codex-catalog-"));
   try {
     const bundled = await new Promise<string>((resolve, reject) => {
@@ -989,7 +990,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const home = opts.home;
     await mkdir(home, { recursive: true, mode: 0o700 });
     const keyEnv = PANE_MODEL_KEY_ENV;
-    const catalog = await paneCatalog(binary, opts.model.model, opts.path ?? "/usr/bin:/bin", log);
+    const catalog = await paneCatalog(binary, opts.model.model, opts.path ?? "/usr/bin:/bin", log, await requiresPaneJail(opts.serverFacts));
     const catalogFile = catalog === undefined ? undefined : join(home, "model-catalog.json");
     if (catalog !== undefined && catalogFile) await writeFile(catalogFile, catalog, { mode: 0o600 });
     await writeFile(join(home, "config.toml"), setup.config(proxy.url, keyEnv, catalogFile), { mode: 0o600 });
@@ -1014,14 +1015,15 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const jail = opts.jail ?? PANE_JAIL;
     const path = opts.path ?? "/usr/bin:/bin";
     const account = await opts.paneSlot?.prepare();
-    const probe = { ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+    const probe = { requireLoopback: await requiresPaneJail(opts.serverFacts), ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
     const files = await paneIsolation(jail, probe);
     await checkPaneFiles(files, opts.serverFacts);
     const isolation = await holdNetwork(files, jail, probe);
     // The network probe can take time. Check again before starting app-server.
-    await checkPaneFiles(isolation, opts.serverFacts);
+    const requireLoopback = await checkPaneFiles(isolation, opts.serverFacts);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
+      requireLoopback,
       ...(account ? { account } : {}),
       program: binary,
       args: ["app-server", "--listen", "stdio://"],

@@ -118,9 +118,9 @@ function pythonOutput(ms: number, kill: () => void, jsonResult = false) {
  *  `ms` (CODEMODE_MS; a test's shorter one). `computer`: the run's desktop or phone as a script gets it bound, whose
  *  `apart` makes a script that ends tell each file it wrote there (ownDiskLine), as a JavaScript script does. `binding`:
  *  the module the tools are imported as (RUN_BINDING's `tools`). */
-export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, until, computer, binding = RUN_BINDING, onScriptError }: { readonly ms?: number; readonly until?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding; readonly onScriptError?: ScriptErrorSink } = {}): Promise<ScriptAnswer> {
+export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { shared, ms = CODEMODE_MS, until, computer, binding = RUN_BINDING, onScriptError }: { readonly shared?: boolean; readonly ms?: number; readonly until?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding; readonly onScriptError?: ScriptErrorSink } = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: Monty's WebAssembly build runs in a jailed child (script-jail.ts), or nothing runs.
-  const jail = scriptJailOf();
+  const jail = scriptJailOf(process.env, shared);
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
   if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, until, computer, binding.name, binding.jsonResult, onScriptError);
   const module = binding.name;

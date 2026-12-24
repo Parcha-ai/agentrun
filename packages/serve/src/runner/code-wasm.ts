@@ -1,8 +1,7 @@
 // A workflow's code nodes, each run in a fresh JavaScript engine compiled to WebAssembly (QuickJS), in a worker thread of
-// the runner's process, on every server alike: no vendor, no key, no sandbox to rent.
+// the owner's local process or a separate jailed process for each shared job.
 //
-// The engine is the only boundary. A hosted run's process holds the same user as its runner, so nothing under the
-// engine would stop code that got out of it; it is given nothing to get out with. The node's script (dsl transformScript:
+// The node's script (dsl transformScript:
 // the same function compileTransform builds) is evaluated with no host function, no module loader, no file, no
 // network, no environment and no timer: one string goes in (the JSON of its state and context) and one string comes out
 // (the JSON of its outcome), parsed here. Its heap and stack are capped, its clock is fixed and its randomness seeded
@@ -15,6 +14,7 @@ import { Worker } from "node:worker_threads";
 import { type CodeNode, type TransformOutcome, transformScript, WorkflowCodeError } from "@parcha/agentrun-dsl";
 import { CODE_NODE_FAILED_CODE } from "./code-nodes-off.js";
 import type { CodeJob, CodeJobAnswer } from "./code-wasm-worker.js";
+import { type Line, type ScriptJail, scriptChild, scriptJailOf } from "./script-jail.js";
 import { serveFile } from "../serve-file.js";
 
 /** How long one code node may run in its engine. */
@@ -52,6 +52,7 @@ export type CodeLine =
   | { readonly t: "effect.end"; readonly path: string; readonly item: number | null; readonly tool: "code"; readonly label: string; readonly status: "done" | "failed" | "stopped"; readonly output: CodeReceipt; readonly error?: string; readonly at: string };
 
 export interface CodeRunnerOptions {
+  readonly jail?: ScriptJail;
   /** What seeds each node's randomness, with its execution path and map item: the run's id. */
   readonly seed: string;
   /** Told each node's start and end (its receipt), for the node log. Each write is awaited: one that fails (the claim
@@ -101,7 +102,7 @@ export function codeRunner(options: CodeRunnerOptions): RunCode {
       await options.log?.({ t: "effect.end", path: ctx.executionPath, item, tool: "code", label, status, output: { engine: CODE_NODE_ENGINE, vm_ms: round(answer?.vmMs ?? 0), run_ms: round(answer?.runMs ?? 0), in_bytes: inBytes, out_bytes: outBytes }, ...(error ? { error } : {}), at: at() });
     let answer: CodeJobAnswer;
     try {
-      answer = await engines.run({ script, input, seed: codeSeed(options.seed, ctx.executionPath, item), timeoutMs, memoryBytes, stackBytes: CODE_NODE_STACK_BYTES, maxBytes }, timeoutMs + KILL_GRACE_MS, ctx.signal);
+      answer = await engines.run({ script, input, seed: codeSeed(options.seed, ctx.executionPath, item), timeoutMs, memoryBytes, stackBytes: CODE_NODE_STACK_BYTES, maxBytes }, timeoutMs + KILL_GRACE_MS, options.jail ?? scriptJailOf(), ctx.signal);
     } catch (error) {
       if (ctx.signal?.aborted) {
         // Stopped: the abort is what the run sees, even if its receipt can no longer be written. Its end says stopped, never
@@ -183,6 +184,7 @@ class EngineLost extends Error {
 
 type Pending = {
   readonly job: CodeJob;
+  readonly binary?: string;
   readonly killMs: number;
   readonly resolve: (answer: CodeJobAnswer) => void;
   readonly reject: (error: Error) => void;
@@ -202,11 +204,13 @@ class Engines {
   readonly #threads: Thread[] = [];
   readonly #queue: Pending[] = [];
   #next = 1;
+  #jailed = 0;
 
-  run(job: Omit<CodeJob, "id">, killMs: number, signal?: AbortSignal): Promise<CodeJobAnswer> {
+  run(job: Omit<CodeJob, "id">, killMs: number, jail: ScriptJail, signal?: AbortSignal): Promise<CodeJobAnswer> {
     return new Promise<CodeJobAnswer>((resolve, reject) => {
       if (signal?.aborted) return reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
-      const pending: Pending = { job: { ...job, id: this.#next++ }, killMs, resolve, reject, ...(signal ? { signal } : {}) };
+      if (jail.mode === "misset") return reject(new EngineLost("invalid script jail setting"));
+      const pending: Pending = { ...(jail.mode === "required" ? { binary: jail.binary } : {}), job: { ...job, id: this.#next++ }, killMs, resolve, reject, ...(signal ? { signal } : {}) };
       if (signal) {
         pending.onAbort = () => this.#abort(pending);
         signal.addEventListener("abort", pending.onAbort, { once: true });
@@ -230,6 +234,18 @@ class Engines {
 
   #pump(): void {
     while (this.#queue.length > 0) {
+      const next = this.#queue[0]!;
+      if (this.#jailed + this.#threads.filter(one => one.running).length >= MAX_THREADS) return;
+      if (next.binary) {
+        this.#queue.shift();
+        this.#unlisten(next);
+        this.#jailed++;
+        void jailedJob(next, next.binary).then(next.resolve, next.reject).finally(() => {
+          this.#jailed--;
+          this.#pump();
+        });
+        continue;
+      }
       let thread = this.#threads.find((one) => !one.running);
       if (!thread) {
         if (this.#threads.length >= MAX_THREADS) return;
@@ -300,6 +316,40 @@ class Engines {
     worker.unref();
     this.#threads.push(thread);
     return thread;
+  }
+}
+
+// The jail speaks untrusted JSON. Check the receipt and job identity here before
+// passing the outcome to the same size and transform checks as a local worker.
+function validAnswer(line: Line, job: CodeJob): boolean {
+  const duration = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  if (line.id !== job.id || !duration(line.vmMs) || !duration(line.runMs)) return false;
+  if (line.ok === true) return typeof line.out === "string";
+  if (line.ok !== false) return false;
+  if (line.stop === "size") return typeof line.outBytes === "number" && Number.isSafeInteger(line.outBytes) && line.outBytes > job.maxBytes;
+  return (line.stop === "time" || line.stop === "memory" || line.stop === "engine") && typeof line.words === "string" && line.words.length <= 2000;
+}
+
+async function jailedJob({ job, killMs, signal = new AbortController().signal }: Pending, binary: string): Promise<CodeJobAnswer> {
+  const child = await scriptChild(binary, "workflow", Math.ceil(killMs / 1000) + 5, signal);
+  let timer: NodeJS.Timeout | undefined;
+  const stop = () => child.kill("workflow stopped");
+  try {
+    return await new Promise<CodeJobAnswer>((resolve, reject) => {
+      child.onEnd(why => reject(signal.aborted ? signal.reason : new EngineLost(why)));
+      child.onLine(line => {
+        if (!validAnswer(line, job)) return child.kill("invalid workflow engine answer");
+        resolve(line as CodeJobAnswer);
+      });
+      if (signal.aborted) return stop();
+      signal.addEventListener("abort", stop, { once: true });
+      timer = setTimeout(() => reject(new EngineLost("past its time", true)), killMs);
+      child.send({ ...job });
+    });
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+    child.kill("workflow job ended");
   }
 }
 

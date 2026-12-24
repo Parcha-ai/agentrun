@@ -11,7 +11,7 @@ import { message } from "../dist/runs-over-store.js";
 import { lastMessageId } from "../dist/store/store.js";
 import { queue, stores } from "./runner-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { client, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
+import { client, onPostgres, postgresOnly, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -29,7 +29,10 @@ async function behindGateway(t, { definition = {}, server: options = {}, gateway
   });
   const posts = () => gw.requests.filter((request) => request.method === "POST");
   t.after(() => gw.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: price }, NAMES);
+  // Shared runners refuse code mode with a user-owned test binary. Exercise the same cap and
+  // queue behavior through classic Codex there. The local store still covers code mode.
+  const model = onPostgres && definition.harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra";
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: model, AGENT_MODEL_PRICE: price }, NAMES);
   const server = await serve(t, { faux: undefined, ...options });
   const made = await server.api("POST", "/agents", agent("spender", { max_cost_usd: 5, ...definition }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
