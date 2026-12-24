@@ -1137,11 +1137,12 @@ class ArchilWorkspace implements Workspace {
       },
       entries: (onPage) => this.#syncEntries(onPage),
       read: (path, size, signal) => this.#syncRead(path, size, signal),
-      readMeta: async () => {
+      readMeta: async (signal) => {
         let got: { readonly status: number; readonly body: Uint8Array };
         try {
-          got = await this.#disk.getRange(meta, `bytes=0-${SYNC_META_MAX - 1}`);
+          got = await this.#disk.getRange(meta, `bytes=0-${SYNC_META_MAX - 1}`, signal);
         } catch (error) {
+          signal?.throwIfAborted();
           if (statusOf(error) === 404) return undefined;
           throw this.#failed(error, "", "the folder's sync.json: read");
         }

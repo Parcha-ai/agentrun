@@ -743,7 +743,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         if (store) {
           try {
             const storedAt = stepNow();
-            stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing));
+            stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing), signal);
           } catch (error) {
             // A folder over a cap is serve's own words (synced-folder.ts storedFolder), as is a key no synced folder takes;
             // the disk's listing or sync.json read failing is said on the disk's side already (archil.ts syncStore), and

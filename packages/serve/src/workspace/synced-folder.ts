@@ -42,8 +42,8 @@ export interface FolderStore extends SyncSink {
   /** File `path`'s bytes, the `size` its listing gave (fewer where it is shorter now), in ranges as they are read: a few
    *  MiB each, so what is held is one range, never the file. `signal` ends it. */
   read(path: string, size: number, signal?: AbortSignal): AsyncIterable<Uint8Array>;
-  /** The folder's modes and links as last written, or none where none were. */
-  readMeta(): Promise<FolderMeta | undefined>;
+  /** The folder's modes and links as last written, or none where none were. `signal` ends the read. */
+  readMeta(signal?: AbortSignal): Promise<FolderMeta | undefined>;
 }
 
 /** What the store holds, listed whole and within the caps, and its modes and links. `linkObjects`: links an exec made
@@ -76,7 +76,7 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
  * path no sink takes, is not the folder's. `listing`: told, once the listing is read whole, how many pages of the store's
  * it took and how many entries it listed (its step mark's fields, computer.stored).
  */
-export async function storedFolder(store: FolderStore, listing?: (counts: { readonly pages: number; readonly entries: number }) => void): Promise<StoredFolder> {
+export async function storedFolder(store: FolderStore, listing?: (counts: { readonly pages: number; readonly entries: number }) => void, signal?: AbortSignal): Promise<StoredFolder> {
   const listed: StoredEntry[] = [];
   let bytes = 0;
   let pages = 0;
@@ -87,7 +87,7 @@ export async function storedFolder(store: FolderStore, listing?: (counts: { read
   }
   listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
-  const recorded = (await store.readMeta()) ?? { modes: {}, links: {} };
+  const recorded = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
   const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
@@ -134,7 +134,7 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
     meta: (meta) => seen(store.meta(meta)),
     entries: listed,
     read,
-    readMeta: () => store.readMeta(),
+    readMeta: (signal) => store.readMeta(signal),
   };
 }
 
@@ -409,7 +409,7 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   return {
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => store.read(path, size, signal),
-    readMeta: () => store.readMeta(),
+    readMeta: (signal) => store.readMeta(signal),
     put: (path, body) => fenced(() => store.put(path, body)),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),

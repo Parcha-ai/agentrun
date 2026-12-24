@@ -375,6 +375,6 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
     meta: async (meta) => (metaHolds(meta) ? refused() : store.meta(meta)),
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => store.read(path, size, signal),
-    readMeta: () => store.readMeta(),
+    readMeta: (signal) => store.readMeta(signal),
   };
 }

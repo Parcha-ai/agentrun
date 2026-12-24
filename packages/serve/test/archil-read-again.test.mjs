@@ -1,5 +1,5 @@
 // A streamed read of a file on the disk whose connection breaks part way (workspace/archil-disk.ts getRangeStream): it goes
-// on from the byte it broke at, only while the object is the same one by its ETag, on a bounded number of tries; so one
+// on from the byte it broke at, only while the object's ETag, size and Last-Modified are the same, on a bounded number of tries; so one
 // broken connection while a run's folder is copied into its new computer does not fail the run's start. Over loopback
 // gateways: HTTP/1 whose socket is closed under the body, and HTTP/2 over TLS written frame by frame here, so a stream
 // can be reset and a session broken with invalid frames (Node's client gives up on a session after too many of them).
@@ -16,7 +16,7 @@ import { Agent, fetch as undiciFetch } from "undici";
 import { archilDisk, archilWorkspace, runKey } from "../dist/workspace/index.js";
 import { READ_TRIES, READ_WAIT_MS } from "../dist/workspace/archil-disk.js";
 import { heldFolderStore } from "../dist/workspace/held-files.js";
-import { fencedStore, holdSynced, notingStore } from "../dist/workspace/synced-folder.js";
+import { fencedStore, holdSynced, notingStore, storedFolder } from "../dist/workspace/synced-folder.js";
 
 const DISK = "dsk-00000000000000a9";
 const ROOT = runKey("acme", "r1");
@@ -24,6 +24,7 @@ const PATH = "inputs/data.part01";
 const SIZE = 300_000;
 const BODY = Buffer.from(Uint8Array.from({ length: SIZE }, (_, i) => (i * 131 + (i >> 11)) & 0xff));
 const V1 = '"v1"';
+const [T1, T2] = ["Thu, 24 Dec 2026 19:06:19 GMT", "Thu, 24 Dec 2026 19:06:22 GMT"];
 
 const read = async (disk, signal) => {
   const parts = [];
@@ -58,8 +59,8 @@ async function gateway(t, answer) {
 }
 
 /** The file from `first`, as a 206 with `etag` (null: none); with `cut`, `cut` bytes of it and then the socket closed. */
-function part(response, first, { etag = V1, cut, body = BODY } = {}) {
-  response.writeHead(206, { "content-range": `bytes ${first}-${SIZE - 1}/${SIZE}`, "content-length": SIZE - first, ...(etag === null ? {} : { etag }) });
+function part(response, first, { etag = V1, cut, body = BODY, total = SIZE, modified } = {}) {
+  response.writeHead(206, { "content-range": `bytes ${first}-${SIZE - 1}/${total}`, "content-length": SIZE - first, ...(etag === null ? {} : { etag }), ...(modified === undefined ? {} : { "last-modified": modified }) });
   if (cut === undefined) return response.end(body.subarray(first));
   const close = () => setTimeout(() => response.socket.destroy(), 20);
   if (cut === 0) {
@@ -136,16 +137,20 @@ test("a second answer that is the whole file doubles no byte", async (t) => {
   assert.equal(seen[1].first, 100_000);
 });
 
-test("two versions of a file are never joined: refused by the gateway (412), or answered with another ETag or none", async (t) => {
+test("the rest of another version is not put after the first part: refused by the gateway (412), or another ETag, none, another size or another Last-Modified", async (t) => {
   const other = Buffer.alloc(SIZE, 7);
   for (const [name, second, words] of [
     ["412", (response) => { response.writeHead(412); response.end(); }, /changed while it was being read/],
     ["another ETag", (response, first) => part(response, first, { etag: '"v2"', body: other }), /changed while it was being read/],
     ["another ETag, whole", (response) => { response.writeHead(200, { "content-length": SIZE, etag: '"v2"' }); response.end(other); }, /changed while it was being read/],
     ["no ETag", (response, first) => part(response, first, { etag: null, body: other }), /gave no version of the file/],
+    // Written in place: the ETag as it was.
+    ["another size", (response, first) => part(response, first, { total: SIZE + 100, body: other }), /changed while it was being read/],
+    ["another size, whole", (response) => { response.writeHead(200, { "content-length": SIZE + 1, etag: V1 }); response.end(Buffer.alloc(SIZE + 1, 7)); }, /changed while it was being read/],
+    ["another Last-Modified", (response, first) => part(response, first, { modified: T2, body: other }), /changed while it was being read/],
     ["now shorter", (response) => { response.writeHead(416); response.end(); }, /changed while it was being read/],
   ]) {
-    const { disk, seen } = await gateway(t, (n, { first, response }) => (n % 2 === 1 ? part(response, first, { cut: 100_000 }) : second(response, first)));
+    const { disk, seen } = await gateway(t, (n, { first, response }) => (n % 2 === 1 ? part(response, first, { cut: 100_000, modified: T1 }) : second(response, first)));
     const got = [];
     await assert.rejects(async () => {
       for await (const chunk of disk.getRangeStream(`${ROOT}/${PATH}`, `bytes=0-${SIZE - 1}`)) got.push(Buffer.from(chunk));
@@ -154,6 +159,17 @@ test("two versions of a file are never joined: refused by the gateway (412), or 
     assert.equal(seen.length, 2, name);
     assert.match(await said(disk), words, name);
   }
+});
+
+test("a size or a Last-Modified that only one answer gives is not compared, and one the first gave is held against every later one", async (t) => {
+  for (const [first, second] of [[{ modified: T1 }, {}], [{}, { modified: T1 }], [{ total: "*" }, {}], [{}, { total: "*" }]]) {
+    const { disk } = await gateway(t, (n, { first: at, response }) => part(response, at, n === 1 ? { cut: 100_000, ...first } : second));
+    assert.ok((await read(disk)).equals(BODY), JSON.stringify([first, second]));
+  }
+  // The second answer says no time, the third another one than the first.
+  const { disk, seen } = await gateway(t, (n, { first, response }) => part(response, first, [{ cut: 1_000, modified: T1 }, { cut: 1_000 }, { modified: T2 }][n - 1]));
+  await assert.rejects(read(disk), { name: "ReadBroke", why: "changed" });
+  assert.equal(seen.length, 3);
 });
 
 test("a file with no strong ETag: read again from its start where no byte was handed on, else refused with no second request", async (t) => {
@@ -201,7 +217,7 @@ test("a file that is not there, or that is refused, is asked for once, at the st
   }
 });
 
-test("a stopped run ends the read at once, in a pause between tries and while it waits for a reply, through every store a claim wraps", async (t) => {
+test("a stopped run ends the read at once, in a pause between tries and while it waits for a reply, through every store a claim wraps", { timeout: 20_000 }, async (t) => {
   const stop = new Error("the run was stopped");
   for (const [name, answer, requests] of [
     ["in a pause", (n, { first, response }) => part(response, first, { cut: 1_000 }), 3],
@@ -226,6 +242,83 @@ test("a stopped run ends the read at once, in a pause between tries and while it
     await new Promise((resolve) => setTimeout(resolve, 900));
     assert.equal(seen.length, requests, `${name}: no request after the stop`);
     assert.deepEqual(noted, [], `${name}: a stop is no failure of the disk's`);
+  }
+});
+
+/** The folder's record (sync.json), which a start reads whole before it copies the files. */
+const META = Buffer.from(JSON.stringify({ modes: Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`bin/tool-${i}.sh`, 0o755])), links: {} }));
+function record(response, { cut, body = META } = {}) {
+  response.writeHead(206, { "content-range": `bytes 0-${body.length - 1}/${body.length}`, "content-length": body.length });
+  if (cut === undefined) return response.end(body);
+  response.write(body.subarray(0, cut), () => setTimeout(() => response.socket.destroy(), 20));
+}
+const metaOf = (disk, signal) => archilWorkspace(disk, ROOT).syncStore().readMeta(signal);
+
+test("the folder's record, read whole: broken once it is read again from its start, nothing kept of the first try", async (t) => {
+  // The second answer is another version, so any byte kept from the first would show.
+  const now = Buffer.from(JSON.stringify({ modes: { "a.sh": 0o700 }, links: {} }));
+  const { disk, seen } = await gateway(t, (n, { response }) => (n === 1 ? record(response, { cut: 1_000 }) : record(response, { body: now })));
+  assert.deepEqual((await metaOf(disk)).modes, { "a.sh": 0o700 });
+  assert.deepEqual(seen.map(({ first, ifMatch }) => [first, ifMatch]), [[0, undefined], [0, undefined]]);
+});
+
+test("the folder's record: a reply that ends early without an error is read again", async (t) => {
+  const { disk, seen } = await gateway(t, (n, { response }) => {
+    if (n > 1) return record(response);
+    response.writeHead(206, { "content-range": `bytes 0-${META.length - 1}/${META.length}` });
+    response.end(META.subarray(0, 1_000));
+  });
+  assert.equal(Object.keys((await metaOf(disk)).modes).length, 400);
+  assert.equal(seen.length, 2);
+});
+
+test(`the folder's record: broken on every try it ends after ${READ_TRIES} requests, in words naming it and what failed`, async (t) => {
+  const { disk, seen } = await gateway(t, (_, { response }) => record(response, { cut: 1_000 }));
+  await assert.rejects(metaOf(disk), { message: `the folder's sync.json: read ".": the connection to Archil broke while the file was being read (UND_ERR_SOCKET), on the last of ${READ_TRIES} tries. Try again in a minute.` });
+  assert.equal(seen.length, READ_TRIES);
+});
+
+test("the folder's record: the time spent waiting for replies is bounded too", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const { disk, seen } = await gateway(t, (n, { response }) => {
+    if (n === 2) t.mock.timers.setTime(Date.now() + READ_WAIT_MS + 1);
+    record(response, { cut: 1_000 });
+  });
+  await assert.rejects(disk.getRange(`${ROOT}/x`, `bytes=0-${META.length - 1}`), { name: "ReadBroke", why: "spent", tries: 2 });
+  assert.equal(seen.length, 2);
+});
+
+test("the folder's record: not there is none, refused is an error, each asked for once", async (t) => {
+  for (const status of [404, 403]) {
+    const { disk, seen } = await gateway(t, (_, { response }) => {
+      response.writeHead(status);
+      response.end();
+    });
+    if (status === 404) assert.equal(await metaOf(disk), undefined);
+    else await assert.rejects(metaOf(disk), /the folder's sync\.json: read/);
+    assert.equal(seen.length, 1, String(status));
+  }
+});
+
+test("the folder's record: a stopped run ends its read at once, through the folder's listing and every store a claim wraps", { timeout: 20_000 }, async (t) => {
+  // In the pause after the third request, then while the third waits for its reply.
+  for (const pauses of [true, false]) {
+    const { disk, seen } = await gateway(t, (n, { response }) => { if (pauses || n < 3) record(response, { cut: 1_000 }); });
+    // No listing on this gateway: the folder is empty but for its record.
+    disk.listPage = async () => ({ objects: [], commonPrefixes: [] });
+    const redact = Object.assign((text) => text, { values: [] });
+    const store = notingStore(fencedStore(heldFolderStore(archilWorkspace(disk, ROOT).syncStore(), redact), async () => true), () => {});
+    const stop = new Error("the run was stopped");
+    const abort = new AbortController();
+    const failed = assert.rejects(storedFolder(store, undefined, abort.signal), (error) => error === stop);
+    while (seen.length < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const at = performance.now();
+    abort.abort(stop);
+    await failed;
+    assert.ok(performance.now() - at < 400);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(seen.length, 3);
   }
 });
 

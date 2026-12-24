@@ -43,10 +43,12 @@
 //   and from a 200 that ignored the range the bytes before it are dropped as they stream and none after it are read.
 //   Only the bytes kept are held.
 // - A streamed ranged read (getRangeStream) whose connection breaks after its reply began goes on from the byte it
-//   broke at, on a new request (READ_TRIES in all). The two parts are one file only where the object's ETag says so: it is
-//   sent as If-Match and compared with the answer's. With no ETag, or another, the parts are never joined: the read starts
-//   again from its first byte where none was handed on yet, else it fails (ReadBroke). A new request waits first: one sent
-//   at once after an HTTP/2 session failed is given that same session by undici, and fails on it.
+//   broke at, on a new request (READ_TRIES in all). The two parts are joined only while the object's strong ETag (sent
+//   as If-Match, and compared), its size and its Last-Modified are the same. With no ETag, or a difference, the read starts
+//   again from its first byte where none was handed on yet, else it fails (ReadBroke). What that does not notice: a file
+//   written in place at the same size within the second of its last change, or with its old time put back. A new request
+//   waits first: one sent at once after an HTTP/2 session failed is given that same session by undici, and fails on it.
+//   A read held whole (getRange) has handed nothing on, so it is read again from its first byte, within the same limits.
 // - grep: ripgrep's regex, a directory, recursive or not, a deadline of at most 30 s, 1,000 results by default; when it
 //   stops early its matches are a sample, not the first ones.
 // - exec: Archil.exec({ disks, command, baseImage | imageId }) runs one shell line in a fresh container with each disk
@@ -148,13 +150,14 @@ export interface ArchilDisk {
   /** GET `key` with the Range header `range` ("bytes=a-b"): the bytes a to b (fewer at the object's end), with status
    *  206, or 200 when the gateway ignored the range (the bytes before a are dropped as they stream, and none after b
    *  are read); a 206 whose Content-Range is another slice is refused; 416 (an empty body) when it starts past the
-   *  end. The body holds only those bytes. */
-  getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }>;
+   *  end. The body holds only those bytes. One whose connection breaks is read again from a, up to READ_TRIES requests in
+   *  all; past that it throws ReadBroke. `signal`: ends it, a pause between two tries included. */
+  getRange(key: string, range: string, signal?: AbortSignal): Promise<{ readonly status: number; readonly body: Uint8Array }>;
   /** The bytes getRange gives, as one GET's body streams, each chunk handed on as it comes: so a large read is one
    *  request, never many ranges (each of which a gateway that ignores Range would answer from the object's start).
-   *  One whose connection breaks goes on from there on a new request, while the object is the same one (its ETag), up to
-   *  READ_TRIES requests in all; past that, or where it is not the same one, it throws ReadBroke. `signal`: ends it, a
-   *  pause between two tries included. */
+   *  One whose connection breaks goes on from there on a new request, while the object's version (ETag, size,
+   *  Last-Modified) is the same, up to READ_TRIES requests in all; past that, or where it is another, it throws ReadBroke.
+   *  `signal`: ends it, a pause between two tries included. */
   getRangeStream(key: string, range: string, signal?: AbortSignal): AsyncIterable<Uint8Array>;
   /** Resolves once the disk answered 200: the object is committed. */
   putObject(key: string, body: Uint8Array): Promise<void>;
@@ -268,15 +271,14 @@ function timed(error: unknown, at: number): unknown {
   return error;
 }
 
-const RANGE_TRIES = 3;
-/** The most requests one streamed read sends, however far each one got. */
+/** The most requests one ranged read sends, however far each one got. */
 export const READ_TRIES = 5;
-/** The longest a streamed read waits, all its tries together, from a failure to the next reply: no try starts past it. */
+/** The longest a ranged read waits, all its tries together, from a failure to the next reply: no try starts past it. */
 export const READ_WAIT_MS = 120_000;
-/** Why a streamed read that broke part way did not go on: its tries were spent, the object there now is another one, or
+/** Why a read that broke part way did not go on: its tries were spent, the object there now is another version, or
  *  the endpoint gave no ETag to tell. */
 export type ReadBrokeWhy = "spent" | "changed" | "unversioned";
-/** A streamed read whose connection broke after its reply began, and which could not go on. `cause`: the last failure. */
+/** A read whose connection broke after its reply began, and which could not go on. `cause`: the last failure. */
 export class ReadBroke extends Error {
   constructor(readonly why: ReadBrokeWhy, readonly tries: number, key: string, options: ErrorOptions) {
     super(`the connection broke while ${key} was read (${tries} ${tries === 1 ? "try" : "tries"}, ${why})`, options);
@@ -289,7 +291,7 @@ class Tries {
   used = 1;
   #waited = 0;
   #since: number | undefined;
-  constructor(readonly most: number, readonly waitMs: number = Number.POSITIVE_INFINITY, readonly signal?: AbortSignal) {}
+  constructor(readonly most: number, readonly waitMs: number, readonly signal?: AbortSignal) {}
   /** The endpoint replied: what is read from now on is no wait. */
   replied(): void {
     if (this.#since !== undefined) this.#waited += Date.now() - this.#since;
@@ -307,17 +309,33 @@ class Tries {
     return true;
   }
 }
+/** Whether a read failed because the endpoint went silent, which had its whole time already. */
+const isTimeout = (error: unknown): boolean => (error as { name?: unknown } | null)?.name === "TimeoutError";
+/** What broke a 206 whose body ended, with no error, before the bytes its Content-Range names. */
+const endedShort = (got: number, of: number): Error => new Error(`the reply ended after ${got} of its ${of} bytes`);
 /** A ranged read's first and last byte. */
 const rangeOf = (range: string): readonly [first: number, last: number] => {
   const asked = /^bytes=(\d+)-(\d+)$/.exec(range);
   if (asked === null) throw new Error(`a ranged read asks for "bytes=<first>-<last>", not ${JSON.stringify(range)}`);
   return [Number(asked[1]), Number(asked[2])];
 };
-/** `response`'s ETag where it tells one version of an object from another (a strong one). */
-const versionOf = (response: Response): string | undefined => {
+/** What an answer says of the object it is of: its ETag where it is a strong one, its whole size, its Last-Modified. */
+type Version = { readonly etag?: string; readonly total?: number; readonly modified?: string };
+const versionOf = (response: Response): Version => {
   const tag = response.headers.get("etag") ?? "";
-  return /^"[^"]+"$/.test(tag) ? tag : undefined;
+  const total = response.status === 206
+    ? /\/(\d+)$/.exec(response.headers.get("content-range") ?? "")?.[1]
+    // A compressed body's Content-Length is not the object's.
+    : response.headers.has("content-encoding") ? undefined : response.headers.get("content-length") ?? undefined;
+  const modified = response.headers.get("last-modified") ?? undefined;
+  return { ...(/^"[^"]+"$/.test(tag) ? { etag: tag } : {}), ...(total === undefined ? {} : { total: Number(total) }), ...(modified === undefined ? {} : { modified }) };
 };
+/** Whether `now` is another version than `was`: another ETag, or another size or Last-Modified where both answers say it
+ *  (a write in place can leave the ETag as it was). */
+const otherVersion = (was: Version, now: Version): boolean =>
+  now.etag !== was.etag
+  || (was.total !== undefined && now.total !== undefined && was.total !== now.total)
+  || (was.modified !== undefined && now.modified !== undefined && was.modified !== now.modified);
 const READ_TIMEOUT_MS = 60_000;
 /** The most bytes a create sends as one PUT (the SDK's putObject switches to multipart above it too); above it, the
  *  size of each part. */
@@ -511,12 +529,33 @@ class SdkArchilDisk implements ArchilDisk {
     return `${this.#s3}/${encodeURIComponent(this.id)}/${key.replace(/^\//, "").split("/").map(encodeURIComponent).join("/")}`;
   }
 
-  async getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }> {
+  async getRange(key: string, range: string, signal?: AbortSignal): Promise<{ readonly status: number; readonly body: Uint8Array }> {
     const at = Date.now();
-    const got = await this.#ranged(key, range, () => AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS), new Tries(RANGE_TRIES)).catch((error: unknown) => { throw timed(error, at); });
-    if (got.response === undefined) return { status: 416, body: new Uint8Array(0) };
-    // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
-    return { status: got.response.status, body: await slice(got.response, got.skip, got.limit) };
+    const tries = new Tries(READ_TRIES, READ_WAIT_MS, signal);
+    const tried = () => {
+      const timeout = AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS);
+      return signal === undefined ? timeout : AbortSignal.any([timeout, signal]);
+    };
+    for (;;) {
+      let broke: unknown;
+      try {
+        const { response, skip, limit } = await this.#ranged(key, range, tried, tries);
+        if (response === undefined) return { status: 416, body: new Uint8Array(0) };
+        try {
+          // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
+          const body = await slice(response, skip, limit);
+          if (response.status !== 206 || body.length === limit) return { status: response.status, body };
+          broke = endedShort(body.length, limit);
+        } catch (error) {
+          if (isTimeout(error)) throw error;
+          broke = error;
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw timed(error, at);
+      }
+      if (!(await tries.again())) throw timed(new ReadBroke("spent", tries.used, key, { cause: broke }), at);
+    }
   }
 
   async *getRangeStream(key: string, range: string, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
@@ -543,13 +582,13 @@ class SdkArchilDisk implements ArchilDisk {
     const at = Date.now();
     const tries = new Tries(READ_TRIES, READ_WAIT_MS, signal);
     const [first, last] = rangeOf(range);
-    /** The bytes handed on, and the ETag of the object they are of. */
+    /** The bytes handed on, and the version of the object they are of. */
     let sent = 0;
-    let version: string | undefined;
+    let version: Version = {};
     /** What broke the last try. */
     let broke: unknown;
     for (;;) {
-      const got = await this.#ranged(key, `bytes=${first + sent}-${last}`, tried, tries, sent > 0 ? version : undefined)
+      const got = await this.#ranged(key, `bytes=${first + sent}-${last}`, tried, tries, sent > 0 ? version.etag : undefined)
         .catch((error: unknown) => {
           signal?.throwIfAborted();
           throw timed(error, at);
@@ -566,9 +605,10 @@ class SdkArchilDisk implements ArchilDisk {
       let skipped = 0;
       let taken = 0;
       try {
-        // The rest of another object is never put after what was handed on, whatever the endpoint made of If-Match.
-        if (sent > 0 && now !== version) throw timed(new ReadBroke(now === undefined ? "unversioned" : "changed", tries.used, key, { cause: broke }), at);
-        version = now;
+        // Compared here too, whatever the endpoint made of If-Match.
+        if (sent > 0 && otherVersion(version, now)) throw timed(new ReadBroke(now.etag === undefined ? "unversioned" : "changed", tries.used, key, { cause: broke }), at);
+        // What the first answer said stands; a later one adds only what it did not say.
+        version = sent > 0 ? { ...now, ...version } : now;
         broke = undefined;
         while (taken < got.limit) {
           let step: Awaited<ReturnType<typeof reader.read>>;
@@ -577,14 +617,14 @@ class SdkArchilDisk implements ArchilDisk {
           } catch (error) {
             signal?.throwIfAborted();
             // An endpoint that went silent had its whole time already.
-            if ((error as { name?: unknown } | null)?.name === "TimeoutError") throw error;
+            if (isTimeout(error)) throw error;
             broke = error;
             break;
           }
           if (step.done) {
             // A 200 may be of a file shorter than the range; a 206 said how many bytes it has.
             if (got.response.status !== 206) return;
-            broke = new Error(`the reply ended after ${taken} of its ${got.limit} bytes`);
+            broke = endedShort(taken, got.limit);
             break;
           }
           let chunk = step.value;
@@ -604,7 +644,7 @@ class SdkArchilDisk implements ArchilDisk {
         await reader.cancel().catch(() => undefined);
       }
       if (broke === undefined) return;
-      if (sent > 0 && version === undefined) throw timed(new ReadBroke("unversioned", tries.used, key, { cause: broke }), at);
+      if (sent > 0 && version.etag === undefined) throw timed(new ReadBroke("unversioned", tries.used, key, { cause: broke }), at);
       if (!(await tries.again())) throw timed(new ReadBroke("spent", tries.used, key, { cause: broke }), at);
     }
   }
