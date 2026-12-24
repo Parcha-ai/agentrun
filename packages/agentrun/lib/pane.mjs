@@ -969,6 +969,30 @@ export function probe(base, path, token, signal, { refusal = (status) => status 
 /** The attach route's path for `cli` under the server's base path. */
 export const attachPath = (target, runId, cli) => `${new URL(target.base).pathname.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/attach/${cli}`;
 
+/** The command that opens a run on each harness, by its tool's name. */
+const TERMINALS = {
+  codex: { tool: "Codex", command: "codex" },
+  "claude-agent": { tool: "Claude Code", command: "claude" },
+  grok: { tool: "Grok Build", command: "grok" },
+  muse: { tool: "Muse Code", command: "muse" },
+  pi: { tool: "pi", command: "pi" },
+};
+
+/** What a 403 the server gave no words for is told when run `runId`'s agent runs another tool than `name`'s command opens:
+ *  that tool, and its command. The server answers such a run as one that is missing, so it is read here, with the caller's
+ *  own token: undefined (the plain line) for a run or an agent that token may not read, and for any other cause. */
+async function otherTool({ cli, target, io, runId, name, flags, signal }) {
+  const read = async (path) => (await call(cli, target, io, "GET", path, undefined, { signal: AbortSignal.any([AbortSignal.timeout(READ_MS), ...(signal ? [signal] : [])]) }).catch(() => undefined))?.answer;
+  const agent = (await read(`/runs/${encodeURIComponent(runId)}`))?.agent_id;
+  if (typeof agent !== "string") return undefined;
+  const answer = await read(`/agents/${encodeURIComponent(agent)}`);
+  if (answer?.definition === null || typeof answer?.definition !== "object") return undefined;
+  const harness = harnessOf(answer);
+  const runs = Object.hasOwn(TERMINALS, harness) ? TERMINALS[harness] : undefined;
+  if (!runs || runs.command === name) return undefined;
+  return `This run's agent runs ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
+}
+
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
@@ -992,7 +1016,7 @@ export async function paneUp({ cli, target, io, runId, path, name, label, flags 
     if (refusal(status)) {
       // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
       await refused?.();
-      throw cli.fail(1, attachRefusal(status, message));
+      throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
     }
     if (Date.now() - readAt < READ_MS) {
       await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
