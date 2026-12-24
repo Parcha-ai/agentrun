@@ -13,7 +13,7 @@
 import { type Grade, markGradeRound, putGrade } from "../learn/promote.js";
 import type { RunPath } from "../learning-cost.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
-import { type Command, RunFinal, type RunRow, type Store } from "../store/store.js";
+import { type Command, RunFinal, RunKeyNeeded, type RunRow, type Store } from "../store/store.js";
 import { type EndData, type JobEndData, KINDS } from "./journal-kinds.js";
 import { commandRequest } from "./loop.js";
 import { newestRootEntryOf } from "./journal-reader.js";
@@ -180,7 +180,7 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents" | "
     });
     return { round, command: steer.id };
   } catch (error) {
-    if (error instanceof RunFinal) return null;
+    if (error instanceof RunFinal || error instanceof RunKeyNeeded) return null;
     throw error;
   }
 }

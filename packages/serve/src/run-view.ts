@@ -329,8 +329,8 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
     if (entry.kind === KINDS.end) park = undefined;
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
     else if (entry.kind === KINDS.raise && park) {
-      const named = (entry.data as { pause?: unknown } | undefined)?.pause;
-      if (named !== undefined && String(named) === park.id) park = undefined;
+      const { pause: named, lowers } = (entry.data ?? {}) as { pause?: unknown; lowers?: unknown };
+      if (lowers !== undefined || (named !== undefined && String(named) === park.id)) park = undefined;
     }
   }
   return park;
@@ -578,7 +578,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   return last?.kind === "waiting" ? { kind: "question", question: last.text ?? last.summary ?? "", asked_at: last.timestamp } : null;

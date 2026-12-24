@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -26,7 +27,7 @@ import (
 // as long as its Codex does, starting threads as it needs them while its uid's other tasks come and go, so its thread
 // headroom is 8192 (TestTheHostStartsThreadsAfterItsUidGrew), held to the hard RLIMIT_NPROC in force where that is
 // lower (TestTheThreadHeadroomIsHeldToTheHardLimit), and a thread loop stops near it (TestTheHostsThreadCapHolds).
-var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192"}
+var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192", "--hold-stops"}
 
 // The host's filter is the script filter with two changes, each behind its own flag: socketpair takes AF_UNIX
 // (--unix-pairs), and TIOCSTI and TIOCLINUX are refused on any descriptor (--group-leader-ok, whose program shares its
@@ -120,6 +121,56 @@ func startGroupLeader(t *testing.T, args ...string) (string, string, int) {
 		t.Fatal(err)
 	}
 	return stdout.String(), stderr.String(), code
+}
+
+// With --hold-stops the program outlives the stop signals a platform sends every process of a machine it stops, and
+// still ends on a SIGKILL. Without it, the first ends it: a script host is stopped as before.
+func TestHoldStopsKeepsTheProgramThroughAStop(t *testing.T) {
+	// Not this test binary: Go's runtime sets a signal mask of its own.
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skipf("no sleep: %v", err)
+	}
+	if sleep, err = filepath.EvalSymlinks(sleep); err != nil {
+		t.Fatal(err)
+	}
+	start := func(flags ...string) *exec.Cmd {
+		args := append(append([]string{"exec", "--parent", caller}, flags...), "--read", "/", "--", sleep, "60")
+		cmd := exec.Command(jailBinary(t), args...)
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cmd.Process.Kill() })
+		for by := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", cmd.Process.Pid)); exe == sleep {
+				return cmd
+			}
+			if time.Now().After(by) {
+				t.Fatal("the program did not start")
+			}
+		}
+	}
+	ended := func(cmd *exec.Cmd) syscall.Signal {
+		cmd.Wait()
+		return cmd.ProcessState.Sys().(syscall.WaitStatus).Signal()
+	}
+	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		cmd := start()
+		cmd.Process.Signal(s)
+		if got := ended(cmd); got != s {
+			t.Errorf("without --hold-stops, %v ended the program by %v; want %v", s, got, s)
+		}
+	}
+	held := start("--hold-stops")
+	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		held.Process.Signal(s)
+	}
+	time.Sleep(200 * time.Millisecond)
+	held.Process.Kill()
+	if got := ended(held); got != syscall.SIGKILL {
+		t.Errorf("with --hold-stops the program ended by %v; want it to outlive the stops and end by the SIGKILL", got)
+	}
 }
 
 // A process-group leader can't start a session of its own (setsid answers EPERM). The jail runs one only with

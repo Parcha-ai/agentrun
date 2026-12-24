@@ -303,7 +303,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     unarchiveRun: (id: string) => call<Run>("POST", `${run(id)}/unarchive`, { body: {} }),
     /** Raises an agentic run's spend cap (only a raise: above its current cap, else 422). A run paused at its cap goes on
      *  (`resumed`); an ended run is 409 not_continuable. */
-    raiseCap: (id: string, maxCostUsd: number) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd } }),
+    raiseCap: (id: string, maxCostUsd: number, afterMessageId?: string | null) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd, ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }),
     /** Grades an ended run's answer right or wrong (PUT /v2/runs/{id}/grade): a later grade replaces it. The answer says
      *  the feedback round it opened the run again on (`feedback`), if any. */
     gradeRun: (id: string, body: GradeBody) => call<GradeAnswer>("PUT", `${run(id)}/grade`, { body }),

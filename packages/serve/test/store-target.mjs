@@ -90,6 +90,23 @@ export async function freshSchema() {
 /** The tests running now, innermost last: a file's tests run one at a time, and a subtest runs inside its test. */
 const tests = [];
 
+/** On Postgres, the server a test starts opens a schema of its own (AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA, as the
+ *  server reads them with no launcher), dropped at the test's end; on SQLite, nothing: the server's data directory. */
+export async function serverStoreOnTarget() {
+  if (!onPostgres) return;
+  const schema = await freshSchema();
+  const before = [process.env.AGENTRUN_STORE_URL, process.env.AGENTRUN_STORE_SCHEMA];
+  process.env.AGENTRUN_STORE_URL = PG_URL;
+  process.env.AGENTRUN_STORE_SCHEMA = schema;
+  atTestEnd(async () => {
+    for (const [name, value] of [["AGENTRUN_STORE_URL", before[0]], ["AGENTRUN_STORE_SCHEMA", before[1]]]) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await dropSchema(schema);
+  });
+}
+
 /** How long a closed connection's backend may take to leave pg_stat_activity (the client ends its socket, the backend's
  *  exit follows it) before it counts as left open. */
 const LEFT_OPEN_WAIT_MS = 5_000;

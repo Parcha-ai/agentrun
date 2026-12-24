@@ -118,7 +118,7 @@ test("named replay recovers the original launch before reading newly handed valu
   };
   // The retry names a missing MCP server. A fresh launch would refuse it.
   const retry = { ...body, mcp_auth: { absent: { headers: { "x-fixture": marker + "retry" } } } };
-  const started = "67f1d0c5e2ffe968fbea47c9ec87dfdffcbfe170973689e673d20c98a8c70d45";
+  const started = "028575dd26907d082e426bb7975c32c362eae840b68eee6f2c3440d36776c090";
   const answer = await post(server, body, 202, started, { key });
   assert.equal(answer.run_id, runId);
   assert.deepEqual(answer.input, body.input);
@@ -151,7 +151,7 @@ test("named launch never echoes input containing a handed value", async (t) => {
   const server = await start();
   await server.store.mcp.put({ name: "fixture", url: "https://example.invalid/mcp", auth: "per_run", tools: [], sealed: null });
   const body = { input: { content: "Private " + headers["x-fixture"] }, run_id: runId, mcp_auth: { fixture: { headers } } };
-  const answer = await post(server, body, 202, "84fbc3a483ec339f89e9cafd073a8667857cd84ac3d0e35f08ebe59a64dc2b53");
+  const answer = await post(server, body, 202, "09691d832b9d6e29ba6ac40c91f34a256eec121bbfc611c6e7a2e179d9032bc9");
   assert.equal(answer.input, null);
   clean((await server.store.runs.launch(runId)).body);
 });
@@ -162,7 +162,7 @@ test("named start joins an existing pane without inserting the caller's input", 
   const server = await start();
   const revisionId = (await server.store.agents.get("calc")).currentRevision;
   await server.store.runs.create({ id: runId, agentId: "calc", revisionId, pane: true }, { body: { pane: "codex" } });
-  const answer = await post(server, { input: { content: "A different input." }, pane: "codex", max_cost_usd: 0.125 }, 200, "9c1a0ff59660056f3ea7923fd20b32a94419e087250e94ebe21a4c32091c9159");
+  const answer = await post(server, { input: { content: "A different input." }, pane: "codex", max_cost_usd: 0.125 }, 200, "997563c5cf0ef9dfa6a8ccfce9d9beb1a22ac3e1cf1cc07799ee250c84b2f0e9");
   assert.equal(answer.existing, true);
   assert.equal(answer.run_id, runId);
   // The test seeded the pane on a separate handle. The server inserts nothing.

@@ -31,7 +31,7 @@ import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evid
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
 import { AGENT_ATTACHES, AGENT_NAMED_PANES, TRIGGER_HOLDS, USAGE_CUTS, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, COMPUTER_OWED, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUN_ATTEMPTS_VERSION, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CapFenced, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, ExternalWorkspaceConflict, Fenced, FiringMoved, PaneLimit, PaneLive, PaneStopping, PANE_MAIN, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, RunKeyNeeded, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type LivePane, type AttemptFault, type Claim, type Command, type DeviceAdmission, type NewFiring, type FiringChange, type FiringHold, type FiringHooked, type FiringStart, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RootMarks, type RunBookings, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -75,7 +75,7 @@ import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -267,6 +267,7 @@ const COST_UNKNOWN = `cost_usd IS NULL AND cost_upper_bound = 0 AND state IN (${
  *  inserts at once could commit out of order, and a reader of the rows past the last id it handed on (the runner) would
  *  never see the lower one. */
 const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lockKey(tx, `commands:${runId}`);
+
 /** The runs a runner may claim, at the deadlines' clock `n` (fence.ts storeNow), read five times: queued; running with no runner (released) or
  *  its claim run out, once its backoff (an interrupted run's) has passed; parked, once no claim holds it (a run parks
  *  under its claim and is released a few seconds later), with its wake_at passed, an untaken stop or cancel, or an untaken command
@@ -2625,7 +2626,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, endedAt, epoch, receipt, firing, feedbackEpoch, turn } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, endedAt, epoch, receipt, firing, feedbackEpoch, turn, afterMessageId } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2643,6 +2644,9 @@ class SqliteStore implements Store, LeaseStore {
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
           const head = await readUsageHead(tx, runId);
+          await refuseMovedOn(tx, runId, afterMessageId);
+          // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
+          if (!launchSealed && JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent === "wait") throw new RunKeyNeeded();
           // Only the grading service supplies feedbackEpoch. Its steer continues the
           // graded turn, including its spend. A command body cannot opt into this path.
           if (feedbackEpoch !== undefined) {
@@ -4361,7 +4365,7 @@ class SqliteStore implements Store, LeaseStore {
     return readReceipt(this.#db, key, this.#now);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark }: CommandWrite = {}) {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark, afterMessageId }: CommandWrite = {}) {
     if (turnRaise && (kind !== "raise" || receipt)) throw new TurnConflict();
     const slot = turnRaise?.key ?? receipt;
     const result = await this.#db.transaction(async (tx) => {
@@ -4381,7 +4385,9 @@ class SqliteStore implements Store, LeaseStore {
         if (Number(newest?.id ?? 0) !== read.id) throw new CommandRaced(runId, read.kind);
       }
       if (kind === "raise") {
+        // The run row first: a turn's end holds it, not the commands lock, and may move the fence as it opens the run again.
         await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+        if (!turnRaise) await refuseMovedOn(tx, runId, (body as { after_message_id?: unknown } | null)?.after_message_id, true);
         const head = await readUsageHead(tx, runId);
         if (head?.turnBudgetV1 || turnRaise) {
           if (!head?.turnBudgetV1 || head.turnId !== turnRaise?.expectedTurnId ||
@@ -4392,6 +4398,11 @@ class SqliteStore implements Store, LeaseStore {
           const cut = await advanceUsageControl(tx, runId, head.turnId);
           receipt = { ...turnRaise.key, answer: turnRaise.acknowledge(cut) };
         }
+      }
+      if (afterMessageId !== undefined) {
+        // The run row first, as a raise takes it: a turn's end holds it, not the commands lock.
+        await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+        await refuseMovedOn(tx, runId, afterMessageId);
       }
       // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
       // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.

@@ -33,6 +33,8 @@ type policy struct {
 	// an unprivileged jail can't raise, the program gets that hard limit (which already bounds the uid) instead of a
 	// refusal.
 	threadsHardOK bool
+	// holdStops (--hold-stops): the program starts with the platform's stop signals blocked (holdStops).
+	holdStops bool
 }
 
 // The most each limit may be: a limit far above any script's need is no limit (and RLIMIT_CPU's seconds overflow the
@@ -92,6 +94,22 @@ func confine(p policy) ([]layer, error) {
 		}
 	}
 	return done, nil
+}
+
+// holdStops blocks SIGTERM, SIGINT and SIGHUP on this thread, which the exec that follows keeps. A platform that stops a
+// machine may signal every process in it, and a code-mode host ended by that takes the script it runs with it, though its
+// runner still has its drain to finish the turn. Codex blocks these for itself, not for the host it starts. The host still
+// ends with its caller: on the end of its stdin, and by its parent-death signal, a SIGKILL (dieWithCaller).
+func holdStops() error {
+	var set uint64
+	for _, s := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		set |= 1 << (uint(s) - 1)
+	}
+	// SIG_BLOCK is 0; the kernel's signal set is 8 bytes on both architectures.
+	if _, _, e := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, 0, uintptr(unsafe.Pointer(&set)), 0, 8, 0, 0); e != 0 {
+		return fmt.Errorf("rt_sigprocmask: %w", e)
+	}
+	return nil
 }
 
 // refuseRoot runs the program only as one plain uid and gid, neither root's: RLIMIT_NPROC does not hold for uid 0, root

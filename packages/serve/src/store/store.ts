@@ -8,6 +8,7 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import { ApiError } from "../errors.js";
 import type { CommandReceipt, MutationKey, MutationResult } from "./mutation-receipt.js";
 import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -555,6 +556,8 @@ export interface CommandWrite extends LaunchSealedWrite {
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
   readonly wakesParked?: true;
   readonly after?: CommandAfter | readonly CommandAfter[];
+  /** What a message names as `after_message_id` (lastMessageId), checked in the write (CapFenced). */
+  readonly afterMessageId?: string | null;
 }
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.
@@ -1663,7 +1666,7 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -2932,6 +2935,25 @@ export interface StoreSchemaState {
   readonly runnerFloor: number | null;
   /** The version this build knows (its newest migration on Postgres, SCHEMA_VERSION on SQLite). */
   readonly known: number;
+}
+
+/** A raise or a message whose `after_message_id` is not the run's newest message (lastMessageId), or a raise without it
+ *  once a message lowered the run's cap: the run has gone on since its sender read it. Nothing is written. */
+export class CapFenced extends ApiError {
+  constructor() { super("raise_superseded", "The run has taken a message since the one after_message_id names (read the run's after_message_id again). Once a message lowered a run's cap, a raise must name it. Nothing was written."); }
+}
+
+/** A reopen that hands no launch secrets, of a run that asked to wait on a spent key: its end erased its caller's key, so
+ *  the turn would run on the server's. Nothing is written. */
+export class RunKeyNeeded extends Error {
+  constructor() { super("This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn."); }
+}
+
+/** The run's `after_message_id`: the id of its newest message (its newest row that names one, a steer or the deny a
+ *  message declined an approval with, and was not refused), and null while the start alone has opened its turns. */
+export function lastMessageId(commands: readonly { readonly kind: string; readonly body: unknown; readonly refused?: string | null }[]): string | null {
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny") && !command.refused && typeof (command.body as { message_id?: unknown } | null)?.message_id === "string");
+  return (row?.body as { message_id: string } | undefined)?.message_id ?? null;
 }
 
 /** A command written on the newest command of its kind its writer read (CommandWrite `after`), when another of that kind

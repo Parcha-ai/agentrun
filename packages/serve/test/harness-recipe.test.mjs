@@ -2184,3 +2184,34 @@ test("the bundled Antigravity recipe loads on MCP over http with the unadvertise
   assert.equal(recipe.quirks.mcpHttp, "unadvertised");
   assert.equal(recipe.ownTools, "refused");
 });
+
+test("an ACP agent on a spent key leaves the run waiting, and the next message's key completes the same run", { skip: linux, timeout: 240_000 }, async (t) => {
+  const { startFauxGateway } = await import("./fixtures/faux-gateway.mjs");
+  const state = { refusal: { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" } };
+  const gateway = await startFauxGateway({ text: "Answered.", refuse: () => state.refusal });
+  t.after(() => gateway.close());
+  const { data, file } = await installed(t, recipeOf());
+  await noteChecked(data, file);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_API_KEY: "fake-test-key" }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
+  const server = await serve(t, { data, faux: undefined, harnessRecipes: [file] });
+  const made = await server.api("POST", "/agents", agent("spender", { harness: "model-agent", model: MODEL, max_cost_usd: 5 }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const key = (n) => `not-a-secret-${"acp-spent-key"}-${n}`;
+  const started = await server.api("POST", "/agents/spender/runs", { input: { content: "Remember the word heron." }, model_key: key(1), on_model_key_spent: "wait" });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal(started.body.on_model_key_spent, "wait");
+  const runId = started.body.run_id;
+  const posts = () => gateway.requests.filter((request) => request.method === "POST");
+  await follow(server.api, runId, ["completed", "failed", "input_required"], { deadlineMs: 150_000 });
+  const waiting = (await server.api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([waiting.status, waiting.state, waiting.pending?.kind], ["input_required", "idle", "model_key_spent"], JSON.stringify(waiting));
+  const asked = posts().length;
+  state.refusal = undefined;
+  assert.equal((await server.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: key(2) })).status, 202);
+  await follow(server.api, runId, ["completed", "failed", "input_required"], { deadlineMs: 150_000, done: (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")) });
+  const done = (await server.api("GET", `/runs/${runId}`)).body;
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  const next = posts()[asked];
+  assert.equal(next.headers.authorization ?? `Bearer ${next.headers["x-api-key"]}`, `Bearer ${key(2)}`);
+  assert.match(next.raw, /heron/, "the conversation is kept");
+});

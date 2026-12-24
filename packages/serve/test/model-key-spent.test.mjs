@@ -1,0 +1,543 @@
+// A run started with on_model_key_spent "wait" does not end when the model gateway refuses its own key for a spent budget:
+// its turn ends, the run waits (input_required, idle, pending kind model_key_spent) and the next message, with its new key,
+// continues the same run. Without the option, and for every other refusal, the run ends as before. The gateway is a loopback
+// stand-in (fixtures/faux-gateway.mjs) refusing in LiteLLM's words.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
+import { attachMessage } from "../dist/runner/codex-run-front.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
+import { StoreBusy } from "../dist/store/store.js";
+import { entriesOf } from "./learn-support.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
+import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { hookServer, until } from "./trigger-support.mjs";
+import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
+import { sandboxForClaim } from "./workspace-fake-processes.mjs";
+const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
+const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
+const KEY_ONE = `not-a-secret-${"spent-key-one"}-5c1e`;
+const KEY_TWO = `not-a-secret-${"spent-key-two"}-7a90`;
+const SPENT = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
+const BLOCKED = { status: 401, type: "auth_error", message: "Authentication Error, Team=team-a is blocked. Update via `/team/unblock` if your admin." };
+/** A server that holds a model key of its own, and whether a request went out on it. */
+const OWN_KEY = { env: { AGENT_MODEL_API_KEY: "not-a-secret" } };
+const onOwnKey = (post) => [post.headers.authorization, post.headers["x-api-key"]].some((sent) => sent === OWN_KEY.env.AGENT_MODEL_API_KEY || sent === `Bearer ${OWN_KEY.env.AGENT_MODEL_API_KEY}`);
+const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
+/** A stand-in Docker (fixtures/fake-docker.mjs) on PATH, so an agent may name a sandbox computer. */
+async function fakeDocker(t) {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "spent-key-docker-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const [bin, state] = [join(dir, "bin"), join(dir, "state")];
+  await mkdir(bin);
+  await mkdir(state);
+  await writeFile(join(bin, "docker"), `#!/bin/sh\nexport FAKE_DOCKER_STATE='${state}'\nexec '${process.execPath}' '${new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname}' "$@"\n`);
+  await chmod(join(bin, "docker"), 0o755);
+  withEnv(t, { PATH: `${bin}:${process.env.PATH}`, FAKE_DOCKER_STATE: state, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW"]);
+}
+
+/** A server behind a gateway whose refusal the test turns on and off, and one agent of `harness`. */
+async function behindGateway(t, harness, { gateway = {}, definition = {}, server: options = {}, env = {} } = {}) {
+  await serverStoreOnTarget();
+  // A server on Postgres takes itself to serve others, and offers opencode only where it is named.
+  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode" }, ["AGENTRUN_SERVE_HARNESSES"]);
+  const state = { refusal: undefined };
+  const gw = await startFauxGateway({ text: "Answered.", refuse: () => state.refusal, ...gateway });
+  t.after(() => gw.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2", ...env }, NAMES);
+  const server = await serve(t, { faux: undefined, ...options });
+  const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: 5, ...definition }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const posts = () => gw.requests.filter((request) => request.method === "POST");
+  const start = async (extra = {}) => {
+    const started = await server.api("POST", "/agents/spender/runs", { input: { content: "Remember the word heron." }, model_key: KEY_ONE, ...extra });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    return started.body.run_id;
+  };
+  const settle = async (runId, done) => {
+    await follow(server.api, runId, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 150_000, ...(done ? { done } : {}) });
+    return (await server.api("GET", `/runs/${runId}`)).body;
+  };
+  return { ...server, gw, state, posts, start, settle };
+}
+
+for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
+  test(`${harness}: a spent key leaves the run waiting, asked once and costing nothing, and the next message's key completes the same run`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    const at = await behindGateway(t, harness);
+    at.state.refusal = SPENT;
+    const runId = await at.start({ on_model_key_spent: "wait" });
+    const waiting = await at.settle(runId);
+    assert.deepEqual([waiting.status, waiting.state, waiting.pending?.kind], ["input_required", "idle", "model_key_spent"], JSON.stringify(waiting));
+    assert.match(waiting.pending.said, /Budget has been exceeded/);
+    assert.ok(!Number.isNaN(Date.parse(waiting.pending.at)), "at is a time");
+    assert.ok(!JSON.stringify(waiting).includes(KEY_ONE), "no key in the read");
+    assert.equal(waiting.error ?? null, null);
+    assert.equal(waiting.cost?.usd ?? 0, 0, "the refused request cost nothing");
+    const asked = at.posts().length;
+    assert.equal(asked, 1, "the refused request is not asked again");
+    at.state.refusal = undefined;
+    const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+    assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+    const later = at.posts().slice(asked);
+    assert.equal(later[0].headers.authorization ?? `Bearer ${later[0].headers["x-api-key"]}`, `Bearer ${KEY_TWO}`);
+    assert.match(later[0].raw, /heron/, "the conversation is kept");
+  });
+}
+
+test("a run waiting on a spent key never goes on on the server's own key: a message brings the next one", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", OWN_KEY);
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  at.state.refusal = undefined;
+  const rows = (await at.store.commands(runId, 0)).length;
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+  assert.equal(refused.body.error?.code, "model_key_required", JSON.stringify(refused.body));
+  assert.equal((await at.store.commands(runId, 0)).length, rows, "nothing is written");
+  assert.deepEqual([(await at.settle(runId)).pending?.kind, at.posts().length], ["model_key_spent", 1], "it keeps waiting");
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  await at.settle(runId, () => at.posts().length === 2);
+  assert.ok(!at.posts().some(onOwnKey), "never the server's own");
+});
+
+/** A webhook trigger of conversations on agent `spender` of `server`, and how to send its thread one event: the firing once
+ *  it is no longer due. */
+async function conversationOf(server) {
+  const created = await server.api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "spender", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: secret } = created.body;
+  const event = async (at, text) => {
+    const body = JSON.stringify({ conversation: "T01:C02:1", text });
+    const [msg, stamp] = [`msg_${randomBytes(8).toString("hex")}`, Math.floor(Date.now() / 1000)];
+    const res = await fetch(`${at.baseUrl}/hooks/${id}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": msg, "webhook-timestamp": String(stamp), "webhook-signature": new Webhook(secret).sign(msg, new Date(stamp * 1000), body) }, body });
+    const { key } = await res.json();
+    return until(async () => {
+      const firing = (await at.api("GET", `/triggers/${id}/firings/${key}`)).body;
+      return firing.status !== "due" && firing;
+    }, 30_000, "the firing settled");
+  };
+  return { event };
+}
+
+// The doors besides POST /messages that open a run again, on a server that holds a key of its own.
+const NEEDS_KEY = /spends only its caller's model keys/;
+
+for (const wait of [true, false]) {
+  test(`a grade's feedback round, the run started ${wait ? "to wait: the grade is kept and no round opens" : "without the option: the round opens as before"}`, { timeout: 200_000 }, async (t) => {
+    const at = await behindGateway(t, "pi", { ...OWN_KEY, definition: { learning: { draft_after: 1, serve_after: 1 } } });
+    const runId = await at.start(wait ? { on_model_key_spent: "wait" } : {});
+    await at.settle(runId);
+    await follow(at.api, runId, ["completed"], { done: async () => (await at.api("GET", `/runs/${runId}`)).body.learning?.state === "merged" });
+    const before = (await at.store.commands(runId, 0)).length;
+    const asked = at.posts().length;
+    const graded = await at.api("PUT", `/runs/${runId}/grade`, { correct: false, label: "Review: the word was egret." });
+    assert.equal(graded.status, 200, JSON.stringify(graded.body));
+    assert.equal(graded.body.correct, false, "the grade is kept");
+    if (!wait) {
+      assert.equal(graded.body.feedback, "correction", JSON.stringify(graded.body));
+      assert.equal((await at.store.commands(runId, 0)).length, before + 1);
+      return;
+    }
+    assert.equal(graded.body.feedback, null, JSON.stringify(graded.body));
+    assert.equal((await at.store.commands(runId, 0)).length, before, "no round is written");
+    assert.equal((await at.api("GET", `/runs/${runId}`)).body.status, "completed");
+    assert.equal(at.posts().length, asked, "nothing is asked, on any key");
+    assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on." })).body.error?.code, "model_key_required", "the run still waits for its caller's key");
+  });
+}
+
+test("a completed run started to wait takes no message without a model_key: 422 before anything is written", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", OWN_KEY);
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  const before = (await at.store.commands(runId, 0)).length;
+  const run = await at.store.runs.get(runId);
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+  assert.deepEqual([refused.status, refused.body.error?.code], [422, "model_key_required"], JSON.stringify(refused.body));
+  assert.equal((await at.store.commands(runId, 0)).length, before, "no command row");
+  assert.deepEqual(await at.store.runs.get(runId), run, "the run is not reopened");
+  assert.equal(at.posts().length, 1);
+});
+
+test("an attached client's message never opens a run started to wait on the server's key", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", OWN_KEY);
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  const before = (await at.store.commands(runId, 0)).length;
+  await assert.rejects(attachMessage(at.store, at.sealKey, runId, "Go on.", "tui-1", async () => {}, undefined, at.data), (error) => error.code === "model_key_required" && NEEDS_KEY.test(error.message));
+  assert.equal((await at.store.commands(runId, 0)).length, before, "nothing is written");
+  assert.deepEqual([(await at.api("GET", `/runs/${runId}`)).body.status, at.posts().length], ["completed", 1]);
+});
+
+test("a conversation trigger's next event never opens a run started to wait on the server's key: skipped once, in words", { timeout: 200_000 }, async (t) => {
+  let api;
+  const signing = mintSecret();
+  const hook = await hookServer(t, async (res, sent) => {
+    const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 1, model_key: KEY_ONE, on_model_key_spent: "wait", trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+    res.writeHead(run.status < 300 ? 202 : 500, { "content-type": "application/json" }).end("{}");
+  });
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const dir = await scratch(t);
+  const data = join(dir, "agents");
+  // The host starts the conversation's run; the server then serves without its hook and delivers the next event itself.
+  const at = await behindGateway(t, "pi", { ...OWN_KEY, server: { data, launchHook: { url: hook.url, secret: signing } } });
+  api = at.api;
+  const { event } = await conversationOf(at);
+  const opened = await event(at, "First.");
+  assert.equal(opened.status, "started", JSON.stringify(opened));
+  await at.settle(opened.run_id);
+  await at.close();
+  const next = await serve(t, { data, faux: undefined });
+  const before = (await next.store.commands(opened.run_id, 0)).length;
+  const fired = await event(next, "Second.");
+  assert.equal(fired.status, "skipped", JSON.stringify(fired));
+  assert.match(fired.reason, NEEDS_KEY);
+  assert.equal((await next.store.commands(opened.run_id, 0)).length, before, "nothing is written");
+  assert.deepEqual([(await next.api("GET", `/runs/${opened.run_id}`)).body.status, at.posts().length], ["completed", 1]);
+});
+
+test("a run started to wait asks its person: the answer brings no model_key and goes on on the key the run holds", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", { ...OWN_KEY, definition: { tools: ["ask_person"] }, gateway: { call: () => (at.posts().length === 1 ? { name: "ask_person", input: { question: "Which bird?" } } : undefined) } });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const asking = await at.settle(runId);
+  assert.deepEqual([asking.status, asking.state], ["input_required", "waiting"], JSON.stringify(asking));
+  const answered = await at.api("POST", `/runs/${runId}/messages`, { content: "A heron." });
+  assert.equal(answered.status, 202, JSON.stringify(answered.body));
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  assert.ok(at.posts().length === 2 && at.posts().every((post) => post.headers.authorization === `Bearer ${KEY_ONE}`), "the run's own key, both turns");
+});
+
+for (const [on, env, asked] of [["a run started to wait", OWN_KEY.env, { on_model_key_spent: "wait" }], ["a server with no key of its own", {}, {}]]) {
+  test(`a host's own delivery of a conversation's event without a model_key is still 422 on ${on}`, { timeout: 200_000 }, async (t) => {
+    let api, hand;
+    const signing = mintSecret();
+    const hook = await hookServer(t, async (res, sent) => {
+      let ok = true;
+      if (sent.kind === "message") hand = sent;
+      else ok = (await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 1, model_key: KEY_ONE, ...asked, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } })).status < 300;
+      res.writeHead(ok ? 202 : 500, { "content-type": "application/json" }).end("{}");
+    });
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+    const at = await behindGateway(t, "pi", { env, server: { launchHook: { url: hook.url, secret: signing } } });
+    api = at.api;
+    const { event } = await conversationOf(at);
+    const opened = await event(at, "First.");
+    assert.equal(opened.status, "started", JSON.stringify(opened));
+    await at.settle(opened.run_id);
+    const sent = await event(at, "Second.");
+    assert.equal(sent.status, "sent", JSON.stringify(sent));
+    const before = (await at.store.commands(opened.run_id, 0)).length;
+    const delivered = await api("POST", `/runs/${opened.run_id}/messages`, { content: hand.input.content, trigger_firing: { trigger_id: hand.trigger_id, firing_id: hand.firing_id } });
+    assert.deepEqual([delivered.status, delivered.body.error?.code], [422, "model_key_required"], JSON.stringify(delivered.body));
+    assert.equal((await at.store.commands(opened.run_id, 0)).length, before, "nothing is written");
+    assert.equal(at.posts().length, 1);
+  });
+}
+
+test("a learning agent's spent-key wait asks nothing more and learns nothing of the unfinished job", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi", { definition: { learning: { draft_after: 1, serve_after: 1 } } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.deepEqual([waiting.status, waiting.pending?.kind], ["input_required", "model_key_spent"], JSON.stringify(waiting));
+  assert.equal(at.posts().length, 1, "no end-of-run turn is asked with the spent key");
+  assert.equal(waiting.learning?.state, "seeded", "nothing is learned of a job not finished");
+  const endings = async () => (await entriesOf(at, runId, ["agentrun.end-of-run.job", "agentrun.end-of-run.turn"])).map((entry) => entry.kind);
+  assert.deepEqual(await endings(), [], "no job end is kept and no end-of-run turn is asked");
+
+  at.state.refusal = undefined;
+  const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  const atEnd = await endings();
+  assert.equal(atEnd.filter((kind) => kind === "agentrun.end-of-run.job").length, 1, "the job's one end is its real one");
+  assert.equal(done.learning?.state, "merged", `the run learns at its real end: ${JSON.stringify(done.learning)}`);
+});
+
+test("a finished step is kept and not run again, on a new computer, and the second part is booked beside the first", { timeout: 200_000 }, async (t) => {
+  await fakeDocker(t);
+  let computer = sandboxForClaim();
+  const at = await behindGateway(t, "pi", {
+    definition: { tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } },
+    server: { computerForClaim: (...args) => computer.forClaim(...args) },
+    gateway: { call: () => ({ 1: { name: "bash", input: { command: "echo step-one; printf 'kept-%s' words > made.txt" } }, 3: { name: "bash", input: { command: "cat made.txt" } } })[at.posts().length], refuse: () => (at.posts().length > 1 ? at.state.refusal : undefined) },
+  });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.equal(waiting.pending?.kind, "model_key_spent", JSON.stringify(waiting));
+  assert.ok(waiting.cost.usd > 0, "the answered request is booked");
+  for (let tries = 0; computer.released() < computer.made.length && tries < 200; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual([computer.made.length, computer.released()], [1, 1], "the computer is let go while the run waits");
+  // The computer the first part ran on is gone.
+  computer = sandboxForClaim();
+  at.state.refusal = undefined;
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(runId, () => at.posts().length === 4);
+  assert.equal(done.status, "completed", JSON.stringify(done));
+  assert.match(at.posts()[2].raw, /step-one/, "the finished step and its result are in the conversation");
+  assert.match(at.posts()[3].raw, /kept-words/, "a file written before the wait is on the new computer: the folder was saved before the old one was let go");
+  const rows = (await at.api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 2, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
+  assert.ok(Math.abs(done.cost.usd - 3 * waiting.cost.usd) < 1e-9, `two requests' cost more, not the first part again: ${waiting.cost.usd} then ${done.cost.usd}`);
+});
+
+test("a second refusal waits again; a blocked team counts; a stop and a cancel still work on a waiting run", { timeout: 200_000 }, async (t) => {
+  const hook = await receiver(t);
+  const at = await behindGateway(t, "pi", { server: PRIVATE_OK });
+  assert.equal((await at.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+  const told = () => ofType(hook.got, "run.needs_input").map((request) => JSON.parse(request.body).data.pending?.kind);
+  at.state.refusal = BLOCKED;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const first = await at.settle(runId);
+  assert.equal(first.pending?.kind, "model_key_spent");
+  assert.ok(first.pending.said.includes("Team=team-a is blocked"), "the gateway's words, the team they name among them");
+  for (const path of ["/runs", "/agents/spender/runs"]) {
+    const listed = (await at.api("GET", path)).body.runs.find((run) => run.run_id === runId);
+    assert.deepEqual([listed.status, listed.pending?.kind], ["input_required", "model_key_spent"], `${path}: ${JSON.stringify(listed)}`);
+  }
+  assert.deepEqual((await at.api("GET", "/runs?status=working&view=light")).body.working, [], "a waiting run is not working");
+  const usage = (await at.api("GET", `/runs/${runId}/usage`)).body;
+  assert.ok(Array.isArray(usage.lines) && !Number.isNaN(Date.parse(usage.ended_at)) && usage.reason === null, JSON.stringify(usage));
+  await hook.when(() => told().length === 1);
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const again = await at.settle(runId, () => at.posts().length === 2);
+  assert.equal(again.pending?.kind, "model_key_spent", JSON.stringify(again));
+  await hook.when(() => told().length === 2);
+  assert.deepEqual(told(), ["model_key_spent", "model_key_spent"], "each wait is told once, never as a person's stop");
+  // A stop of a run that is already stopped writes nothing: it goes on waiting, and takes no request.
+  const stopped = await at.api("POST", `/runs/${runId}/stop`, {});
+  assert.ok(stopped.status < 300, JSON.stringify(stopped.body));
+  assert.equal((await at.api("GET", `/runs/${runId}`)).body.status, "input_required");
+  assert.equal(at.posts().length, 2);
+  const cancelled = await at.api("POST", `/runs/${runId}/cancel`, {});
+  assert.ok(cancelled.status < 300, JSON.stringify(cancelled.body));
+  await follow(at.api, runId, ["cancelled"], { deadlineMs: 60_000 });
+});
+
+test("unchanged: without the option a spent key fails the run; with it, an upstream 402, a rate limit's words and a revoked key still fail it", { timeout: 300_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = SPENT;
+  for (const extra of [{}, { on_model_key_spent: "fail" }]) {
+    const run = await at.settle(await at.start(extra));
+    assert.deepEqual([run.status, run.pending], ["failed", null], JSON.stringify(run));
+  }
+  for (const refusal of [{ status: 402, message: "Insufficient credits. Add more to continue." }, { status: 401, type: "auth_error", message: "Authentication Error, Invalid proxy server token passed." }]) {
+    at.state.refusal = refusal;
+    const run = await at.settle(await at.start({ on_model_key_spent: "wait" }));
+    assert.deepEqual([run.status, run.pending], ["failed", null], JSON.stringify(run));
+  }
+});
+
+test("a waiting run is ended, never parked: a cap raise is refused and nothing is stored", { timeout: 200_000 }, async (t) => {
+  const at = await behindGateway(t, "pi");
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.deepEqual([waiting.status, waiting.state, waiting.cost.cap_usd], ["input_required", "idle", 5], JSON.stringify(waiting));
+  const raised = await at.api("PATCH", `/runs/${runId}`, { max_cost_usd: 8 });
+  assert.equal(raised.status, 409, JSON.stringify(raised.body));
+  at.state.refusal = undefined;
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(runId, (rows) => rows.some((row) => JSON.stringify(row).includes("Answered.")));
+  assert.deepEqual([done.status, done.cost.cap_usd], ["completed", 5], "the refused raise applied nothing");
+});
+
+test("a harness that says its turn completed although the turn's own request was refused still waits", { timeout: 400_000, skip: noSetpriv }, async (t) => {
+  // Claude Code as it is, but saying "completed" of every turn.
+  const dir = await mkdtemp(join(tmpdir(), "says-completed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const table = join(dir, "table.mjs");
+  const said = join(dir, "said.txt");
+  await writeFile(table, `const SAID = ${JSON.stringify(said)};
+export const entries = (builtins) => ({ "claude-agent": { adapter: async (...given) => {
+    const adapter = await builtins["claude-agent"].adapter(...given);
+    return { ...adapter, open: async (...opened) => {
+      const session = await adapter.open(...opened);
+      const turnEnd = session.turnEnd.bind(session);
+      session.turnEnd = async () => {
+        const end = await turnEnd();
+        await (await import("node:fs/promises")).appendFile(SAID, end.status + "\\n");
+        return { status: "completed" };
+      };
+      return session;
+    } };
+  } } });
+`);
+  const at = await behindGateway(t, "claude-agent", { server: { harnessTable: table } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.equal(await readFile(said, "utf8"), "failed\n", "the loop asked the wrapped turnEnd, over a turn that had failed");
+  assert.deepEqual([waiting.status, waiting.pending?.kind, at.posts().length], ["input_required", "model_key_spent", 1], JSON.stringify(waiting));
+});
+
+test("while a runner that would fail a waiting run is there, a start that asks to wait is 503 and nothing is written", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await behindGateway(t, "pi", { server: { runner: false } });
+  const runner = { runner: "runner-old", incarnation: "i-old", refused: null, slots: 4 };
+  const start = (extra) => api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, ...extra });
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1399" });
+  const refused = await start({ on_model_key_spent: "wait" });
+  assert.deepEqual([refused.status, refused.body.error?.code], [503, "unavailable"], JSON.stringify(refused.body));
+  assert.deepEqual((await api("GET", "/agents/spender/runs")).body.runs, [], "nothing was written");
+  assert.equal((await start({})).status, 202, "a start that does not ask is taken");
+  await store.runners.put({ ...runner, version: "0.1.0-beta.1400" });
+  assert.equal((await start({ on_model_key_spent: "wait" })).status, 202);
+});
+
+test("a waiting run opened by a raise, a resume or a new runner sends nothing on the server's own key", { timeout: 200_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const at = await behindGateway(t, "pi", { env: OWN_KEY.env, gateway: { wait: () => held } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  for (let tries = 0; at.posts().length < 1 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+  // A message taken while the refused request is in flight: it asks on the run's own key, and the run waits again.
+  assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Also this." })).status, 202);
+  release();
+  await at.settle(runId);
+  const waits = async (api) => (await api("GET", `/runs/${runId}`)).body.pending?.kind;
+  assert.equal(await waits(at.api), "model_key_spent");
+  const asked = at.posts().length;
+  assert.equal((await at.api("PATCH", `/runs/${runId}`, { max_cost_usd: 8 })).status, 409);
+  assert.ok((await at.api("POST", `/runs/${runId}/resume`, {})).status >= 400);
+  // Another runner, on the restarted server: it claims nothing of a waiting run.
+  await at.stop();
+  const again = await serve(t, { faux: undefined, data: at.data });
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  assert.deepEqual([await waits(again.api), at.posts().length], ["model_key_spent", asked]);
+  const refused = await again.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
+  assert.equal(refused.body.error?.code, "model_key_required", JSON.stringify(refused.body));
+  assert.ok(!at.posts().some(onOwnKey), "never the server's key");
+});
+
+test("on_model_key_spent is \"wait\" or \"fail\", and capabilities say it is served", async (t) => {
+  const at = await behindGateway(t, "pi");
+  const refused = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "retry" });
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "on_model_key_spent"], JSON.stringify(refused.body));
+  assert.equal((await at.api("GET", "/capabilities")).body.features.model_key_spent_wait, true);
+  // The start's answer and the run read say whether the run took it.
+  const took = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "wait" });
+  assert.equal(took.body.on_model_key_spent, "wait", JSON.stringify(took.body));
+  assert.equal((await at.api("GET", `/runs/${took.body.run_id}`)).body.on_model_key_spent, "wait");
+  const not = await at.api("POST", "/agents/spender/runs", { input: { content: "Hi" }, model_key: KEY_ONE, on_model_key_spent: "fail" });
+  assert.deepEqual([not.status, not.body.on_model_key_spent ?? null], [202, null], JSON.stringify(not.body));
+});
+
+for (const verb of ["stop", "cancel"]) {
+  test(`a person's ${verb} that lands with the refusal wins`, { timeout: 200_000 }, async (t) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const at = await behindGateway(t, "pi", { gateway: { wait: () => held } });
+    at.state.refusal = SPENT;
+    const runId = await at.start({ on_model_key_spent: "wait" });
+    for (let tries = 0; at.posts().length < 1 && tries < 600; tries++) await new Promise((resolve) => setTimeout(resolve, 100));
+    const answered = await at.api("POST", `/runs/${runId}/${verb}`, {});
+    assert.ok(answered.status < 300, JSON.stringify(answered.body));
+    release();
+    const run = await at.settle(runId);
+    assert.deepEqual([run.status, run.pending?.kind ?? null], verb === "stop" ? ["input_required", "stopped"] : ["cancelled", null], JSON.stringify(run));
+  });
+}
+
+test("a claim lost after the refusal asks again, and with room on the key the run goes on without running a finished step twice", { timeout: 200_000 }, async (t) => {
+  await fakeDocker(t);
+  const computer = sandboxForClaim();
+  let refused = false;
+  let lost = false;
+  const at = await behindGateway(t, "pi", {
+    definition: { tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } },
+    server: {
+      computerForClaim: (...args) => computer.forClaim(...args),
+      // The first journal commit after the refusal finds the store busy: the claim is handed back with no end written.
+      failJournalCommit: () => (refused && !lost ? ((lost = true), new StoreBusy("a test's fault")) : undefined),
+    },
+    gateway: {
+      call: () => (at.posts().length === 1 ? { name: "bash", input: { command: "echo step-one" } } : undefined),
+      refuse: () => (at.posts().length === 2 ? ((refused = true), SPENT) : undefined),
+    },
+  });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const done = await at.settle(runId);
+  assert.ok(lost, "the fault fired");
+  assert.deepEqual([done.status, done.pending], ["completed", null], JSON.stringify(done));
+  assert.equal(at.posts().length, 3, "the refused request is the one asked again");
+  const rows = (await at.api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 1, JSON.stringify(rows.map((row) => [row.kind, row.tool])));
+});
+
+/** A paid fal job sent behind the gateway, its result not ready: the run's next model request meets a spent key.
+ *  `charge`: what the submit says it charged the key, none for a job whose cost is not known. */
+async function paidJobAndSpentKey(t, charge) {
+  mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  const fal = { ready: false, submits: 0, reads: [] };
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname } = new URL(url instanceof Request ? url.url : url);
+    if (!pathname.includes("/fal-")) return original(url, init);
+    if (pathname.endsWith("/fal-models")) return Response.json({ models: [{ id: "demo/edit" }] });
+    if (pathname.endsWith("/fal-submit/demo/edit")) {
+      fal.submits += 1;
+      return Response.json({ request_id: "request-1" }, { headers: charge === undefined ? {} : { "x-litellm-response-cost": String(charge) } });
+    }
+    if (pathname.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+    if (!pathname.endsWith("/requests/request-1")) return new Response(null, { status: 404 });
+    fal.reads.push(new Headers(init?.headers).get("authorization"));
+    return fal.ready ? Response.json({ text: "the job's answer" }) : Response.json({ status: "IN_PROGRESS" }, { status: 202 });
+  });
+  const calls = [{ name: "fal", input: { model: "demo/edit", input: { prompt: "first" } } }, undefined, { name: "fal", input: { model: "demo/edit", request_id: "request-1" } }];
+  const state = { refusal: undefined };
+  let at;
+  at = await behindGateway(t, "pi", { definition: { tools: ["fal"], tool_settings: { fal: { models: ["demo/edit"] } } }, env: charge === undefined ? {} : { AGENT_FAL_PRICES: JSON.stringify({ "demo/edit": 0.125 }) },
+    gateway: { call: () => calls[at.posts().length - 1], refuse: () => (at.posts().length === 2 ? SPENT : undefined) } });
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  const waiting = await at.settle(runId);
+  assert.deepEqual([waiting.pending?.kind, fal.submits], ["model_key_spent", 1], JSON.stringify(waiting));
+  return { at, fal, runId, waiting };
+}
+
+const falLines = async (api, runId) => (await api("GET", `/runs/${runId}/usage`)).body.lines.filter((line) => line.meter === "tools").map((line) => [line.quantity, line.usd]);
+
+for (const restarted of [false, true]) {
+  test(`a paid fal job due when the key is spent: booked once, collected by its id under the new key, not bought again${restarted ? ", over a restart" : ""}`, { timeout: 200_000 }, async (t) => {
+    const { at, fal, runId, waiting } = await paidJobAndSpentKey(t, 0.1);
+    assert.deepEqual(await falLines(at.api, runId), [[1, 0.1]]);
+    let api = at.api;
+    if (restarted) {
+      await at.stop();
+      api = (await serve(t, { faux: undefined, data: at.data })).api;
+    }
+    fal.ready = true;
+    const send = (max_cost_usd) => api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO, max_cost_usd });
+    assert.equal((await send(waiting.cost.usd - 0.01)).status, 422, "no cap under what is booked");
+    const sent = await send(waiting.cost.usd + 1);
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await follow(api, runId, ["completed", "failed"], { deadlineMs: 150_000, done: () => at.posts().length === 4 });
+    assert.match(at.posts()[3].raw, /the job's answer/, "the model has the result");
+    assert.equal(fal.submits, 1, "not bought again");
+    assert.equal(fal.reads.at(-1), `Bearer ${KEY_TWO}`);
+    assert.deepEqual(await falLines(api, runId), [[1, 0.1]], "booked once");
+  });
+}
+
+test("a paid fal job of unknown cost, due when the key is spent: the cost never reads as $0 and no lower cap is taken", { timeout: 200_000 }, async (t) => {
+  const { at, waiting, runId } = await paidJobAndSpentKey(t, undefined);
+  assert.ok(waiting.cost.unknown || waiting.cost.unpriced || waiting.cost.usd === null, JSON.stringify(waiting.cost));
+  const rows = (await at.store.commands(runId, 0)).length;
+  const refused = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO, max_cost_usd: 4 });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal((await at.store.commands(runId, 0)).length, rows);
+});

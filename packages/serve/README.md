@@ -2689,6 +2689,31 @@ Custody, as for a per_run MCP server's `mcp_auth`:
   keeps failing, the message waits untaken and is delivered again, never run on the key held before it or the
   server's. A stop or cancel sent after it still reaches the run. A message without one keeps the key the run holds.
 
+**Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
+refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
+turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
+and `at`). The refused request costs nothing and is not asked again. A message with a new `model_key` starts the next
+turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
+in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
+on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
+if that last save fails. A cancel ends the waiting run; a stop changes nothing, as on any stopped run. The default, `fail`,
+fails the run, as does every other refusal: a provider's 402 or rate limit, a revoked key, the run's own cap. It acts
+on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media
+program, a backend SDK run and cursor fail as before. Such a run spends only its caller's keys, a completed one too: a
+message that opens a turn without `model_key` is 422 `model_key_required`, nothing written. A run that took the option reads `on_model_key_spent: "wait"`, in
+its start's answer too; absent, it does not wait. `capabilities.features.model_key_spent_wait` says the server takes it.
+
+**Lowering a cap with a message.** A message to a run that is stopped, or waits on a spent key, may carry
+`max_cost_usd`: a new, lower cap for the whole run, written with the message and in force before the next turn's first
+request. The answer carries `max_cost_usd`, on a replay too. A message only lowers: a cap at or above the run's (raise
+it with `PATCH`), below what it spent, or over a spend that is not final yet (a bound, an unknown cost, a call still
+held) is 422, and so is one on a run started with `limits`; a run in any other state, or that moved on meanwhile, is 409
+`not_continuable`. Nothing is written then, the message included. From then on every `PATCH` of the run's cap sends
+`after_message_id`, and is 409 `raise_superseded` without it: a raise written for an earlier turn never undoes the
+lower cap. The run's read gives `after_message_id` (the newest message's `message_id`, null while the start alone has
+opened its turns); a message may send it back too, and is refused the same way once the run has taken a later
+message.
+
 **The revoke contract: `learning_work`.** The write that ends a run's turn erases its key from the store. Every model
 request tied to the turn finishes before then: the job, its subagents, its learned workflows' nodes, its end-of-run
 compile turn. A run that learns also starts learning work on its key at its end: a learned workflow's check (replay

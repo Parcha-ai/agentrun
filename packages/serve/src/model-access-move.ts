@@ -45,7 +45,7 @@ export function moveBodyIssues(body: Json, keySent: boolean): InputIssue[] {
   if (signIn && keySent) out.push(issue(MODEL_ACCESS_CODES.modelKey, "A run that goes on at a newer sign-in of its host's model login takes no model_key: its model requests go on the login alone.", "not_allowed", "model_key"));
   if (!signIn && !keySent && body.resolve_only !== true) out.push({ field: "model_key", reason: "missing", code: MODEL_ACCESS_CODES.moveKey, message: "Send model_key with model_access: the key that pays for the run from this message on." });
   if (body.expect_mode !== undefined && body.expect_mode !== "follow_up") out.push(issue(MODEL_ACCESS_CODES.moveTurn, "A message with model_access starts the run's next turn: send expect_mode follow_up, or none.", "not_allowed", "expect_mode"));
-  for (const field of ["question_asked_at", "trigger_firing"]) if (body[field] !== undefined) out.push(issue(MODEL_ACCESS_CODES.moveTurn, `A message with model_access starts the run's next turn, so it takes no ${field}.`, "not_allowed", field));
+  for (const field of ["question_asked_at", "trigger_firing", "max_cost_usd"]) if (body[field] !== undefined) out.push(issue(MODEL_ACCESS_CODES.moveTurn, `A message with model_access starts the run's next turn, so it takes no ${field}.`, "not_allowed", field));
   return out;
 }
 

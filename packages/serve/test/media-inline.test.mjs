@@ -185,3 +185,35 @@ test("the host can scope two media runs independently of their shared definition
   await answered(inFirst("POST", path, { ...one, host_scope: two.host_scope }, key), 409);
   assert.equal((await answered(inFirst("POST", path, {}, replay), 202)).body.run_id, one.run_id);
 });
+
+test("a stopped media run takes no lower cap with a message: nothing is written and the cap stands", async (t) => {
+  const { api, store, inFirst } = await ready(t);
+  const original = globalThis.fetch;
+  let submitted = false, cancelled = false;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname } = new URL(url);
+    if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit" }] });
+    if (pathname === "/fal-submit/demo/edit") { submitted = true; return Response.json({ request_id: "request-1" }, { headers: { "x-litellm-response-cost": "0.10" } }); }
+    if (pathname.endsWith("/cancel")) { cancelled = true; return Response.json({}); }
+    if (pathname.endsWith("/status")) return Response.json({ status: cancelled ? "COMPLETED" : "IN_QUEUE" });
+    if (pathname === "/fal-requests/demo/edit/requests/request-1") return Response.json({ text: "done" });
+    return new Response(null, { status: 404 });
+  });
+  const body = { ...make(), media_program: { version: 1, language: "javascript", code: 'return (await media.run({model:"demo/edit",input:{prompt:"first"}})).data.text' } };
+  // Started on a saved agent: a run of the server's own media agent takes no message at all.
+  await answered(inFirst("POST", "/agents", agent("frames", { tools: ["fal"] })), 201);
+  await answered(inFirst("POST", "/agents/frames/runs", body, key), 202);
+  for (let tries = 0; !submitted && tries < 300; tries++) await wait(100);
+  assert.ok((await api("POST", `/runs/${body.run_id}/stop`, {}, first)).status < 300);
+  for (let tries = 0; tries < 300 && (await store.runs.get(body.run_id)).state !== "stopped"; tries++) await wait(100);
+  const read = async () => (await answered(inFirst("GET", "/runs/" + body.run_id), 200)).body;
+  assert.equal((await store.runs.get(body.run_id)).state, "stopped");
+  const rows = (await store.commands(body.run_id, 0)).length;
+  const refused = await inFirst("POST", `/runs/${body.run_id}/messages`, { content: "Go on.", max_cost_usd: 1 });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.fields[0].field, "max_cost_usd");
+  assert.deepEqual([(await store.runs.get(body.run_id)).state, (await read()).cost.cap_usd, (await store.commands(body.run_id, 0)).length], ["stopped", 2, rows]);
+});

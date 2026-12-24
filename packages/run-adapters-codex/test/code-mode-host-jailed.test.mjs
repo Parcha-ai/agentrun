@@ -1,6 +1,7 @@
 // The pinned code-mode host under the real agentrun-jail (packages/serve/runas/jail), as the adapter runs it with the jail
 // required: Codex laid out as its npm package is, the jail's wrapper where Codex looks for its host first
-// (src/host-jail.ts). One code-mode turn, a scripted provider behind the session's proxy (no model is called, no
+// (src/host-jail.ts). The host is sent the platform's stop signals there and the turn still ends completed; and a script past
+// the memory limit is lost alone, a later one running. One code-mode turn, a scripted provider behind the session's proxy (no model is called, no
 // network); while the script's `lookup` call is open, this test reads the host process from outside, in /proc:
 // no_new_privs, a seccomp filter, no capability, an empty environment (no provider key), a group of its own in Codex's
 // session with no controlling terminal, the host's limits, and no descriptor but its stdio pipes, its event loop's and
@@ -24,6 +25,7 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
 import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS, HOST_PATH_ENV } from '../dist/host-jail.js';
+import { LOST_SCRIPT } from '../dist/scripts.js';
 import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary } from '../dist/verify.js';
 
@@ -113,7 +115,7 @@ const sse = (n, items) => [
   { type: 'response.completed', response: { id: `resp_${n}`, usage } },
 ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
 
-test('the code-mode host runs under the jail: no_new_privs, a filter, no environment, no network socket, its own group with no terminal, its limits', { skip, timeout: 180_000 }, async () => {
+test('the code-mode host runs under the jail: no_new_privs, a filter, no environment, no network socket, its own group with no terminal, its limits, and through the stop signals a platform sends every process', { skip, timeout: 180_000 }, async () => {
   const { codex, real } = jailedPackage();
   let facts;
   const lookup = {
@@ -121,6 +123,10 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
     call: async () => {
       const pid = pidOf(real);
       facts = pid === undefined ? 'no process runs the real host' : { pid, ...hostFacts(pid) };
+      // A platform that stops the machine signals every process in it, the host's in the middle of its script too.
+      if (pid !== undefined) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.kill(pid, signal);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (pid !== undefined) facts.outlived = pidOf(real) === pid;
       return { text: 'found' };
     },
   };
@@ -149,6 +155,10 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
   assert.match(told[0] ?? '', /^Script completed\b/, JSON.stringify(told));
   assert.equal(typeof facts, 'object', String(facts));
 
+  assert.equal(facts.outlived, true, 'the host outlives the stop signals: its script, and the turn, finish');
+  // Closing the session still ends it.
+  for (const by = Date.now() + 10_000; link(`/proc/${facts.pid}/exe`) === real; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < by, 'the host ends with its session');
+
   // Codex's own host, started by Codex as it always is, past the wrapper and the jail's exec.
   assert.deepEqual(facts.cmdline, [real, '--listen', 'grpc+stdio://']);
   assert.equal(facts.parentExe, codex);
@@ -170,6 +180,58 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
     assert.ok(/^anon_inode:\[(eventpoll|eventfd)\]$/.test(fd.kind) || (fd.kind === 'socket unix' && fd.path === undefined), `fd ${fd.fd}: ${fd.kind} ${fd.path ?? ''}`);
   }
   assert.ok(!seen.some((body) => body.includes('not-a-secret-canary-jailed')), 'the provider key reached the model');
+});
+
+test('under the jail, a script past the memory limit is lost alone and told to the model, and a later one runs in a host that outlives the stop signals', { skip, timeout: 180_000 }, async () => {
+  const { codex, real } = jailedPackage();
+  const hosts = [];
+  const lookup = {
+    name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe',
+    call: async ({ q }) => {
+      const pid = pidOf(real);
+      if (q === 'after' && pid !== undefined) {
+        for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.kill(pid, signal);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      hosts.push({ q, pid, stays: pid !== undefined && pidOf(real) === pid });
+      return { text: 'found' };
+    },
+  };
+  const scripts = [
+    'await tools.lookup({ q: "before" }); let a = []; for (;;) a.push(new Array(1e6).fill(Math.random()));',
+    'text("one")', // Codex answers the first exec after a lost host that the runtime was replaced, and runs nothing of it.
+    'text(JSON.stringify(await tools.lookup({ q: "after" })));',
+  ];
+  const seen = [];
+  const fetch = async (_url, init) => {
+    seen.push(String(init.body));
+    const n = seen.length;
+    const items = n <= scripts.length
+      ? [{ type: 'custom_tool_call', name: 'exec', input: scripts[n - 1], call_id: `call_${n}` }]
+      : [{ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] }];
+    return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex }, codeModeHostJail: { mode: 'required', binary: JAIL } });
+  const spec = { key: 'step:jailed-memory', label: 'jailed-memory', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  let end;
+  try {
+    await session.send('Look two things up, then say done.');
+    end = await session.turnEnd();
+  } finally {
+    await session.close();
+  }
+  const told = (id) => {
+    const item = seen.flatMap((body) => JSON.parse(body).input ?? []).find((i) => i.call_id === id && i.type === 'custom_tool_call_output');
+    return Array.isArray(item?.output) ? item.output.map((o) => o.text ?? '').join('\n') : String(item?.output);
+  };
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.equal(told('call_1'), LOST_SCRIPT);
+  assert.match(told('call_2'), /^The exec runtime was replaced\./);
+  assert.match(told('call_3'), /^Script completed\b/);
+  assert.deepEqual(hosts.map(({ q, stays }) => ({ q, stays })), [{ q: 'before', stays: true }, { q: 'after', stays: true }]);
+  assert.notEqual(hosts[1].pid, hosts[0].pid, 'the lost script took its host along: the later script has one of its own');
 });
 
 test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex starts the host: every layer and every row holds', { skip: skipJail || (spawnSync('bash', ['-c', 'true']).status !== 0 && 'no bash, to start a group leader'), timeout: 60_000 }, () => {

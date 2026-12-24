@@ -48,8 +48,10 @@ export function codeModeHostJailOf(env: NodeJS.ProcessEnv = process.env): CodeMo
  *    Codex does, starts threads as it needs them (21 at rest): 256, a script's headroom, failed its next thread once the
  *    uid's other tasks grew past it (a yielded cell ended "code-mode host transport failed"). Its filter refuses a clone
  *    that is no thread, so this bounds only its threads; each is a task whose kernel stack RLIMIT_DATA does not count,
- *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit. */
-export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192"]);
+ *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit;
+ *  - --hold-stops: a platform that stops a machine may signal every process in it. Codex blocks those signals for itself
+ *    (host/machine.ts HOLD_STOPS) and clears that for its host, which one ended with its script, failing the run. */
+export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192", "--hold-stops"]);
 
 const HOST = "codex-code-mode-host";
 
