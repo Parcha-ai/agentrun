@@ -1,6 +1,6 @@
 // The pinned code-mode host under the real agentrun-jail (packages/serve/runas/jail), as the adapter runs it with the jail
 // required: Codex laid out as its npm package is, the jail's wrapper where Codex looks for its host first
-// (src/host-jail.ts). One code-mode turn, a scripted provider behind the session's proxy (no model is called, no
+// (src/host-jail.ts). The host is sent the platform's stop signals there and the turn still ends completed. One code-mode turn, a scripted provider behind the session's proxy (no model is called, no
 // network); while the script's `lookup` call is open, this test reads the host process from outside, in /proc:
 // no_new_privs, a seccomp filter, no capability, an empty environment (no provider key), a group of its own in Codex's
 // session with no controlling terminal, the host's limits, and no descriptor but its stdio pipes, its event loop's and
@@ -113,7 +113,7 @@ const sse = (n, items) => [
   { type: 'response.completed', response: { id: `resp_${n}`, usage } },
 ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
 
-test('the code-mode host runs under the jail: no_new_privs, a filter, no environment, no network socket, its own group with no terminal, its limits', { skip, timeout: 180_000 }, async () => {
+test('the code-mode host runs under the jail: no_new_privs, a filter, no environment, no network socket, its own group with no terminal, its limits, and through the stop signals a platform sends every process', { skip, timeout: 180_000 }, async () => {
   const { codex, real } = jailedPackage();
   let facts;
   const lookup = {
@@ -121,6 +121,10 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
     call: async () => {
       const pid = pidOf(real);
       facts = pid === undefined ? 'no process runs the real host' : { pid, ...hostFacts(pid) };
+      // A platform that stops the machine signals every process in it, the host's in the middle of its script too.
+      if (pid !== undefined) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.kill(pid, signal);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (pid !== undefined) facts.outlived = pidOf(real) === pid;
       return { text: 'found' };
     },
   };
@@ -148,6 +152,10 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
   assert.equal(end.status, 'completed', JSON.stringify(end));
   assert.match(told[0] ?? '', /^Script completed\b/, JSON.stringify(told));
   assert.equal(typeof facts, 'object', String(facts));
+
+  assert.equal(facts.outlived, true, 'the host outlives the stop signals: its script, and the turn, finish');
+  // Closing the session still ends it.
+  for (const by = Date.now() + 10_000; link(`/proc/${facts.pid}/exe`) === real; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < by, 'the host ends with its session');
 
   // Codex's own host, started by Codex as it always is, past the wrapper and the jail's exec.
   assert.deepEqual(facts.cmdline, [real, '--listen', 'grpc+stdio://']);
