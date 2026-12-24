@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve, @parcha/agentrun-harness-codex
 kind: fix
 ---
-Limits a script's memory. A code-mode script can hold about 1 GB of data at once. One that passes it ends by itself, and the model is told so and goes on with the turn. A run has at most four scripts open at once; the next one waits for its turn.
+Limits a script's memory. Codex's own scripts in a run can hold about 1 GB of data together where the script jail is on (the limit was about 3.5 GB). When they pass it, the running script ends, the model is told in words, and the run goes on; before, the turn failed. AgentRun's own codemode keeps its 256 MB per script, and a run now has at most four of these open at once: the next one waits for its turn and does not fail.
