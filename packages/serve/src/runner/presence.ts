@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
+import { POLICY_VERSION } from "../timeline/sandbox.js";
 import { isolationIssue, MODEL_ACCESS_CODES } from "../model-access.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
@@ -90,11 +91,17 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
     await sayIsolation(true);
   };
   // After the row, since a mark with no row is reaped (announceMark). Until it lands, each renewal tries it again.
+  const jail = env.AGENTRUN_SCRIPT_JAIL?.trim();
+  const script = jail === "required" ? "required" : !jail || jail === "off" ? "off" : "unknown";
   let isolationSaid = false;
   const sayIsolation = async (replaced: boolean) => {
     if (!settings || isolation === undefined || (isolationSaid && !replaced)) return;
     isolationSaid = false;
-    await announceMark(runners, settings, ISOLATION_PREFIX, incarnation, isolation).then(() => { isolationSaid = true; }, failed);
+    try {
+      await announceMark(runners, settings, ISOLATION_PREFIX, incarnation, isolation);
+      await announceMark(runners, settings, POLICY_PREFIX, incarnation, script);
+      isolationSaid = true;
+    } catch (error) { failed(error); }
   };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
@@ -177,6 +184,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       await writing;
       await runners.remove(runner, incarnation).catch(() => undefined);
       if (settings && isolation) await settings.removeIf(ISOLATION_PREFIX + incarnation, isolation).catch(() => undefined);
+      if (settings && isolation) await settings.removeIf(POLICY_PREFIX + incarnation, script).catch(() => undefined);
       if (probe && settings) {
         await announcing;
         for (const [prefix, value] of [[MEDIA_PREFIX, runner], [EGRESS_PREFIX, EGRESS_HELD], [EGRESS_PREFIX, EGRESS_CANNOT]] as const) await settings.removeIf(prefix + incarnation, value).catch(() => undefined);
@@ -365,6 +373,28 @@ const ISOLATION_PREFIX = "runner.run_isolation.v1.";
 const EGRESS_PREFIX = "runner.login_egress.v1.";
 const EGRESS_HELD = "held";
 const EGRESS_CANNOT = "cannot";
+
+const POLICY_PREFIX = "runner.sandbox.v1.";
+
+/** Anonymous, conservative intersection over claimants. A mark is specific to one runner process.
+ *  The script setting says what was requested. Only the existing media probe says it started. */
+export async function sandboxCapabilities(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">) {
+  const live = (await runners.live(RUNNER_STALE_MS)).filter(row => row.refused === null);
+  if (!live.length) return { reporting: false, evidence: "no_claimants" };
+  const values = async (prefix: string) => {
+    const marks = new Map((await settings.all({ prefix })).map(row => [row.key, row.value]));
+    return live.map(row => marks.get(prefix + row.incarnation));
+  };
+  const scripts = await values(POLICY_PREFIX);
+  const isolation = await values(ISOLATION_PREFIX);
+  const reporting = scripts.every(mode => mode === "off" || mode === "required" || mode === "unknown");
+  return {
+    reporting, evidence: "runner_presence", ...(reporting ? { policy_version: POLICY_VERSION } : {}),
+    expires_at: new Date(live.reduce((earliest, row) => Math.min(earliest, row.seenAt), Infinity) + RUNNER_STALE_MS).toISOString(),
+    user: isolation.every(mode => mode === "uid") ? "separate" : isolation.some(mode => mode === "process") ? "shared" : "unknown",
+    script_jail: scripts.every(mode => mode === "required") ? "required" : scripts.every(mode => mode === "off") ? "off" : "unknown",
+  };
+}
 
 async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
   const { scriptChild, scriptJailOf } = await import("./script-jail.js");

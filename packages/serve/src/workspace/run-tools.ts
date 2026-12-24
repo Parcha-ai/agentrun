@@ -416,6 +416,8 @@ export type RunHands = {
   readonly hands: Hands;
   /** Where the run's shell is: the registry's ShellPlace (shellPlaceOf). "none": no bash family at all. */
   readonly shell: ShellPlace;
+  /** readAnywhereInComputer is installed for this mount, independently of shell access. */
+  readonly computerImages: boolean;
   /** The computer's kinds whose tools the run gets, past files and a shell. */
   readonly kinds: readonly CapabilityKind[];
   /** What the computer offers (its groups): which of the computer's tools are listed to the model. */
@@ -520,6 +522,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     // attached, or the run has no shell. The kind's ports beside them.
     hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...perCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
     shell,
+    computerImages: mounted !== undefined,
     kinds,
     groups,
     maxExecS,
@@ -635,6 +638,8 @@ export type RunTools = {
   readonly hands: Hands;
   /** Where the run's shell is (runHands' shell): its gate reads its defaults by it (tool-gate.ts defaultPermission). */
   readonly shell: ShellPlace;
+  /** readAnywhereInComputer is installed for this mount, independently of shell access. */
+  readonly computerImages: boolean;
   /** The name the model knows the run's folder by (runHands' cwd): /workspace in a computer, the folder's own path otherwise. */
   readonly cwd: string;
   /** Every absolute name of the run's folder its file tools take (runHands' names: cwd, its path here, each alias): its
@@ -696,6 +701,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     registry,
     hands: run.hands,
     shell: run.shell,
+    computerImages: run.computerImages,
     cwd: run.cwd,
     names: run.names,
     kindTools,

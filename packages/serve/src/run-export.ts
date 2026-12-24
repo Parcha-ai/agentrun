@@ -238,12 +238,18 @@ const RUNNER_NAMED: readonly (readonly [RegExp, string])[] = [
 ];
 
 function rowsShared(rows: readonly unknown[]): unknown[] {
-  return rows.map((row) => {
-    if (row === null || typeof row !== "object" || Array.isArray(row)) return row;
+  return rows.flatMap((row) => {
+    if (row === null || typeof row !== "object" || Array.isArray(row)) return [row];
     const { kind, summary } = row as Record<string, unknown>;
-    if (kind !== "phase" || typeof summary !== "string") return row;
+    if (kind !== "phase" || typeof summary !== "string") return [row];
     const named = RUNNER_NAMED.find(([pattern]) => pattern.test(summary));
-    return named === undefined ? row : { ...row, summary: summary.replace(named[0], named[1]) };
+    // Sandbox policy is for the owner. Keep the anonymized claim row and omit standalone
+    // policy phases, whose summaries also describe the runner's settings.
+    if (named) {
+      const { sandbox, ...shared } = row as Record<string, unknown>;
+      return [{ ...shared, summary: summary.replace(named[0], named[1]) }];
+    }
+    return "sandbox" in row ? [] : [row];
   });
 }
 

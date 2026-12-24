@@ -756,6 +756,18 @@ test("LVI: an env command a person approved: its outcome row's text is one env-d
   }
 });
 
+test("sandbox evidence stays on the owner's timeline and leaves the share bundle unchanged", async () => {
+  const { runnerPolicy, denial } = await import("../dist/sandbox-policy.js");
+  const claim = { kind: "phase", summary: "Run by runner sample (agentrun 1.0.0)" };
+  const plain = await build({ rows: [claim, ...rowsOf()] });
+  const reported = await build({ rows: [
+    { ...claim, sandbox: { ...runnerPolicy("uid", "none", undefined, true), policy_version: "sandbox/1" } },
+    { kind: "phase", summary: "Computer network (sample)", sandbox: { ...denial("network_required"), policy_version: "sandbox/1" } },
+    ...rowsOf(),
+  ] });
+  assert.equal(reported.body, plain.body);
+});
+
 test("a runner's name is in no row of the bundle: the claim and takeover rows say a runner ran the run, and its build, never which runner", async () => {
   // runner.ts runnerName: the machine's hostname, the process id and a nonce. A laptop's hostname often names its owner.
   const runner = `qa-laptop-${hex("runner", 8)}:4242:${hex("nonce", 8)}`;

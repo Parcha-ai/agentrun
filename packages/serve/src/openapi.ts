@@ -1,3 +1,4 @@
+import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -6179,6 +6180,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   TimelineRow: {
+    sandbox: {
+      ...sandboxSchema,
+      description: "A runner phase. Computer requested and selected network modes come from launch and spec. Only a provider read-back supplies enforced. A tool gate decision can refuse a retry whose earlier dispatch is unknown. An observation cannot prove a denial or non-dispatch. Reports are sampled per claim.",
+      "x-agentrun-serve": POLICY_VERSION,
+    },
     paused: {
       const: true,
       description: "On the row of the spend cap's refusal for room that an agentic run paused at: the server's `phase` row (`origin` server, its id ending `:note`, so no message), \"Paused at the run's cap\", never an `error` row. The request was not sent and the run paused at its cap for a raise (`pending.kind` budget), whose sentence is `pending.said`'s, shown once. Kept once the cap is raised, as the run's history. A refusal that fails the run (one no cap fixes, a workflow's) stays an `error` row, without it. Absent on every other row.",
@@ -6576,6 +6582,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: { names: { type: "array", items: { type: "string" } }, handoff: { enum: ["pipe"] }, condition: { type: "string" }, limit: { type: "string" } },
       description: "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover. On a server that serves others (API-only, or with a public URL), a caller who can't write its secrets reads `handoff` alone: `names`, `condition` and `limit` name its variables and its host's setup, and are left out. Such a caller with no owner session and no bearer the server takes also reads `switches` as an empty object and `features.mcp_client.composio_key_envs` as an empty list; one with a bearer (an API-only server's backend) reads both, which its saves need. Its owner, and anyone on a server that serves no one else, reads them all.",
       "x-agentrun-serve": "serve/1",
+    },
+    sandbox: {
+      type: "object", additionalProperties: false, required: ["reporting", "evidence"],
+      properties: {
+        reporting: { type: "boolean" }, policy_version: { const: POLICY_VERSION },
+        evidence: { enum: ["no_claimants", "runner_presence", "unknown"] },
+        expires_at: { type: "string", format: "date-time" },
+        user: { enum: ["separate", "shared", "unknown"] },
+        script_jail: { enum: ["required", "off", "unknown"] },
+      },
+      description: "Whether all live claimants advertise sandbox reports for adapter runs. Their user separation and script jail setting are declarations. The earliest presence expiry bounds this snapshot. No network or process assurance follows from reporting.",
+      "x-agentrun-serve": POLICY_VERSION,
     },
     run_isolation: {
       enum: ["uid", "process"],
