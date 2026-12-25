@@ -267,6 +267,9 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const suite = job.steps.find((step) => (step.run ?? '').endsWith(' pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}'));
   assert.ok(suite, "the suite's step runs the matrix's share");
   assert.equal(suite.env.AGENTRUN_TEST_PG_FILES, '${{ needs.plan.outputs.pg_files }}', 'of the files the plan picked');
+  const kept = job.steps.find((step) => (step.uses ?? '').startsWith('actions/upload-artifact@'));
+  assert.equal(kept?.with.path, suite.env.AGENTRUN_TEST_RESULTS, 'the results the suite writes are the ones kept');
+  assert.equal(kept.if, 'always()', 'of a failed share too');
   assert.equal(suite.env?.NODE_COMPILE_CACHE, "${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}",
     'only pull requests reuse compiled modules, in the temporary directory of each shard');
   assert.equal(job.env?.NODE_COMPILE_CACHE, undefined, 'setup does not populate the test cache');
