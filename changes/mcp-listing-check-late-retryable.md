@@ -1,6 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A save or an inline run start (`POST /v2/agents`, `PUT /v2/agents/{agent_id}/definition`, `POST /v2/runs`) whose MCP server's listing check ran out of time is no longer refused as the caller's input. The check's time depends on how loaded the host is, so the server lists that server once more. If the second check runs out of time too, the request is refused as one to send again: `503 unavailable`, `retryable: true`, with `Retry-After` (the check's ceiling, 3 s) and the servers in `details.servers`. Before, the first check that ran out of time refused it with `422 input_invalid`, which a client reads as a request not to send again unchanged, and a run start was refused when the check of a third-party MCP server's listing was slow.
-A listing the request is wrong about (a server not saved here, a granted tool the server does not list, a server that refuses its listing) is still `422 input_invalid`, listed once. Any such error in the same request as a check that ran out of time twice makes it `422`, naming the error: the `503` comes only when nothing else is wrong with the request. A save whose previous pin holds every tool it grants from the server still keeps that pin without listing it again.
