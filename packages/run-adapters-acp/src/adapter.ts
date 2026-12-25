@@ -17,6 +17,7 @@ import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
+import type { StepTold, StepTries } from "./host/failing-step.js";
 import { resolveHelpers } from "./host/own-helpers.js";
 
 /** A tool name every ACP agent we know keeps whole in its MCP client. */
@@ -66,6 +67,8 @@ export interface AcpProxySession {
   readonly server?: string;
   /** Ends the agent's drive: its turn ends failed in `reason`'s words. */
   halt(reason: unknown): void;
+  /** Told of each step the agent asks of its model (failingStep). */
+  readonly step?: StepTold;
   /** The session's turn budget (ResultBudget.turn): a proxy opens it with each answer's facts (ModelProxyOptions.turn). */
   readonly turn?: TurnBudget;
   /** The context window that budget is kept in, in tokens, for an agent that must be told of it. */
@@ -76,9 +79,11 @@ export interface AcpProxySession {
 
 /** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `files`: written into
  *  the agent's HOME once the proxy is up, for an agent that reads the proxy's address from a file (Muse's settings.json).
+ *  `begin`: a turn begins, with the count kept of one that goes on (FailingStep.begin).
+ *  `nothing`: why a turn its agent calls complete is not, its last answer having given nothing (FailingStep.nothing).
  *  `admit`, when the proxy checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process
  *  is spawned. */
-export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; admit?(pid: number): void }>;
+export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
 
 /** The adapter's event for a harness live event, if it has one. */
 function adapterEvent(event: unknown): AdapterEvent | undefined {
@@ -146,7 +151,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         ...(options.env ? { env: options.env } : {}),
-        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => options.proxy!({ models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, ...(turn ? { turn } : {}), ...(budget.resultBudget?.contextWindow ? { contextWindow: budget.resultBudget.contextWindow } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
+        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => options.proxy!({ models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, step: drive.step, ...(turn ? { turn } : {}), ...(budget.resultBudget?.contextWindow ? { contextWindow: budget.resultBudget.contextWindow } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
         ...(options.beforeStart ? { beforeStart: options.beforeStart } : {}),
         ...(options.callIdWaitMs !== undefined ? { callIdWaitMs: options.callIdWaitMs } : {}),
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),
