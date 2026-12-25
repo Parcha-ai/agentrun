@@ -133,14 +133,15 @@ export const UNRUN_CALLS = "The model kept sending tool calls that can't be run.
  *  counts, unless the request offers a tool of that name. A call with a wrong field keeps its tool's name, and is whole. */
 export function brokenRow(body: Record<string, unknown>): { row: number; cut: boolean } {
   const tools = Array.isArray(body.tools) ? (body.tools as { name?: unknown; parameters?: { properties?: Record<string, unknown> } }[]) : [];
+  const offered = (name: unknown) => tools.find((one) => one.name === name);
   let cut = true;
   const row = responsesBrokenRow(body, (call) => {
-    const tool = tools.find((one) => one.name === call.name);
+    const tool = offered(call.name);
     if (typeof call.arguments !== "string" || unparsed(call.arguments)) return false;
     const args = (call.arguments.trim() === "" ? {} : JSON.parse(call.arguments)) as Record<string, unknown> | null;
     if (call.name === "invalid" && tool === undefined) {
       // OpenCode's own words, and only for what the turn's end says: any others read as a call that could not run.
-      cut &&= /^Invalid input for tool \S+: JSON parsing failed/.test(String(args?.error));
+      cut &&= offered(args?.tool) !== undefined && /^Invalid input for tool \S+: JSON parsing failed/.test(String(args?.error));
       return true;
     }
     if (typeof args !== "object" || args === null || Object.keys(args).join() !== "value") return false;

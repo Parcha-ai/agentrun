@@ -147,20 +147,36 @@ test("opencode: a call of its own tool \"invalid\", five in a row: none run, the
   assert.deepEqual({ ...got, summary: got.summary.includes(UNRUN_CALLS) }, { sent: 5, ran: 0, released: 1, sentAfterStop: 0, booked: 5, open: 0, state: "failed", summary: true }, got.summary.slice(0, 600));
 });
 
+// What brokenRow reads: a pinned version that sends a call back in another form is seen here first.
+test("opencode: the forms a call that did not run comes back in", { timeout: 90_000, skip: skipOpenCode }, async (t) => {
+  let last;
+  const calls = [{ args: CUT }, { args: '{"wrong":"echo a"}' }, { tool: "hands_nosuch", args: WHOLE }, { tool: "invalid", args: "{}" }];
+  await runOf(t, "opencode", (n, body) => ((last = JSON.parse(body)), calls[n - 1] ?? { words: "Done." }));
+  const back = last.input.filter((item) => item.type === "function_call").map((item) => [item.name, JSON.parse(item.arguments)]);
+  const allowed = back[0][0] === "invalid"; // its tool `invalid`, allowed or denied
+  assert.deepEqual(back.map(([name]) => name), [allowed ? "invalid" : "hands_bash", "hands_bash", allowed ? "invalid" : "hands_nosuch", "invalid"]);
+  assert.deepEqual(back[1][1], { wrong: "echo a" });
+  if (!allowed) return assert.deepEqual([back[0][1], back[2][1]], [{ value: CUT }, JSON.parse(WHOLE)]);
+  assert.deepEqual([back[0][1].tool, back[2][1].tool], ["hands_bash", "hands_nosuch"]);
+  assert.match(back[0][1].error, /^Invalid input for tool hands_bash: JSON parsing failed/);
+});
+
 // The forms OpenCode 1.19.5 sends such calls back in: under the tool's name, or, allowed its tool `invalid`, as a call of that.
 test("opencode: both forms of a broken call count as one row, and a call that ran ends it", () => {
   const cutText = `JSON parsing failed: Text: ${CUT}.\nError message: JSON Parse error: Unterminated string`;
   const FORMS = {
     value: ["hands_bash", { value: CUT }], cut: ["invalid", { tool: "hands_bash", error: `Invalid input for tool hands_bash: ${cutText}` }],
     unknown: ["invalid", { tool: "hands_nosuch", error: "Model tried to call unavailable tool 'hands_nosuch'. Available tools: hands_bash, invalid." }],
-    own: ["invalid", {}], ran: ["hands_bash", { command: "echo a" }], wrong: ["hands_bash", { wrong: "echo a" }], text: ["hands_bash", { value: "abc" }],
+    own: ["invalid", {}], ownCut: ["invalid", { tool: "invalid", error: `Invalid input for tool invalid: ${cutText}` }], ran: ["hands_bash", { command: "echo a" }], wrong: ["hands_bash", { wrong: "echo a" }], text: ["hands_bash", { value: "abc" }],
   };
   const bash = { type: "function", name: "hands_bash", parameters: { properties: { command: {} } } };
-  const rowOf = (forms, more = []) => brokenRow({ tools: [bash, ...more], input: [{ role: "user", content: "go" }, ...forms.flatMap((form, i) => [{ type: "function_call", call_id: `c${i}`, name: FORMS[form][0], arguments: JSON.stringify(FORMS[form][1]) }, { type: "function_call_output", call_id: `c${i}`, output: "not run" }])] });
+  const rowOf = (forms, more = [], tools = [bash, ...more]) => brokenRow({ tools, input: [{ role: "user", content: "go" }, ...forms.flatMap((form, i) => [{ type: "function_call", call_id: `c${i}`, name: FORMS[form][0], arguments: JSON.stringify(FORMS[form][1]) }, { type: "function_call_output", call_id: `c${i}`, output: "not run" }])] });
   assert.deepEqual(rowOf(["value", "cut", "value", "cut"]), { row: 4, cut: true });
   assert.deepEqual(rowOf(["cut", "unknown", "value"]), { row: 3, cut: false });
-  assert.deepEqual(rowOf(["own", "cut"]), { row: 2, cut: false });
+  for (const other of ["own", "ownCut"]) assert.deepEqual(rowOf([other, "cut"]), { row: 2, cut: false }, other);
   for (const whole of ["ran", "wrong", "text"]) assert.deepEqual(rowOf(["unknown", "cut", whole, "cut", "value"]), { row: 2, cut: true }, whole);
+  // A tool that ran and is offered no more, by a server that dropped out or a summary's request: no good call turns broken.
+  assert.equal(rowOf(["ran", "ran", "ran", "ran", "ran"], [], []).row, 0);
   assert.equal(rowOf(["own", "own"], [{ type: "function", name: "invalid" }]).row, 0, "a tool of that name the request offers");
 });
 
