@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A server whose event loop is held and never comes back now says so while it is held. The `server_stall_profile` line names the code that holds the loop, but a server's was written only once the loop turned again, so a hold that ended with the process left no line. Now the watch's worker thread writes it to standard output itself about 10 s into the hold, marked `still_held=1` with `held_ms` so far, as a runner's does. A hold in one native call, which the profiler can't sample, is said as `profile=unanswered` about 15 s in, for servers and runners, and on Linux says where the kernel has the thread: `thread_state`, `thread_wait` and `thread_syscall`. A server's line also names the requests and builds under way before the hold (`before_doing`), a request by its method and route template, never its path. A program that starts the server through `startServe` gets the same by passing `logFd`, the file descriptor its `log` writes to; the line is plain text and does not go through `log`, so a program whose `log` formats its lines leaves it out. `AGENTRUN_STALL_PROFILE=0` still turns the profile off.
