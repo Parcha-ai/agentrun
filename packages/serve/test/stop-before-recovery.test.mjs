@@ -17,6 +17,7 @@ const { Harness } = await import("@earendil-works/pi-durable");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
 after(async () => { for (const close of [closeOpenSessions, closeClaude, closeCodex]) await close(); });
+const PRICED = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, outputCeiling: 8_192 };
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 
 /** A harness whose first turn stays open with a call that never began; opened again, it makes that call, as the CLIs'
@@ -90,7 +91,7 @@ const harnesses = {
   ...Object.fromEntries(["Codex", "Claude Code"].map((name) => [name, ({ approval, opened, ran, seen }) => {
     const setup = { script: [{ call: "lookup" }, { say: "Done." }], hooks, tools: { lookup: { name: "lookup", replaySafe: false, run: async () => (ran.push("x"), "found") } } };
     // Each claim's own session folder, as on another machine.
-    const spec = () => (name === "Codex" ? codexSpec(setup, { requests: seen.requests, price: () => 0.125 }) : claudeAgentSpec({ ...setup, received: (message) => seen.requests.push(message) }))();
+    const spec = () => (name === "Codex" ? codexSpec(setup, { requests: seen.requests, price: () => 0.125 }) : claudeAgentSpec({ ...setup, received: (message) => seen.requests.push(message) }, { fetch: scriptedOrigin([{ say: "Done." }], seen.sent), price: () => 0.125 }))();
     let held = false;
     return async () => ({ ...(await spec()), gate: () => (approval ? (opened(), "ask") : held ? "allow" : ((held = true), opened(), new Promise(() => {}))) });
   }])),
@@ -114,15 +115,21 @@ const harnesses = {
  *  runner's reads of the run's rows go through `reads(n, read)`, the n-th from 0. By default the first, the claim's first
  *  delivery, comes only after the turn would long have gone on. `lost: false`: the first runner stays, and is the one that
  *  reads what `between` writes. `later`: a message written once the run has ended stopped. `lostSettling`: that claim's runner is lost too, as the
- *  stopped turn is settled for the message. `approval`: a real CLI adapter's call waits for a person's approval. */
-async function afterLoss(t, { lost = true, lostSettling = false, asking = false, approval = false, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
+ *  stopped turn is settled for the message. `approval`: a real CLI adapter's call waits for a person's approval.
+ *  `capped`: the run has a cap, its requests held at their worst case. `onRelease(store, n)`: as that claim lets go of what
+ *  it held. */
+async function afterLoss(t, { lost = true, lostSettling = false, asking = false, approval = false, capped = false, onRelease, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
   const all = await stores({ runners: 3 });
   await queue(all.server, "run-1");
-  const [ran, seen, events] = [[], { recovered: 0, requests: [], released: 0, settled: [], settling: async (options) => void seen.settled.push(options) }, []];
+  const [ran, seen, events] = [[], { recovered: 0, requests: [], sent: [], released: 0, settled: [], settling: async (options) => void seen.settled.push(options) }, []];
   let begun;
   const open = new Promise((resolve) => (begun = resolve));
   const specOf = harnesses[harness]({ asking, approval, child, opened: () => begun(), ran, seen });
-  const loops = createAdapterLoop(async (claim, run) => ({ ...(await specOf(claim, run)), release: async () => void (claim.runner === "runner-b" && (seen.released += 1)) }));
+  const loops = createAdapterLoop(async (claim, run) => ({
+    ...(await specOf(claim, run)),
+    ...(capped ? { runCap: { capUsd: () => 10, modelOf: () => PRICED } } : {}),
+    release: async () => void (claim.runner === "runner-b" && (await onRelease?.(all.runners[1], seen.released), (seen.released += 1))),
+  }));
   const createLoop = (deps) => {
     const loop = loops(deps);
     const stop = loop.stop.bind(loop);
@@ -137,10 +144,10 @@ async function afterLoss(t, { lost = true, lostSettling = false, asking = false,
   } else {
     first.kill();
     gone.dead = true;
-    seen.requests.length = 0;
+    seen.requests.length = seen.sent.length = 0;
     await between?.(all.server);
     all.clock.skewMs += STEADY.leaseMs + 1;
-    const store = observed(all.runners[1], recorder());
+    const store = Object.assign(observed(all.runners[1], recorder()), { computerIntervals: all.runners[1].computerIntervals });
     let count = 0;
     const commands = store.commands;
     store.commands = (...args) => reads(count++, () => commands(...args));
@@ -167,7 +174,8 @@ async function afterLoss(t, { lost = true, lostSettling = false, asking = false,
   }
   assert.equal(row.state, want, row.summary ?? "");
   const { entries } = await journalRecords(all.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
-  return { ran, seen, row, events, entries, commands: await all.server.commands("run-1", 0) };
+  const owed = await all.runners[1].computerIntervals.owedForRun("run-1");
+  return { ran, seen, row, events, entries, owed, commands: await all.server.commands("run-1", 0) };
 }
 
 const stopping = (kind) => (server) => sendCommand(server, "run-1", { kind });
@@ -235,10 +243,9 @@ for (const harness of ["Codex", "Claude Code"]) {
     const { ran, seen, entries } = await afterLoss(t, { harness, later, want: "ended", between: later ? stopping("stop") : messageThen("stop") });
     assert.deepEqual([ran, ends(entries), seen.requests.length], [[], ["stopped", "ended"], 1], "no call, and one request, the message's");
     assert.match(JSON.stringify(seen.requests), /And this\./);
-    if (harness === "Codex") {
-      assert.match(JSON.stringify(seen.requests), /agentrun: not run: the turn was stopped/);
-      assert.deepEqual(booked(entries), [0.125, 0.125], "each request booked once");
-    }
+    if (harness === "Codex") assert.match(JSON.stringify(seen.requests), /agentrun: not run: the turn was stopped/);
+    else assert.equal(seen.sent.length, 1, "one model request after the stop");
+    assert.deepEqual(booked(entries), [0.125, 0.125], "each request booked once");
   });
 
   test(`${harness}: a call whose approval the stop withdrew is answered once, and a message after it neither asks for it again nor runs it`, async (t) => {
@@ -275,11 +282,22 @@ for (const asking of [false, true]) test(`a stopped pi run whose open ${asking ?
     };
     return harness;
   });
-  const { ran, seen, row, entries, commands } = await afterLoss(t, { harness: "pi", asking, want: "stopped", between: messageThen("stop") });
+  // Each claim's computer ran for 100 s at $0.01 a second, not booked by that claim.
+  const [T0, OWED] = [Date.UTC(2026, 11, 8), [{ resource: "vcpu", gpuType: null, perSecond: 1, rate: 0.01 }]];
+  const onRelease = async ({ computerIntervals }, n) => {
+    await computerIntervals.opened({ runId: "run-1", provider: "daytona", providerId: `sb-${n}`, kind: "linux", cpus: 1, memoryMb: 1024, gpuType: null, gpuCount: null, diskGb: null, startedAt: T0 });
+    assert.equal(await computerIntervals.owe("daytona", `sb-${n}`, T0, T0 + 100_000, OWED), true);
+  };
+  const { ran, seen, row, entries, commands, owed } = await afterLoss(t, { harness: "pi", asking, capped: true, onRelease, want: "stopped", between: messageThen("stop") });
   assert.deepEqual([ran, seen.requests.length, seen.released], [[], 0, RUN_SELF_CLOSE_RESUMES + 1]);
   assert.notEqual(row.outcome, "stopped", "never reopened, so its open turn never goes on");
   assert.deepEqual(commands.map((command) => [command.kind, command.refused !== null]), [["steer", true], ["stop", false]], "the message is refused, the stop taken");
-  assert.deepEqual(booked(entries), [asking ? null : 0.125], "what it owed is booked once");
+  // Its cost: the request, a cut one at the most it was held at, and each claim's computer time, all three claims'.
+  const [{ data: held }] = entries.filter((entry) => entry.kind === "runner.request");
+  const [first, ...computers] = booked(entries);
+  assert.deepEqual([first, computers, owed], [asking ? null : 0.125, [1, 1, 1], []], "the request and each claim's computer booked once, nothing owed any more");
+  const cost = 3 + (asking ? held.heldUsd : 0.125);
+  assert.ok(Math.abs((asking ? row.costAtMostUsd : row.costUsd) - cost) < 1e-9, JSON.stringify([row.costUsd, row.costAtMostUsd, cost]));
 });
 
 for (const harness of ["CLI", "pi"]) {
