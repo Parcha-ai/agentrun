@@ -9,6 +9,8 @@ import { ArchilClaimRefused } from "../dist/workspace/archil-claim.js";
 import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilRoute, createArchilRoutes } from "../dist/archil-routes.js";
 import { ApiError } from "../dist/errors.js";
+import { launchBody } from "../dist/run-launch.js";
+import { paneDiskOf } from "../dist/workspace/pane-folder.js";
 import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, DESK_SEED, ensureWorkspaceDisk, workspaceDiskKey, workspaceDiskNameOf, workspaceDiskOf } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -29,7 +31,7 @@ async function setup(t, fakeOptions = {}, { archil = true } = {}) {
     if (!disks.has(options.disk)) disks.set(options.disk, Object.assign(new FakeArchilDisk(), { id: options.disk }));
     return disks.get(options.disk);
   };
-  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk, goneMs: 40 } });
   const call = (name, workspace, agents = []) => archilRoute(routes, name, { workspace: { name: workspace, agents: async () => agents } });
   return { store, control, disks, routes, call };
 }
@@ -410,4 +412,268 @@ test("Archil off, and the plan's disk limit, are 412 in words; nothing is stored
 test("the route needs the workspace the dispatch names", async (t) => {
   const env = await setup(t);
   await assert.rejects(archilRoute(env.routes, "getWorkspaceDisk", {}), (error) => error instanceof ApiError && error.code === "not_found");
+});
+
+// DELETE /v2/workspace/disk.
+
+/** The delete as the dispatch calls it: the workspace, and its agents (archived ones too when asked for all). */
+const remove = (env, workspace, { agents = [], archived = [], routes = env.routes } = {}) =>
+  archilRoute(routes, "deleteWorkspaceDisk", { workspace: { name: workspace, agents: async (all) => (all ? [...agents, ...archived] : agents) } });
+const failsAs = (code, words) => (error) => error instanceof ApiError && error.code === code && words.test(error.message) && !error.message.includes(API);
+const deletes = (env) => env.control.requests.filter((one) => one.method === "DELETE" && /^\/api\/disks\/[^/]+$/.test(one.path)).length;
+/** The routes over `store` and `fetch`, for a test that watches or breaks one of them. */
+const routesOver = (env, { store = env.store, fetch = env.control.fetch, runs, answerMs, settingsEnv = { ARCHIL_API_KEY: API } } = {}) =>
+  createArchilRoutes({ store: runs ? { ...store, runs } : store, sealKey: Buffer.alloc(32), env: settingsEnv, control: { baseUrl: env.control.baseUrl, fetch, goneMs: 40, answerMs, makeDisk: () => new FakeArchilDisk() } });
+/** A workspace whose disk is made. */
+const made = async (t, workspace = "team-a", fakeOptions = {}) => {
+  const env = await setup(t, fakeOptions);
+  const diskId = (await env.call("ensureWorkspaceDisk", workspace)).workspace_disk.disk_id;
+  return { ...env, diskId, key: workspaceDiskKey(workspace) };
+};
+/** An `answer` for the fake: Archil takes the delete and keeps the disk while `held.on`. */
+const keepsDisk = (held) => ({ method, path }) => (held.on && method === "DELETE" && /^\/api\/disks\/[^/]+$/.test(path) ? { status: 200, body: { success: true } } : undefined);
+
+test("delete: the workspace's disk is deleted at Archil and forgotten; a workspace with no disk answers removed null, again and again", async (t) => {
+  const env = await setup(t);
+  assert.deepEqual(await remove(env, "team-a"), { on: true, workspace_disk: null, removed: null });
+  const diskId = (await env.call("ensureWorkspaceDisk", "team-a")).workspace_disk.disk_id;
+  assert.deepEqual(await remove(env, "team-a"), { on: true, workspace_disk: null, removed: { disk_id: diskId } });
+  assert.equal(env.control.disks.size, 0);
+  assert.equal(await env.store.settings.get(workspaceDiskKey("team-a")), undefined);
+  assert.deepEqual(await remove(env, "team-a"), { on: true, workspace_disk: null, removed: null });
+});
+
+test("delete: a disk whose create was cut off before its row was stored is found by its name; a refusal leaves no row", async (t) => {
+  const env = await setup(t);
+  const name = workspaceDiskNameOf(await serverIdOf(env.store), "team-a");
+  env.control.disks.set("dsk-00000000000000c0", { id: "dsk-00000000000000c0", name, region: REGION, status: "available" });
+  await assert.rejects(remove(env, "team-a", { agents: ["agent-a"] }), failsAs("precondition_failed", /agent/));
+  assert.equal(await env.store.settings.get(workspaceDiskKey("team-a")), undefined, "changing nothing");
+  assert.deepEqual((await remove(env, "team-a")).removed, { disk_id: "dsk-00000000000000c0" });
+  assert.equal(env.control.disks.size, 0);
+});
+
+test("delete: 412 while the workspace has any agent, archived ones too, a live run on the disk, or a computer holding a folder; nothing changes", async (t) => {
+  const env = await made(t);
+  const row = await env.store.settings.get(env.key);
+  const live = routesOver(env, { runs: {
+    list: async () => [{ id: "run-1", state: "parked", agentId: "agent-gone" }],
+    launch: async () => ({ body: launchBody({ input: {}, title: "t", place: { mode: "runner" }, archilDisk: { diskId: env.diskId, kind: "launch" } }) }),
+  } });
+  const unchanged = async (promise, words) => {
+    await assert.rejects(promise, failsAs("precondition_failed", words));
+    assert.deepEqual(await env.store.settings.get(env.key), row);
+    assert.equal(deletes(env), 0);
+  };
+  await unchanged(remove(env, "team-a", { agents: ["agent-a"] }), /has 1 agent/);
+  await unchanged(remove(env, "team-a", { archived: ["agent-old"] }), /has 1 agent/);
+  await unchanged(remove(env, "team-a", { routes: live }), /1 live run is on/);
+  env.control.disks.get(env.diskId).delegations = [{ clientId: "c1", inodeId: 2, path: "wt/pane-a", isPending: false, isOrphaned: false }];
+  await unchanged(remove(env, "team-a"), /holds a folder/);
+  env.control.disks.get(env.diskId).delegations[0].isOrphaned = true;
+  assert.deepEqual((await remove(env, "team-a")).removed, { disk_id: env.diskId }, "a dead client's hold keeps no disk");
+});
+
+test("delete: a delegation list that can't be read is 424, never nobody holds it", async (t) => {
+  for (const body of [{ error: "try later" }, { success: true, data: {} }]) {
+    const env = await made(t, "team-a", { answer: ({ path }) => (path.endsWith("/delegations") ? { status: body.error ? 503 : 200, body } : undefined) });
+    const row = await env.store.settings.get(env.key);
+    await assert.rejects(remove(env, "team-a"), failsAs("upstream_failed", /delegations/));
+    assert.deepEqual(await env.store.settings.get(env.key), row);
+    assert.equal(deletes(env), 0);
+  }
+});
+
+test("delete: Archil off with no disk stored answers 200, on false and removed null", async (t) => {
+  const off = await setup(t, {}, { archil: false });
+  assert.deepEqual(await remove(off, "team-a", { agents: ["agent-a"] }), { on: false, workspace_disk: null, removed: null });
+  assert.equal(off.control.requests.length, 0);
+});
+
+test("delete: Archil off with a disk stored is 412, and no key is 503; the row is left as it is", async (t) => {
+  const off = await setup(t, {}, { archil: false });
+  const kept = { diskId: "dsk-1234567890abcdef" };
+  await off.store.settings.put(workspaceDiskKey("team-a"), kept);
+  await assert.rejects(remove(off, "team-a"), failsAs("precondition_failed", /Archil is off/));
+  assert.deepEqual(await off.store.settings.get(workspaceDiskKey("team-a")), kept);
+  assert.equal(off.control.requests.length, 0);
+  const env = await made(t);
+  const row = await env.store.settings.get(env.key);
+  await assert.rejects(remove(env, "team-a", { routes: routesOver(env, { settingsEnv: {} }) }), failsAs("unavailable", /disk/));
+  assert.deepEqual(await env.store.settings.get(env.key), row);
+});
+
+test("delete: answers within its limit when Archil does not answer, or another call holds the workspace's turn", { timeout: 20_000 }, async (t) => {
+  const env = await made(t);
+  const row = await env.store.settings.get(env.key);
+  const hangs = (which) => routesOver(env, { answerMs: 200, fetch: async (url, init) => (which(init.method, new URL(url).pathname)
+    ? new Promise((_, reject) => (init.signal.aborted ? reject(init.signal.reason) : init.signal.addEventListener("abort", () => reject(init.signal.reason))))
+    : env.control.fetch(url, init)) });
+  await assert.rejects(remove(env, "team-a", { routes: hangs((method, path) => path.endsWith("/delegations") || /\/api\/disks\/dsk-[0-9a-f]+$/.test(path)) }), failsAs("upstream_failed", /delegations/));
+  assert.deepEqual(await env.store.settings.get(env.key), row, "nothing sent, so the mark is off");
+  await assert.rejects(remove(env, "team-a", { routes: hangs((method, path) => method !== "GET" || /\/api\/disks\/dsk-[0-9a-f]+$/.test(path)) }), failsAs("upstream_failed", /not confirmed/));
+  assert.equal((await env.store.settings.get(env.key)).removing, true);
+  const busy = routesOver(env, { answerMs: 200 });
+  let release;
+  const waits = new Promise((done) => { release = done; });
+  const holding = archilRoute(busy, "deleteWorkspaceDisk", { workspace: { name: "team-a", agents: async () => { await waits; return []; } } });
+  await assert.rejects(remove(env, "team-a", { routes: busy }), failsAs("unavailable", /still running/));
+  release();
+  await holding.catch(() => {});
+});
+
+test("delete: while the disk is marked, no ensure, launch, claim, pane or file route uses it or takes the mark off", async (t) => {
+  const env = await made(t);
+  const row = { ...await env.store.settings.get(env.key), removing: true };
+  await env.store.settings.put(env.key, row);
+  const words = /is being deleted/;
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: env.control.fetch };
+  for (const placement of [false, true]) {
+    await assert.rejects(ensureWorkspaceDisk({ placement, store: env.store, workspace: "team-a", agents: [], defaultRegion: REGION, control, disk: () => new FakeArchilDisk() }), words);
+  }
+  await assert.rejects(env.call("ensureWorkspaceDisk", "team-a"), failsAs("precondition_failed", words));
+  await assert.rejects(env.routes.checkLaunchDisk(env.diskId, { launch: { workspace: "team-a" } }), failsAs("agent_not_runnable", words));
+  await assert.rejects(env.routes.checkLaunchDisk(env.diskId, { launch: { workspace: "team-b" } }), (error) => error.code === "input_invalid" && !words.test(JSON.stringify(error.extra)), "another workspace learns nothing");
+  const claimStore = { settings: env.store.settings, runs: { list: async () => [], workspace: async () => "team-a" }, agents: { workspace: async () => "team-a" } };
+  for (const kind of ["launch", "workspace"]) {
+    await assert.rejects(runDiskOf({ store: claimStore, agentId: "agent-a", runId: "run-a", launch: { diskId: env.diskId, kind }, control }), (error) => error instanceof ArchilClaimRefused && words.test(error.message));
+  }
+  await assert.rejects(paneDiskOf(claimStore, "run-a", "agent-a", REGION), words);
+  await assert.rejects(env.routes.workspaceDiskFiles("team-a"), failsAs("unavailable", words));
+  await assert.rejects(env.routes.importAgentFolder("team-a", { from_disk: "dsk-00000000000000f0", from_agent_id: "agent-a", runs: ["run-a"], external: { source: "s", kind: "k", id: "1" } }), failsAs("precondition_failed", words));
+  assert.deepEqual(await env.store.settings.get(env.key), row);
+});
+
+test("delete: an ensure that started before the mark neither clears it nor lays the disk out, on both write paths", async (t) => {
+  for (const placement of [false, true]) {
+    for (const at of ["create", "wait"]) {
+      const env = await setup(t);
+      const key = workspaceDiskKey("team-a");
+      let marked;
+      const fetch = async (url, init) => {
+        const response = await env.control.fetch(url, init);
+        const path = new URL(url).pathname;
+        if (!marked && (at === "create" ? init.method === "POST" && path === "/api/disks" : init.method === "GET" && /^\/api\/disks\/dsk-[0-9a-f]+$/.test(path))) {
+          const [diskId] = env.control.disks.keys();
+          marked = { ...await env.store.settings.get(key) ?? { diskId }, removing: true };
+          await env.store.settings.put(key, marked);
+        }
+        return response;
+      };
+      const disk = new FakeArchilDisk();
+      await assert.rejects(ensureWorkspaceDisk({ placement, store: env.store, workspace: "team-a", agents: [], defaultRegion: REGION,
+        control: { region: REGION, key: () => API, fetch }, disk: () => disk }), /is being deleted/, `${placement} ${at}`);
+      assert.deepEqual(await env.store.settings.get(key), marked, `${placement} ${at}`);
+      assert.equal(disk.files.size, 0, "nothing written on it");
+    }
+  }
+});
+
+test("delete: marked before the checks; a refusal takes the mark off only while the row still names the same disk", async (t) => {
+  const env = await made(t);
+  const row = await env.store.settings.get(env.key);
+  const other = { diskId: "dsk-1234567890abcdef", removing: true };
+  let seen;
+  const asking = (then) => archilRoute(env.routes, "deleteWorkspaceDisk", { workspace: { name: "team-a", agents: async () => {
+    seen = await env.store.settings.get(env.key);
+    await then();
+    return ["agent-a"];
+  } } });
+  await assert.rejects(asking(async () => {}), failsAs("precondition_failed", /agent/));
+  assert.deepEqual(seen, { ...row, removing: true }, "marked while the checks run");
+  assert.deepEqual(await env.store.settings.get(env.key), row);
+  await assert.rejects(asking(() => env.store.settings.put(env.key, other)), failsAs("precondition_failed", /agent/));
+  assert.deepEqual(await env.store.settings.get(env.key), other);
+});
+
+test("delete: the row goes only once Archil answers the disk is gone; unconfirmed is 424 and stays marked, and the next delete goes on", async (t) => {
+  const held = { on: true };
+  const env = await made(t, "team-a", { answer: keepsDisk(held) });
+  await assert.rejects(remove(env, "team-a"), failsAs("upstream_failed", /not confirmed/));
+  assert.equal((await env.store.settings.get(env.key)).removing, true);
+  // A delete was sent: nothing after it gives the disk back, a refusal neither.
+  await assert.rejects(remove(env, "team-a", { agents: ["agent-new"] }), failsAs("precondition_failed", /agent/));
+  assert.equal((await env.store.settings.get(env.key)).removing, true);
+  held.on = false;
+  assert.deepEqual((await remove(env, "team-a")).removed, { disk_id: env.diskId });
+  assert.equal(await env.store.settings.get(env.key), undefined);
+});
+
+test("delete: every try that leaves the disk says so in the log, with the workspace, the disk and when the first was sent", async (t) => {
+  const held = { on: true };
+  const env = await made(t, "team-a", { answer: keepsDisk(held) });
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line));
+  await assert.rejects(remove(env, "team-a"), failsAs("upstream_failed", /not confirmed/));
+  const since = (await env.store.settings.get(env.key)).deleteSentAt;
+  assert.ok(Date.now() - Date.parse(since) < 60_000);
+  await assert.rejects(remove(env, "team-a"), failsAs("upstream_failed", /not confirmed/));
+  held.on = false;
+  await remove(env, "team-a");
+  assert.equal(lines.length, 2, "one for each unconfirmed try, none for the delete that is done");
+  for (const line of lines) for (const part of ["workspace_disk_delete_unconfirmed", "team-a", env.diskId, since]) assert.ok(line.includes(part), `${part} in ${line}`);
+});
+
+test("delete: a computer that mounted only a folder many share holds nothing Archil lists, so with no agent and no run the disk goes", async (t) => {
+  const env = await made(t);
+  env.control.disks.get(env.diskId).delegations = [];
+  assert.deepEqual((await remove(env, "team-a")).removed, { disk_id: env.diskId });
+});
+
+test("delete: a delete Archil refuses or does not answer is 424 and stays marked; one Archil did though its reply was lost is done", async (t) => {
+  const env = await made(t, "team-a", { answer: ({ method, path }) =>
+    method === "DELETE" && /^\/api\/disks\/[^/]+$/.test(path) ? { status: 500, body: { error: `refused ${API}` } } : undefined });
+  await assert.rejects(remove(env, "team-a"), failsAs("upstream_failed", /refused/));
+  assert.equal((await env.store.settings.get(env.key)).removing, true);
+  const lost = await made(t);
+  const fetch = async (url, init) => {
+    const response = await lost.control.fetch(url, init);
+    if (init.method === "DELETE") throw new Error("the reply was lost");
+    return response;
+  };
+  assert.deepEqual((await remove(lost, "team-a", { routes: routesOver(lost, { fetch }) })).removed, { disk_id: lost.diskId });
+});
+
+test("delete: a disk that reads deleting is not gone, one that reads deleted is; a disk gone after an unconfirmed delete is forgotten", async (t) => {
+  let status = "deleting";
+  const held = { on: true };
+  const env = await made(t, "team-a", { answer: keepsDisk(held) });
+  env.control.disks.get(env.diskId).status = status;
+  await assert.rejects(remove(env, "team-a"), failsAs("upstream_failed", /not confirmed/));
+  env.control.disks.get(env.diskId).status = "deleted";
+  assert.deepEqual((await remove(env, "team-a", { agents: ["agent-new"] })).removed, { disk_id: env.diskId }, "Archil has no disk left to keep");
+  assert.equal(await env.store.settings.get(env.key), undefined);
+});
+
+test("delete: the row is removed only while it still names the deleted disk", async (t) => {
+  const env = await made(t);
+  const other = { diskId: "dsk-1234567890abcdef" };
+  const fetch = async (url, init) => {
+    const response = await env.control.fetch(url, init);
+    if (init.method === "DELETE") await env.store.settings.put(env.key, other);
+    return response;
+  };
+  await remove(env, "team-a", { routes: routesOver(env, { fetch }) });
+  assert.deepEqual(await env.store.settings.get(env.key), other);
+});
+
+test("delete: calls for one workspace take turns, with each other and with the ensure", async (t) => {
+  const env = await made(t);
+  const [first, second, ensured] = await Promise.all([remove(env, "team-a"), remove(env, "team-a"), env.call("ensureWorkspaceDisk", "team-a")]);
+  assert.deepEqual(first.removed, { disk_id: env.diskId });
+  assert.equal(second.removed, null);
+  assert.equal(deletes(env), 1);
+  assert.equal(ensured.made, true, "a new disk, made after");
+});
+
+test("delete: a workspace deletes its own disk alone, and a request with no workspace the server's own alone", async (t) => {
+  const env = await setup(t);
+  const disk = {};
+  for (const workspace of ["team-a", "team-b", null]) disk[workspace] = (await env.call("ensureWorkspaceDisk", workspace)).workspace_disk.disk_id;
+  await remove(env, "team-a");
+  assert.deepEqual([...env.control.disks.keys()], [disk["team-b"], disk.null]);
+  await assert.rejects(remove(env, null, { agents: ["agent-of-none"] }), failsAs("precondition_failed", /agent/));
+  await remove(env, null);
+  assert.deepEqual([...env.control.disks.keys()], [disk["team-b"]]);
+  assert.equal((await env.store.settings.get(workspaceDiskKey("team-b"))).diskId, disk["team-b"]);
 });

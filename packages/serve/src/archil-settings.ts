@@ -284,7 +284,7 @@ export async function storedDiskRow<K extends DiskKind>(
   const region = row.region === undefined || (!placement && !nonEmpty(row.region)) ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
   if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
   const disk: ArchilDiskRecord<K> & { readonly removing?: true } = {
-    diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}),
+    diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(row.removing === true ? { removing: true } : {}),
   };
   return { disk, regional: nonEmpty(row.region), value: read };
 }

@@ -704,6 +704,12 @@ Route: `GET /workspace/disk/files/{path}`. It prints the answer's bytes as they 
 
 - `--download INTEGER` (integer): `1` forces a download.
 
+### `agentrun fs delete-disk`
+
+EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it.
+
+Route: `DELETE /workspace/disk`.
+
 ### `agentrun fs disk`
 
 EXPERIMENTAL: the workspace's own Archil disk, once it is made.

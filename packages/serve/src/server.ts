@@ -366,7 +366,7 @@ import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
-import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace/workspace-disk.js";
 import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
@@ -2861,6 +2861,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
       const disk = await workspaceDiskForAgent(agentId, settings.region);
+      if (disk?.removing) throw new ApiError("agent_not_runnable", workspaceDiskDeletingWords(disk.diskId));
       const missing = panePlacementRefusal(disk, archilEnv);
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
@@ -5262,7 +5263,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await workspaceDisks.settings(req, res, found.name);
       }
       case "getWorkspaceDisk":
-      case "ensureWorkspaceDisk": {
+      case "ensureWorkspaceDisk":
+      case "deleteWorkspaceDisk": {
         return await workspaceDisks.workspaceDisk(req, res, found.name);
       }
       case "listWorkspaceDiskFiles": {

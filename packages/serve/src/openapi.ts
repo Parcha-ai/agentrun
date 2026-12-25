@@ -4324,6 +4324,16 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       ...ARCHIL_MARK,
     },
+    delete: {
+      operationId: "deleteWorkspaceDisk", tags: ["agents"], summary: "EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it",
+      description: "Deletes the request's workspace's disk at Archil (DELETE /api/disks/{id}), with every file on it, and then forgets it; a request with no `AgentRun-Workspace` header deletes the server's own alone. A disk a cut-off create left under the workspace's name, with nothing stored, is found and deleted too. Refused with 412 precondition_failed, changing nothing: while the workspace has any agent (archived ones count), while a live run is on the disk, while a computer holds a folder of it, or in Mode 1 with a disk stored (with none stored, Mode 1 answers 200 with `on: false`). The disk is marked as being deleted before these are checked: meanwhile POST /workspace/disk is 412, its files are 503, and a run or pane on it is refused. 200 once Archil answers the disk is gone. 424 upstream_failed when Archil does not say who holds a folder (nothing is changed), or when the delete is sent and not confirmed: the disk then stays unused, and calling this again goes on from there. It answers within about 40 seconds: 503 unavailable, changing nothing, when another call for the workspace's disk is still running then.",
+      responses: {
+        "200": json(closed({ on: WORKSPACE_DISK_VIEW.properties.on, workspace_disk: { type: "null" }, removed: { oneOf: [closed({ disk_id: { type: "string" } }), { type: "null" }], description: "The disk deleted at Archil, or null when the workspace had none." } }), "The workspace's disk deleted, or none to delete. `removed` is always there."),
+        ...errors(401, 412, 429, 500, 503),
+        "424": { description: "`upstream_failed`: Archil did not answer who holds a folder, or did not confirm the delete (refused, or not reached).", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
+      ...ARCHIL_MARK,
+    },
   },
   "/workspace/disk/files": {
     get: {

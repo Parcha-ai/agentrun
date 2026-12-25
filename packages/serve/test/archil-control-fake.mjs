@@ -4,7 +4,8 @@
 // is gone, or for another disk's). The account's disks: POST /api/disks {name} makes one in the fake's `region` (201,
 // with a default token user, as Archil does), or answers the one of that name (200); past `limit` disks it is 403
 // `disk_limit_reached` in `limitWords`; GET /api/disks lists them (`?name=` the one of that name); DELETE
-// /api/disks/{id} removes one and its users (404 once gone). `disks` seeds some, each {id, name?, region?}: another
+// /api/disks/{id} removes one and its users (404 once gone); GET /api/disks/{id}/delegations lists its write delegations.
+// `disks` seeds some, each {id, name?, region?}: another
 // region's for a test of the region check. `strict`: a disk the fake does not hold is 404 (default: any disk id reads
 // as there, as the older tests of one disk had it). It records each request, its Authorization and body. `answer`
 // overrides a reply ({status, body}) for a test that wants a refusal. `lagging`: the first list read after a mint (or the
@@ -79,6 +80,10 @@ function controlState({ answer, tokenOf = (n) => `fake-minted-token-${n}`, exist
       // Not strict: a disk it does not hold reads as there, available in the fake's region.
       const disk = disks.get(diskId) ?? { id: diskId, name: diskId, region, status: "available" };
       return { status: 200, json: { success: true, data: { ...view(disk), authorizedUsers: listed.map(({ identifier, nickname }) => ({ type: "token", identifier, nickname })) } } };
+    }
+    // The disk's write delegations: the seeded disk's `delegations`, none unless a test gives some.
+    if (method === "GET" && /^\/api\/disks\/[^/]+\/delegations$/.test(url.pathname)) {
+      return { status: 200, json: { success: true, data: { delegations: disks.get(diskId)?.delegations ?? [] } } };
     }
     if (method === "DELETE" && /^\/api\/disks\/[^/]+$/.test(url.pathname)) {
       if (!disks.has(diskId)) return { status: 404, json: { success: false, error: `disk ${diskId} not found`, code: "not_found" } };
