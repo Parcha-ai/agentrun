@@ -97,9 +97,9 @@ export function runReadRoutes({
     return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
 
-  /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`. */
-  const runRead = async (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> => {
-    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from));
+  /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`; `readAgain` as runViewOverStore reads it. */
+  const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true): Promise<Record<string, unknown> | undefined> => {
+    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain);
     if (!read) return undefined;
     const { view, absorbedAtWork, withheld } = read;
     const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
