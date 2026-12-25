@@ -21,6 +21,7 @@ import { hostTools } from "./conformance-pi-adapter.mjs";
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
+const { subagentTool } = await import("../dist/runner/subagent.js");
 const { openCodeAdapter } = await import("../dist/harness-opencode/index.js");
 const { findOpenCode } = await import("../dist/harness-opencode/binary.js");
 const { verifyOpenCodeBinary } = await import("../dist/harness-opencode/verify.js");
@@ -36,20 +37,20 @@ const CUT = '{"command":"echo a; echo b';
 const WHOLE = '{"command":"echo a"}';
 const streamOf = (events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 
-/** The provider's `n`th answer: `words`, then one call with `args`, or words alone. */
-function messagesAnswer(n, name, { words, args }) {
-  const blocks = [...(words ? [[{ type: "text", text: "" }, { type: "text_delta", text: words }]] : []), ...(args === undefined ? [] : [[{ type: "tool_use", id: `toolu_${n}`, name, input: {} }, { type: "input_json_delta", partial_json: args }]])];
+/** The provider's `n`th answer: `words`, then one call with `args` (its id by `id`, else its own), or words alone. */
+function messagesAnswer(n, name, { words, args, id = n }) {
+  const blocks = [...(words ? [[{ type: "text", text: "" }, { type: "text_delta", text: words }]] : []), ...(args === undefined ? [] : [[{ type: "tool_use", id: `toolu_${id}`, name, input: {} }, { type: "input_json_delta", partial_json: args }]])];
   return streamOf([
     { type: "message_start", message: { id: `msg_${n}`, type: "message", role: "assistant", model: MESSAGES.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1 } } },
     ...blocks.flatMap(([content_block, delta], index) => [{ type: "content_block_start", index, content_block }, { type: "content_block_delta", index, delta }, { type: "content_block_stop", index }]),
     { type: "message_delta", delta: { stop_reason: args === undefined ? "end_turn" : "tool_use", stop_sequence: null }, usage: { output_tokens: 10 } }, { type: "message_stop" },
   ]);
 }
-function responsesAnswer(n, name, { words, args }) {
+function responsesAnswer(n, name, { words, args, id = n }) {
   const response = { id: `resp_${n}`, object: "response", created_at: 1, model: RESPONSES.id };
   const items = [
     ...(words ? [{ type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: words, annotations: [] }] }] : []),
-    ...(args === undefined ? [] : [{ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name, arguments: args, status: "completed" }]),
+    ...(args === undefined ? [] : [{ type: "function_call", id: `fc_${n}`, call_id: `call_${id}`, name, arguments: args, status: "completed" }]),
   ];
   return streamOf([
     { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
@@ -60,7 +61,7 @@ function responsesAnswer(n, name, { words, args }) {
   ]);
 }
 
-/** One run of `program` whose provider answers `answerOf(n)`: what was sent, what the records say, how it ended. */
+/** One run of `program` whose provider answers `answerOf(n, body)` (a call of `tool`, else of bash): what was sent, what the records say, how it ended. */
 async function runOf(t, program, answerOf, { bash = async () => "a", stopAt } = {}) {
   const model = PROGRAMS[program];
   const dir = mkdtempSync(join(tmpdir(), "agentrun-broken-calls-"));
@@ -68,14 +69,15 @@ async function runOf(t, program, answerOf, { bash = async () => "a", stopAt } = 
   let ran = 0;
   let released = 0;
   let stopped = Infinity;
-  const answer = async () => {
+  const answer = async (body) => {
     if (stopAt) await sleep(300);
     const n = ++sent;
-    return (model === MESSAGES ? messagesAnswer : responsesAnswer)(n, TOOL[program], answerOf(n));
+    const next = answerOf(n, body);
+    return (model === MESSAGES ? messagesAnswer : responsesAnswer)(n, next.tool ?? TOOL[program], next);
   };
   const provider = { origin: "https://provider.invalid", credential: () => "provider-secret" };
   const own = { model: model.id, price: (_model, usage) => ((usage.input ?? 0) * model.price.input + (usage.output ?? 0) * model.price.output) / 1e6 };
-  const fetch = async () => new Response(await answer(), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const fetch = async (_url, init) => new Response(await answer(String(init?.body)), { status: 200, headers: { "content-type": "text/event-stream" } });
   let adapterOf;
   if (program === "claude") {
     const origin = createServer(async (req, res) => {
@@ -90,7 +92,7 @@ async function runOf(t, program, answerOf, { bash = async () => "a", stopAt } = 
   } else if (program === "codex" || program === "opencode") {
     const adapter = (program === "codex" ? codexAdapter : openCodeAdapter)({ ...own, provider, sessionsDir: dir, fetch });
     adapterOf = () => adapter;
-  } else adapterOf = (run) => piAdapter({ ...own, run, redact: run.redact, provider: { ...provider, api: model.api }, fetch });
+  } else adapterOf = (run) => piAdapter({ ...own, run, redact: run.redact, tools: [subagentTool({ granted: ["bash"], sessionNames: (name) => [name], tier: () => ({ why: "none here" }) })], provider: { ...provider, api: model.api }, fetch });
   const tools = hostTools({ bash: { name: "bash", replaySafe: false, run: async () => (ran++, bash()) } });
   const specOf = () => (_claim, run) => ({ adapter: adapterOf(run), session: { key: "root", label: "root", system: ["Answer briefly."], tools, context: "fresh", contextWindow: 200_000 }, input: "Start the server.", hooks: quiet, gate: () => "allow", release: async () => void released++ });
   const during = async (server) => {
@@ -136,5 +138,26 @@ for (const program of Object.keys(PROGRAMS)) {
     assert.deepEqual([fails.sent, fails.ran], [11, 10], fails.summary.slice(0, 600));
     const wrong = await runOf(t, program, (n) => (n > 10 ? { words: "Done." } : { args: '{"wrong":"echo a"}' }));
     assert.equal(wrong.sent, 11, wrong.summary.slice(0, 600));
+  });
+}
+
+// pi's own message alone says which call was broken, by an id the model chose: one it uses again makes no whole call broken.
+for (const program of ["pi on Messages", "pi on Responses"]) {
+  test(`${program}: ten whole calls and a broken one, all under one id: the run goes on`, { timeout: 90_000 }, async (t) => {
+    const got = await runOf(t, program, (n) => (n > 12 ? { words: "Done." } : { args: n === 11 ? CUT : WHOLE, id: "same" }));
+    assert.deepEqual([got.sent, got.ran, got.booked, got.open, got.state], [13, 11, 13, 0, "ended"], got.summary.slice(0, 600));
+  });
+  test(`${program}: broken calls all under one id: the fifth is the last`, { timeout: 90_000 }, async (t) => {
+    const got = await runOf(t, program, (n) => (n > 20 ? { words: "Gave up." } : { args: CUT, id: "same" }));
+    assert.deepEqual([got.sent, got.ran, got.booked, got.open, got.state, got.summary.includes(BROKEN_CALLS)], [5, 0, 5, 0, "failed", true], got.summary.slice(0, 600));
+  });
+  test(`${program}: a sub-agent's broken call under an id the main conversation uses for whole ones: nothing is refused`, { timeout: 90_000 }, async (t) => {
+    const asked = { child: 0, main: 0 };
+    const got = await runOf(t, program, (_n, body) => {
+      if (body.includes("You are a subagent.")) return ++asked.child === 1 ? { args: CUT, id: "same" } : { words: "Child done." };
+      const n = ++asked.main;
+      return n === 1 ? { tool: "subagent", args: '{"prompt":"Work.","tools":["bash"]}' } : n < 10 ? { args: WHOLE, id: "same" } : { words: "Done." };
+    });
+    assert.deepEqual([asked, got.ran, got.open, got.state], [{ child: 2, main: 10 }, 8, 0, "ended"], got.summary.slice(0, 600));
   });
 }

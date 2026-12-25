@@ -290,9 +290,12 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
   }, randomBytes(32).toString("base64url"));
 }
 
-/** The row of broken calls at a request's end (ProviderPolicy.brokenCalls), on pi's wire: `broken` names them by id. */
+/** The row of broken calls at a request's end (ProviderPolicy.brokenCalls), on pi's wire: those `broken` names by id that
+ *  went back empty. Neither alone says it: a model may use an id again, and a tool may take no arguments. */
 const brokenRowOf = (api: Wire, broken: ReadonlySet<string>): ProviderPolicy["brokenCalls"] =>
-  api === "anthropic-messages" ? (body) => messagesBrokenRow(body, (call) => broken.has(String(call.id))) : (body) => responsesBrokenRow(body, (call) => broken.has(String(call.call_id)));
+  api === "anthropic-messages"
+    ? (body) => messagesBrokenRow(body, (call) => broken.has(String(call.id)) && JSON.stringify(call.input) === "{}")
+    : (body) => responsesBrokenRow(body, (call) => broken.has(String(call.call_id)) && call.arguments === "{}");
 
 /** The ids, as its wire sends them back, of an answer's calls whose arguments pi could not parse. On Responses pi joins the
  *  call's id and its item's with a bar. */
