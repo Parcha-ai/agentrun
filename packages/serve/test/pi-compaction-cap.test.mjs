@@ -3,16 +3,23 @@
 // conversation then holding one summary and every message once.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { seen, sized } from "./fixtures/faux-compacts.mjs";
-import { agent, follow, journalOf, serve } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
+import { agent, follow, serve } from "./support.mjs";
+
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
 
 const FAUX = new URL("./fixtures/faux-compacts.mjs", import.meta.url).pathname;
 const SETTLED = ["completed", "failed", "cancelled", "input_required"];
 const PRICE = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
 const CRASHABLE = { leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
 const shape = (window, steps, held) => sized({ contextWindow: window, maxTokens: 32_000, cost: PRICE, step: Math.floor(window / 20), steps, held });
-async function run(t, window, { steps = 18, cap, held, timing } = {}) {
+/** Steps enough for one summary, and too few for a second. */
+const STEPS = 14;
+async function run(t, window, { steps = window === 32_000 ? STEPS : 18, cap, held, timing } = {}) {
   shape(window, steps, held);
+  await serverStoreOnTarget();
   const served = await serve(t, { faux: FAUX, ...(timing ? { runnerTiming: timing } : {}) });
   assert.equal((await served.api("POST", "/agents", agent("long"))).status, 201);
   const { status, body } = await served.api("POST", "/agents/long/runs", { input: { content: "Work through it." }, ...(cap === undefined ? {} : { max_cost_usd: cap }) });
@@ -20,14 +27,19 @@ async function run(t, window, { steps = 18, cap, held, timing } = {}) {
   return { ...served, id: body.run_id, view: async () => (await served.api("GET", `/runs/${body.run_id}`)).body };
 }
 
+/** The run's records, on either store. */
+async function entriesOf(store, id) {
+  const run = await store.runs.get(id);
+  return journalEntries(store.journal({ runId: id, runner: "reader", epoch: run.epoch, until: 0, from: run.state }), BACKGROUND_CONTEXT);
+}
 /** Each request the run's records hold, by turn: what it was held at, and what it was booked at, each booking its own. */
-function requestsOf(data, id) {
-  const entries = journalOf(data, id);
+async function requestsOf(store, id) {
+  const entries = await entriesOf(store, id);
   const booked = entries.filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data);
   return entries.filter((entry) => entry.kind === "runner.request").map(({ data: one }) => ({ turn: one.turn, summary: one.unanswered === true, heldUsd: one.heldUsd, booked: booked.filter((turn) => turn.turn === one.turn) }));
 }
-const compactions = (data, id) => journalOf(data, id).filter((entry) => entry.kind === "pi.compaction").length;
-const results = (data, id) => journalOf(data, id).filter((entry) => entry.kind === "pi.tool-result").length;
+const compactions = async (store, id) => (await entriesOf(store, id)).filter((entry) => entry.kind === "pi.compaction").length;
+const results = async (store, id) => (await entriesOf(store, id)).filter((entry) => entry.kind === "pi.tool-result").length;
 
 const summaries = () => seen.filter((one) => one.summary);
 
@@ -35,7 +47,7 @@ for (const window of [32_000, 128_000]) {
   test(`a summary on a window of ${window} is booked once, at its own usage; one the cap has too little left for is not sent, the run rests with nothing held, and a raise goes on`, { timeout: 120_000 }, async (t) => {
     const w = await run(t, window, { cap: 100 });
     await follow(w.api, w.id, SETTLED, { deadlineMs: 50_000 });
-    const all = requestsOf(w.data, w.id);
+    const all = await requestsOf(w.store, w.id);
     const made = all.findIndex((one) => one.summary);
     assert.deepEqual([all.filter((one) => one.summary).length, summaries().length], [1, 1], JSON.stringify(all));
     for (const one of all) assert.equal(one.booked.length, 1, `booked once: ${JSON.stringify(one)}`);
@@ -60,8 +72,8 @@ for (const window of [32_000, 128_000]) {
     const on = await c.view();
     assert.equal(on.status, "completed", JSON.stringify(on.error));
     assert.ok(summaries().length >= 1, "the raise let the summary go");
-    assert.equal(compactions(c.data, c.id), summaries().length, "each summary made is in the conversation once");
-    for (const one of requestsOf(c.data, c.id)) assert.equal(one.booked.length, 1, `booked once: ${JSON.stringify(one)}`);
+    assert.equal(await compactions(c.store, c.id), summaries().length, "each summary made is in the conversation once");
+    for (const one of await requestsOf(c.store, c.id)) assert.equal(one.booked.length, 1, `booked once: ${JSON.stringify(one)}`);
   });
 }
 
@@ -70,16 +82,16 @@ test("a runner lost while a summary is made: the next makes it again, the conver
   const out = new Promise((resolve) => { reached = resolve; });
   const w = await run(t, 32_000, { cap: 100, timing: CRASHABLE, held: (n) => (n === 1 ? (reached(), new Promise(() => {})) : undefined) });
   await out;
-  const before = results(w.data, w.id);
-  assert.ok(before > 0 && before < 18, `in the middle of its work: ${before}`);
+  const before = await results(w.store, w.id);
+  assert.ok(before > 0 && before < STEPS, `in the middle of its work: ${before}`);
   await w.crashRunner();
   await follow(w.api, w.id, SETTLED, { deadlineMs: 90_000 });
   const ended = await w.view();
   assert.equal(ended.status, "completed", JSON.stringify(ended.error));
-  assert.deepEqual([summaries().length, compactions(w.data, w.id)], [2, 1], "asked for twice, held once");
-  assert.equal(results(w.data, w.id), 18, "every step once");
-  const all = requestsOf(w.data, w.id);
-  assert.equal(all.length, 18 + 1 + 2, "no step's request was made twice");
+  assert.deepEqual([summaries().length, await compactions(w.store, w.id)], [2, 1], "asked for twice, held once");
+  assert.equal(await results(w.store, w.id), STEPS, "every step once");
+  const all = await requestsOf(w.store, w.id);
+  assert.equal(all.length, STEPS + 1 + 2, "no step's request was made twice");
   for (const one of all) assert.equal(one.booked.length, 1, `booked once: ${JSON.stringify(one)}`);
   const [cut, made] = all.filter((one) => one.summary);
   assert.equal(cut.booked[0].cut, true, "the lost one counts against the cap at what it was held at");

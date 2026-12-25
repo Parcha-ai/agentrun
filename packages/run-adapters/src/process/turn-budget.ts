@@ -45,12 +45,13 @@ export function summariseAt(contextWindow: number, own: number): number | undefi
 
 /**
  * How a harness that takes both numbers summarises a conversation on a window of `contextWindow`: once less than `free`
- * tokens of it are left, keeping about the last `kept` as they are. A quarter and 15 percent of the window, so the summary
- * and what is kept fit a small one, each with a most, so a large one is used. `free` is never less than answerReserve: a
- * turn's results stop at or past the point the summary is made at, never before it.
+ * tokens of it are left, keeping about the last `kept` as they are. A quarter and 15 percent of the window, each with a
+ * most, so a large one is used. On a small one a quarter is all resultsEnd leaves, and a turn's results would be cut to
+ * nothing before the summary is made: there one more answerReserve is free, as in summariseAt, up to 45 percent, so that
+ * a summary of its full length (pi: 80 percent of `free`) and what is kept stay under the point the next is made at.
  */
 export const summaryRoom = (contextWindow: number): { readonly free: number; readonly kept: number } => ({
-  free: Math.min(Math.floor(contextWindow * 0.25), 64_000),
+  free: Math.min(Math.floor(Math.max(contextWindow * 0.25, Math.min(2 * answerReserve(contextWindow), contextWindow * 0.45))), 64_000),
   kept: Math.min(Math.floor(contextWindow * 0.15), 40_000),
 });
 

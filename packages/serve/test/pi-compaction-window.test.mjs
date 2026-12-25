@@ -1,17 +1,17 @@
 // pi summarises a long conversation by its model's own window (runner/compaction.ts), whatever its size, and goes on.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { summaryRoom, resultsEnd } from "@parcha/agentrun-kernel/process";
+import { answerReserve, summaryRoom, resultsEnd } from "@parcha/agentrun-kernel/process";
 import { maxTokens, seen, sized } from "./fixtures/faux-compacts.mjs";
 import { agent, serve } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
 test("the room a summary is made in, by window", () => {
   const at = (window) => { const { free, kept } = summaryRoom(window); return [window - free, kept]; };
-  assert.deepEqual([32_000, 128_000, 272_000, 400_000].map(at), [[24_000, 4_800], [96_000, 19_200], [208_000, 40_000], [336_000, 40_000]]);
-  for (const window of [1_000, 8_192, 32_768, 65_536, 128_000, 200_000, 272_000, 400_000, 1_048_576]) {
+  assert.deepEqual([32_000, 65_536, 128_000, 131_072, 272_000, 400_000].map(at), [[17_600, 4_800], [36_045, 9_830], [95_232, 19_200], [98_304, 19_660], [208_000, 40_000], [336_000, 40_000]]);
+  for (const window of [1_000, 8_192, 32_000, 32_768, 65_535, 65_536, 65_537, 72_817, 72_818, 72_819, 128_000, 131_071, 131_072, 131_073, 200_000, 272_000, 400_000, 1_048_576]) {
     const { free, kept } = summaryRoom(window);
-    assert.ok(window - free <= resultsEnd(window), `${window}: a turn's results never stop before the summary is made`);
+    assert.ok(resultsEnd(window) - (window - free) >= Math.floor(0.8 * answerReserve(window)), `${window}: a turn's results still have room past the point the summary is made at`);
     assert.ok(kept + 0.8 * free < window - free, `${window}: what a summary leaves is under the point the next is made at`);
   }
 });

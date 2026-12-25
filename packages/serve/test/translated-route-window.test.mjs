@@ -142,7 +142,7 @@ function readLoop(calls, together = 1) {
 
 test("pi on OpenRouter's qwen3-coder-flash compacts a growing conversation under its 32k price tier and finishes: no request sent past it", { timeout: 120_000 }, async (t) => {
   // Eight reads of about 5,000 tokens each: some 40,000 tokens in all, past the 32k window, so the run finishes only by
-  // compacting (runner/compaction.ts: past three quarters of it).
+  // compacting (runner/compaction.ts).
   const upstream = readLoop(8);
   const route = await routeOf("openrouter/qwen/qwen3-coder-flash", ENV, "default", PI_WIRES, upstream.fetch);
   assert.equal(route.like?.contextWindow, 32_000);
