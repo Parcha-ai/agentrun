@@ -1,9 +1,10 @@
-// Runs test files with node --test and --test-force-exit, for scripts/test-pg.mjs and, as a command, for CI's Codex suite:
+// Runs test files with node --test, for scripts/test-pg.mjs and, as a command, for the test steps of CI that are no shard
+// (scripts/ci-shard.mjs at the root reads a shard's results the same way):
 //   node test-run.mjs [node flags] <files or globs, from this folder>
 // node's runner writes to two files, never to this process's stdout: with --test-force-exit it waits for a file to be
 // written out and not for a pipe, so a log that is read slowly lost the end of its output, the totals and failed tests
 // with it. The text is copied to stdout as it grows; the results (scripts/test-run-reporter.mjs) are read once the run
-// ended. AGENTRUN_TEST_RESULTS names a folder to keep both files in.
+// ended. AGENTRUN_TEST_RESULTS names a folder to keep the results in: names, results and times, never the text.
 import { spawn } from "node:child_process";
 import { closeSync, globSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,22 +14,25 @@ import { describeResults, readResults } from "./test-run-results.mjs";
 
 const beside = (name) => new URL(name, import.meta.url).href;
 
+/** node's flags for a run that prints its text to `output` and writes its results to the file `results`. */
+export const reporterFlags = (output, results) => ["--test-reporter=spec", `--test-reporter-destination=${output}`,
+  `--test-reporter=${beside("./test-run-reporter.mjs")}`, `--test-reporter-destination=${results}`];
+
 /**
- * Runs `files` (paths from `root`, the package's folder) with node's `flags`. `folder` keeps the run's output.txt and
- * results.ndjson, and without it they are removed. The runner's own exit code, or 1 for a run that says it passed and
+ * Runs `files` (paths from `root`, the package's folder) with node's `flags`. `folder` keeps the run's results.ndjson. The runner's own exit code, or 1 for a run that says it passed and
  * whose results are not whole: tests that may never have run are no pass.
  */
 export async function runTests({ root, files, flags = [], env = process.env, folder }) {
-  const kept = folder ? resolve(root, folder) : mkdtempSync(join(tmpdir(), "test-run-"));
+  const own = mkdtempSync(join(tmpdir(), "test-run-")), kept = folder ? resolve(root, folder) : own;
   mkdirSync(kept, { recursive: true });
-  const output = join(kept, "output.txt"), results = join(kept, "results.ndjson");
+  const output = join(own, "output.txt"), results = join(kept, "results.ndjson");
   for (const file of [output, results]) writeFileSync(file, "");
   const fd = openSync(output, "r"), chunk = Buffer.alloc(1 << 16);
   const copy = () => { for (let read; (read = readSync(fd, chunk)) > 0;) process.stdout.write(Buffer.from(chunk.subarray(0, read))); };
-  const child = spawn(process.execPath, ["--test", "--test-force-exit", ...flags, `--import=${beside("./test-run-output.mjs")}`,
-    "--test-reporter=spec", `--test-reporter-destination=${output}`,
-    `--test-reporter=${beside("./test-run-reporter.mjs")}`, `--test-reporter-destination=${results}`,
-    ...files], { cwd: root, env, stdio: "inherit" });
+  // A test that runs this script itself keeps nothing in this run's folder.
+  const { AGENTRUN_TEST_RESULTS: _folder, ...inner } = env;
+  const preload = flags.includes("--test-force-exit") ? [`--import=${beside("./test-run-output.mjs")}`] : [];
+  const child = spawn(process.execPath, ["--test", ...flags, ...preload, ...reporterFlags(output, results), ...files], { cwd: root, env: inner, stdio: "inherit" });
   const timer = setInterval(copy, 250);
   const status = await new Promise((done, failed) => child.on("error", failed).on("close", done));
   clearInterval(timer);
@@ -37,7 +41,7 @@ export async function runTests({ root, files, flags = [], env = process.env, fol
   const paths = files.map((file) => resolve(root, file));
   const read = readResults(readFileSync(results, "utf8"), paths, { filtered: flags.some((flag) => flag.startsWith("--test-name-pattern=")) });
   process.stdout.write(describeResults(read, paths));
-  if (!folder) rmSync(kept, { recursive: true, force: true });
+  rmSync(own, { recursive: true, force: true });
   return status || (status === null || read.missing.length ? 1 : 0);
 }
 

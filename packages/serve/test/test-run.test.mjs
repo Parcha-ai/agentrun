@@ -1,4 +1,4 @@
-// scripts/test-run.mjs, the runner of CI's Postgres and Codex suites, on small test files of its own: the log ends
+// scripts/test-run.mjs, the runner of CI's Postgres suite and of its test steps that are no shard, on small test files of its own: the log ends
 // with the failed tests and the totals however slowly it is read, and tests that did not run are no pass.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -44,20 +44,21 @@ test("a log read slowly still ends with the failed test, its error and the total
   const { code, log, kept } = await run(t, {
     a: 'test("slow first", () => new Promise((resolve) => setTimeout(resolve, 1500)));',
     b: many("b"), c: many("c"), d: many("d"), e: many("e", 'if (i === 399) throw new Error("the last one failed");'),
-  }, { pause: 5 });
+  }, { pause: 5, flags: ["--test-force-exit"] });
   assert.equal(code, 1);
   assert.equal(last(log), "test-run: 5 of 5 files ended; 1601 tests, 1600 passed, 1 failed, 0 cancelled, 0 skipped, 0 todo");
-  assert.match(log, /^test-run: FAILED e 399 x+ \(.*e\.test\.mjs:3\)\n {4}Error: the last one failed$/m);
+  assert.match(log, /^test-run: FAILED e 399 x+ \(.*e\.test\.mjs:3\)$/m);
+  assert.match(log, /Error: the last one failed/, "the error is in the runner's text");
   assert.doesNotMatch(log, /INCOMPLETE/);
   assert.equal(log.match(/^✔ [b-e] \d+ x/gm).length, 1599, "each passed test is in the log");
   assert.equal(kept.match(/"type":"(?:pass|fail)"/g).length, 1601, "and each result in the kept file");
 });
 
-test("a file that ends before its last test, with exit code 0, fails the run and is named", { timeout: 60_000 }, async (t) => {
+for (const flags of [[], ["--test-force-exit"]]) test(`a file that ends before its last test, with exit code 0, fails the run and is named${flags.map((flag) => ` (${flag})`)}`, { timeout: 60_000 }, async (t) => {
   const { code, log } = await run(t, {
     whole: 'test("one", () => {});',
     cut: 'test("ran", () => {});\ntest("ends the process", async () => { await new Promise((resolve) => setTimeout(resolve, 50)); process.exit(0); });\ntest("never ran", () => {});',
-  });
+  }, { flags });
   assert.equal(code, 1);
   assert.match(log, /^test-run: INCOMPLETE .*cut\.test\.mjs /m);
   assert.doesNotMatch(log, /INCOMPLETE .*whole\.test\.mjs/);
@@ -69,6 +70,25 @@ test("a file that ends before its first test, which node's runner counts as one 
   assert.equal(code, 1);
   assert.match(log, /^test-run: INCOMPLETE .*early\.test\.mjs has no end/m);
   assert.match(last(log), /^test-run: 1 of 2 files ended; 2 tests, 2 passed, 0 failed/);
+});
+
+test("the exit of a module a test file imports counts as the file's", { timeout: 60_000 }, async (t) => {
+  const { code, log } = await run(t, { imports: 'test("ran", () => {});\nawait import("data:text/javascript,process.exit(0)");\ntest("never ran", () => {});' });
+  assert.equal(code, 1);
+  assert.match(log, /^test-run: INCOMPLETE .*imports\.test\.mjs has no end/m);
+});
+
+test("the kept file holds names, results and times: no error, no skip's reason and nothing a test printed, all of which the log has", { timeout: 60_000 }, async (t) => {
+  const { log, kept } = await run(t, {
+    says: `test("fails", () => { console.log("planted-line"); console.error("planted-stderr"); throw new Error("planted-error", { cause: "planted-cause" }); });
+test("skips", (t) => { t.diagnostic("planted-note"); t.skip("planted-reason"); });
+test("later", (t) => t.todo("planted-todo"));`,
+  });
+  for (const text of ["line", "error", "cause", "note", "reason", "todo"]) assert.match(log, new RegExp(`planted-${text}`));
+  assert.doesNotMatch(kept, /planted/);
+  const rows = kept.trimEnd().split("\n").map((line) => JSON.parse(line)).filter(({ type }) => type !== "end");
+  assert.deepEqual(rows.map(({ type, name, skip, todo }) => [type, name, skip, todo]), [["fail", "fails", undefined, undefined], ["pass", "skips", true, undefined], ["pass", "later", undefined, true]]);
+  assert.deepEqual([...new Set(rows.flatMap(Object.keys))].sort(), ["failure", "file", "line", "ms", "name", "of", "skip", "todo", "type"]);
 });
 
 test("suites, subtests, skipped and todo tests are a whole run", { timeout: 60_000 }, async (t) => {

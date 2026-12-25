@@ -1,4 +1,4 @@
-// What the results file of scripts/test-run.mjs says (scripts/test-run-reporter.mjs writes it).
+// What the results file of scripts/test-run.mjs, or of a shard of scripts/ci-shard.mjs at the root, says (scripts/test-run-reporter.mjs writes it).
 
 /**
  * `text` as the run of `files` (their absolute paths): the failed tests, the totals, and `missing`, what the file lacks of
@@ -32,10 +32,10 @@ export function readResults(text, files, { filtered = false } = {}) {
   return { failed, missing, totals, ended: files.filter((file) => ends.has(file)).length };
 }
 
-/** The end of the log: each failed test with its error, what is missing, and the totals last. */
+/** The end of the log: each failed test (its error is above, in the runner's text), what is missing, and the totals last. */
 export function describeResults({ failed, missing, totals, ended }, files) {
   const lines = [];
-  for (const { name, file, line, error } of failed) lines.push(`test-run: FAILED ${name} (${file}:${line})`, ...(error ?? "").split("\n").map((text) => `    ${text}`));
+  for (const { name, file, line } of failed) lines.push(`test-run: FAILED ${name} (${file}:${line})`);
   for (const text of missing) lines.push(`test-run: INCOMPLETE ${text}`);
   const counts = totals ? `${totals.tests} tests, ${totals.passed} passed, ${totals.failed} failed, ${totals.cancelled} cancelled, ${totals.skipped} skipped, ${totals.todo} todo` : "no totals";
   lines.push(`test-run: ${ended} of ${files.length} files ended; ${counts}`);
