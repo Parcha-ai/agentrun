@@ -62,7 +62,7 @@ async function stopped(t, { headers = { "x-litellm-call-id": "call-1" }, count =
 
 test("a stopped request behind LiteLLM that reported no input is priced at its provider's count, asked at the gateway with the request's own credential", async (t) => {
   const { ended, asked, logged } = await stopped(t);
-  assert.deepEqual(ended, { end: "stopped", streamedTokens: Buffer.byteLength(piece), writtenTokens: Math.ceil(Buffer.byteLength(piece) / 4), input: { input: 12_500, cacheRead: 0 }, seenOnly: true });
+  assert.deepEqual(ended, { end: "stopped", streamedTokens: Buffer.byteLength(piece), writtenTokens: Math.ceil(Buffer.byteLength(piece) / 4), input: { input: 12_500, cacheRead: 0 }, inputCounted: true, seenOnly: true });
   assert.equal(asked.length, 1, "asked once");
   assert.equal(asked[0].url, `${ORIGIN}/v1/test:count`);
   assert.equal(asked[0].headers.authorization, "Bearer gateway-key");

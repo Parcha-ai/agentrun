@@ -307,6 +307,14 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** Its size as it left (booking.ts InputSize), and the same without the note: kept on its record, a number and its
+   *  kind, for a stop's own cost. */
+  inputSize?: import("./booking.js").InputSize;
+  inputSizeWithoutNote?: import("./booking.js").InputSize;
+  /** The conversation the proxy's policy tells it apart by, where the client names none (ProviderPolicy.conversationOf). */
+  thread?: string;
+  /** The share of a follow-up's input its provider reads from its cache (ProviderPolicy.cachedAcrossTurns). */
+  cachedAcrossTurns?: number;
   /** What its client's next request adds to its input when this one is refused for the cap's room and asked again
    *  (ProviderPolicy.againOf: agy keeps the refusal's words as the model's turn, and its person sends the prompt again):
    *  the refusal names the cap that sends that next request, not this one. */
