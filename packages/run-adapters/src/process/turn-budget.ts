@@ -43,6 +43,17 @@ export function summariseAt(contextWindow: number, own: number): number | undefi
   return resultsEnd(contextWindow) - answerReserve(contextWindow);
 }
 
+/**
+ * How a harness that takes both numbers summarises a conversation on a window of `contextWindow`: once less than `free`
+ * tokens of it are left, keeping about the last `kept` as they are. A quarter and 15 percent of the window, so the summary
+ * and what is kept fit a small one, each with a most, so a large one is used. `free` is never less than answerReserve: a
+ * turn's results stop at or past the point the summary is made at, never before it.
+ */
+export const summaryRoom = (contextWindow: number): { readonly free: number; readonly kept: number } => ({
+  free: Math.min(Math.floor(contextWindow * 0.25), 64_000),
+  kept: Math.min(Math.floor(contextWindow * 0.15), 40_000),
+});
+
 /** The largest window whose turns `summarisedTurnShare` holds to a part of what is left. */
 export const SUMMARISED_TURN_MAX_WINDOW = 200_000;
 

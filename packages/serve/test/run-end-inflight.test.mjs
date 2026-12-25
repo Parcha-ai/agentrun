@@ -154,7 +154,8 @@ async function endedRun(t, { answer, cap, over = (spec) => spec, storeOf = (stor
         const pass = ++specs;
         const spec = await adapterRunSpecFromLaunch(given, run, { ...deps, routeOf: async () => ({ ...route, fetch: (url, init) => fetch(pass, url, init) }) }, claim);
         return over({ ...spec, gate: undefined, session: { ...spec.session, tools: [...spec.session.tools, readPage] } }, claim);
-      }),
+        // pi's own defaults: the runner's (compaction.ts) starts none in the background.
+      }, { compaction: {} }),
     }),
   });
   let row;
