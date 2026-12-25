@@ -1,0 +1,40 @@
+// What the results file of `npm run test:pg` says (scripts/test-pg-reporter.mjs writes it).
+
+/**
+ * `text` as the run of `files` (their absolute paths): the failed tests, the totals, and `missing`, what the file lacks of
+ * a whole run, in words. A whole run has the end of every file and of the run, and as many results as each end counted.
+ */
+export function readResults(text, files) {
+  const failed = [], missing = [], rows = new Map(), ends = new Map();
+  let totals;
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { missing.push("a result was cut off as it was written"); continue; }
+    if (entry.type === "end") {
+      if (entry.file) ends.set(entry.file, entry.counts);
+      else totals = entry.counts;
+      continue;
+    }
+    if (!entry.suite) rows.set(entry.file, (rows.get(entry.file) ?? 0) + 1);
+    // A test that failed only because one inside it did is not named beside it.
+    if (entry.type === "fail" && entry.todo === undefined && entry.failure !== "subtestsFailed") failed.push(entry);
+  }
+  for (const file of files) {
+    const end = ends.get(file), count = rows.get(file) ?? 0;
+    if (!end) missing.push(`${file} has no end: ${count} results`);
+    else if (end.tests !== count) missing.push(`${file} counted ${end.tests} tests and gave ${count} results`);
+  }
+  if (!totals) missing.push("the run has no end, so no totals");
+  return { failed, missing, totals, ended: files.filter((file) => ends.has(file)).length };
+}
+
+/** The end of the log: each failed test with its error, what is missing, and the totals last. */
+export function describeResults({ failed, missing, totals, ended }, files) {
+  const lines = [];
+  for (const { name, file, line, error } of failed) lines.push(`test-pg: FAILED ${name} (${file}:${line})`, ...(error ?? "").split("\n").map((text) => `    ${text}`));
+  for (const text of missing) lines.push(`test-pg: INCOMPLETE ${text}`);
+  const counts = totals ? `${totals.tests} tests, ${totals.passed} passed, ${totals.failed} failed, ${totals.cancelled} cancelled, ${totals.skipped} skipped, ${totals.todo} todo` : "no totals";
+  lines.push(`test-pg: ${ended} of ${files.length} files ended; ${counts}`);
+  return `${lines.join("\n")}\n`;
+}

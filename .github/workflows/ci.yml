@@ -538,7 +538,17 @@ jobs:
         env:
           NODE_COMPILE_CACHE: ${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}
           AGENTRUN_TEST_PG_FILES: ${{ needs.plan.outputs.pg_files }}
+          AGENTRUN_TEST_PG_RESULTS: ${{ runner.temp }}/pg-results
         run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}
+      # Every result of the share by name, whatever became of the job's log.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/pg-results
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
 
   console:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
@@ -1421,7 +1431,8 @@ jobs:
       - name: Install elan (the toolchain version comes from lean-toolchain)
         run: |
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.2.4/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+            # A 5xx answer, a 429 or a timeout is asked again, for about a minute in all.
+            curl -sSfL --retry 6 https://raw.githubusercontent.com/leanprover/elan/v4.2.4/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
             # Reviewed installer bytes for elan v4.2.4; a retargeted tag fails here instead of running.
             echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  $RUNNER_TEMP/elan-init.sh" | sha256sum --check --strict
             sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none

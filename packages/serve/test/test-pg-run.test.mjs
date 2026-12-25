@@ -1,0 +1,89 @@
+// scripts/test-pg-run.mjs, the runner under `npm run test:pg`, on small test files of its own (no Postgres): the log ends
+// with the failed tests and the totals however slowly it is read, and tests that did not run are no pass.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const runner = new URL("../scripts/test-pg-run.mjs", import.meta.url).href;
+
+/** Runs `sources` (name to text) as test files, reading the log `pause` ms after each piece: the exit code, the log, the results kept. */
+async function run(t, sources, { pause = 0 } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "pg-run-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = Object.entries(sources).map(([name, text]) => {
+    const file = join(dir, `${name}.test.mjs`);
+    writeFileSync(file, `import { describe, test } from "node:test";\n${text}\n`);
+    return file;
+  });
+  const env = { ...process.env };
+  // A nested `node --test` under a test runner (NODE_TEST_CONTEXT set) reports to its parent and runs nothing here.
+  delete env.NODE_TEST_CONTEXT;
+  const folder = join(dir, "kept");
+  const script = `const { runTests } = await import(${JSON.stringify(runner)}); process.exitCode = await runTests(${JSON.stringify({ root, files, folder })});`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "inherit"] });
+  const code = new Promise((resolve) => child.on("close", resolve));
+  let log = "";
+  child.stdout.setEncoding("utf8");
+  for await (const chunk of child.stdout) {
+    log += chunk;
+    if (pause) await new Promise((resolve) => setTimeout(resolve, pause));
+  }
+  return { code: await code, log, kept: readFileSync(join(folder, "results.ndjson"), "utf8") };
+}
+
+const last = (log) => log.trimEnd().split("\n").at(-1);
+
+test("a log read slowly still ends with the failed test, its error and the totals, and holds every result, of files that leave a handle open", { timeout: 60_000 }, async (t) => {
+  const many = (name, end = "") => `setInterval(() => {}, 1000);\nfor (let i = 0; i < 400; i++) test(\`${name} \${i} ${"x".repeat(200)}\`, () => { ${end} });`;
+  const { code, log, kept } = await run(t, {
+    a: 'test("slow first", () => new Promise((resolve) => setTimeout(resolve, 1500)));',
+    b: many("b"), c: many("c"), d: many("d"), e: many("e", 'if (i === 399) throw new Error("the last one failed");'),
+  }, { pause: 5 });
+  assert.equal(code, 1);
+  assert.equal(last(log), "test-pg: 5 of 5 files ended; 1601 tests, 1600 passed, 1 failed, 0 cancelled, 0 skipped, 0 todo");
+  assert.match(log, /^test-pg: FAILED e 399 x+ \(.*e\.test\.mjs:3\)\n {4}Error: the last one failed$/m);
+  assert.doesNotMatch(log, /INCOMPLETE/);
+  assert.equal(log.match(/^✔ [b-e] \d+ x/gm).length, 1599, "each passed test is in the log");
+  assert.equal(kept.match(/"type":"(?:pass|fail)"/g).length, 1601, "and each result in the kept file");
+});
+
+test("a file that ends before its last test, with exit code 0, fails the run and is named", { timeout: 60_000 }, async (t) => {
+  const { code, log } = await run(t, {
+    whole: 'test("one", () => {});',
+    cut: 'test("ran", () => {});\ntest("ends the process", async () => { await new Promise((resolve) => setTimeout(resolve, 50)); process.exit(0); });\ntest("never ran", () => {});',
+  });
+  assert.equal(code, 1);
+  assert.match(log, /^test-pg: INCOMPLETE .*cut\.test\.mjs /m);
+  assert.doesNotMatch(log, /INCOMPLETE .*whole\.test\.mjs/);
+  assert.match(last(log), /^test-pg: 1 of 2 files ended; /);
+});
+
+test("a file that ends before its first test, which node's runner counts as one passed test, fails the run and is named", { timeout: 60_000 }, async (t) => {
+  const { code, log } = await run(t, { early: 'process.exit(0);\ntest("never ran", () => {});', whole: 'test("one", () => {});' });
+  assert.equal(code, 1);
+  assert.match(log, /^test-pg: INCOMPLETE .*early\.test\.mjs has no end/m);
+  assert.match(last(log), /^test-pg: 1 of 2 files ended; 2 tests, 2 passed, 0 failed/);
+});
+
+test("suites, subtests, skipped and todo tests are a whole run", { timeout: 60_000 }, async (t) => {
+  const { code, log } = await run(t, {
+    mixed: `describe("a suite", () => { test("in it", async (t) => { await t.test("a subtest", () => {}); }); test.skip("skipped", () => {}); });
+test("skips itself", (t) => t.skip("not here"));
+test.todo("later");
+test("known open", { todo: "open" }, () => { throw new Error("not a failure"); });`,
+  });
+  assert.doesNotMatch(log, /INCOMPLETE|FAILED/);
+  assert.equal(code, 0, log);
+  assert.match(last(log), /^test-pg: 1 of 1 files ended; 6 tests, 2 passed, 0 failed, 0 cancelled, 2 skipped, 2 todo$/);
+});
+
+test("a failed subtest is named once, not its parent too", { timeout: 60_000 }, async (t) => {
+  const { code, log } = await run(t, { nested: 'test("parent", async (t) => { await t.test("child", () => { throw new Error("no"); }); });' });
+  assert.equal(code, 1);
+  assert.deepEqual(log.match(/FAILED \S+/g), ["FAILED child"]);
+});
