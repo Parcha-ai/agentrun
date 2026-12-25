@@ -55,7 +55,7 @@ const responses = (body, n, step) => {
   return [...open, ...(item.type === "message" ? [{ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Answered." }] : []), { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response: { ...response, status: "completed", usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
 };
 
-/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", else an answer), the first one once `go` is called.
+/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "fail", else an answer), the first one once `go` is called.
  *  After `answerAll` every request is answered, so a step the Stop came before never holds the next turn. */
 async function model(t, steps) {
   const seen = [];
@@ -73,6 +73,7 @@ async function model(t, steps) {
     const step = all ? undefined : steps[n];
     // No byte of an answer: once one began, Codex cuts it for a message and asks again with it.
     if (step === "silent") return;
+    if (step === "fail") return void res.writeHead(400, { "content-type": "application/json" }).end('{"error":{"type":"invalid_request_error","message":"refused by the test"}}');
     res.writeHead(200, { "content-type": "text/event-stream" });
     const events = frames((/responses/.test(req.url) ? responses : anthropic)(body, n, step));
     if (step === "hold") return void res.write(events);
@@ -102,8 +103,9 @@ async function row(t, harness, options) {
 /** What became of the waiting message. `handed`: the model had it in a request before the Stop. `alone`: sent for the turn
  *  in flight alone (`expect_mode` steer), so it never opens the run again. `second`: another message waits behind it.
  *  `atTaken`: the Stop comes the moment the row says taken, before the request that holds the message. `lost`: no Stop,
- *  the runner is lost instead and the next one goes on. */
-async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false }) {
+ *  the runner is lost instead and the next one goes on. `failed`: no Stop, the model refuses the turn's request while the
+ *  message waits behind it. */
+async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false, failed = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
   const opened = await stores({ runners: 2 });
   const { server } = opened;
@@ -114,7 +116,7 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     rmSync(dir, { recursive: true, force: true });
   });
   const program = PROGRAMS[harness];
-  const llm = await model(t, handed ? ["read", "hold"] : ["silent"]);
+  const llm = await model(t, failed ? ["fail"] : handed ? ["read", "hold"] : ["silent"]);
   if (harness !== "pi") await linkHarnesses(dir);
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: program.model, ...(harness === "pi" ? { max_cost_usd: 5 } : {}) } });
@@ -154,6 +156,15 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     const end = await settled();
     const last = llm.seen.at(-1);
     return { end: end.state, booked: await booked(), sent: llm.seen.length, inLastRequest: last.split(WORDS).length - 1, taken: await isTaken(), refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
+  }
+  if (failed) {
+    const takenBefore = await isTaken();
+    llm.go();
+    // A message that opens the run again by itself has its turn after the failed one.
+    await settled();
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const end = await settled();
+    return { end: end.state, booked: await booked(), sent: llm.seen.length, takenBefore, taken: await isTaken(), withIt: llm.seen.filter((text) => text.includes(WORDS)).length, inLastRequest: llm.seen.at(-1).split(WORDS).length - 1, refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
   }
   const before = llm.seen.length;
   assert.equal((await server.runs.get(RUN)).state, "running", `the turn is still open at the Stop, after ${before} requests`);
@@ -222,14 +233,21 @@ for (const harness of ["pi", "codex"]) {
     assert.deepEqual([seen.end, seen.inNextRequest, seen.second, seen.inOrder, seen.refused.length], ["ended", 1, 1, true, 0]);
   });
 
-  // The Stop falls between the program's word that it placed the message and its request: taken, so never named as refused.
-  test(`${harness}: a message placed the moment a Stop comes is in the next request once, never named as refused`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed: true, alone: true, atTaken: true });
-    assert.deepEqual([seen.end, seen.last, seen.takenAtStop, seen.inNextRequest, seen.refused.length], ["ended", true, true, 1, 0]);
-  });
-
   for (const handed of [false, true]) test(`${harness}: a runner lost ${handed ? "after the model had" : "while"} a message ${handed ? "" : "waits "}leaves it to the next runner once`, { timeout: 180_000 }, async (t) => {
     const seen = await row(t, harness, { handed, alone: false, lost: true });
     assert.deepEqual([seen.end, seen.inLastRequest, seen.taken, seen.refused.length], ["ended", 1, true, 0]);
   });
 }
+
+// The Stop falls between the program's word that it placed the message and its request: taken, so never named as refused.
+for (const harness of ["pi", "claude-agent", "codex"]) test(`${harness}: a message placed the moment a Stop comes is in the next request once, never named as refused`, { timeout: 180_000 }, async (t) => {
+  const seen = await row(t, harness, { handed: true, alone: true, atTaken: true });
+  assert.deepEqual([seen.end, seen.last, seen.takenAtStop, seen.inNextRequest, seen.refused.length], ["ended", true, true, 1, 0]);
+});
+
+// The turn fails by itself, with Codex holding the message and no turn of it having taken it.
+test("codex: a message waiting in a turn that fails by itself is asked once after it, or named as refused", { timeout: 180_000 }, async (t) => {
+  const seen = await row(t, "codex", { handed: false, alone: false, failed: true });
+  assert.equal(seen.takenBefore, false, "no turn had taken it when the turn failed");
+  assert.equal(seen.withIt + seen.refused.length, 1, `in one request, or named as refused: ${JSON.stringify(seen)}`);
+});
