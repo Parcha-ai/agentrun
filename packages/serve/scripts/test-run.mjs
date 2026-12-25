@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { closeSync, globSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMain } from "../../../scripts/is-main.mjs";
 import { describeResults, readResults } from "./test-run-results.mjs";
 
 const beside = (name) => new URL(name, import.meta.url).href;
@@ -41,7 +41,7 @@ export async function runTests({ root, files, flags = [], env = process.env, fol
   return status || (status === null || read.missing.length ? 1 : 0);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
   const args = process.argv.slice(2), root = process.cwd();
   const files = [...new Set(args.filter((arg) => !arg.startsWith("--")).flatMap((pattern) => globSync(pattern, { cwd: root })))].sort();
   if (!files.length) { console.error("test-run: no test file"); process.exit(1); }
