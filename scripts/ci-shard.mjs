@@ -172,6 +172,7 @@ async function run(command, ms) {
 const minutes = (ms) => Number((ms / 60_000).toFixed(1));
 const ends = Date.now() + SHARD_TIMEOUT_MS;
 const failed = [];
+let skippedWhole = 0;
 const shardStarted = Date.now();
 for (const { command, name, kept, files } of work) {
   if (Date.now() >= ends) {
@@ -185,6 +186,7 @@ for (const { command, name, kept, files } of work) {
   if (kept) {
     const read = results.readResults(readFileSync(kept, 'utf8'), files);
     process.stdout.write(results.describeResults(read, files));
+    skippedWhole += read.skipped.length;
     if (status === 0 && read.missing.length) status = 'not whole';
   }
   console.log('::endgroup::');
@@ -201,4 +203,5 @@ const took = Math.round((Date.now() - shardStarted) / 1000);
 console.log(`ci-shard: ${wanted} ran ${took} s, modelled ${shard.seconds} s`);
 const drift = timingDrift(wanted, shard.seconds, took, { untimedRunner: Boolean(process.env.CI_SHARD_UNTIMED_RUNNER) });
 if (drift) console.log(drift);
+if (process.env.AGENTRUN_TEST_RESULTS) console.log(`ci-shard: ${wanted} had ${skippedWhole} test files skipped whole (test-run: SKIPPED WHOLE, above)`);
 if (failed.length) { console.error(`failed: ${failed.join(', ')}`); process.exit(1); }

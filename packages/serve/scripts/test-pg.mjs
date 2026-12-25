@@ -41,5 +41,5 @@ if (shardArgs.length) {
 }
 const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || ["postgres", `://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun`].join("") };
 // The exit code is set, not process.exit: that would drop what stdout has not written yet.
-const flags = ["--test-force-exit", "--import=./test/fixtures/sqlite-guard-register.mjs", "--test-concurrency=4", "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
+const flags = ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test-force-exit", "--test-concurrency=4", "--test-timeout=180000", ...args.filter((arg) => !shardArgs.includes(arg))];
 process.exitCode = await runTests({ root, files, flags, env, folder: process.env.AGENTRUN_TEST_RESULTS });

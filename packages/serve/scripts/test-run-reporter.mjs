@@ -20,6 +20,10 @@ function lineOf({ type, data }) {
   if (type === "test:fail" && data.todo === undefined && error?.failureType !== "subtestsFailed") {
     process.stderr.write(`test-run: ERROR ${data.name} (${data.file}:${data.line})\n${inspect(error?.cause ?? error, { breakLength: Infinity }).replace(/^/gm, "    ")}\n`);
   }
+  // Node counts none of its tests, so the file may end with none: why it was skipped, beside the file's name.
+  if (data.skip !== undefined && data.details?.type === "suite") {
+    process.stderr.write(`test-run: SKIPPED SUITE ${data.name} (${data.file}:${data.line}): ${typeof data.skip === "string" && data.skip ? data.skip : "no reason given"}\n`);
+  }
   return `${JSON.stringify({
     type: type === "test:pass" ? "pass" : "fail", name: data.name, file: data.file, line: data.line,
     // The test file it ran in: `file` is a helper's when the helper calls test().

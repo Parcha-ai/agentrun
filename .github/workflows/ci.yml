@@ -413,11 +413,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-${{ matrix.shard }}
+          name: test-results-${{ matrix.shard }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
       # The lean job reads these and fails on a missing one; a shard with none marks this step red, never the shard. The capture
       # hook's marker, reached, uploads too: a shard whose files validate no workflow has it and no capture.
       - name: Keep the workflows the tests validated, for the lean job
@@ -555,11 +554,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pg-results-${{ strategy.job-index }}
+          name: pg-results-${{ strategy.job-index }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/pg-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   console:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
@@ -770,11 +768,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-computer-docker
+          name: test-results-computer-docker-${{ matrix.runner }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   server-image:
     # The server's image (packages/serve/docker/Dockerfile), built once from this checkout as deploy/compose.yaml's server
@@ -1053,11 +1050,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-runas-${{ matrix.runner }}
+          name: test-results-runas-${{ matrix.runner }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   pane-jail:
     # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),
@@ -1106,11 +1102,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-pane-jail
+          name: test-results-pane-jail${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   image-custody:
     # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
@@ -1288,11 +1283,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-phoned
+          name: test-results-phoned${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   console-e2e:
     # The console's flows in a real browser against the built server (apps/console/e2e): the page loads with the server's own
@@ -1394,11 +1388,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-macos-local-run
+          name: test-results-macos-local-run${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
 
   binary:
     # The import CLI (packages/import, agentrun-import) compiled with Bun into one file that needs neither Node nor Bun (scripts/build-binary.mjs),
@@ -1449,11 +1442,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-binary-${{ matrix.target }}
+          name: test-results-binary-${{ matrix.target }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7
-          overwrite: true
       - uses: actions/upload-artifact@v4
         with:
           name: agentrun-import-${{ matrix.target }}

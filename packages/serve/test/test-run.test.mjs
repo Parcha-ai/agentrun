@@ -146,6 +146,22 @@ test("a run filtered by name passes when a file has no test of that name, and st
   assert.match(early.log, /^test-run: INCOMPLETE .*two\.test\.mjs has no end: /m);
 });
 
+test("a file whose one suite is skipped is whole, and one that ends early after a skipped suite is not", { timeout: 60_000 }, async (t) => {
+  const suite = 'describe("needs a tool", { skip: "not here" }, () => { test("in it", () => {}); });';
+  const whole = await run(t, { runs: 'test("runs", () => {});', skipped: suite });
+  assert.equal(whole.code, 0, whole.log);
+  assert.match(whole.errors, /^test-run: SKIPPED SUITE needs a tool \(.*skipped\.test\.mjs:\d+\): not here$/m);
+  assert.match(whole.log, /^test-run: SKIPPED WHOLE .*skipped\.test\.mjs: it ran no test\ntest-run: 1 of 2 files skipped whole$/m);
+  assert.doesNotMatch(whole.kept, /not here/);
+  assert.equal(last(whole.log), "test-run: 2 of 2 files ended; 1 tests, 1 passed, 0 failed, 0 cancelled, 0 skipped, 0 todo");
+  for (const end of ['test("ends the process", () => process.exit(0));', 'process.exit(0);\ndescribe("never registered", () => { test("lost", () => {}); });']) {
+    const early = await run(t, { runs: 'test("runs", () => {});', cut: `${suite}\n${end}` });
+    assert.equal(early.code, 1, end);
+    assert.match(early.log, /^test-run: INCOMPLETE .*cut\.test\.mjs has no end: /m);
+    assert.doesNotMatch(early.log, /SKIPPED WHOLE/);
+  }
+});
+
 test("a file that ended with no test fails a run without a name filter, and is named", { timeout: 60_000 }, async (t) => {
   const { code, log } = await run(t, { one: 'test("runs", () => {});', two: 'describe("empty", () => {});' });
   assert.equal(code, 1);
