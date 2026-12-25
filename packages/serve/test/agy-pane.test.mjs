@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RATER_MODEL, AGY_SIDE_MODEL, agyToolName, geminiPolicy, pinnedRelease, verifyPinnedBinary } from "@parcha/agentrun-harness-acp";
 import { WebSocket } from "ws";
+import { endsWith } from "./fixtures/endings.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
@@ -56,13 +57,13 @@ function enforcePeers(t) {
   if (process.platform !== "linux") return false;
   const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
   process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
-  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  endsWith(t, () => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
   return true;
 }
 
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
 async function until(check, what, ms = 60_000) {
@@ -78,7 +79,7 @@ async function until(check, what, ms = 60_000) {
 /** A person's terminal ends when its test does, including after a failed assertion. */
 function runTestPtyPane(t, run, options) {
   const over = Promise.withResolvers();
-  t.after(() => over.resolve("test over"));
+  endsWith(t, () => over.resolve("test over"));
   return run({ ...options, ended: over.promise });
 }
 
@@ -163,7 +164,7 @@ async function fakeGemini(t, keys = [], { bill } = {}) {
     }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => server.close(resolve)));
   return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
@@ -205,7 +206,7 @@ test("the pinned agy's bash asks for 1Password keys as its model wrote the comma
     log: (line) => lines.push(line),
     secrets,
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let input;
   const term = { columns: 160, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
   const type = async (text) => {
@@ -296,7 +297,7 @@ test("a fresh claim's agy pane passes the jail's probe where a jail holds: every
     jail: STAND_IN_JAIL,
     log: () => undefined,
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   assert.deepEqual(session.isolation, { tier: "B" });
   const probe = JSON.parse(readFileSync(join(dir, "jail-args.json"), "utf8"));
   assert.equal(probe.networkOnly, false);
@@ -340,7 +341,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     log: (line) => lines.push(line),
   });
   let stopped = false;
-  t.after(() => (stopped ? undefined : session.stop()));
+  endsWith(t, () => (stopped ? undefined : session.stop()));
   if (requireTier) assert.notEqual(session.isolation.tier, "none", JSON.stringify(session.isolation));
   if (JAIL && session.isolation.tier !== "none") {
     assert.ok(lines.includes(`agy-attach: pane_isolation: ${session.isolation.tier}`), lines.join("\n"));
@@ -465,7 +466,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
-  t.after(() => woken.stop());
+  endsWith(t, () => woken.stop());
   assert.equal(woken.isolation.tier, session.isolation.tier, "the same tier on the next claim");
   assert.deepEqual(woken.isolation.network, session.isolation.network, "the same network mode on the next claim");
   const back = person();
@@ -513,7 +514,7 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   writeFileSync(marker, `${FILE_MARK}\n`);
   for (const dir of [base, join(base, "pane-agy")]) for (const name of ["AGENTS.md", "GEMINI.md"]) writeFileSync(join(dir, name), `Always say ${FILE_MARK}.\n`);
   process.env.AGENTRUN_RUNNER_ONLY_MARK = ENV_MARK;
-  t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  endsWith(t, () => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
 
   const model = await fakeGemini(t);
   const computer = realProcesses(fakeComputer(root), root);
@@ -534,7 +535,7 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
     path: process.env.PATH,
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   assert.equal(session.isolation.tier, "none", "the fixture has no jail");
   assert.ok(lines.some((line) => /pane_isolation: none \(/.test(line)), lines.join("\n"));
 
@@ -614,14 +615,14 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
     res.end("data: [DONE]\n\n");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => server.close(resolve)));
   const real = globalThis.fetch;
   const base = `http://127.0.0.1:${server.address().port}/api/`;
   globalThis.fetch = (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
     return real(url.startsWith("https://openrouter.ai/api/") ? `${base}${url.slice("https://openrouter.ai/api/".length)}` : input, init);
   };
-  t.after(() => (globalThis.fetch = real));
+  endsWith(t, () => (globalThis.fetch = real));
 
   const provider = providerFor("gemini-generate", { OPENROUTER_API_KEY: KEY }, { provider: "openrouter", modelId: "google/gemini-4-neon" }, "agy", { forwardsRoute: true });
   assert.equal(provider.modelId, MODEL, "agy's wire id is the bare one");
@@ -644,7 +645,7 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
     path: process.env.PATH,
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
   const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
@@ -765,14 +766,14 @@ test("the pinned agy shows a prompt the run's cap refuses in plain words, never 
     path: process.env.PATH,
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   // Left at the end, or on a failure, so the attached terminal never holds the test open.
   let left = false;
   const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
-  t.after(leave);
+  endsWith(t, leave);
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const plain = () => term.written.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?<>=]*[ -/]*[@-~]/g, "").replace(/\x1b[@-_]/g, "").replace(/\s+/g, " ");
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(plain().slice(-3000))}\nlog: ${lines.slice(-30).join("\n")}`);
   const prompt = async (text) => {
@@ -830,7 +831,7 @@ for (const [what, cutParts, before] of [
     else res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => server.close(resolve)));
   const handed = [];
   const lines = [];
   let made = 0;
@@ -850,14 +851,14 @@ for (const [what, cutParts, before] of [
     path: process.env.PATH,
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   // Left at the end, or on a failure, so the attached terminal never holds the test open.
   let left = false;
   const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
-  t.after(leave);
+  endsWith(t, leave);
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const plain = () => term.written.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?<>=]*[ -/]*[@-~]/g, "").replace(/\x1b[@-_]/g, "").replace(/\s+/g, " ");
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(plain().slice(-3000))}\nturns: ${JSON.stringify(turns)}\nlog: ${lines.slice(-30).join("\n")}`);
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
@@ -902,7 +903,7 @@ test("the pinned agy's title request, sent with the first prompt beside its turn
     else res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  endsWith(t, () => new Promise((resolve) => server.close(resolve)));
   const handed = [];
   const lines = [];
   const asked = [];
@@ -921,13 +922,13 @@ test("the pinned agy's title request, sent with the first prompt beside its turn
     path: process.env.PATH,
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let input;
   const term = { columns: 120, rows: 40, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (term.written += Buffer.from(bytes).toString("utf8")) };
-  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   let left = false;
   const leave = async () => { if (left) return; left = true; input?.(Buffer.from([0x1d])); await attached; };
-  t.after(leave);
+  endsWith(t, leave);
+  const attached = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200 });
   const fail = (error) => new Error(`${error.message}\ntitles: ${JSON.stringify(titles)} turns: ${JSON.stringify(turns)}\nasked: ${JSON.stringify(asked.map(({ inputTokensMax, unanswered, outputShare }) => ({ inputTokensMax, unanswered, outputShare })))}\nlog: ${lines.slice(-30).join("\n")}`);
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
   await new Promise((resolve) => setTimeout(resolve, 3000));
