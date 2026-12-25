@@ -193,6 +193,27 @@ test("a stopped request that is no answer of the turn, and carries a billed one 
   assert.equal(two.turn.stoppedCostUsd, price(codex.model, { input: bound - cached, cacheRead: cached, output: 2 }));
 });
 
+// Codex's policy says of no request that it is no answer of the turn, so a summary between two of them changes no figure:
+// both as the commit before Muse's and Grok's shares writes them for these bytes.
+for (const [what, asked, cost] of [
+  ["the first step after a summary, larger than the full request before it", (full, sum) => [[full(200), sum(full(200))], full(320)], 0.006148],
+  ["a second summary, a step after the first", (full, sum) => [[full(100), sum(full(100)), full(200)], sum(full(260))], 0.0036348],
+]) {
+  test(`codex: ${what}, stopped in a new process, costs what it did`, async (t) => {
+    const harness = HARNESSES.codex;
+    const [finished, last] = asked(
+      (n) => ({ ...harness.first, input: [asItem(WORDS.repeat(n))] }),
+      (body) => ({ ...body, input: [...body.input, asItem("You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary.")] }),
+    );
+    const store = memorySessionStore();
+    const send = await open(t, store, harness);
+    for (const body of finished) await send(body);
+    const stop = await ask(t, store, harness, last, {});
+    assert.deepEqual(stop.requests.map((r) => r.unanswered), [...finished, last].map(() => undefined));
+    assert.equal(stop.turn.stoppedCostUsd, cost);
+  });
+}
+
 /** `body` with its model changed, and the headers that name it. */
 const onModel = (harness, model, policy) => ({ ...harness, model, policy, first: { ...harness.first, model }, headers: Object.fromEntries(Object.entries(harness.headers).map(([k, v]) => [k, String(v).replace(harness.model, model)])) });
 const OTHER = {
