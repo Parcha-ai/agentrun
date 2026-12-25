@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { test } from "node:test";
 import { modelPortFor, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { startModelProxy } from "@parcha/agentrun-kernel/host";
+import { CACHE_WARM_MS, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { beforeRequestOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { goosePolicy, GROK_COMPACTION, grokPolicy, musePolicy } from "@parcha/agentrun-harness-acp";
@@ -39,7 +39,7 @@ const grok = fixture("grok-requests");
 const asItem = (text) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
 const HARNESSES = {
   codex: {
-    model: "parity-model", api: "openai-responses", path: "/v1/responses", wire: responses, cached: true,
+    model: "parity-model", api: "openai-responses", path: "/v1/responses", wire: responses, share: 1,
     policy: () => codexPolicy({ model: "parity-model", tools: [] }),
     headers: { authorization: `Bearer ${KEY}` },
     first: { model: "parity-model", input: [asItem(WORDS.repeat(100))] },
@@ -48,14 +48,14 @@ const HARNESSES = {
   grok: {
     // The policy counts the tool prompt its provider adds to a request with tools, so the fake bills it too.
     adds: 675,
-    model: "grok-4.7", api: "anthropic-messages", path: "/v1/messages", wire: messages,
+    model: "grok-4.7", api: "anthropic-messages", path: "/v1/messages", wire: messages, share: 0.79,
     policy: () => grokPolicy({ model: "grok-4.7", tools: ["echo"], server: "agentrun" }),
     headers: { ...Object.fromEntries(Object.entries(grok.turn.headers).map(([k, v]) => [k, v.replace("<key>", KEY).replace("<model>", "grok-4.7")])), authorization: `Bearer ${KEY}`, "x-api-key": KEY },
     first: { ...grok.turn.body, model: "grok-4.7", system: [{ type: "text", text: WORDS.repeat(80) }] },
     next: (first) => ({ ...first, messages: [...first.messages, { role: "assistant", content: [{ type: "text", text: WORDS.repeat(20) }] }, { role: "user", content: [{ type: "text", text: WORDS.repeat(20) }] }] }),
   },
   muse: {
-    model: "muse-spark-1.3", api: "openai-responses", path: "/v1/responses", wire: responses,
+    model: "muse-spark-1.3", api: "openai-responses", path: "/v1/responses", wire: responses, share: 0.68,
     policy: () => musePolicy({ model: "muse-spark-1.3", tools: ["echo"] }),
     headers: { ...muse.mainFirst.headers, authorization: `Bearer ${KEY}` },
     first: { ...muse.mainFirst.body, model: "muse-spark-1.3", instructions: WORDS.repeat(80) },
@@ -67,6 +67,7 @@ const HARNESSES = {
  *  began. */
 async function open(t, store, harness) {
   let stop;
+  let read = 0;
   let billed;
   const writer = await store.open("chat:s");
   const booking = await modelPortFor(writer, {
@@ -78,7 +79,7 @@ async function open(t, store, harness) {
     fetch: async (_url, init) => {
       // The fake provider bills a token to 4.3 bytes it was sent; where it caches, the request before is read from cache.
       const tokens = Math.round(Buffer.byteLength(String(init.body)) / 4.3) + (harness.adds ?? 0);
-      billed = { tokens, usage: harness.wire.usage(tokens, stop?.cached ?? 0) };
+      billed = { tokens, usage: harness.wire.usage(tokens, stop?.cached ?? read) };
       const stream = stop ? harness.wire.begun : harness.wire.done(billed.usage);
       if (!stop && harness === HARNESSES.muse && JSON.parse(String(init.body)).stream !== true) return Response.json(harness.wire.whole(billed.usage));
       return new Response(new ReadableStream({ start(c) {
@@ -89,8 +90,9 @@ async function open(t, store, harness) {
     },
   }, KEY);
   t.after(() => proxy.close());
-  return async (body, stopped, headers = harness.headers) => {
+  return async (body, stopped, headers = harness.headers, cached = 0) => {
     stop = stopped;
+    read = cached;
     const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
     const before = (await turns()).length;
     const { hostname, port } = new URL(proxy.url);
@@ -114,6 +116,9 @@ async function open(t, store, harness) {
   };
 }
 const ask = async (t, store, harness, body, stop) => (await open(t, store, harness))(body, stop);
+/** What the fake provider reads from its cache of a request it bills at `tokens`, after one it billed at `before`: the
+ *  share the harness's policy names, never past the one before. */
+const readOf = (harness, before, tokens) => Math.min(before, Math.floor(harness.share * tokens));
 
 // `usd`, `bookedUsd` and the holds as the parent commit writes them for these bytes.
 const FIGURES = {
@@ -126,8 +131,8 @@ for (const [name, harness] of Object.entries(HARNESSES)) {
   test(`${name}: a stopped follow-up costs within 5 % of its input when finished, and no cap figure moves`, async (t) => {
     const store = memorySessionStore();
     const one = await ask(t, store, harness, harness.first);
-    const cached = harness.cached ? one.billed.tokens : 0;
-    const two = await ask(t, store, harness, harness.next(harness.first), { cached });
+    const two = await ask(t, store, harness, harness.next(harness.first), {});
+    const cached = readOf(harness, one.billed.tokens, two.billed.tokens);
     // What the finished follow-up would have cost: its input at what the provider bills it, and the text that arrived
     // ("BEGUN", two tokens).
     const written = 2;
@@ -181,10 +186,64 @@ test("a stopped request that is no answer of the turn, and carries a billed one 
   assert.equal(two.turn.stoppedCostUsd, price(codex.model, { input: bound - cached, cacheRead: cached, output: 2 }));
 });
 
-test("only Codex's own Responses policy gives a cached share across processes", () => {
+/** `body` with its model changed, and the headers that name it. */
+const onModel = (harness, model, policy) => ({ ...harness, model, policy, first: { ...harness.first, model }, headers: Object.fromEntries(Object.entries(harness.headers).map(([k, v]) => [k, String(v).replace(harness.model, model)])) });
+const OTHER = {
+  grok: onModel(HARNESSES.grok, "grok-4.5", () => grokPolicy({ model: "grok-4.5", tools: ["echo"], server: "agentrun" })),
+  muse: onModel(HARNESSES.muse, "muse-spark-1.1", () => musePolicy({ model: "muse-spark-1.1", tools: ["echo"] })),
+};
+for (const [name, other] of Object.entries(OTHER)) {
+  const harness = HARNESSES[name];
+  /** The stop's cost beside its input's at `cached` tokens read from the cache: within 5 %, or 10 % where nothing billed
+   *  tells how many bytes a token takes. */
+  const costs = (t, stop, cached, on = harness) => {
+    const own = price(on.model, { input: stop.billed.tokens - cached, cacheRead: cached, output: 2 });
+    t.diagnostic(`${name}: ${stop.billed.tokens} tokens, ${cached} cached; stop cost ${stop.turn.stoppedCostUsd} against ${own}`);
+    assert.ok(Math.abs(stop.turn.stoppedCostUsd - own) / own <= (cached ? 0.05 : 0.1), `${stop.turn.stoppedCostUsd} against ${own}`);
+  };
+
+  test(`${name}: a later request of the same process, stopped, counts what the answer before it read from the cache`, async (t) => {
+    const send = await open(t, memorySessionStore(), harness);
+    const one = await send(harness.first);
+    const second = harness.next(harness.first);
+    // The fake's usage is what a stop would say too: here a whole answer that reported a cached part.
+    const two = await send(second, undefined, harness.headers, one.billed.tokens);
+    costs(t, await send(harness.next(second), {}), Number(two.turn.usage.cacheRead));
+    assert.equal(two.turn.usage.cacheRead, one.billed.tokens);
+  });
+
+  test(`${name}: a first request, one more than the cache's time after the last answer, and one on another model cost their whole input when stopped`, async (t) => {
+    costs(t, await ask(t, memorySessionStore(), harness, harness.next(harness.first), {}), 0);
+
+    const store = memorySessionStore();
+    await ask(t, store, harness, harness.first);
+    costs(t, await ask(t, store, other, harness.next(other.first), {}), 0, other);
+
+    const late = memorySessionStore();
+    await ask(t, late, harness, harness.first);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    t.mock.timers.tick(CACHE_WARM_MS + 1_000);
+    costs(t, await ask(t, late, harness, harness.next(harness.first), {}), 0);
+  });
+
+  test(`${name}: a new process's first step after a summary, larger than the full request before it, costs its whole input when stopped`, async (t) => {
+    const store = memorySessionStore();
+    const send = await open(t, store, harness);
+    const full = harness.next(harness.first);
+    await send(full);
+    const { body, headers } = SUMMED_UP[name].summary(full);
+    await send(body, undefined, headers);
+    costs(t, await ask(t, store, harness, SUMMED_UP[name].after(harness.first, WORDS.repeat(260)), {}), 0);
+  });
+}
+
+test("Codex, Grok and Muse give a cached share across processes, each its own; no other policy gives one", () => {
   const options = { model: "m", tools: [] };
   assert.equal(codexPolicy(options).cachedAcrossTurns, 0.99);
-  for (const policy of [codexPolicy({ ...options, plan: true }), openCodePolicy(options), grokPolicy({ ...options, server: "agentrun" }), musePolicy(options), goosePolicy(options)]) {
+  // Each is right only while a run's harness keeps one folder name for its messages (cli-run-spec.ts).
+  assert.equal(grokPolicy({ ...options, server: "agentrun" }).cachedAcrossTurns, 0.79);
+  assert.equal(musePolicy(options).cachedAcrossTurns, 0.68);
+  for (const policy of [codexPolicy({ ...options, plan: true }), openCodePolicy(options), goosePolicy(options)]) {
     assert.equal(policy.cachedAcrossTurns, undefined, policy.id);
   }
 });
