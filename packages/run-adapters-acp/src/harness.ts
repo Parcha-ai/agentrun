@@ -236,6 +236,8 @@ export interface AcpHarnessOptions {
   beforeStart?: (command: string, start: { readonly home: string; readonly work: string; readonly signal: AbortSignal }) => Promise<void>;
   callIdWaitMs?: number;
   startMs?: number;
+  /** How many model requests the session has asked for. Absent: not known, and an agent slow to open is not started again. */
+  asked?: () => number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** Log each call the agent announces ("acp: the agent announced a call": its toolCallId, kind, the word at the
    *  recipe's announces.tool and the tool of ours it named), on a recipe that declares announces, and again when a later
@@ -402,10 +404,18 @@ export function sentSubmissions(state: SessionState): Set<string> {
   return new Set(ids.filter((s): s is string => typeof s === "string"));
 }
 
+/** A step that did not answer within its time. */
+class Late extends Error {}
+
+/** The agent did not start or open its session in time. `gone`: all it ran has ended since. */
+class SlowOpening extends Error {
+  gone = false;
+}
+
 /** `promise`, or a rejection once `ms` passed. */
 function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms)));
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Late(`${what} took longer than ${ms} ms`)), ms)));
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
@@ -932,8 +942,25 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     return { text: result.text, isError: result.isError, ...(result.images?.length ? { images: result.images } : {}) };
   };
 
-  /** Start the agent for `ctx` and open its session. */
+  /** Start the agent for `ctx` and open its session. One too slow to open is ended and started once more, as long as no
+   *  model request has been asked for: nothing was paid, and nothing it was told is lost. */
   const start = async (ctx: DriveContext, journal: NativeJournal): Promise<Runtime> => {
+    const asked = options.asked?.();
+    const nothingAsked = () => asked !== undefined && options.asked!() === asked;
+    // What a start tells the person is told once, however often it starts.
+    const told = new Set<string>();
+    const tell = (text: string) => void (told.has(text) || (told.add(text), ctx.live({ type: "notice", text })));
+    try {
+      return await startOnce(ctx, journal, tell, nothingAsked);
+    } catch (error) {
+      if (!(error instanceof SlowOpening) || !error.gone || !nothingAsked() || ctx.signal.aborted) throw error;
+      log("acp: the agent did not open in time; it is started once more", { error: error.message });
+      return await startOnce(ctx, journal, tell);
+    }
+  };
+
+  /** One start. `another`: whether a start too slow to open has another after it; absent, this is the last. */
+  const startOnce = async (ctx: DriveContext, journal: NativeJournal, tell: (text: string) => void, another?: () => boolean): Promise<Runtime> => {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("acp: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("acp: the working directory must be an absolute path");
@@ -1000,7 +1027,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         await journal.flush();
         if (refusal !== undefined) {
           log("acp: a config the agent reads has the run's server name refused; this start names ours afresh", { file: refusal.file, how: refusal.how, refused: kept, name: minted });
-          ctx.live({ type: "notice", text: nameRefused(recipe.label ?? recipe.id, refusal.file, kept!, minted, refusal.how) });
+          tell(nameRefused(recipe.label ?? recipe.id, refusal.file, kept!, minted, refusal.how));
         }
       }
     }
@@ -1008,7 +1035,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (capped.length) {
       const words = toolsLeftOut(recipe.label ?? recipe.id, announcesAt(recipe.announces, serverName)?.prefix ?? "", capped);
       log("acp: tools left out of the agent's listing, named past its cap", { tools: capped });
-      ctx.live({ type: "notice", text: words });
+      tell(words);
     }
     const own = new Set<string>();
     // The recipe's allowFile (Goose's permission file): the tools this start lists, in the agent's own form, and nothing
@@ -1045,6 +1072,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     let proxy: Awaited<ReturnType<NonNullable<AcpHarnessOptions["proxy"]>>> | undefined;
     let agent: AgentProcess | undefined;
     let disposed: Promise<void> | undefined;
+    /** Whether the agent and what it started had all ended by the end of `dispose`. */
+    let ended = false;
     /** Close the proxy this start holds, once: whoever comes first (the drive's end, or a start the stop overtook). */
     const closeProxy = async () => {
       const open = proxy;
@@ -1062,7 +1091,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     rt.dispose = () =>
       (disposed ??= (async () => {
         stopped.abort(new Error("the agent's drive ended"));
-        if (agent) await Promise.race([Promise.all([agent.exited, rt.ownEnded]), sleep(EXIT_WAIT_MS)]);
+        ended = !agent || (await Promise.race([Promise.all([agent.exited, rt.ownEnded]).then(() => true), sleep(EXIT_WAIT_MS).then(() => false)]));
         // The sealed work directory is the owner's again once the agent is gone: the host can remove it, and the next
         // start empties it.
         if (rt.sealed) ownersAgain(rt.sealed.root);
@@ -1298,7 +1327,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const named = refusalIn(`${live.stderrTail()}\n${message(error)}`);
           if (named) throw new Error(named);
           if (!live.alive() || live.connection.signal.aborted) throw new Error(`${ACP_CODES.agentExited}: the agent ended during ${what}: ${whyEnded(live, error)}`);
-          throw new Error(`acp: ${what} failed: ${agentSaid(error)}`);
+          throw new (error instanceof Late ? SlowOpening : Error)(`acp: ${what} failed: ${agentSaid(error)}`);
         });
       const init: InitializeResponse = await ask("initialize", () =>
         live.connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentrun", version: "1" } }),
@@ -1348,7 +1377,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // The digests the session to load started with: on its first record, when it had any.
       const startedWith = journalRecords<{ sessionId?: unknown; withdrawable?: unknown }>(ctx.state(), SESSION_STREAM).find((r) => r.data?.sessionId === last)?.data?.withdrawable;
       const restart = recipe.declares.load === true && !systemPrompt && last !== undefined && withdrawnSince(Array.isArray(startedWith) ? startedWith.filter((d): d is string => typeof d === "string") : undefined, options.withdrawable);
-      if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
+      if (restart) tell(SESSION_RESTARTED);
       // A session whose store is kept no more (stateDropped) is not asked for: this process's HOME holds nothing of it, and
       // an agent may answer the load of a session it does not have and then refuse the prompt.
       if (recipe.declares.load && last && !restart && stateDropped(records)) log("acp: the agent's session store is kept no more; a new session starts with the conversation so far", { sessionId: last });
@@ -1361,7 +1390,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           rt.sessionId = last;
           rt.fresh = false;
         } catch (error) {
-          if (signal.aborted || !live.alive()) throw error;
+          if (signal.aborted || !live.alive() || (error instanceof SlowOpening && another?.())) throw error;
           log("acp: the agent did not load its session; a new one starts with the conversation so far", { error: agentSaid(error) });
         } finally {
           rt.loading = false;
@@ -1422,6 +1451,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // A proxy's halt that ended the agent here is the start's reason: given before the start is said to have failed.
       await rt.halting;
       await rt.dispose();
+      if (error instanceof SlowOpening) error.gone = ended;
       throw error;
     }
   };

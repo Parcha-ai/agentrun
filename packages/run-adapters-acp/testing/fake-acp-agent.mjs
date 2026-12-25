@@ -61,7 +61,9 @@
 //         elsewhere would: "key" the CURSOR_API_KEY as is, "base64" it in base64, "token" a JWT-shaped token (made
 //         here, no real one). For the key walk's red: a leak its guard must see;
 //   failNew: at session/new, print these words on stderr and exit 1 (Cursor's own refusals, the team admin's switch);
-//   hangNew: at session/new, write a state file and never answer (a start an outside halt cuts);
+//   hangNew: at session/new, write a state file and never answer (a start an outside halt cuts); hangStarts: the
+//            same at session/new and session/load, in the starts numbered so alone (counted in `countFile`);
+//            hangLoads: and there at session/load alone;
 //   keepsName: keep, with a session, the name the client gave its MCP server at session/new, and after session/load
 //              name and title our calls under that name, whatever name the load gave it (its MCP connection is the
 //              load's), as Cursor 2026.11.13 does: after a restart it titled `ar7e621c-web_fetch: web_fetch` though
@@ -575,7 +577,7 @@ const app = agent({ name: "fake-acp" })
   })
   .onRequest("session/new", async ({ params }) => {
     needsSignIn();
-    if (config.hangNew) {
+    if (config.hangNew || (config.hangStarts?.includes(startNo) && !config.hangLoads)) {
       // A file of its own state first, as an agent writes on its way up.
       mkdirSync(join(home, ".fake-acp"), { recursive: true });
       writeFileSync(join(home, ".fake-acp", "starting"), "1");
@@ -602,6 +604,7 @@ const app = agent({ name: "fake-acp" })
   })
   .onRequest("session/load", async ({ params, client }) => {
     needsSignIn();
+    if (config.hangStarts?.includes(startNo)) (said({ type: "hang" }), await new Promise(() => {}));
     const file = join(store, `${params.sessionId}.json`);
     if (loads && config.loadUnknown && !existsSync(file)) {
       said({ type: "load", sessionId: params.sessionId, unknown: true });
