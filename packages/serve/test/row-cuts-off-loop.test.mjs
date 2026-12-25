@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn } from "./store-helpers.mjs";
@@ -479,47 +480,69 @@ test("a text longer than the thread takes is cut in a process of its own: the sa
   assert.ok(heldMs < ms / 4, `the loop was held ${Math.round(heldMs)} ms of ${Math.round(ms)} ms`);
 });
 
-/** Keeps the worker thread at work on another run's texts for some seconds, until the test ends. */
-function busyWorker(t) {
-  const { ms } = rowCutBudget;
-  const held = Array.from({ length: 6 }, () => cutRowsOffLoop([{ how: "redact", text: prose(ROW_CUT_THREAD_CHARS) }], [value()], () => {}));
-  t.after(async () => { rowCutBudget.ms = ms; await Promise.allSettled(held); });
+/** The worker thread in the test's hand, called before a run ends: whatever reads the run first (the server's own list does,
+ *  as it ends) finds no cut made, however fast the machine. Its jobs wait until `refuse`, which stops the worker at each of
+ *  them, so each is refused; or `letGo`, which lets them run, as the test's end does. */
+function heldWorker(t) {
+  const { postMessage } = Worker.prototype;
+  const jobs = [];
+  let refusing = false;
+  Worker.prototype.postMessage = function (job, ...rest) {
+    if (!Array.isArray(job?.asks)) return postMessage.call(this, job, ...rest);
+    if (refusing) void this.terminate();
+    else jobs.push({ worker: this, send: () => postMessage.call(this, job, ...rest) });
+  };
+  const letGo = () => {
+    Worker.prototype.postMessage = postMessage;
+    for (const { send } of jobs.splice(0)) send();
+  };
+  const refuse = () => {
+    refusing = true;
+    for (const { worker } of jobs.splice(0)) void worker.terminate();
+  };
+  t.after(letGo);
+  return { letGo, refuse };
 }
-/** A run with a long answer on a server of the test's, and its event stream read: its status and its text as it came. */
+/** A run with a long answer on a server of the test's, its worker held (heldWorker), and its event stream read: its status
+ *  and its text as it came, and what had come at its first event, when `opened` is called. */
 async function streamed(t) {
   const { ms } = streamOpens;
   t.after(() => { streamOpens.ms = ms; });
+  // Before the server, so a test that fails lets the worker go before the server closes, which waits for its streams.
+  const worker = heldWorker(t);
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("POST", "/agents", agent("reader"))).status, 201);
   const id = (await server.api("POST", "/agents/reader/runs", { input: { content: "Read the notes." } })).body.run_id;
   await completeWith(server.store, id, prose(4 * ROW_CUT_INLINE_CHARS));
   streamOpens.ms = 50;
-  const stream = async () => {
+  const stream = async (opened = () => {}) => {
     const answer = await fetch(`${server.baseUrl}/runs/${id}/timeline`, { headers: { authorization: `Bearer ${server.token}`, accept: "text/event-stream" } });
-    const text = await answer.text().catch(() => "");
-    return { status: answer.status, text, rows: text.split("event: rows").length - 1 };
+    const decoder = new TextDecoder();
+    let [text, first] = ["", undefined];
+    for await (const piece of answer.body) {
+      text += decoder.decode(piece, { stream: true });
+      if (first !== undefined || !text.includes("\n\n")) continue;
+      first = text;
+      opened();
+    }
+    return { status: answer.status, text, first, rows: text.split("event: rows").length - 1 };
   };
-  return { stream };
+  return { stream, worker };
 }
 
 test("an event stream whose first page is slow opens before it, with a keepalive, and then sends its rows once", { timeout: 120_000 }, async (t) => {
-  const { stream } = await streamed(t);
-  busyWorker(t);
-  const { status, text, rows } = await stream();
-  assert.equal(status, 200);
-  assert.match(text, /^: keepalive/, "the head and a keepalive before the first page");
+  const { stream, worker } = await streamed(t);
+  const { status, text, first, rows } = await stream(worker.letGo);
+  assert.deepEqual([status, first], [200, ": keepalive\n\n"], "the head and a keepalive before the first page");
   assert.equal(rows, 1);
   assert.ok(text.includes("widget") && text.includes("event: end"));
 });
 
 test("an event stream whose slow first page is refused ends with no row; the next one is whole", { timeout: 120_000 }, async (t) => {
-  const { stream } = await streamed(t);
-  const { ms } = rowCutBudget;
-  busyWorker(t);
-  rowCutBudget.ms = 400;
-  const refused = await stream();
-  assert.deepEqual([refused.status, refused.rows, refused.text.includes("widget"), refused.text.includes("event: end")], [200, 0, false, false]);
-  rowCutBudget.ms = ms;
+  const { stream, worker } = await streamed(t);
+  const refused = await stream(worker.refuse);
+  assert.deepEqual([refused.status, refused.first, refused.rows, refused.text.includes("widget"), refused.text.includes("event: end")], [200, ": keepalive\n\n", 0, false, false]);
+  worker.letGo();
   const whole = await stream();
   assert.deepEqual([whole.status, whole.rows], [200, 1]);
   assert.ok(whole.text.includes("widget") && whole.text.includes("event: end"));
