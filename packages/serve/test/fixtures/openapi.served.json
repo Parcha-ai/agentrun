@@ -422,6 +422,7 @@
         "Run.after_message_id",
         "Run.folder_sync_failed",
         "Run.refused_messages",
+        "Run.text_not_ready",
         "Run.approvals",
         "Run.last_progress_at",
         "Run.recordings",
@@ -7845,6 +7846,22 @@
                       "format": "date-time",
                       "description": "When the run ended: the moment the lines cover. Null while it is at work. The lines change only while the run works (or, on a host whose booking settles after the end, until it leaves `settling`), and a follow-up can open an ended run again (a trigger's often does); its next end is a later one. Keep `ended_at` beside the lines: a later read with another `ended_at`, or null, means the run moved since. `run.ended` fires at each end."
                     },
+                    "text_not_ready": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "retry_after_ms"
+                      ],
+                      "properties": {
+                        "retry_after_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "How long to wait before the next read."
+                        }
+                      },
+                      "description": "Present only while the run's words can't be shown yet: this server cuts them of the secrets the run holds first, and that has not finished. Every word of the run is empty or withheld in this answer, `result` is null whatever the run's status, and `status`, `state`, the times, the cost and an error's `code` are as always. Read again after `retry_after_ms`: the first read without this field is whole.",
+                      "x-agentrun-serve": "textnotready/1"
+                    },
                     "currency": {
                       "const": "USD"
                     },
@@ -8122,6 +8139,14 @@
                             "type": "string",
                             "format": "date-time",
                             "description": "On `compute_time` with an open computer: the moment its time is counted to, this read's."
+                          },
+                          "names_not_ready": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "Beside `text_not_ready`: the fields of this record whose value is withheld for now, so null there says nothing of the value: it is not known yet, never absent or free. Absent when none is.",
+                            "x-agentrun-serve": "textnotready/1"
                           }
                         }
                       },
@@ -8150,12 +8175,26 @@
                         ],
                         "properties": {
                           "provider": {
-                            "type": "string",
-                            "description": "The browser provider, as the `browser_time` line's `provider` names it."
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The browser provider, as the `browser_time` line's `provider` names it. Null only when `names_not_ready` names it."
                           },
                           "tag": {
-                            "type": "string",
-                            "description": "The run's own name for the session, the same on every read."
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The run's own name for the session, the same on every read. Null only when `names_not_ready` names it."
+                          },
+                          "names_not_ready": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "Beside `text_not_ready`: the fields of this record whose value is withheld for now, so null there says nothing of the value: it is not known yet, never absent or free. Absent when none is.",
+                            "x-agentrun-serve": "textnotready/1"
                           },
                           "provider_session_id": {
                             "type": [
@@ -8313,12 +8352,26 @@
                         ],
                         "properties": {
                           "provider": {
-                            "type": "string",
-                            "description": "The computer provider, as this server's registry names it (the agent's computer setting's `provider`: `docker`, `e2b`, `daytona`, ...)."
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The computer provider, as this server's registry names it (the agent's computer setting's `provider`: `docker`, `e2b`, `daytona`, ...). Null only when `names_not_ready` names it."
                           },
                           "provider_id": {
-                            "type": "string",
-                            "description": "The provider's own id for the computer, by which its console, its API and its invoice find it."
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The provider's own id for the computer, by which its console, its API and its invoice find it. Null only when `names_not_ready` names it."
+                          },
+                          "names_not_ready": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "Beside `text_not_ready`: the fields of this record whose value is withheld for now, so null there says nothing of the value: it is not known yet, never absent or free. Absent when none is.",
+                            "x-agentrun-serve": "textnotready/1"
                           },
                           "kind": {
                             "type": [
@@ -71539,6 +71592,22 @@
               }
             },
             "x-agentrun-serve": "refusedmessages/1"
+          },
+          "text_not_ready": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "retry_after_ms"
+            ],
+            "properties": {
+              "retry_after_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How long to wait before the next read."
+              }
+            },
+            "description": "Present only while the run's words can't be shown yet: this server cuts them of the secrets the run holds first, and that has not finished. Every word of the run is empty or withheld in this answer, `result` is null whatever the run's status, and `status`, `state`, the times, the cost and an error's `code` are as always. Read again after `retry_after_ms`: the first read without this field is whole.",
+            "x-agentrun-serve": "textnotready/1"
           },
           "approvals": {
             "enum": [

@@ -815,6 +815,34 @@ export const UNREADABLE_SIGN_IN = "This server can't read the run's browser sign
  *  and review. */
 export const WITHHELD_TITLE = "Withheld: a sign-in this run used can't be read";
 
+/** What stands for a run's words, and its title, on a read that answers before its cut is made (`text_not_ready`). */
+export const NOT_READY_WORDS = "The run's words can't be shown yet. Read it again.";
+export const NOT_READY_TITLE = "Not ready yet";
+
+/** What a run waits on with none of its words, for a read that answers before its cut is made: the kind, its ids, times and
+ *  figures. Every field the cut touches is empty, and so is every name beside them. */
+export function pendingWithoutWords(pending: Pending): Pending {
+  switch (pending?.kind) {
+    case "question": return { kind: "question", question: "", asked_at: pending.asked_at };
+    case "approval": return {
+      kind: "approval", id: pending.id, tool: "", call_id: pending.call_id, args_preview: "", requested_at: pending.requested_at,
+      ...(pending.price !== undefined ? { price: pending.price } : {}), ...(pending.destructive ? { destructive: true as const } : {}),
+    };
+    case "budget": {
+      const { said: _said, node: _node, allowance: _allowance, ...figures } = pending;
+      return { ...figures, said: "" };
+    }
+    case "browser": return { ...pending, instruction: "", completion_condition: "" };
+    case "computer": return { ...pending, instruction: "", completion_condition: "" };
+    case "stopped": {
+      const { message: _message, ...stopped } = pending;
+      return stopped;
+    }
+    case "model_key_spent": return { ...pending, said: "" };
+    default: return null;
+  }
+}
+
 /** What a `sign_in_handed` the server did not write (anything but a non-empty array of SHA-256 hashes: a `true` or one
  *  hash an older build wrote, or a damaged value) reads as: some pointer was handed, which one is not known, so the run is
  *  hidden or withheld, never served uncut, and forget waits for it while it goes. */
@@ -838,14 +866,14 @@ export const shownOf = (values: string[]) => (text: string) => withoutLoopback(r
 export const servedRunErrorWith = <E extends { message: string; details?: unknown }>(shown: (text: string) => string, error: E): E => ({ ...error, message: shown(error.message), ...(error.details !== undefined ? { details: cutStrings(error.details, shown) } : {}) });
 /** A run's review as its view serves it: its reason (an escalation's own words) in `shown`'s terms, or withheld as its
  *  other words are while the run is hidden (`unshown`), as a list row read from disk withholds it. */
-export const servedReviewWith = <R extends { reason: string; kind?: string | null; node?: string | null }>(shown: (text: string) => string, unshown: boolean | undefined, review: R | null): R | null =>
+export const servedReviewWith = <R extends { reason: string; kind?: string | null; node?: string | null }>(shown: (text: string) => string, unshown: boolean | undefined, review: R | null, withheld: string = WITHHELD_SIGN_IN): R | null =>
   review && {
     ...review,
     // Every word of it is the run's (its escalate node's kind and label, as the workflow wrote them): cut as the reason is,
     // and withheld with it.
     ...("kind" in review ? { kind: unshown || review.kind == null ? null : shown(review.kind) } : {}),
     ...("node" in review ? { node: unshown || review.node == null ? null : shown(review.node) } : {}),
-    reason: unshown ? WITHHELD_SIGN_IN : shown(review.reason),
+    reason: unshown ? withheld : shown(review.reason),
   } as R;
 
 /** The pointers a run was handed, read back to cut them (sign-ins-store.ts peek and forgotten), by its `sign_in_handed`: none

@@ -1,6 +1,7 @@
 // The evidence a finished run shows in its view and list item. All reads here are synchronous.
 import { type EntryRecord, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CAP_TOLERANCE } from "./cap.js";
+import { CAPACITY_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, UNREACHED_REASON } from "./computer-capacity.js";
 import { providerStatus } from "./key-refusal.js";
 import { LEARNING_LABEL } from "./learning.js";
 import type { errorOfRow } from "./run-failure.js";
@@ -8,7 +9,7 @@ import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { MODEL_LOGIN_FAILURES, modelLoginStop } from "./model-access.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
-import type { FailureCause } from "./runner/failure-cause.js";
+import { FAILURE_CAUSES, type FailureCause } from "./runner/failure-cause.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { ANSWER_CUT_REASONS, CAP_CUT } from "./runner/loop-contract.js";
 import { withoutFeedbackRounds } from "./store-reads/journal.js";
@@ -166,6 +167,16 @@ function modelFailureOf(run: FailedRun, said: string | null): { model?: string; 
  *  when this is none. */
 export const keptFailureCause = (workflow: boolean, errorRow: TimelineEvent | undefined, run: FailedRun): FailureCause | undefined =>
   workflow && errorRow === undefined ? undefined : run.failureCause;
+
+/** The classes `details.reason` can say, each this server's own word. */
+const REASONS: ReadonlySet<string> = new Set([...FAILURE_CAUSES, ...ANSWER_CUT_REASONS, WORKFLOW_FAILED_REASON, CAPACITY_REASON, RATE_LIMITED_REASON, UNREACHED_REASON, START_REFUSED_REASON]);
+
+/** `error` with none of its words, for a read that answers before the run's cut is made: its code, whether a retry can
+ *  help, the limit it reached and its class, and `words` in place of its message. */
+export function errorWithoutWords({ code, retryable, limit, details }: RowError, words: string): RowError {
+  const reason = (details as { reason?: unknown } | undefined)?.reason;
+  return { code, message: words, retryable, ...(limit !== undefined ? { limit } : {}), ...(typeof reason === "string" && REASONS.has(reason) ? { details: { reason } } : {}) };
+}
 
 /** A workflow has its own reason only when its own summary supplied the words.
  *  Other generic failures can carry the cause recorded at the end of the run. */

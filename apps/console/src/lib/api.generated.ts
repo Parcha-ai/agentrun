@@ -1268,6 +1268,9 @@ export interface components {
       reason: string;
       refused_at: string;
     }[];
+    text_not_ready?: {
+      retry_after_ms: number;
+    };
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -4845,6 +4848,9 @@ export interface operations {
     answer: {
       run_id: components["Id"];
       ended_at: string | null;
+      text_not_ready?: {
+        retry_after_ms: number;
+      };
       currency: "USD";
       total: {
         usd: number | null;
@@ -4888,10 +4894,12 @@ export interface operations {
         unheld_quantity?: number | null;
         open_computers?: number;
         measured_to?: string;
+        names_not_ready?: string[];
       }[] | null;
       browser_sessions: {
-        provider: string;
-        tag: string;
+        provider: string | null;
+        tag: string | null;
+        names_not_ready?: string[];
         provider_session_id: string | null;
         started_at: string | null;
         ended_at: string | null;
@@ -4911,8 +4919,9 @@ export interface operations {
         refused: number;
       } | null;
       computer_intervals: {
-        provider: string;
-        provider_id: string;
+        provider: string | null;
+        provider_id: string | null;
+        names_not_ready?: string[];
         kind: string | null;
         gpu: {
           type: string | null;

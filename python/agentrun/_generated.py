@@ -627,6 +627,7 @@ __all__ = [
     "GetRunUsageResponseComputerIntervalsItemGpu",
     "GetRunUsageResponseLinesItem",
     "GetRunUsageResponseLinesItemTokens",
+    "GetRunUsageResponseTextNotReady",
     "GetRunUsageResponseTotal",
     "GetSdkRunResponse",
     "GetSecretGrantsResponse",
@@ -1423,6 +1424,7 @@ __all__ = [
     "RunSummaryTrigger",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
+    "RunTextNotReady",
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
@@ -7971,6 +7973,7 @@ class Run(_RunRequired, total=False):
     after_message_id: str | None
     folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
+    text_not_ready: RunTextNotReady
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -8235,6 +8238,10 @@ class RunRefusedMessagesItem(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunTextNotReady(TypedDict):
+    retry_after_ms: int
 
 
 class RunRecordingsItem(TypedDict):
@@ -11476,11 +11483,16 @@ class _GetRunUsageResponseRequired(TypedDict):
 
 
 class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
+    text_not_ready: GetRunUsageResponseTextNotReady
     credits_charged: int
     credits_held: int
     charge_state: Literal["held", "settled", "released"] | None
     purged: Literal[True]
     purged_at: str
+
+
+class GetRunUsageResponseTextNotReady(TypedDict):
+    retry_after_ms: int
 
 
 class _GetRunUsageResponseTotalRequired(TypedDict):
@@ -11527,6 +11539,7 @@ class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=
     unheld_quantity: float | None
     open_computers: int
     measured_to: str
+    names_not_ready: list[str]
 
 
 class GetRunUsageResponseLinesItemTokens(TypedDict):
@@ -11536,9 +11549,9 @@ class GetRunUsageResponseLinesItemTokens(TypedDict):
     cache_write: int
 
 
-class GetRunUsageResponseBrowserSessionsItem(TypedDict):
-    provider: str
-    tag: str
+class _GetRunUsageResponseBrowserSessionsItemRequired(TypedDict):
+    provider: str | None
+    tag: str | None
     provider_session_id: str | None
     started_at: str | None
     ended_at: str | None
@@ -11548,6 +11561,10 @@ class GetRunUsageResponseBrowserSessionsItem(TypedDict):
     provider_record_status: Literal["read", "not_offered", "not_found", "failed", "no_session"] | None
     attempt: int | None
     billable: bool
+
+
+class GetRunUsageResponseBrowserSessionsItem(_GetRunUsageResponseBrowserSessionsItemRequired, total=False):
+    names_not_ready: list[str]
 
 
 class GetRunUsageResponseBrowserSessionsItemProviderRecord(TypedDict):
@@ -11561,9 +11578,9 @@ class GetRunUsageResponseBrowserSends(TypedDict):
     refused: int
 
 
-class GetRunUsageResponseComputerIntervalsItem(TypedDict):
-    provider: str
-    provider_id: str
+class _GetRunUsageResponseComputerIntervalsItemRequired(TypedDict):
+    provider: str | None
+    provider_id: str | None
     kind: str | None
     gpu: GetRunUsageResponseComputerIntervalsItemGpu | None
     cpus: float | None
@@ -11575,6 +11592,10 @@ class GetRunUsageResponseComputerIntervalsItem(TypedDict):
     booked_seconds: float
     attempt: int | None
     billable: bool
+
+
+class GetRunUsageResponseComputerIntervalsItem(_GetRunUsageResponseComputerIntervalsItemRequired, total=False):
+    names_not_ready: list[str]
 
 
 class GetRunUsageResponseComputerIntervalsItemGpu(TypedDict):

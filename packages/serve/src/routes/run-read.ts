@@ -6,6 +6,7 @@ import { waitingForRunner } from "../capacity.js";
 import { runComputerRead } from "../computer-held-routes.js";
 import { ApiError } from "../errors.js";
 import type { KeptAnswers, Sources } from "../kept-answers.js";
+import { NotReadyClock } from "../not-ready.js";
 import type { LearningMode, Shown } from "../learning.js";
 import { learningSpendOf } from "../learning-cost.js";
 import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "../learning-receipt.js";
@@ -14,14 +15,14 @@ import { ExportFailed, restoreIdsOf } from "../run-export.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import type { RunTrace } from "../run-trace.js";
 import type { CostWords } from "../runner/metrics.js";
-import type { RunUsage } from "../run-usage.js";
+import type { NotReadyUsage, RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
 import { UsageCutUnavailable } from "../store/usage-snapshots.js";
 import { turnBudget, usageUnavailable } from "../turn-budget.js";
 import { privateBudget } from "../turn-limits.js";
 import { hostScopeOf, type HostScope } from "../run-launch.js";
-import { type CheckedReceipts, billableOfRead, runCostOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
+import { type CheckedReceipts, billableOfRead, runCostOverStore, runNotReadyOverStore, runViewOverStore, type ViewDeps } from "../store-view.js";
 import { ID, isObject } from "../validate.js";
 
 export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
@@ -36,6 +37,8 @@ interface RunReadDeps {
   needRun(id: string): Promise<RunMoment>;
   graphOf(id: string): Promise<Record<string, unknown>>;
   usageOf(id: string, from?: ReadSources): Promise<RunUsage | undefined>;
+  /** usageOf's answer for a run whose cut is not made yet (run-usage.ts usageNotReady). */
+  usageNotReadyOf(id: string, from?: ReadSources): Promise<RunUsage | NotReadyUsage | undefined>;
   exportView(): string;
   exportBundle(id: string, origin: string, restore: string[]): Promise<{ body: string }>;
   scopedRollouts(url: URL): Promise<Record<string, unknown>>;
@@ -46,7 +49,7 @@ interface RunReadDeps {
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log,
+  usageOf, usageNotReadyOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -97,9 +100,19 @@ export function runReadRoutes({
     return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
 
+  /** The clocks of the runs whose read, and whose usage read, are refused for a cut not made in time (not-ready.ts). */
+  const readClock = new NotReadyClock();
+  const usageClock = new NotReadyClock();
+
   /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`; `readAgain` as runViewOverStore reads it. */
   const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true): Promise<Record<string, unknown> | undefined> => {
-    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain);
+    return runOf(await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain), runId, from);
+  };
+  /** runRead for GET /runs/{id}: a run refused for its cut time after time answers without its words (`text_not_ready`). */
+  const runReadInTime = (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> =>
+    readClock.read(runId, () => runRead(runId, origin, from), async () => runOf(await runNotReadyOverStore(from.store, runId, runReadDepsFor(origin, from)), runId, from));
+  /** The run's view with what this route adds to it. */
+  const runOf = async (read: Awaited<ReturnType<typeof runViewOverStore>>, runId: string, from: ReadSources): Promise<Record<string, unknown> | undefined> => {
     if (!read) return undefined;
     const { view, absorbedAtWork, withheld } = read;
     const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
@@ -146,7 +159,7 @@ export function runReadRoutes({
       try {
         const head = await usage.head(id);
         if (head?.turnBudgetV1) {
-          const run = await runRead(id, origin);
+          const run = await runReadInTime(id, origin);
           if (!run) throw new ApiError("not_found", `no run ${id}`);
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
@@ -168,14 +181,15 @@ export function runReadRoutes({
     }
     if (ended) {
       const kept = await keptAnswers.read(id, `run ${origin}`, async (from) => {
-        const run = await runRead(id, origin, from);
+        const run = await runReadInTime(id, origin, from);
         if (!run) throw new ApiError("not_found", `no run ${id}`);
-        return { body: run, final: run.poll_after_ms === 0 };
+        // Kept only whole: one answered without its words is read again.
+        return { body: run, final: run.poll_after_ms === 0 && run.text_not_ready === undefined };
       });
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       return host_scope ? send(res, 200, { ...JSON.parse(kept.toString()), host_scope }) : sendJson(res, 200, kept);
     }
-    const read = await runRead(id, origin);
+    const read = await runReadInTime(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const run = await withWaiting(read);
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
@@ -196,16 +210,15 @@ export function runReadRoutes({
       // Routing already checked workspace and purge. Check existence before the cut (a missing run has
       // no readable sign-ins). A live run has no end cost to heal, so it needs no view or timeline.
       if (!ID.test(id) || !(await readSources.store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
-      const usage = await usageOf(id);
+      const usage = await usageClock.read(id, () => usageOf(id), () => usageNotReadyOf(id));
       if (!usage) throw new ApiError("not_found", `no run ${id}`);
       return send(res, 200, usage);
     }
     return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
       // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).
-      await needRun(id);
-      const usage = await usageOf(id, from);
+      const usage = await usageClock.read(id, async () => (await needRun(id), usageOf(id, from)), () => usageNotReadyOf(id, from));
       // A computer still open is billed up to now: its usage moves with the clock.
-      return { body: usage, final: usage !== undefined && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
+      return { body: usage, final: usage !== undefined && !("text_not_ready" in usage) && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
     }));
   }
 

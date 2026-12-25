@@ -184,7 +184,8 @@ import { startUploadRetention } from "./jobs/upload-retention.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
-import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from "./run-usage.js";
+import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage, usageNotReady } from "./run-usage.js";
+import { ownNames } from "./own-names.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
@@ -4178,6 +4179,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
     graphOf: (id) => runGraphView(store, id, runReadsDeps),
     usageOf: (id, from = readSources) => servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id),
+    usageNotReadyOf: (id, from = readSources) => usageNotReady({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id, ownNames(env)),
     exportView: () => ownOriginOf(),
     exportBundle: (id, origin, restore) => {
       const viewDeps = viewDepsFor(origin);
