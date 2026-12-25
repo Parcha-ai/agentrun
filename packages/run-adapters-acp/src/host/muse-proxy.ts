@@ -67,6 +67,10 @@ const PARENT_HEADER = "x-tbh-parent-thread-id";
 const MAIN_CACHE_KEY = "tbh:main:";
 /** The `prompt_cache_key` of a summary Muse asks with the conversation written out in one message: `tbh:summarizer:<session>`. */
 const SUMMARY_CACHE_KEY = "tbh:summarizer:";
+/** Whether a request is a summary of the written-out conversation, by its cache key. */
+const isWrittenOut = (body: Record<string, unknown>): boolean => typeof body.prompt_cache_key === "string" && body.prompt_cache_key.startsWith(SUMMARY_CACHE_KEY);
+/** What Muse is told when its written-out summary failed at the provider, or broke off. */
+export const MUSE_SUMMARY_FAILED = "the summary was not made: the provider did not answer it";
 /** The words a side call of Muse's is refused in, at 400. */
 export const MUSE_SIDE_REFUSED = "a side call of Muse's (its approval judge, a reminder) is not sent: this session pays for its turn's steps alone";
 /** The proxy's log line for each side call of Muse's it answered 400. */
@@ -187,7 +191,7 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
   if (!isPlain(body)) return refuse(400, "the body is not an object");
   for (const key of Object.keys(body)) if (!MUSE_BODY_KEYS.has(key)) refuse(403, "responses: a key Muse does not send is not allowed");
   const cacheKey = typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : "";
-  const writtenOut = role === "summary" && cacheKey.startsWith(SUMMARY_CACHE_KEY);
+  const writtenOut = role === "summary" && isWrittenOut(body);
   if (!writtenOut && !cacheKey.startsWith(MAIN_CACHE_KEY)) refuse(403, "not a step of Muse's turn: only its turn's steps and its summary are sent");
   if (writtenOut && body.tools !== undefined) refuse(403, "the pinned Muse offers no tools with a summary under its own key");
   if (body.model !== options.model) refuse(403, "the model is not this session's");
@@ -393,6 +397,10 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     // Muse 1.5.1 asks a main step again for minutes on a 400 (5 times in 24 s, each wait longer), and the turn, so a run
     // paused at its cap, waits for it. It ends its turn on the first 402, in the refusal's words.
     refusedStatus: 402,
+    // It asks a written-out summary again for minutes on a 429, a 5xx or an answer that breaks off (each of those paid),
+    // its turn waiting. On a 402 it goes on at once with its history whole, as it does after its other summary fails,
+    // and its next message asks for a summary again.
+    failedAnswer: (status, body) => (isWrittenOut(body) && (status === 429 || status >= 500) ? MUSE_SUMMARY_FAILED : undefined),
     filtered: (text, lineStarts) => responsesFiltered(lf(text), lfStarts(lineStarts)),
     cut,
     watch: options.onStray ? () => watchCalls(ours, options.onStray!) : undefined,

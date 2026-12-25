@@ -271,6 +271,11 @@ export interface ProviderPolicy {
    *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
    *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
   finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
+  /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status;
+   *  502 where it gave none, or one that broke off), for a client that would ask that request again and again where it can
+   *  go on without it. Only the client's answer: the log and the booking read the provider's own. A request it has words
+   *  for at 502 is sent no head before its answer's first piece. Undefined: the failure goes through as it came. */
+  failedAnswer?(status: number, body: Record<string, unknown>): string | undefined;
   /** The turn's own request (`answers`) the runner refused for the run's spend cap, answered to its client as this, at
    *  200, in place of the refusal at `refusedStatus`: for a client that shows a provider's error only inside its own frame
    *  (agy: "Error 400, Message: …, Status: …, Details: []") and an answer's text as it is. `refusal`: the cap's words, and
@@ -2861,6 +2866,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): onCut threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
     };
+    /** What the client is told in place of a failed answer of `status` (ProviderPolicy.failedAnswer), said in the log. */
+    const failedAnswerOf = (status: number): string | undefined => {
+      const words = policy.failedAnswer?.(status, body);
+      if (words !== undefined) say(`model proxy (${policy.id}): a failed answer is told its client in the policy's words`, { request: ownIndex, status, told: refusedStatus });
+      return words;
+    };
     /** The answer's stops, read from what has come of it so far: its content-filter stop, and its cut. */
     const tellStops = (text: string): void => {
       tellFiltered(text);
@@ -2983,6 +2994,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         }
       }
       move({ kind: "headers", reply: { ok: upstream.ok, status: upstream.status } });
+      const instead = upstream.ok ? undefined : failedAnswerOf(upstream.status);
+      if (instead !== undefined) {
+        await upstream.body?.cancel();
+        upstream = new Response(JSON.stringify({ error: { message: instead, type: "agentrun_proxy" } }), { status: refusedStatus, headers: { "content-type": "application/json" } });
+      }
       const contentType = upstream.headers.get("content-type") ?? "application/json";
       const sentHeaders: Record<string, string> = { "content-type": contentType };
       // An error answer keeps the provider's word on asking again (RETRY_HEADERS): the client's own retry of a 429 or a
@@ -2993,7 +3009,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           if (value !== null) sentHeaders[name] = value;
         }
       }
-      res.writeHead(upstream.status, sentHeaders);
+      const writeHead = () => {
+        if (!res.headersSent) res.writeHead(upstream.status, sentHeaders);
+      };
+      if (!upstream.ok || policy.failedAnswer?.(502, body) === undefined) writeHead();
       const decoder = new TextDecoder();
       // The provider's own words in an error reach the harness with the credential this proxy sent, and the values of the
       // headers it added, cut out, then the host's redactor (errorCut): an error answer, or an error event in a stream. The
@@ -3078,6 +3097,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           if (upstream.ok && wholeBody && length + text.length <= window && text.trimEnd().endsWith("}")) tellStops(tail + text);
           // A client gone after the stop was told is written nothing more: the answer is read on for its usage alone.
           const out = relay.push(text);
+          if (out !== "") writeHead();
           await downstream.write(out);
           downstream.waitProvider();
           // The usage is at the start, the end, or both: keep those, not the whole answer.
@@ -3091,10 +3111,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         downstream.holdStall();
         // What the relay held at the answer's end: an error event's or an error body's rest, cut.
         const rest = relay.end();
+        writeHead();
         await downstream.write(rest);
         sentOf.push(rest);
       }
       downstream.stopKeepAlive();
+      writeHead();
       res.end();
       move({ kind: "finish-read", end: "eof", aborted: controller.signal.aborted });
     } catch (error) {
@@ -3125,8 +3147,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
             say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
           }
         }
-      } else if (!res.headersSent) refuse(res, 502, "the provider did not answer", req);
-      else res.destroy();
+      } else if (!res.headersSent) {
+        const words = failedAnswerOf(502);
+        if (words !== undefined) refuse(res, refusedStatus, words, req);
+        else refuse(res, 502, "the provider did not answer", req);
+      } else res.destroy();
     } finally {
       downstream.holdStall();
       downstream.stopKeepAlive();

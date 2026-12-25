@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { applyMuse, MUSE_READ_ONLY, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, MUSE_SUMMARY_UNFINISHED, MUSE_TOOLS_SAID, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
+import { applyMuse, MUSE_READ_ONLY, MUSE_SIDE_LOGGED, MUSE_SIDE_REFUSED, MUSE_SUMMARY_FAILED, MUSE_SUMMARY_UNFINISHED, MUSE_TOOLS_SAID, musePolicy, museProxy, museRefusedWords, museToolName, museUsage } from '@parcha/agentrun-harness-acp';
 import { answerEvents, fakeResponses, sse } from './fake-responses.mjs';
 import { until } from './helpers.mjs';
 
@@ -186,6 +186,34 @@ test('a summary Muse asks under its own cache key, the conversation written out,
   ]) assert.equal((await post(bad)).status, 403, name);
   assert.equal(origin.responses().length, 1, 'none of them sent');
   assert.equal(ends.length, 1, 'none of them booked');
+});
+
+test('a written-out summary that fails at the provider is told Muse at 402 in our words, the log keeps the status, and it is booked as the provider answered it', async (t) => {
+  const down = (status) => ({ refused: { status, error: { message: 'BUDGET_WORDS exceeded', type: 'server_error' } } });
+  let plan;
+  const { post, ends, halted, logged } = await started(t, { step: () => plan });
+  const asked = async (request, answer) => {
+    [plan, ends.length, logged.length] = [answer, 0, 0];
+    const { status, text } = await post(request);
+    return { status, text, booked: ends.map(({ usd, input, output }) => ({ usd, input, output })), said: logged.filter(([, fields]) => fields?.told).map(([, { status: was, told }]) => [was, told]) };
+  };
+  for (const status of [429, 500, 503, 504]) {
+    const told = await asked(writtenOut(), down(status));
+    assert.deepEqual([told.status, JSON.parse(told.text)], [402, { error: { message: MUSE_SUMMARY_FAILED, type: 'agentrun_proxy' } }], `${status}`);
+    assert.deepEqual(told.said, [[status, 402]]);
+    const asBefore = await asked(summary(), down(status));
+    assert.equal(asBefore.status, status, "Muse's other summary: as it came");
+    assert.deepEqual(told.booked, asBefore.booked, `${status}: the same booking`);
+  }
+  const broken = await asked(writtenOut(), { text: 'half '.repeat(400), broken: true });
+  assert.deepEqual([broken.status, JSON.parse(broken.text).error.message, broken.said], [402, MUSE_SUMMARY_FAILED, [[502, 402]]]);
+  await assert.rejects(asked(summary(), { text: 'half '.repeat(400), broken: true }));
+  t.diagnostic(`broken off, booked: ${JSON.stringify(broken.booked)}, the other summary: ${JSON.stringify(ends.map(({ usd, input, output }) => ({ usd, input, output })))}`);
+  assert.deepEqual(broken.booked, ends.map(({ usd, input, output }) => ({ usd, input, output })), 'the same booking');
+  // What is no failure of the provider's keeps its way: a refused key, a refused request; and a step's failure is Muse's to ask again.
+  for (const status of [400, 401, 403]) assert.equal((await asked(writtenOut(), down(status))).status, status);
+  assert.equal((await asked(recorded('mainFirst'), down(500))).status, 500);
+  assert.deepEqual(halted, []);
 });
 
 test("the host's one-time note goes on the step after the summary, never on the summary, which is marked as no answer of the turn", async (t) => {

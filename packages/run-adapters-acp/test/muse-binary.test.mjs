@@ -338,9 +338,9 @@ for (const when of ['session/new', 'a turn', 'session/load']) {
 }
 
 /** Real Muse through a long conversation (each message some 17,000 characters), its sizes counted as a provider would,
- *  every summary answered by `summary(n)`; before message `reload` the session is closed and loaded again. Returns each
- *  request the provider got: its message, whether it is a step, its cache key's kind, its tools and which messages it holds. */
-async function longConversation(t, { summary, messages, reload }) {
+ *  every summary answered by `summary(n, body)`; before each message in `reload` the session is closed and loaded again.
+ *  Returns each request the provider got: its message, whether it is a step, its cache key's kind, its tools and which messages it holds. */
+async function longConversation(t, { summary, messages, reload = [] }) {
   const asked = [];
   let [message, steps, sums, k] = [0, 0, 0, 7];
   const many = (count) => Array.from({ length: count }, () => (k = (k * 48271 + 11) % 2147483647).toString(36)).join(' ');
@@ -349,7 +349,7 @@ async function longConversation(t, { summary, messages, reload }) {
       const input = JSON.stringify(body.input);
       const step = body.stream === true;
       asked.push({ message, step, key: body.prompt_cache_key.split(':')[1], tools: body.tools?.length ?? 0, whole: Array.from({ length: message }, (_, i) => i + 1).filter((m) => input.includes(`MESSAGE_${m}_START`) && input.includes(`MESSAGE_${m}_END`)), summed: [...new Set(input.match(/THE_SUMMARY_\d+|HALF_SUMMARY/g))] });
-      return step ? { text: `ANSWER_${++steps} ${many(300)}` } : summary(++sums);
+      return step ? { text: `ANSWER_${++steps} ${many(300)}` } : summary(++sums, body);
     },
     usage: (body) => ({ input_tokens: Math.ceil(JSON.stringify(body).length / 4), output_tokens: 1_000, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
   });
@@ -364,7 +364,7 @@ async function longConversation(t, { summary, messages, reload }) {
   };
   let session = await open();
   for (message = 1; message <= messages; message++) {
-    if (message === reload) {
+    if (reload.includes(message)) {
       await session.close();
       session = await open();
     }
@@ -377,7 +377,7 @@ async function longConversation(t, { summary, messages, reload }) {
 }
 
 test('a conversation already summed up, loaded again and full again, is summed up from its written-out messages and goes on', async (t) => {
-  const asked = await longConversation(t, { summary: (n) => ({ text: `THE_SUMMARY_${n} so far` }), messages: 7, reload: 6 });
+  const asked = await longConversation(t, { summary: (n) => ({ text: `THE_SUMMARY_${n} so far` }), messages: 7, reload: [6] });
   const sums = asked.filter(({ step }) => !step);
   const written = sums.filter(({ key }) => key === 'summarizer');
   assert.deepEqual(written.map(({ message, tools }) => [message, tools]), [[6, 0]], 'the first one after the load, with no tools');
@@ -390,4 +390,21 @@ test('after two summaries cut at their output limit Muse sums up the written-out
   const asked = await longConversation(t, { summary: () => half('max_output_tokens'), messages: 7 });
   assert.deepEqual(asked.filter(({ step }) => !step).map(({ key }) => key), ['main', 'main', 'summarizer']);
   for (const { message, step, whole, summed } of asked) if (step) assert.deepEqual([whole.length, summed], [message, []], `message ${message}`);
+});
+
+const down = (status) => () => ({ refused: { status, error: { message: 'down', type: 'server_error' } } });
+for (const [name, answer] of [['cut at its output limit', () => half('max_output_tokens')], ['failed with a 500', down(500)], ['failed with a 429', down(429)], ['broken off half way', () => ({ text: 'HALF_SUMMARY '.repeat(400), broken: true })]])
+  test(`the written-out summary of a conversation loaded again ${name}: asked once in a message, the run goes on, no message lost`, async (t) => {
+    const asked = await longConversation(t, { summary: (n, body) => (body.prompt_cache_key.startsWith('tbh:summarizer:') ? answer() : { text: `THE_SUMMARY_${n} so far` }), messages: 7, reload: [6] });
+    const after = asked.filter(({ message }) => message >= 6);
+    t.diagnostic(after.map(({ message, step, key }) => `${message}:${step ? 'step' : key}`).join(' '));
+    assert.deepEqual(after.filter(({ message }) => message === 6).map(({ step, key }) => (step ? 'step' : key)), ['summarizer', 'step']);
+    assert.deepEqual([6, 7].map((message) => after.filter((each) => each.message === message && each.step).length), [1, 1]);
+    for (const { message, step, whole, summed } of after) if (step) assert.deepEqual([whole.length === message || summed.some((each) => each.startsWith('THE_SUMMARY')), whole.includes(message), summed.includes('HALF_SUMMARY')], [true, true, false], `message ${message}`);
+  });
+
+test('loaded again before each of three messages: at most one written-out summary is asked in each', async (t) => {
+  const asked = await longConversation(t, { summary: (n) => ({ text: `THE_SUMMARY_${n} so far` }), messages: 8, reload: [6, 7, 8] });
+  const paid = [6, 7, 8].map((message) => asked.filter((each) => each.message === message && !each.step).map(({ key }) => key));
+  assert.deepEqual(paid, [['summarizer'], [], []]);
 });
