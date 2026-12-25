@@ -14,11 +14,11 @@ import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { attachMessage } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
-import { StoreBusy } from "../dist/store/store.js";
+import { endedReason, StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 import { sandboxForClaim } from "./workspace-fake-processes.mjs";
@@ -26,6 +26,7 @@ const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 const KEY_ONE = `not-a-secret-${"spent-key-one"}-5c1e`;
 const KEY_TWO = `not-a-secret-${"spent-key-two"}-7a90`;
+const KEY_THREE = `not-a-secret-${"later-key-three"}-1b8d`;
 const SPENT = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
 const BLOCKED = { status: 401, type: "auth_error", message: "Authentication Error, Team=team-a is blocked. Update via `/team/unblock` if your admin." };
 /** A server that holds a model key of its own, and whether a request went out on it. */
@@ -268,7 +269,7 @@ const UNTAKEN = "The run takes no message from this trigger now: ";
  *  is left as `left` says: waiting on its key, stopped by a person before the refusal reached it, or working, its first
  *  request held. `handed`: the newest event the host was handed. `hold` keeps the next model request unanswered until
  *  `release`. */
-async function conversationRun(t, { left = "waiting", wait = true, server = {} } = {}) {
+async function conversationRun(t, { left = "waiting", wait = true, server = {}, started = () => {}, definition, call, harness = "pi" } = {}) {
   let api, handed, held, release = () => {};
   const hold = () => (held = new Promise((resolve) => (release = resolve)));
   if (left !== "waiting") hold();
@@ -281,13 +282,15 @@ async function conversationRun(t, { left = "waiting", wait = true, server = {} }
     res.writeHead(ok ? 202 : 500, { "content-type": "application/json" }).end("{}");
   });
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
-  const at = await behindGateway(t, "pi", { env: OWN_KEY.env, gateway: { wait: () => held }, server: { launchHook: { url: hook.url, secret: signing }, ...server } });
+  let asked = 0;
+  const at = await behindGateway(t, harness, { env: OWN_KEY.env, definition, gateway: { wait: () => held, ...(call ? { call: () => call(++asked) } : {}) }, server: { launchHook: { url: hook.url, secret: signing }, ...server } });
   api = at.api;
   at.state.refusal = wait ? SPENT : undefined;
   const { event } = await conversationOf(at);
   const opened = await event(at, "First.");
   assert.equal(opened.status, "started", JSON.stringify(opened));
   const more = { hold, release: () => release(), runId: opened.run_id };
+  await started(at, opened.run_id);
   if (left !== "waiting") await until(() => at.posts().length === 1, 60_000, "the first request left");
   const written = async () => (await at.store.commands(opened.run_id, 0)).length;
   const deliver = (key) => at.api("POST", `/runs/${opened.run_id}/messages`, { content: handed.input.content, ...(key ? { model_key: key } : {}), trigger_firing: { trigger_id: handed.trigger_id, firing_id: handed.firing_id } });
@@ -383,7 +386,7 @@ test("a person's stop holds on a run that waits on its key: no event starts it, 
   const raised = await at.api("PATCH", `/runs/${at.runId}`, { max_cost_usd: 8 });
   assert.deepEqual([raised.status, raised.body.error?.code, await at.written()], [409, "not_continuable", written], JSON.stringify(raised.body));
   const refused = await at.deliver(KEY_TWO);
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "not_continuable", UNTAKEN + STOPPED_EVENT], JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [412, "precondition_failed", UNTAKEN + STOPPED_EVENT], JSON.stringify(refused.body));
   // The refusal settled the firing, skipped in the same words: delivered again, it is no firing to deliver.
   const again = await at.deliver(KEY_TWO);
   assert.deepEqual([again.status, again.body.error?.message.includes(STOPPED_EVENT)], [422, true], JSON.stringify(again.body));
@@ -398,12 +401,12 @@ test("a person's stop holds on a run that waits on its key: no event starts it, 
 });
 
 /** A seam that stops the run once it is armed, between an event's read of the run and the event's write. */
-function stopBetween() {
+function stopBetween(end = "stop") {
   let stop;
   return { arm: (value) => (stop = value), beforeSubmit: async () => {
     const run = stop;
     stop = undefined;
-    if (run) assert.deepEqual((await run.api("POST", `/runs/${run.runId}/stop`, {})).body.stopped, true);
+    if (run) assert.ok((await run.api("POST", `/runs/${run.runId}/${end}`, {})).status < 300);
   } };
 }
 
@@ -416,7 +419,7 @@ test("a stop written between a host event's read and its write refuses the event
   const kept = await sealed();
   seam.arm(at);
   const refused = await at.deliver(KEY_TWO);
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message, refused.body.error?.retryable], [409, "not_continuable", UNTAKEN + STOPPED_EVENT, false], JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message, refused.body.error?.retryable], [412, "precondition_failed", UNTAKEN + STOPPED_EVENT, false], JSON.stringify(refused.body));
   assert.deepEqual(await sealed(), kept, "no launch secret of the refused delivery is kept");
   const run = (await at.api("GET", `/runs/${at.runId}`)).body;
   assert.deepEqual([run.status, run.pending?.kind, await at.written(), at.posts().length], ["input_required", "stopped", before + 1, 1], "the stop alone is written, and nothing is asked");
@@ -499,7 +502,7 @@ test("the run's wait on its key that begins between a stop's read and its write 
   assert.deepEqual([stopped.status, stopped.pending?.kind, booked(at, stopped), written], ["input_required", "stopped", [1, 1, 1], 1], JSON.stringify(stopped));
   assert.equal((await at.event(at, "Second.")).status, "sent");
   const refused = await at.deliver(KEY_TWO);
-  assert.deepEqual([refused.status, refused.body.error?.message, await at.written(), at.posts().length], [409, UNTAKEN + STOPPED_EVENT, written, 1], JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.message, await at.written(), at.posts().length], [412, UNTAKEN + STOPPED_EVENT, written, 1], JSON.stringify(refused.body));
   assert.equal((await at.api("POST", `/runs/${at.runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
   const done = await at.settle(at.runId, () => at.posts().length === 2);
   assert.deepEqual([done.status, booked(at, done)], ["completed", [2, 2, 1]], JSON.stringify(done));
@@ -570,7 +573,7 @@ async function pokeOf(at) {
 }
 
 for (const left of ["stopped", "waiting"]) {
-  test(`a host's delivery of a message trigger's event to a run a person stopped${left === "waiting" ? " while it waited on its key" : ""} is 409, skipped, no failure of the trigger's`, { timeout: 200_000 }, async (t) => {
+  test(`a host's delivery of a message trigger's event to a run a person stopped${left === "waiting" ? " while it waited on its key" : ""} is 412, skipped, no failure of the trigger's`, { timeout: 200_000 }, async (t) => {
     const at = await conversationRun(t, { left });
     const poke = await pokeOf(at);
     if (left === "waiting") assert.equal(await stopOf(at), true);
@@ -579,7 +582,7 @@ for (const left of ["stopped", "waiting"]) {
     const refused = await poke.deliver(key);
     const [fired, trigger] = [await poke.firing(key), await poke.trigger()];
     assert.deepEqual([fired.status, fired.reason, trigger.failures_in_a_row, trigger.enabled, await at.written()], ["skipped", STOPPED_EVENT, 0, true, before], JSON.stringify([fired, trigger]));
-    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "not_continuable", UNTAKEN + STOPPED_EVENT], JSON.stringify(refused.body));
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [412, "precondition_failed", UNTAKEN + STOPPED_EVENT], JSON.stringify(refused.body));
   });
 }
 
@@ -593,6 +596,209 @@ test("a host's delivery a message trigger's run refuses for good is still a fail
   for (const key of keys) assert.equal((await poke.deliver(key)).status, 409);
   const trigger = await poke.trigger();
   assert.deepEqual([trigger.failures_in_a_row, trigger.enabled, trigger.disabled?.reason, (await poke.firing(keys[0])).status], [5, false, "auto_paused", "failed"], JSON.stringify(trigger));
+});
+
+/** A runner of `at`'s in the test's hands. `dies`: it is killed as soon as its journal has committed an entry that
+ *  matches, and nothing it writes after that lands. `holdStop`: it reads no stop until `take`. */
+async function runnerOf(t, at, { dies, holdStop = false, unread, computerForClaim } = {}) {
+  let died = false, holding = holdStop, hidden = unread;
+  const frozen = [];
+  t.after(() => { for (const fail of frozen.splice(0)) fail(new Error("the runner died (a test's fault)")); });
+  const close = await startInProcessRunner(at.data, {
+    faux: undefined,
+    ...(computerForClaim ? { computerForClaim } : {}),
+    runnerTiming: { leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500, pollMs: 50, commandPollMs: 50 },
+    watchRunnerStore: (store) => {
+      const seen = (command) => command.kind !== hidden && (!holding || command.kind !== "stop");
+      const [commands, commandsOf, journalOf] = [store.commands.bind(store), store.commandsOf.bind(store), store.journal.bind(store)];
+      store.commands = async (...args) => (await commands(...args)).filter(seen);
+      store.commandsOf = async (runs) => new Map([...(await commandsOf(runs))].map(([run, rows]) => [run, rows.filter(seen)]));
+      store.journal = (claim) => {
+        const journal = journalOf(claim);
+        const commit = journal.commit.bind(journal);
+        journal.commit = async (batches, ...rest) => {
+          const result = await commit(batches, ...rest);
+          if (!dies?.(JSON.stringify(batches))) return result;
+          died = true;
+          close.kill();
+          return new Promise((_, reject) => frozen.push(reject));
+        };
+        return journal;
+      };
+    },
+  });
+  t.after(() => close());
+  return { kill: () => close.kill(), died: () => died, take: () => (holding = false), readAll: () => (hidden = undefined) };
+}
+
+/** A conversation's run whose first request is out, on a runner that is then lost (`out`), lost with the refused turn's
+ *  end written and its row not (`end`), or alive and yet to read a stop (`live`). `go` lets a runner read the stop. */
+async function stoppable(t, how, { wait = true, ...more } = {}) {
+  let first;
+  const at = await conversationRun(t, { left: "working", wait, ...more, server: { runner: false, ...more.server }, started: async (server) => {
+    first = await runnerOf(t, server, { ...more.server, ...(how === "end" ? { dies: (entries) => entries.includes("modelKeySpent") } : { holdStop: how === "live" }) });
+  } });
+  if (how === "out") first.kill();
+  if (how !== "live") at.release();
+  if (how === "end") await until(() => first.died(), 60_000, "the runner lost at the end's entry");
+  at.state.refusal = undefined;
+  const read = async () => (await at.api("GET", `/runs/${at.runId}`)).body;
+  const rows = () => at.store.commands(at.runId, 0);
+  const go = async (extra) => (how === "live" ? first.take() : runnerOf(t, at, { ...more.server, ...extra }));
+  // With the cut request booked, the read says stopped and never working again. After a runner is lost that comes when
+  // another claims the run: its lease (runner.ts RUNNER_LEASE_MS, 30 s) and one claim poll (RUNNER_POLL_MS, 1 s), then
+  // the end's own work, which no one limit bounds.
+  const rest = async () => {
+    await until(async () => (await rows()).every((row) => row.takenAt !== null) && (await read()).status === "input_required", 60_000, "the run at rest, stopped");
+    await booked_once(at);
+    for (let i = 0; i < 3; i++) {
+      const now = await read();
+      assert.deepEqual([now.status, now.pending?.kind], ["input_required", "stopped"], JSON.stringify(now));
+    }
+    return read();
+  };
+  return { ...at, read, rows, go, rest };
+}
+
+/** Every request of the run has its booking, one each: nothing is held. */
+async function booked_once(at) {
+  const entries = await entriesOf(at, at.runId, ["runner.request", "runner.turn"]);
+  const turns = (kind) => entries.filter((entry) => entry.kind === kind).map((entry) => entry.turn).sort();
+  assert.deepEqual(turns("runner.turn"), turns("runner.request"), JSON.stringify(entries));
+}
+
+const REFUSED = [412, "precondition_failed", "stopped", UNTAKEN + STOPPED_EVENT];
+const refusal = (answer) => [answer.status, answer.body.error?.code, answer.body.error?.details?.reason, answer.body.error?.message];
+
+for (const [wait, how] of [[true, "out"], [true, "end"], [false, "out"], [false, "live"], [true, "live"]]) {
+  test(`a host's event after a stop not yet taken is refused: ${wait ? "a run told to wait on its key" : "an ordinary run"}, ${how === "live" ? "its runner alive" : how === "out" ? "its runner lost with the request out" : "its runner lost as the wait was written"}`, { timeout: 300_000 }, async (t) => {
+    const at = await stoppable(t, how, { wait });
+    assert.equal(await stopOf(at), true);
+    assert.equal((await at.event(at, "Second.")).status, "sent");
+    const written = await at.written();
+    assert.deepEqual(refusal(await at.deliver(KEY_TWO)), REFUSED);
+    assert.equal(await at.written(), written, "nothing is written");
+    await at.go();
+    await at.rest();
+    assert.equal(at.posts().length, 1, "no request after the stop");
+    await booked_once(at);
+  });
+}
+
+for (const [wait, how] of [[true, "out"], [false, "out"], [false, "live"]]) {
+  test(`an event taken into a turn a stop then cuts is named nowhere and opens nothing; a person's message opens the run, and an event after it goes in (${wait ? "key wait" : "ordinary"}, ${how})`, { timeout: 300_000 }, async (t) => {
+    const at = await stoppable(t, how, { wait });
+    assert.equal((await at.event(at, "Second.")).status, "sent");
+    const early = await at.deliver(KEY_TWO);
+    assert.equal(early.status, 202, JSON.stringify(early.body));
+    assert.equal(await stopOf(at), true);
+    const asked = at.posts().length;
+    await at.go();
+    const stopped = await at.rest();
+    assert.equal(at.posts().length, asked, "no request after the stop");
+    await booked_once(at);
+    assert.equal((await at.api("POST", `/runs/${at.runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+    assert.equal((await at.event(at, "Third.")).status, "sent");
+    const later = await at.deliver(KEY_TWO);
+    assert.equal(later.status, 202, JSON.stringify(later.body));
+  });
+}
+
+for (const wait of [true, false]) {
+  test(`an event still untaken when a stop ends the run is withdrawn and said, and the run stays stopped (${wait ? "key wait" : "ordinary"})`, { timeout: 300_000 }, async (t) => {
+    const at = await stoppable(t, "out", { wait });
+    assert.equal((await at.event(at, "Second.")).status, "sent");
+    const early = await at.deliver(KEY_TWO);
+    assert.equal(early.status, 202, JSON.stringify(early.body));
+    assert.equal(await stopOf(at), true);
+    // The runner reads the stop and ends on it before it has read the event's row.
+    const runner = await at.go({ unread: "steer" });
+    const stopped = await at.rest();
+    assert.deepEqual((await at.rows()).filter((row) => row.kind === "steer").map((row) => row.refused), [endedReason("stopped")]);
+    assert.deepEqual(stopped.refused_messages.map((one) => one.reason), [endedReason("stopped")], JSON.stringify(stopped));
+    assert.equal(at.posts().length, 1, "no request after the stop");
+    await booked_once(at);
+    const turn = async () => (await entriesOf(at, at.runId, ["runner.turn"])).find((entry) => entry.turn === 1);
+    const booked = await turn();
+    runner.readAll();
+    assert.equal((await at.api("POST", `/runs/${at.runId}/messages`, { content: "Go on.", model_key: KEY_THREE })).status, 202);
+    const done = await at.settle(at.runId, () => at.posts().length === 2);
+    assert.deepEqual([done.status, at.posts()[1].headers.authorization, at.posts()[1].raw.includes("Second."), done.refused_messages.length], ["completed", `Bearer ${KEY_THREE}`, false, 1], JSON.stringify(done));
+    assert.deepEqual(await turn(), booked, "the stopped turn's booking is unmoved");
+  });
+}
+
+for (const wait of [false, true]) {
+  test(`an event after a stop already taken is refused, and delivered again it is no firing to deliver (${wait ? "key wait" : "ordinary"})`, { timeout: 300_000 }, async (t) => {
+    const at = await stoppable(t, "out", { wait });
+    assert.equal(await stopOf(at), true);
+    await at.go();
+    await at.rest();
+    assert.equal((await at.event(at, "Second.")).status, "sent");
+    const written = await at.written();
+    assert.deepEqual(refusal(await at.deliver(KEY_TWO)), REFUSED);
+    const again = await at.deliver(KEY_TWO);
+    assert.deepEqual([again.status, again.body.error?.message.includes(`is skipped (${STOPPED_EVENT})`)], [422, true], JSON.stringify(again.body));
+    assert.deepEqual([await at.written(), at.posts().length, (await at.read()).pending?.kind], [written, 1, "stopped"]);
+  });
+}
+
+test("a stop and a host's event at once: the event is refused, or taken and then withdrawn by the stop, and nothing is asked", { timeout: 300_000 }, async (t) => {
+  const at = await stoppable(t, "out", { wait: false });
+  assert.equal((await at.event(at, "Second.")).status, "sent");
+  const [stopped, delivered] = await Promise.all([stopOf(at), at.deliver(KEY_TWO)]);
+  assert.equal(stopped, true);
+  await at.go();
+  await at.rest();
+  const steers = (await at.rows()).filter((row) => row.kind === "steer");
+  if (delivered.status === 202) assert.deepEqual(steers.map((row) => row.refused), [endedReason("stopped")]);
+  else assert.deepEqual([...refusal(delivered), steers.length], [...REFUSED, 0]);
+  assert.equal(at.posts().length, 1);
+});
+
+for (const harness of ["pi", "codex"]) {
+  test(`${harness}: an event with a new key right behind a stop, the old request out, is refused, keeps no key and asks nothing`, { timeout: 200_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    const at = await conversationRun(t, { left: "working", wait: false, harness });
+    assert.equal((await at.event(at, "Second.")).status, "sent");
+    const sealed = async () => (await at.store.runs.launch(at.runId)).sealed;
+    const kept = await sealed();
+    assert.equal(await stopOf(at), true);
+    assert.deepEqual(refusal(await at.deliver(KEY_TWO)), REFUSED);
+    const again = await at.deliver(KEY_TWO);
+    assert.deepEqual([again.status, again.body.error?.message.includes(`is skipped (${STOPPED_EVENT})`)], [422, true], JSON.stringify(again.body));
+    const held = await sealed();
+    assert.ok(held === null || Buffer.from(held).equals(Buffer.from(kept)), "the refused delivery's key is not sealed for the run");
+    at.release();
+    const run = await at.settle(at.runId);
+    assert.deepEqual([run.status, run.pending?.kind, at.posts().length], ["input_required", "stopped", 1], JSON.stringify(run));
+    await until(async () => (await sealed()) === null, 30_000, "the stopped run holds no launch secret");
+  });
+}
+
+test("after a stop not yet taken, the turn that would call a tool and start a computer is never asked for", { timeout: 300_000 }, async (t) => {
+  await fakeDocker(t);
+  let claims = 0;
+  const box = sandboxForClaim();
+  const at = await stoppable(t, "live", { wait: false, definition: { tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } }, call: (n) => (n === 2 ? { name: "bash", input: { command: "true" } } : undefined), server: { computerForClaim: async (...args) => (claims++, box.forClaim(...args)) } });
+  assert.equal(await stopOf(at), true);
+  const before = [at.posts().length, claims];
+  assert.equal((await at.event(at, "Second.")).status, "sent");
+  assert.deepEqual(refusal(await at.deliver(KEY_TWO)), REFUSED);
+  await at.go();
+  await at.rest();
+  const calls = await entriesOf(at, at.runId, ["pi.tool-result"]);
+  assert.deepEqual([at.posts().length - before[0], claims - before[1], calls.length], [0, 0, 0]);
+});
+
+test("an event that meets a cancel not yet taken is refused as a cancelled run's", { timeout: 300_000 }, async (t) => {
+  const seam = stopBetween("cancel");
+  const at = await stoppable(t, "live", { wait: false, server: { beforeSubmit: seam.beforeSubmit } });
+  assert.equal((await at.event(at, "Second.")).status, "sent");
+  seam.arm(at);
+  const refused = await at.deliver(KEY_TWO);
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.details?.reason], [409, "not_continuable", "cancelled"], JSON.stringify(refused.body));
+  assert.deepEqual((await at.rows()).map((row) => row.kind), ["cancel"]);
+  await follow(at.api, at.runId, ["cancelled"], { deadlineMs: 60_000 });
 });
 
 test("a stop of a run waiting on its key outlives its server, and the install's own event is skipped in words", { timeout: 200_000 }, async (t) => {
@@ -734,7 +940,7 @@ test("an event to a run a person stopped is refused in words and writes nothing,
   const before = await at.written();
   assert.equal((await at.event(at, "Second.")).status, "sent");
   const refused = await at.deliver(KEY_TWO);
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable, refused.body.error?.message], [409, "not_continuable", false, UNTAKEN + STOPPED_EVENT], JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable, refused.body.error?.message], [412, "precondition_failed", false, UNTAKEN + STOPPED_EVENT], JSON.stringify(refused.body));
   assert.deepEqual([await at.written(), at.posts().length], [before, 1]);
 });
 

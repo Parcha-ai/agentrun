@@ -258,7 +258,7 @@ export type TriggerDeps = {
    *  `reason`); ApiError when refused. `conversation`: the event of a conversation whose run it is, sent as POST
    *  /runs/{id}/messages sends a message (a steer while it works, the answer to its question, a follow-up that opens a
    *  completed run again), never an approval's answer or a raise, and from the trigger all the same. */
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string }): Promise<void | { skipped: string; reason?: "stopped" }>;
   /** An adapter's sealed settings (over the store): a trigger's minted secret made (at its create or a rotation) and shown
    *  once, durable before it is answered; a trigger's settings removed with it. Undefined for an adapter that keeps none. */
   settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
@@ -1823,7 +1823,7 @@ export class Triggers {
    *  firing as send and converse would (a conversation's event skipped in its words, a message_run's firing failed) and
    *  the refusal is answered; a busy server's answer leaves it as it is, for the host to try again. `key`: the firing's,
    *  the message's id. */
-  async handedMessage(given: unknown, runId: string, deliver: (firing: HandedMessage) => Promise<void | { skipped: string }>): Promise<{ key: string; replayed: boolean }> {
+  async handedMessage(given: unknown, runId: string, deliver: (firing: HandedMessage) => Promise<void | { skipped: string; reason?: "stopped" }>): Promise<{ key: string; replayed: boolean }> {
     const { triggerId, key } = this.firingRef(given, "a message is a trigger's only when the hook handed its firing to the host");
     const trigger = await this.find(triggerId);
     if (!trigger) throw firingRefused("not_found", `There is no trigger ${triggerId}.`, "trigger_firing.trigger_id");
@@ -1846,9 +1846,10 @@ export class Triggers {
     if (deviceSource(trigger.source) && !(await this.deviceCurrent(trigger, firing))) {
       throw firingRefused("not_allowed", "The device or its target is no longer available.");
     }
-    let skipped: string | undefined;
+    let skipped: string | undefined, reason: "stopped" | undefined;
     try {
-      skipped = (await deliver({ key, admittedAt, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}) }))?.skipped;
+      const done = await deliver({ key, admittedAt, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}) });
+      ({ skipped, reason } = done ?? {});
     } catch (error) {
       // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
       if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {
@@ -1861,7 +1862,8 @@ export class Triggers {
     }
     if (skipped !== undefined) {
       await this.undelivered(trigger.id, firing, runId, conversation, skipped);
-      throw new ApiError("not_continuable", `The run takes no message from this trigger now: ${skipped}`);
+      // A person's stop is 412: a client reads not_continuable as "start another run".
+      throw new ApiError(reason ? "precondition_failed" : "not_continuable", `The run takes no message from this trigger now: ${skipped}`, reason ? { details: { reason } } : {});
     }
     const now = await this.store.triggers.firing(triggerId, key);
     if (!delivered(now)) throw notDue("trigger_firing.firing_id", `Firing ${key} moved while its message was written, and is ${now?.status ?? "gone"}: nothing was delivered for it.`);

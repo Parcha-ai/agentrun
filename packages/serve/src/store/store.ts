@@ -44,6 +44,14 @@ export function stopHolds(commands: readonly { readonly kind: string; readonly r
   return commands.findLast((command) => command.kind === "stop" || (command.kind === "steer" && !command.refused))?.refused === endedReason("stopped");
 }
 
+/** Why an event goes into a run no more, of the run's commands oldest first: a cancel it has not refused, or a person's
+ *  stop, taken or not, with no message after it that still stands. */
+export function eventsRefused(commands: readonly { readonly kind: string; readonly refused?: string | null }[]): "stopped" | "cancelled" | undefined {
+  if (commands.some((command) => command.kind === "cancel" && !command.refused)) return "cancelled";
+  const last = commands.findLast((command) => (command.kind === "stop" && (!command.refused || command.refused === endedReason("stopped"))) || (command.kind === "steer" && !command.refused));
+  return last?.kind === "stop" ? "stopped" : undefined;
+}
+
 /** Why a person's message is withdrawn by a stop given before its turn began (run-patch.ts refuseLeftovers): it did not run,
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
@@ -2994,7 +3002,11 @@ export class RunFinal extends Error {
 }
 
 /** A firing's reopen of a run a person stopped (runs.reopen `firing`): nothing written. */
-export class RunStopped extends RunFinal {}
+export class RunStopped extends RunFinal {
+  constructor(runId: string, readonly reason: "stopped" | "cancelled" = "stopped") {
+    super(runId);
+  }
+}
 
 /** A run with no launch row: it was not started with one (an unknown run reads the same way). The runner's claim needs it to
  *  build the run's spec, so its absence is this named refusal, never a default. */

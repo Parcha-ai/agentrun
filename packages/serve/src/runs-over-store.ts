@@ -132,6 +132,7 @@ function finished(moment: RunMoment): ApiError {
   const status = moment.cancelled ? "cancelled" : moment.terminalKind;
   const why = status === "completed" ? "This run is finished." : `This run ${status === "failed" ? "failed" : "was cancelled"}.`;
   return new ApiError("not_continuable", `${why} Start a new run of the agent.`, {
+    ...(status === "cancelled" ? { details: { reason: status } } : {}),
     next_action: { type: "request", method: "POST", path: `/agents/${moment.agentId}/runs`, caller_supplies: ["input", "Idempotency-Key"] },
   });
 }
@@ -537,7 +538,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   try {
     return await sent();
   } catch (error) {
-    if (!(error instanceof RunFinal)) throw error;
+    // An event's, the store's refusal: the trigger's door words it.
+    if (!(error instanceof RunFinal) || error instanceof RunStopped) throw error;
     if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly) throw modeNotExpected("follow_up");

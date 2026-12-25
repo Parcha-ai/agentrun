@@ -41,7 +41,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
-  type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, stopHolds,
+  type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, eventsRefused, stopHolds,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
 import { replayRecords } from "../replay-records.js";
@@ -1112,6 +1112,12 @@ async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promis
   return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
 }
 
+/** An event's write to run `runId`, under its commands' lock: RunStopped where eventsRefused says so. */
+async function refuseStoppedEvent(tx: Pick<StoreConnection, "all">, runId: string): Promise<void> {
+  const why = eventsRefused(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer', 'cancel') ORDER BY id", runId));
+  if (why) throw new RunStopped(runId, why);
+}
+
 /** The Store over `connection`, on whichever database it is (SQLite here, Postgres in postgres/store.ts), on the store's
  *  clock `now` (ms), its identity `where` (Store.where). The opener sets the schema up and checks its version first.
  *  `knows`: the schema version this build knows on that database (Runners.knows). `file`: a SQLite store's database
@@ -1780,6 +1786,7 @@ class SqliteStore implements Store, LeaseStore {
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
           // or written, where it would wait untaken; a final run takes none (RunFinal) and the firing stays as it was.
           await lockCommandsOf(tx, runId);
+          await refuseStoppedEvent(tx, runId);
           const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
           if (!row) throw new RunFinal(runId);
           await this.#waitForNewRunner(tx, runId, { kind: command.kind, body: command.body });
@@ -2659,8 +2666,8 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockRow(tx, "runs", "id", runId, "update");
           const head = await readUsageHead(tx, runId);
           await refuseMovedOn(tx, runId, afterMessageId);
-          // A stop kept on a waiting run (stopKeyWait) since the event was read holds: no firing opens it.
-          if (firing && await stopHeld(tx, runId)) throw new RunStopped(runId);
+          // A stop or cancel since the event was read holds: no trigger's message opens the run.
+          if (firing || (body as { origin?: { trigger_id?: string } } | null)?.origin?.trigger_id) await refuseStoppedEvent(tx, runId);
           // The one door every reopen goes through, a grade's, a trigger's and an attached client's with a message's.
           if (!launchSealed && JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent === "wait") throw new RunKeyNeeded();
           // Only the grading service supplies feedbackEpoch. Its steer continues the

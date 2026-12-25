@@ -317,7 +317,8 @@ export const reopenableWhere = (d: Dialect): string =>
  *  before the end, it opens the run here; after it, the store refuses a new row (RunFinal) and runs.reopen takes it.
  *  A person's stop is the same (reopenableWhere): a message waiting at it is the run's next turn, as main's stop leaves one
  *  submitted before it to run, but not when the stop came before the turn began (turnBegan): then the person's messages
- *  sent before that stop are refused with WITHDRAWN_BY_STOP, and one sent after it still opens the run. A cancel's refuses it.
+ *  sent before that stop are refused with WITHDRAWN_BY_STOP, and one sent after it still opens the run. An event still untaken
+ *  is refused with the stop's own end reason (withdrawEvents). A cancel's refuses it.
  *  A run left final here has its launch secrets erased (its
  *  launch row's `sealed`); a run opened again keeps the ones its waiting message wrote.
  *  An end that keeps its job's end (`keepsEnd`: a look-back's, RunPatch.keepsEnd) is that end, which every reader served
@@ -349,7 +350,10 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       return "cancelled";
     }
   }
-  if (state === "stopped") await withdrawBeforeTurn(tx, runId, now, dialect, endEntry, takes);
+  if (state === "stopped") {
+    await withdrawBeforeTurn(tx, runId, now, dialect, endEntry, takes);
+    await withdrawEvents(tx, runId, now, dialect);
+  }
   // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused
   // with the rest, unless another message's row opens the run, which it then joins.
   if (state === "ended" || state === "stopped") {
@@ -405,6 +409,18 @@ async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all"
   }
   if (sending.length > 0 || (await turnBegan(tx, runId, dialect, endEntry))) return;
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE ${waiting}`, now, WITHDRAWN_BY_STOP, runId, stop.id);
+}
+
+/** A person's stop withdraws every event still untaken, whether or not the turn began: none opens the run again. Each is
+ *  refused with the stop's end reason, not WITHDRAWN_BY_STOP: a stopped run takes no event sent again. One
+ *  written after a person's own message that followed the stop stays. */
+async function withdrawEvents(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, now: number, dialect: Dialect): Promise<void> {
+  const stop = await tx.get<{ id: number | string | null }>("SELECT MAX(commands.id) AS id FROM commands, runs WHERE commands.run_id = ? AND runs.id = commands.run_id AND runs.state = 'stopped' AND runs.outcome = 'stopped' AND commands.kind = 'stop' AND commands.refused IS NULL", runId);
+  if (stop?.id === null || stop?.id === undefined) return;
+  const body = readableJson(dialect, "commands.body");
+  const after = await tx.get<{ id: number | string | null }>(`SELECT MIN(commands.id) AS id FROM commands WHERE commands.run_id = ? AND commands.id > ? AND commands.kind = 'steer' AND commands.refused IS NULL AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL`, runId, stop.id);
+  await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer' AND id < ? AND ${dialect.jsonText(body, ["origin", "trigger_id"])} IS NOT NULL`,
+    now, endedReason("stopped"), runId, after?.id ?? Number.MAX_SAFE_INTEGER);
 }
 
 /** The command ids the root's send marks name: a row whose id is here and still untaken was being sent when the run stopped. */
