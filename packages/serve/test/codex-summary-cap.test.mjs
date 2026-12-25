@@ -3,7 +3,7 @@
 // headless session's own proxy; the provider is a scripted fetch that bills a cached conversation at the cache's price.
 // No credentials, no network.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -64,7 +64,9 @@ async function longRun(t, capUsd, lastOutput = OUTPUT) {
     hooks: quiet,
     gate: () => "allow",
   });
-  const ran = await capRun(t, { specOf, cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => CAP }, ms: 60_000 });
+  // Codex's sessions are removed once the run's runner has closed: hooks run in the order they are added, capRun's first.
+  const ran = await capRun(t, { specOf, cap: specCap(capUsd), runCap: { capUsd: () => capUsd, modelOf: () => CAP }, ms: 60_000 })
+    .finally(() => t.after(() => rmSync(root, { recursive: true, force: true })));
   const spend = await spendOf(ran.store);
   const answers = ran.asked.map((one) => ({ asked: one.request, ...one.answer }));
   assert.ok(answers.every((one) => one.refuse !== undefined || one.holdUsd <= capUsd), "no hold is past the cap");
