@@ -768,9 +768,10 @@ export function gatewayKeyRefusalOf(status: number, body: string): string | unde
 export interface ModelProxyHooks {
   /** Given by a host whose run waits, rather than ends, when the gateway refuses the run's own key (gatewayKeyRefusalOf):
    *  told the gateway's words, the key cut from them. The refusal is then final: its client is answered those words and
-   *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when one of them
-   *  is answered, as a refusal before that answer no longer stands. */
-  keySpent?(said?: string): void;
+   *  never asks again. The turn's own requests tell it; so does a side call's (`by.side`) on the two refusals that halt the
+   *  harness (ModelProxyOptions.onKeyRefused), and no other. Told nothing (undefined) when one of the turn's own is
+   *  answered, as a refusal before that answer no longer stands; never after such a halt. */
+  keySpent?(said?: string, by?: { readonly side: true }): void;
   /** Told the same words, on a LiteLLM gateway, by a host that keeps the refusal as data: what it answers is said to the
    *  client in their place, under the gateway's status. Told nothing (undefined) as each of the turn's requests is sent. */
   refusalWords?(said?: string, conversation?: string): string | undefined;
@@ -2245,7 +2246,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  refused, unsent and unbooked, until it opens its next turn (openTurn). A client that asks again (Codex retries an
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
-  /** The harness was told the run's key is refused (onKeyRefused): no model request is sent, whoever asks. */
+  /** The harness was told the run's key is refused (onKeyRefused): no model request is sent, whoever asks. Cleared by
+   *  openTurn alone: whoever keeps the agent alive over a halt must call it. */
   let keyRefused = false;
   const inflight = new Set<AbortController>();
   /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
@@ -2889,7 +2891,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       downstream.waitProvider();
-      if (upstream.ok && turnsOwn) {
+      if (upstream.ok && turnsOwn && !keyRefused) {
         try {
           hooks.keySpent?.(undefined);
         } catch (error) {
@@ -2952,7 +2954,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           }
           if (said !== undefined && hooks.keySpent) {
             final = { message: own ?? said, code: "model_key_spent" };
-            hooks.keySpent(final.message);
+            hooks.keySpent(final.message, turnsOwn ? undefined : { side: true });
           } else {
             final = policy.finalError?.(upstream.status, text, { answering });
             if (own !== undefined) {

@@ -2154,8 +2154,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let refusedOwn = false;
         /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
         let pendingPause: Refusal | undefined;
-        /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
-        let spentKey: { said: string; at: string } | undefined;
+        /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads
+         *  it. `side`: a helper's, never put over one of the turn's own, and dropped when the next turn is sent. */
+        let spentKey: { said: string; at: string; side?: true } | undefined;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
          *  booked spend summed, as the cap reads it; the bound, its model session's requests' since the cost last fit, so a
          *  cache miss within that bound pauses the run at its next request instead. Undefined while it fits, with no cap, or
@@ -2576,6 +2577,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
         // makes that record and everything before it durable first (each send, a retry's included).
         const startMarks = new Map<number, Promise<unknown>>();
+        // A run that waits for its key holds one of its own: a run on the server's key ends on a refusal, as before.
+        const waitsOnKey = !!(spec.waitsOnSpentKey && spec.modelKey?.everHeld());
         const booking = await modelPortFor(writer, {
           key: spec.session.key,
           label: spec.session.label,
@@ -2587,9 +2590,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),
-          // The gateway refused the run's own key on a run that waits for it: the turn's end below says so. A run that
-          // holds no key of its own spends the server's, and its refusal ends it as before.
-          ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said?: string) => void (spentKey = said === undefined ? undefined : { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
+          // The gateway refused the run's own key on a run that waits for it: the turn's end below says so.
+          ...(waitsOnKey ? { keySpent: (said?: string, by?: { readonly side: true }) => {
+            if (said === undefined) spentKey = undefined;
+            else if (!by || !spentKey || spentKey.side) spentKey = { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString(), ...by };
+          } } : {}),
           ...(spec.keepsRefusal ? { refusalWords: (said?: string, conversation?: string) => {
             if (said === undefined) return void turnRefusals.sent(conversation);
             const refusal = gatewayRefusalOf(deps.redact(said));
@@ -3277,7 +3282,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
         // Where the runner captures content, each message the model is given (its input, a follow-up, a steer) is its trace's.
         const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        // On a run that waits, a message sent to a session with no turn open begins one: a helper's key refusal heard before
+        // it is not that turn's.
         session = observation.inputs(sessionOpened);
+        if (waitsOnKey) session = new Proxy(session, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target) as unknown;
+            if (typeof value !== "function") return value;
+            if (key !== "send") return value.bind(target);
+            return (...args: unknown[]) => {
+              if (target.state !== "open_turn" && spentKey?.side) spentKey = undefined;
+              return Reflect.apply(value, target, args) as unknown;
+            };
+          },
+        });
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
@@ -3900,9 +3918,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           askCut.done();
           // What the model said last, on the record before the run's end.
           await record?.flushText();
-          // The gateway's refusal of the run's key, told while this turn ran; a turn that completed all the same (a side
-          // call's refusal) is not waiting on it.
-          const keyRefused = spentKey;
+          // The gateway's refusal of the run's key, told while this turn ran; a turn that completed all the same is not
+          // waiting on a helper's. One of the turn's own requests still waits, however the program wrote the turn up.
+          const keyRefused = spentKey && !(spentKey.side && outcome.status === "completed") ? { said: spentKey.said, at: spentKey.at } : undefined;
           spentKey = undefined;
           // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
           // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live
