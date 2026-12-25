@@ -525,7 +525,7 @@ export function ranCalls(entries: readonly { readonly kind: string; readonly dat
 
 /** Whether `entries` hold a call's finished result: an agentrun.call.end not cut (a CLI's call), or a pi.tool-result
  *  for it that pi did not write for an abort (pi's diagnostics code `aborted`). */
-export function finished(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], callId: string): boolean {
+function finished(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], callId: string): boolean {
   return entries.some((entry) => {
     if (entry.kind === KINDS.callEnd) return (entry.data as CallEndData).callId === callId && (entry.data as CallEndData).status !== "interrupted";
     if (entry.kind !== "pi.tool-result") return false;
