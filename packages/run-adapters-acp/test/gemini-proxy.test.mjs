@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, KEEPALIVE_MS, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
 import { withoutComments } from '../dist/host/gemini-proxy.js';
 
@@ -145,7 +145,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
   return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log, contextWindow } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log, contextWindow, fetch: sends } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -154,7 +154,7 @@ async function started(t, { origin: originOptions, server, tools = ['echo'], aut
   // `before`: the host's admission of each request (a run cap's beforeRequestOf), else none.
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); }, ...(before ? { beforeRequest: before } : {}) });
   const halted = [];
-  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}) });
+  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}), ...(sends ? { fetch: sends } : {}) });
   // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
   const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
   const proxy = await factory({ models, tools, ...(contextWindow ? { contextWindow } : {}), ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
@@ -1440,6 +1440,30 @@ test("an event stream's comment lines are taken out, however its pieces fall, an
     for (let size = 1; size <= bytes.length; size++) assert.equal(await read('text/event-stream; charset=utf-8', bytes, size), got, `${JSON.stringify(sent)} in pieces of ${size}`);
     assert.equal(await read('application/json', bytes, bytes.length), sent, 'no event stream: as it came');
   }
+});
+
+test('agy is written no comment line by its proxy, neither the proxy\'s own on a silent stream nor one the provider sent', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turnOfLoop = () => new Promise((resolve) => setImmediate(resolve));
+  let provider;
+  const { url, headers, turn, ends } = await started(t, { fetch: async () => new Response(new ReadableStream({ start: (c) => void (provider = c) }), { status: 200, headers: { 'content-type': 'text/event-stream' } }) });
+  const event = (text, end = {}) => `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text }] }, ...end }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2 } })}\r\n\r\n`;
+  const [first, last] = [event('one'), event('two', { finishReason: 'STOP' })];
+  const asked = fetch(`${url}${turn}`, { method: 'POST', headers: headers(), body: JSON.stringify(agyBody()) });
+  let got = '';
+  const read = (async () => { for await (const piece of (await asked).body.pipeThrough(new TextDecoderStream())) got += piece; })();
+  const silence = async () => { for (let n = 0; n < 2; n++) { t.mock.timers.tick(KEEPALIVE_MS); for (let k = 0; k < 50; k++) await turnOfLoop(); } };
+  const send = (text) => provider.enqueue(new TextEncoder().encode(text));
+  while (!provider) await turnOfLoop();
+  await silence();
+  send(`: from the provider\n\n${first}`);
+  while (!got.includes('one')) await turnOfLoop();
+  await silence();
+  send(last);
+  provider.close();
+  await read;
+  assert.equal(got, first + last);
+  assert.equal(ends.length, 1);
 });
 
 test('agy is the version its thresholds were measured on', () => {
