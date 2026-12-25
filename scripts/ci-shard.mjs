@@ -46,7 +46,7 @@ let config, timings;
 try { ({ config, timings } = readConfig(root)); } catch (error) { console.error(`ci-shard: ${error.message}`); process.exit(1); }
 const matrix = wanted === '--matrix';
 const expected = process.env.CI_ANY_PLAN;
-const base = expected === 'full' || root === process.env.GITHUB_WORKSPACE ? undefined : process.env.CI_AFFECTED_BASE || undefined;
+const base = expected === 'full' ? undefined : process.env.CI_AFFECTED_BASE || undefined;
 let affected;
 // Only a shard of an affected pool reads the changes (--list shows every shard): another runs every test of its own.
 if (base && (matrix || wanted === '--list' || config.pools?.[String(wanted).replace(/-\d+$/, '')]?.affected === true)) {
