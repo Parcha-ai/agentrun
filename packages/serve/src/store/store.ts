@@ -1677,8 +1677,9 @@ export interface Runs {
   /** A person's stop of a run that waits on its spent key. Its row is final, as a stopped run's is, so no stop command
    *  reaches it: one is written here already refused by the stop, which the read takes as stopped (store-view.ts), so no
    *  event opens the run. `body`: the command's. True when this call wrote it, false where the run already reads stopped
-   *  so, undefined where it is no longer idle (a message opened it since it was read), nothing written. */
-  stopKeyWait(runId: string, body: unknown): Promise<boolean | undefined>;
+   *  so, undefined where it is no longer idle or has a message newer than `after` (its newest steer as the caller read it),
+   *  nothing written. */
+  stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the

@@ -2708,11 +2708,12 @@ class SqliteStore implements Store, LeaseStore {
           return true;
         });
       },
-      stopKeyWait: async (runId, body) => {
+      stopKeyWait: async (runId, body, after) => {
         return await db.transaction(async (tx) => {
           // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
           await lockCommandsOf(tx, runId);
           if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return undefined;
+          if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
           const newest = await tx.get<{ refused: string | null }>("SELECT refused FROM commands WHERE run_id = ? AND (kind = 'stop' OR (kind = 'steer' AND refused IS NULL)) ORDER BY id DESC LIMIT 1", runId);
           if (newest?.refused === endedReason("stopped")) return false;
           const written = now();

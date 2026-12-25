@@ -354,16 +354,19 @@ const STOPPED_EVENT = "This run was stopped. Send it a message to continue it. T
 test("a person's stop holds on a run that waits on its key: no event starts it, a message with a new key does, once", { timeout: 200_000 }, async (t) => {
   const at = await conversationRun(t);
   const read = async () => (await at.api("GET", `/runs/${at.runId}`)).body;
-  const stop = async () => {
-    const answered = await at.api("POST", `/runs/${at.runId}/stop`, {});
+  const stop = async (named = "none", key = "stop-once") => {
+    const answered = await at.api("POST", `/runs/${at.runId}/stop?last_message_id=${named}`, {}, { "idempotency-key": key });
     return [answered.status, answered.body.stopped];
   };
   assert.equal((await at.event(at, "Second.")).status, "sent");
   const waiting = await read();
+  const empty = await at.written();
+  // A stop that names a message the run does not end on writes nothing.
+  assert.deepEqual([(await stop("msg_older", "stop-old"))[0], await at.written()], [412, empty]);
   assert.deepEqual(await stop(), [200, true]);
   const written = await at.written();
-  // Two stops are one.
-  assert.deepEqual([await stop(), await at.written()], [[200, false], written]);
+  // The same stop again, under its key, answers as the first did; another stop writes nothing, the two being one.
+  assert.deepEqual([await stop(), await stop("none", "stop-again"), await at.written()], [[200, true], [200, false], written]);
   const stopped = await read();
   assert.deepEqual([stopped.status, stopped.pending?.kind, stopped.cost.usd], ["input_required", "stopped", waiting.cost.usd], JSON.stringify(stopped));
   const listed = (await at.api("GET", "/runs")).body.runs.find((one) => one.run_id === at.runId);
@@ -398,6 +401,32 @@ test("a stop of a run waiting on its key outlives its server, and the install's 
   const cancelled = await next.api("POST", `/runs/${at.runId}/cancel`, {});
   assert.ok(cancelled.status < 300, JSON.stringify(cancelled.body));
   await follow(next.api, at.runId, ["cancelled"], { deadlineMs: 60_000 });
+});
+
+test("a stop that named the last message it saw ends no newer one's wait: 412, though the run waits again before the stop is written", { timeout: 200_000 }, async (t) => {
+  let before;
+  const openStoreHeld = async (options) => {
+    const store = await openStore(options);
+    const keep = store.runs.stopKeyWait;
+    store.runs.stopKeyWait = async (...args) => {
+      await before?.();
+      return keep.apply(store.runs, args);
+    };
+    return store;
+  };
+  const at = await behindGateway(t, "pi", { server: { openStore: openStoreHeld } });
+  at.state.refusal = SPENT;
+  const runId = await at.start({ on_model_key_spent: "wait" });
+  await at.settle(runId);
+  before = async () => {
+    before = undefined;
+    assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+    await at.settle(runId, () => at.posts().length === 2);
+  };
+  const stopped = await at.api("POST", `/runs/${runId}/stop?last_message_id=none`, {});
+  assert.deepEqual([stopped.status, stopped.body.error?.code], [412, "precondition_failed"], JSON.stringify(stopped.body));
+  const run = await at.settle(runId);
+  assert.deepEqual([run.pending?.kind, at.posts().length], ["model_key_spent", 2], JSON.stringify(run));
 });
 
 test("a message that opens a waiting run between a stop's read and its write comes before the stop, which ends its turn", { timeout: 200_000 }, async (t) => {
