@@ -7312,7 +7312,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   changed.push("POST /runs/{run_id}/cancel");
   // A stopped turn says so in the run's read: pending kind stopped, as its run.needs_input does.
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;
-  stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\n`;
+  stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\nA run that waits for a new model key (\`pending\` kind \`model_key_spent\`) has no turn running, yet its stop is kept: it answers \`stopped: true\`, the run reads \`stopped\`, and no trigger's event opens it again, only a message.\n`;
   stop.description += once("stop");
   stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
   stop.responses = { ...(stop.responses as Json), ...errors(409, 412, 422) };

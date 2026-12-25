@@ -195,8 +195,17 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
 export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; replayed?: true }> {
   if (moment.importedSource !== undefined) return { stopped: false };
   await refuseSdkStop(store, moment.id);
-  const sent = await sendEnd(store, moment, "stop", request);
-  return { stopped: sent === "written" || sent === "replayed", ...(sent === "replayed" ? { replayed: true as const } : {}) };
+  for (let tries = 1; ; tries++) {
+    const sent = await sendEnd(store, moment, "stop", request);
+    // A run that waits on its spent key is final, so no command reaches it: the store keeps the stop on it (stopKeyWait).
+    if (sent === "final" && moment.waitsOnKey) {
+      const kept = await store.runs.stopKeyWait(moment.id, request.key === undefined ? {} : { key: request.key });
+      // A message opened it between the two writes: this stop comes after that message, and ends its turn.
+      if (kept === undefined && tries < PAUSE_TRIES) continue;
+      return { stopped: kept === true };
+    }
+    return { stopped: sent === "written" || sent === "replayed", ...(sent === "replayed" ? { replayed: true as const } : {}) };
+  }
 }
 
 /** Cancels the run: one cancel command row, which the run's runner reads and applies (it ends the run cancelled, aborting

@@ -41,7 +41,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
-  type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
+  type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
 import { replayRecords } from "../replay-records.js";
@@ -2703,6 +2703,21 @@ class SqliteStore implements Store, LeaseStore {
           // The run-change feed (runs_changed) records a move of the state or the runner, and the state stays stopped: the
           // change is written here, so the follower reads the run again and tells its end (run.ended) as any cancel's.
           // On Postgres under the lock that trigger takes, so the feed's seq still follows commit order.
+          if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
+          await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
+          return true;
+        });
+      },
+      stopKeyWait: async (runId, body) => {
+        return await db.transaction(async (tx) => {
+          // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
+          await lockCommandsOf(tx, runId);
+          if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return undefined;
+          const newest = await tx.get<{ refused: string | null }>("SELECT refused FROM commands WHERE run_id = ? AND (kind = 'stop' OR (kind = 'steer' AND refused IS NULL)) ORDER BY id DESC LIMIT 1", runId);
+          if (newest?.refused === endedReason("stopped")) return false;
+          const written = now();
+          await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'stop', ?, ?, ?, ?)", runId, json(body), written, written, endedReason("stopped"));
+          // As cancelStopped's: the row's state does not move, so the change the followers read it again by is written here.
           if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
           await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
           return true;

@@ -22,6 +22,9 @@ import { DEFAULT_HARNESS } from "./harness.js";
 /** Why a trigger may not message a run with no cap (server.ts NO_CAP). */
 const NO_CAP = "The run has no spend cap: a trigger only messages a run with one, as every turn it drives is capped.";
 
+/** Why an event reaches a run a person stopped no more: only a message opens it. */
+const STOPPED_EVENT = "This run was stopped. Send it a message to continue it. This event was not sent.";
+
 /** Why a trigger may not message a run on a harness recipe billed to its vendor's plan while not every key it runs on is
  *  saved for that harness (harness-keys.ts): the turn would run as that run does, on its owner's own sign-in, which runs
  *  only what a person starts (HARNESS.md#run-it); a trigger's turn runs on the saved keys alone (the claim's
@@ -242,6 +245,16 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     return now;
   }
 
+  /** An event's message to a run a person stopped: its row is final and no event opens it (RunFinal at the trigger's
+   *  door). Refused in words to the host that delivered it, skipped where the install did. Any other failure stands, a
+   *  run waiting on its key among them. */
+  async function stoppedRefusal(error: unknown, runId: string, handed: MessageHanded | undefined): Promise<{ skipped: string }> {
+    const row = error instanceof RunFinal ? await store.runs.get(runId) : undefined;
+    if (row?.state !== "stopped" || row.outcome !== "stopped" || (await deps.momentOf(runId))?.waitsOnKey) throw error;
+    if (handed) throw new ApiError("not_continuable", STOPPED_EVENT);
+    return { skipped: STOPPED_EVENT };
+  }
+
   async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string, handed?: MessageHanded, expected?: MessageMode): Promise<void | { skipped: string }> {
     const steerOnly = expected === "steer" || expected === "answer";
     const triggerId = (from as { trigger_id: string }).trigger_id;
@@ -290,7 +303,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         const again = await deps.momentOf(run.id);
         if (again && opens(again)) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
       }
-      throw error;
+      return stoppedRefusal(error, run.id, handed);
     }
   }
   return {
@@ -419,7 +432,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // It ended between its write turn's read and its door: a delivery sent as a steer or an answer is refused as the
         // follow-up it would be now (412 mode_not_expected), nothing written, as a conversation's is.
         if (error instanceof RunFinal && (expected === "steer" || expected === "answer")) throw modeNotExpected("follow_up");
-        throw error;
+        return stoppedRefusal(error, run.id, options?.handed);
       }
     },
     statusOf(runId) {
