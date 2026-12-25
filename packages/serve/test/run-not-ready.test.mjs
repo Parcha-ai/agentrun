@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn } from "./store-helpers.mjs";
 import { serve } from "./support.mjs";
+import { fakeClock, firings, made, schedule, until } from "./trigger-support.mjs";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
 
 const { NotReadyClock, notReadyAfter } = await import("../dist/not-ready.js");
@@ -18,6 +19,8 @@ const { runNotReadyOverStore, runViewOverStore } = await import("../dist/store-v
 const { personCountOf } = await import("../dist/person-text.js");
 const { errorWithoutWords } = await import("../dist/end-evidence.js");
 const { capacityEnd } = await import("../dist/computer-capacity.js");
+const { previousResultNotReady } = await import("../dist/trigger-targets.js");
+const { readLaunchBody } = await import("../dist/run-launch.js");
 const { NOT_READY_WORDS, pendingWithoutWords } = await import("../dist/run-view.js");
 
 const WORD = "zebrafinch";
@@ -133,6 +136,11 @@ test("two servers side by side, each with its own clock and asked in turn, still
 async function endedRun(api, store, { content = "Read the notes.", answer, end = {} }) {
   await api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Answer.", tools: [] } });
   const id = (await api("POST", "/agents/reader/runs", { input: { content } })).body.run_id;
+  return ended(store, id, { content, answer, end });
+}
+
+/** Run `id` claimed, answered and ended. */
+async function ended(store, id, { content, answer, end = {} }) {
   const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
   const journal = store.journal(claim);
   await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
@@ -305,4 +313,42 @@ test("a run whose person's words can never be counted is withheld as before, its
     assert.equal(JSON.stringify(body).includes(WORD), false);
     assert.equal((await api("GET", `/runs/${id}/usage`)).status, 403);
   }
+});
+
+test("a schedule whose last run can never be read: its next firing is refused at first, then starts one run, told so, and none is failed", { timeout: 120_000 }, async (t) => {
+  settings(t);
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const { api, store } = await serve(t, { runner: false, triggerClock: clock });
+  await made(api, "digest");
+  const content = typed();
+  const created = await api("POST", "/triggers", { ...schedule("digest", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }), target: { kind: "start_run", agent_id: "digest", input: { content }, max_cost_usd: 0.5 } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const id = created.body.id;
+  const all = async () => (await api("GET", `/triggers/${id}/firings`)).body.firings;
+  firstReadBudget.ms = 0;
+  clock.to("2026-06-01T00:10:00Z");
+  const [first] = await firings(api, id, 1);
+  assert.equal(first.status, "started", JSON.stringify(first));
+  await ended(store, first.run_id, { content, answer: `The ${WORD} order shipped.` });
+
+  // Refused while the clock is short: the firing stays due, never started as if there were no last result.
+  clock.to("2026-06-01T00:20:00Z");
+  const due = await until(async () => (await all()).find((f) => f.status === "due" && f.attempts === 1), 20_000, "the firing's first try is refused");
+  assert.equal(due.run_id, null, JSON.stringify(due));
+  // Past it, with the last run as unreadable as before, the same firing starts its run.
+  notReadyAfter.ms = 0;
+  const second = await until(async () => {
+    // Set at each look: the refused try is written before the timer of its next one is armed.
+    clock.to("2026-06-01T00:20:06Z");
+    return (await all()).find((f) => f.key === due.key && f.status === "started");
+  }, 20_000, "the firing starts");
+  const said = readLaunchBody((await store.runs.launch(second.run_id)).body).input.content;
+  assert.ok(said.endsWith(previousResultNotReady(first.run_id)), `told that the last result can't be read yet: ${said.slice(-400)}`);
+  assert.equal(said.includes(`The ${WORD} order shipped.`), false, "no word of the last run's answer");
+  // Tried again later, it starts no second run, and the trigger is on with no failure counted.
+  clock.to("2026-06-01T00:29:00Z");
+  assert.deepEqual((await firings(api, id, 2)).map((f) => f.status), ["started", "started"]);
+  assert.equal((await api("GET", "/runs?agent_id=digest")).body.runs.length, 2);
+  const trigger = (await api("GET", `/triggers/${id}`)).body;
+  assert.deepEqual([trigger.enabled, trigger.failures_in_a_row], [true, 0]);
 });

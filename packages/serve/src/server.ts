@@ -165,7 +165,7 @@ import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
-import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
+import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, runNotReadyOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
 import { startCostHeal } from "./cost-heal.js";
 import { startLedgerRerecord } from "./jobs/ledger-rerecord.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -185,6 +185,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { servedRunTrace } from "./run-trace.js";
 import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
 import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage, usageNotReady } from "./run-usage.js";
+import { NotReadyClock } from "./not-ready.js";
 import { ownNames } from "./own-names.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
@@ -2849,6 +2850,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   function cutHeld(runId: string, text: string, handed: readonly string[] = []): Promise<string> {
     return cutHeldOver(store, sealKey, runId, text, handed);
   }
+  // How long a trigger's last run has been refused to the firings after it (not-ready.ts).
+  const previousClock = new NotReadyClock();
   const triggerDeps: TriggerTargetDeps = {
     ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}),
     start: startDeps,
@@ -2867,9 +2870,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     completedOutput: async (runId: string) => {
-      // Its rows' cut refused is a 503, so the firing is tried again: never a run started with nothing handed to it.
-      const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true);
+      // Its cut refused is a 503, so the firing is tried again: never a run started as if there were no result. A cut
+      // that stays refused never keeps the trigger from firing: past the clock the run starts and is told so. The clock
+      // is shorter than the firing's tries (triggers.ts BACKOFF_MS).
+      const deps = viewDepsFor(ownOriginOf());
+      const view = await previousClock.read(runId, () => viewOverStore(store, runId, deps, true), async () => (await runNotReadyOverStore(store, runId, deps))?.view);
       if (view?.status !== "completed") return undefined;
+      if (view.text_not_ready !== undefined) return { output: null, endedAt: null, notReady: true };
       // The fields its next run is handed when the whole result is too large: its own revision's output schema's, the one
       // its result.output was checked against (store-view.ts), never the agent's current one.
       const carried = typeof view.revision === "string" ? carriedFields(((await store.agents.revision(view.revision))?.body as { outputSchema?: unknown } | undefined)?.outputSchema) : undefined;

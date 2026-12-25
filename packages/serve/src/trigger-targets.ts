@@ -90,6 +90,10 @@ export const previousCarriedWords = (runId: string, endedAt: string | null, fiel
 export const previousResultTooLarge = (runId: string): string =>
   `\n\nThis trigger's last completed run (${runId}) has a result over ${PREVIOUS_RESULT_MAX_BYTES} bytes, so it is not handed to you here.`;
 
+/** What a triggered run is told when its trigger's last completed run can't be read yet (CompletedOutput.notReady). */
+export const previousResultNotReady = (runId: string): string =>
+  `\n\nThe result of this trigger's last completed run (${runId}) can't be read yet, so it is not handed to you here. That run finished and may have reported things already.`;
+
 /** The text a run started by `trigger` gets after its message: its trigger's last completed run's result.output, from the
  *  trigger's own firings (newest first, the PREVIOUS_FIRINGS_READ newest, never the firing starting this run), so a run
  *  reads only what the same trigger's runs answered. A failed or stopped run is passed over; the last completed one is
@@ -98,13 +102,15 @@ async function previousResultOf(store: Store, deps: TriggerTargetDeps, trigger: 
   const firings = (await store.triggers.firings(trigger.id)).filter((firing) => firing.key !== trigger.firing_key && firing.runId).slice(0, PREVIOUS_FIRINGS_READ);
   for (const firing of firings) {
     const done = await deps.completedOutput(firing.runId!);
+    if (done?.notReady) return previousResultNotReady(firing.runId!);
     if (done) return previousHandover(firing.runId!, done).text;
   }
   return "";
 }
 
-/** A completed run's result as the trigger reads it back (TriggerTargetDeps.completedOutput). */
-export type CompletedOutput = { output: unknown; endedAt: string | null; carried?: readonly string[] };
+/** A completed run's result as the trigger reads it back (TriggerTargetDeps.completedOutput). `notReady`: the run
+ *  completed and its result can't be read yet (not-ready.ts), so its `output` is null and says nothing of it. */
+export type CompletedOutput = { output: unknown; endedAt: string | null; carried?: readonly string[]; notReady?: true };
 
 /** What a triggered run is handed of its trigger's last completed run `runId`, whose result is `done`: `whole`, its
  *  result.output as it is; `carried`, its carried `fields` alone, `dropped` the entries each carried array gave up from its
