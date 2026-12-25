@@ -1770,9 +1770,9 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries
  *  its `:waiting` row). The run-ended/run-needs-input follower reads these for its wait marker, main's marker and webhook-id.
  *  The served `/timeline` route uses run-timeline-served.ts (servedTimelineRows) instead; this is the internal view's rows.
- *  Undefined for an unknown run. */
-export async function timelineOverStore(store: Store, runId: string, deps: ViewDeps): Promise<readonly TimelineEvent[] | undefined> {
-  return (await storeRunOf(store, runId, deps))?.view.rows;
+ *  Undefined for an unknown run. `readAgain`: a refused row cut is thrown (503), never rows withheld. */
+export async function timelineOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = false): Promise<readonly TimelineEvent[] | undefined> {
+  return (await storeRunOf(store, runId, deps, false, false, readAgain))?.view.rows;
 }
 
 /** Whether a run's served output is withheld: this server can't read the browser sign-in it was handed, so nothing it said

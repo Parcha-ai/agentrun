@@ -50,8 +50,9 @@ const reading = new WeakMap<Store, Map<string, Promise<unknown>>>();
  *  journal and its render, however many are asked. It begins after the one before it ended, so its rows are as new as its
  *  own call. One the worker refused (RowCutUnserved) refuses those waiting too: each would wait as long for the same cut. */
 function inTurn<T>(store: Store, runId: string, read: () => Promise<T>): Promise<T> {
-  let runs = reading.get(store.origin);
-  if (!runs) reading.set(store.origin, (runs = new Map()));
+  const of = store.origin ?? store;
+  let runs = reading.get(of);
+  if (!runs) reading.set(of, (runs = new Map()));
   const before = runs.get(runId);
   const mine = before ? before.then(read, (error: unknown) => { if (error instanceof RowCutUnserved) throw error; return read(); }) : read();
   runs.set(runId, mine);

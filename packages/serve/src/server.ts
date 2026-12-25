@@ -3085,7 +3085,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     onStore: turnOn("github", "the agent"),
     applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
-    readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
+    readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true),
     cancelScan: async (runId) => { await cancel(store, await needRun(runId)); },
     turnOff: (detail) => triggers.turnOff("github", detail),
     hostStarts: () => options.apiOnly === true && options.launchHook !== undefined && workspaceNow() !== undefined,
@@ -5629,8 +5629,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const notices = createRunNotices({
     store, webhooks, slack, log,
     summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
-    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
-    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
+    // A wait is told once, by the card and the row these show: a refused cut is read again, never told from a withheld view.
+    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf()), true),
+    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     computer: (id, summary) => runComputerRead(store, id, summary),
     endComputer: (run) => computerEnd(heldComputers, run),
     rereadMs: heldWaitRereadMsOf(process.env),

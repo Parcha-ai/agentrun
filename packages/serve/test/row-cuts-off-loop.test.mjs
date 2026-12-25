@@ -8,11 +8,14 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn } from "./store-helpers.mjs";
 import { agent, serve } from "./support.mjs";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
+import { suggestionsFor } from "./fixtures/faux-scout.mjs";
 import { fakeClock, schedule, until } from "./trigger-support.mjs";
 
 const { redacted, redactedAnswer, redactedCall, withheldWhole, heldNumber } = await import("../dist/key-refusal.js");
 const { cutRowsOffLoop, memoryNow, ROW_CUT_INLINE_CHARS, ROW_CUT_MOST_CHARS, ROW_CUT_THREAD_CHARS, rowCutBudget, rowCutMemory, rowCutsSent } = await import("../dist/row-cut-pool.js");
 const { listingOverStore, momentOverStore, runViewOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { streamOpens } = await import("../dist/routes/run-timeline.js");
+const { Waits } = await import("../dist/held-waits.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { cutsKeptOf, forgetServedAnswers, runTimeline } = await import("../dist/store-reads/journal.js");
 const { CALL_RESULT_CHARS, scrubUrls } = await import("../dist/timeline/index.js");
@@ -371,8 +374,8 @@ test("a trigger whose last run's cut is refused starts no run; its firing is tri
   assert.deepEqual([waiting.status, waiting.run_id], ["due", null], JSON.stringify(waiting));
   assert.deepEqual(await runs(), [first], "no run started");
   rowCutBudget.ms = ms;
-  clock.to("2026-06-01T00:20:10Z");
-  const second = await until(async () => (await firings()).find((firing) => firing.status === "started" && firing.run_id !== first)?.run_id, 30_000, "the second firing's run");
+  // The next try's timer is set after its failed one is written: the clock is moved until it is.
+  const second = await until(async () => (clock.to("2026-06-01T00:20:10Z"), await firings()).find((firing) => firing.status === "started" && firing.run_id !== first)?.run_id, 30_000, "the second firing's run");
   assert.deepEqual((await runs()).sort(), [first, second].sort(), "one run, once");
   assert.match(JSON.stringify((await store.runs.launch(second)).body), /Pulse launched/);
 });
@@ -453,6 +456,70 @@ test("a text longer than the thread takes is cut in a process of its own: the sa
   t.diagnostic(`${Math.round(ms)} ms, longest hold ${Math.round(heldMs)} ms`);
   assert.deepEqual(asks.map((ask) => cuts.get(ask)), [true, false, redactedCall(asks[2].text, [key], CALL_RESULT_CHARS, scrubUrls)]);
   assert.ok(heldMs < ms / 4, `the loop was held ${Math.round(heldMs)} ms of ${Math.round(ms)} ms`);
+});
+
+/** Keeps the worker thread at work on another run's texts for some seconds, until the test ends. */
+function busyWorker(t) {
+  const { ms } = rowCutBudget;
+  const held = Array.from({ length: 6 }, () => cutRowsOffLoop([{ how: "redact", text: prose(ROW_CUT_THREAD_CHARS) }], [value()], () => {}));
+  t.after(async () => { rowCutBudget.ms = ms; await Promise.allSettled(held); });
+}
+/** A run with a long answer on a server of the test's, and its event stream read: its status and its text as it came. */
+async function streamed(t) {
+  const { ms } = streamOpens;
+  t.after(() => { streamOpens.ms = ms; });
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("reader"))).status, 201);
+  const id = (await server.api("POST", "/agents/reader/runs", { input: { content: "Read the notes." } })).body.run_id;
+  await completeWith(server.store, id, prose(4 * ROW_CUT_INLINE_CHARS));
+  streamOpens.ms = 50;
+  const stream = async () => {
+    const answer = await fetch(`${server.baseUrl}/runs/${id}/timeline`, { headers: { authorization: `Bearer ${server.token}`, accept: "text/event-stream" } });
+    const text = await answer.text().catch(() => "");
+    return { status: answer.status, text, rows: text.split("event: rows").length - 1 };
+  };
+  return { stream };
+}
+
+test("an event stream whose first page is slow opens before it, with a keepalive, and then sends its rows once", { timeout: 120_000 }, async (t) => {
+  const { stream } = await streamed(t);
+  busyWorker(t);
+  const { status, text, rows } = await stream();
+  assert.equal(status, 200);
+  assert.match(text, /^: keepalive/, "the head and a keepalive before the first page");
+  assert.equal(rows, 1);
+  assert.ok(text.includes("widget") && text.includes("event: end"));
+});
+
+test("an event stream whose slow first page is refused ends with no row; the next one is whole", { timeout: 120_000 }, async (t) => {
+  const { stream } = await streamed(t);
+  const { ms } = rowCutBudget;
+  busyWorker(t);
+  rowCutBudget.ms = 400;
+  const refused = await stream();
+  assert.deepEqual([refused.status, refused.rows, refused.text.includes("widget"), refused.text.includes("event: end")], [200, 0, false, false]);
+  rowCutBudget.ms = ms;
+  const whole = await stream();
+  assert.deepEqual([whole.status, whole.rows], [200, 1]);
+  assert.ok(whole.text.includes("widget") && whole.text.includes("event: end"));
+});
+
+test("a scan whose run's cut is refused still reads running, beside the other scans; the next read has its suggestions", { timeout: 120_000 }, async (t) => {
+  const { ms } = rowCutBudget;
+  t.after(() => { rowCutBudget.ms = ms; });
+  const { api, store } = await serve(t, { runner: false });
+  assert.equal((await api("POST", "/agents", agent("scout", { output_schema: { type: "object" } }))).status, 201);
+  const id = (await api("POST", "/agents/scout/runs", { input: { content: "Scan it." } })).body.run_id;
+  const output = { repository: "example/widgets", commit: "", app: "An app.", suggestions: suggestionsFor() };
+  await completeWith(store, id, `${prose(4 * ROW_CUT_INLINE_CHARS)}\n\`\`\`json\n${JSON.stringify(output)}\n\`\`\``);
+  await store.settings.put("suggestions.scan.example/widgets", { repo: "example/widgets", run_id: id, agent_id: "scout", started_at: Date.now() });
+  rowCutBudget.ms = 0;
+  const refused = await api("GET", "/suggestions");
+  assert.deepEqual([refused.status, refused.body.repositories[0].scan.status, refused.body.suggestions.length], [200, "running", 0], JSON.stringify(refused.body));
+  rowCutBudget.ms = ms;
+  const read = await api("GET", "/suggestions");
+  assert.equal(read.body.repositories[0].scan.status, "completed", JSON.stringify(read.body.repositories));
+  assert.equal(read.body.suggestions.length, suggestionsFor().length);
 });
 
 /** The memory `limit` MiB of which `held` are held, in force until the test ends. */
