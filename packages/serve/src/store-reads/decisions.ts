@@ -3,6 +3,7 @@
 // workflow wrote: either one `agentrun.decisions` document with a `receipts` array, or, when the run keeps them keyed, an
 // `agentrun.decisions.count` and the family rows in order. graph-view's ended-run path reads them this way instead of the
 // run's file.
+import { SERVED_JOURNAL } from "./journal.js";
 import type { Context } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { decisionKey } from "../workflow/decisions.js";
@@ -60,7 +61,7 @@ export type DecisionsRead = { readonly countId: unknown; readonly next: number }
  *  incarnation, else `known.next`, or the count when that is lower (a read of an older snapshot). `whole`: every row from
  *  `from` to `next` was found. */
 export async function decisionsAfterOverStore(store: Store, runId: string, known: DecisionsRead | undefined, context: Context, options?: JournalReadOptions): Promise<DecisionsRead & { from: number; rows: Array<Record<string, unknown>>; whole: boolean }> {
-  const reads = options ? store.readJournal(runId, options) : store.readJournal(runId);
+  const reads = store.readJournal(runId, options ?? SERVED_JOURNAL);
   try {
     const record = await reads.findDocument({ kind: "agentrun.decisions.count", scope: { kind: "session" } } as Address, "current", context);
     const count = record ? ((await reads.document(record.id, "current", context))?.value as { count?: unknown } | undefined)?.count : undefined;

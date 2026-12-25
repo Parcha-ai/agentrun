@@ -3,6 +3,7 @@
 // (runner/loop/approval-answers.ts allowedBySetting: the ask closes "Allowed by the tool's setting" and the call runs). That claim
 // came only with a person's answer or another command; here the flip itself brings it, by the store's wake (runs.wake),
 // so the run goes on at once. No second resume path: the claim is any claim, and its gate decides as it always does.
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { approvalsOf } from "./approvals.js";
 import { answersOf, asksOf } from "./run-view.js";
@@ -46,7 +47,7 @@ export async function wakeAnsweredBySetting(store: WakeStore, read: ToolSettings
   const server = read.settings as unknown as PermissionSettings;
   const woken: string[] = [];
   for (const run of await store.runs.list({ state: "parked" })) {
-    const entries = await journalEntries(store.readJournal(run.id), BACKGROUND_CONTEXT);
+    const entries = await journalEntries(store.readJournal(run.id, SERVED_JOURNAL), BACKGROUND_CONTEXT);
     const answers = answersOf(entries);
     // The ask names the call by its settings key (a shell tool by its own name), as the gate's askedAs gives it.
     const waiting = [...asksOf(entries).values()].filter((ask) => !ask.resolved && !(ask.id in answers)).map((ask) => ask.tool);

@@ -8,6 +8,7 @@
 // and merges the correction (runner/adapter-loop.ts leaves the message for the turn after). A follow-up's turn itself is none: a run started while the person's turn runs
 // starts from the learning as it is then, and only a run started once that turn's job ended waits on its round. A run
 // queued, parked on a person, or still at its job is none: a new run never waits on a person or on a job.
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import { readLaunchBody } from "./run-launch.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { keptEndOf } from "./runner/feedback-round.js";
@@ -27,7 +28,7 @@ const OPEN_ROUNDS_PAGES = 10;
  *  `commands` when the caller read them already, else read here. */
 export async function roundOpen(store: Pick<Store, "readJournal" | "commands">, row: RunRow, commands?: readonly Command[]): Promise<boolean> {
   if (row.state !== "running") return false;
-  const newest = await newestRootEntryOf(store.readJournal(row.id), [KINDS.jobEnd, KINDS.end], BACKGROUND_CONTEXT);
+  const newest = await newestRootEntryOf(store.readJournal(row.id, SERVED_JOURNAL), [KINDS.jobEnd, KINDS.end], BACKGROUND_CONTEXT);
   return keptEndOf(newest ? [newest] : [], commands ?? (await store.commands(row.id, 0))) !== undefined;
 }
 
