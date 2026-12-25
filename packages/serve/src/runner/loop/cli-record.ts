@@ -44,6 +44,12 @@ export interface CliRecord {
   refusedRequest(stop: TurnStop): Promise<void>;
   /** Whether a turn the record opened has not ended: the run's end closes it in its own commit (writeEnd). */
   openTurn(): boolean;
+  /** The error of a turn cut before it could end in it (a notice marked `error`), no turn started or ended and nothing
+   *  said or called since: the error row of a run that ends on that cut. */
+  cutError(): string | undefined;
+  /** The run goes on after that cut: the error is written once, as a step of the run, in the words `clean` leaves, and is
+   *  no longer the run's end's to say. */
+  sayCut(clean: (said: string) => string): Promise<void>;
   /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
    *  input entry with its origin when someone other than the person wrote it, carrying the request id, once per request
    *  id (a claim taken over after it was written writes none). Its commit is the one the follow-up's command row is taken
@@ -155,6 +161,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   /** A message that starts a turn: its entry and the turn's start (KINDS.turnStart), one commit, so the turn is open from
    *  the commit that holds its message. `entry` is the whole message entry when it is the host's input (with its origin). */
   const startsTurn = async (message: { kind: string; data: CallStartData | CallEndData | MessageData } | { entry: Record<string, unknown> }): Promise<void> => {
+    cutError = undefined;
     await harness.commit(async (tx) => {
       await tx.appendEntry(root.id, ("entry" in message ? message.entry : { kind: message.kind, data: { ...message.data, at: now() } as unknown as JsonValue }) as never);
       await tx.appendEntry(root.id, { kind: KINDS.turnStart, data: { at: now() } as unknown as JsonValue });
@@ -247,6 +254,9 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   /** A message boundary (text_end, a call) came in the end-of-run turn: its next text starts the answer anew. A partial
    *  stream the CLI asked again for whole is never read with the whole answer after it. */
   let answerCut = false;
+  let cutError: string | undefined;
+  /** Whether that notice came in the turn in flight: the next turn's end drops an older one, whatever that turn said. */
+  let cutNow = false;
   /** Whether the turn in flight was cut at its model's output limit (its turn_end's stop reason "length"): kept on the
    *  turn's end (TurnRecordData.cut), where a turn that said nothing has no model message to carry it. */
   let turnCut = false;
@@ -304,11 +314,12 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         else if (event.type === "notice") {
           void inTurn(async () => {
             const at = await keepChild({ id: child });
-            await harness.commit((tx) => tx.appendEntry(at, { kind: HOST_PHASE, data: { summary: event.text, at: now() } as unknown as JsonValue }), context);
+            await harness.commit((tx) => tx.appendEntry(at, { kind: HOST_PHASE, data: { summary: event.text, at: now(), ...(event.error ? { turnError: true } : {}) } as unknown as JsonValue }), context);
           }).catch(() => undefined);
         }
         return;
       }
+      if (event.type === "text" || event.type === "tool_start") cutError = undefined;
       if (event.type === "text") {
         if (answer === undefined) {
           if (stopped === undefined) text += event.delta;
@@ -323,10 +334,16 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         void flushText().catch(() => undefined);
       }
       else if (event.type === "turn_end") {
+        if (!cutNow) cutError = undefined;
+        cutNow = false;
         turnPlan = event.planLimit;
         turnCut = event.stopReason === "length";
         turnCutSaid = turnCut ? { ...(event.outputTokens === undefined ? {} : { outputTokens: event.outputTokens }), ...(event.capCut === undefined ? {} : { capCut: { capUsd: event.capCut.capUsd, raiseToUsd: event.capCut.raiseToUsd } }) } : {};
         void flushText(event).catch(() => undefined);
+      }
+      else if (event.type === "notice" && event.error) {
+        cutError = event.text;
+        cutNow = true;
       }
       else if (event.type === "notice") {
         // The adapter's own words (the ACP mirror past its budget): a phase row after what the model said before it.
@@ -422,6 +439,15 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       });
     },
     openTurn: () => turnsOpen > 0,
+    cutError: () => cutError,
+    sayCut(clean) {
+      // Taken now: a run's end written while this waits its turn says nothing of it.
+      const said = cutError;
+      cutError = undefined;
+      return inTurn(async () => {
+        if (said !== undefined) await harness.commit((tx) => tx.appendEntry(root.id, { kind: HOST_PHASE, data: { summary: clean(said), at: now(), turnError: true } as unknown as JsonValue }), context);
+      });
+    },
     async sending(commandId) {
       let again = false;
       await inTurn(async () => {

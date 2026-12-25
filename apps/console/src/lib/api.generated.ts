@@ -2193,6 +2193,7 @@ export interface components {
     };
     paused?: true;
     refused?: true;
+    turn_error?: true;
     origin?: "server" | "trigger";
     source?: "user_shell";
     trigger?: {
