@@ -401,3 +401,29 @@ test("a task is the run's, behind the route's own checks: a token this server ne
   assert.deepEqual([elsewhere.status, elsewhere.body.error.code], [200, -32602]);
   assert.notEqual((await caller(server).result("tasks/get", { taskId })).status, "cancelled", "nothing reached the run");
 });
+
+test("a run whose words can't be shown yet: working while it is asked back for, asking its caller for nothing, then completed and saying so; its question comes once it can be shown", async () => {
+  const shown = async (run, client = declared({ elicitation: { form: {}, url: {} } })) => {
+    const { result } = await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, scripted(run).context, client);
+    holds("GetTaskResult", { resultType: "complete", ...result });
+    return result;
+  };
+  const message = "The run finished. Its answer can't be shown yet.";
+  const ended = { ...waitingOn(null), status: "completed", state: "idle", result: null, poll_after_ms: 5000, text_not_ready: { retry_after_ms: 5000, message } };
+  const first = await shown(ended);
+  assert.deepEqual([first.status, first.pollIntervalMs, first.statusMessage, first.result], ["working", 5000, `${message} ${PAGE}`, undefined]);
+  const last = await shown({ ...ended, poll_after_ms: 0 });
+  assert.deepEqual([last.status, last.statusMessage, last.result.content[0]], ["completed", message, { type: "text", text: message }]);
+  const failed = await shown({ ...ended, status: "failed", poll_after_ms: 0, error: { code: "run_failed", message: "withheld" } });
+  assert.deepEqual([failed.status, failed.result.isError], ["completed", true]);
+  const waits = "The run waits on a person. What it waits on can't be shown yet.";
+  for (const pending of [
+    { kind: "question", question: "", asked_at: "2026-12-06T00:00:02.000Z" },
+    { kind: "approval", id: "ap1", tool: "", call_id: "c1", args_preview: "", requested_at: "2026-12-06T00:00:02.000Z" },
+  ]) {
+    const task = await shown({ ...waitingOn(pending), poll_after_ms: 1000, text_not_ready: { retry_after_ms: 5000, message: waits } });
+    assert.deepEqual([task.status, task.inputRequests, task.statusMessage], ["working", undefined, `${waits} ${PAGE}`]);
+  }
+  const asks = await shown(waitingOn({ kind: "question", question: "Which region?", asked_at: "2026-12-06T00:00:02.000Z" }));
+  assert.deepEqual([asks.status, Object.keys(asks.inputRequests)], ["input_required", ["question:2026-12-06T00:00:02.000Z"]]);
+});

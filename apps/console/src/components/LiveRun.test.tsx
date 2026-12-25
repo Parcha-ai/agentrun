@@ -85,6 +85,23 @@ describe("LiveRun readback and timeline lifetime", () => {
     return { host, seen, click, publish };
   }
 
+  it("reads a run whose words can't be shown yet again as its server asks, then shows them and follows its timeline again", async () => {
+    const message = "The run finished. Its answer can't be shown yet.";
+    const unshown: Run = { ...at("completed", false), text_not_ready: { retry_after_ms: 5000, message } };
+    let current = unshown;
+    const { host, seen } = await mount({ run: unshown, getRun: () => Promise.resolve(current) });
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).not.toContain("without writing an answer");
+    current = { ...at("completed", false), result: { final_answer: "Four.", output: null } } as Run;
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_250); });
+    expect(seen).toContain("run");
+    expect(seen).toContain("follow");
+    expect(host.querySelector("[data-run-unshown]")).toBeNull();
+    seen.length = 0;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(seen.filter((read) => read === "run")).toEqual([]);
+  });
+
   const rowChanges = [
     { name: "an approval id change reads the run once", before: [approval], after: [{ ...approval, id: "e7", seq: 7 }], count: 1 },
     { name: "an approval summary change reads the run once", before: [approval], after: [{ ...approval, summary: "Allow the edited tool?" }], count: 1 },

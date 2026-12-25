@@ -71,3 +71,25 @@ describe("RunDetail, Show hidden", () => {
     el.remove();
   });
 });
+
+// A run whose words the server can't show yet says that, in the server's own words: never as a run that gave no answer.
+describe("RunDetail, a run whose words can't be shown yet", () => {
+  const f = runFixture("run.with-files");
+  const message = "The run finished. Its answer can't be shown yet.";
+  const unshown = { ...f.run, status: "completed", result: null, text_not_ready: { retry_after_ms: 5000, message } } as Run;
+
+  it("says so on its page, and not that it wrote no answer", () => {
+    const shown = page(unshown, [], "report").replaceAll("&#x27;", "'");
+    expect(shown).toContain(message);
+    expect(shown).not.toContain("without writing an answer");
+  });
+
+  it("offers no box to answer a question that can't be read, and offers it once it can", () => {
+    const pending = { kind: "question", question: "", asked_at: "2026-11-04T00:00:00Z" };
+    const waiting = { ...unshown, status: "input_required", state: "waiting", ended_at: null, pending, text_not_ready: { retry_after_ms: 5000, message: "The run waits on a person. What it waits on can't be shown yet." } } as Run;
+    const html = (run: Run) => renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: [], files: [], actions: {}, onMessage: () => {}, tab: "report" }));
+    expect(html(waiting)).toContain("data-run-unshown");
+    expect(html(waiting)).not.toContain("<textarea");
+    expect(html({ ...waiting, text_not_ready: undefined, pending: { ...pending, question: "Which region?" } } as Run)).toContain("<textarea");
+  });
+});

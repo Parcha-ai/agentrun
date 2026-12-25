@@ -180,3 +180,23 @@ describe("ApprovalCard", () => {
     expect(plain.answers).toEqual([{ decision: "allow" }]);
   });
 });
+
+// A call the server can't show yet comes with no tool and no arguments: nobody can allow what they can't read.
+describe("ApprovalCard, a call that can't be shown yet", () => {
+  const unshown: PendingApproval = { ...PENDING, tool: "", args_preview: "" };
+  for (const compact of [false, true]) for (const destructive of [undefined, true] as const) {
+    it(`offers Deny alone, and Allow once the call is shown (compact=${compact}, destructive=${destructive ?? false})`, async () => {
+      const { host, answers, button, settle, render } = mount({ pending: { ...unshown, ...(destructive ? { destructive } : {}) }, compact });
+      expect(host.textContent).toContain("can't be shown yet");
+      expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).toEqual(["Deny"]);
+      render({ pending: { ...PENDING, ...(destructive ? { destructive } : {}) }, compact });
+      expect(host.textContent).not.toContain("can't be shown yet");
+      expect(button("Allow once")).toBeTruthy();
+      render({ pending: { ...unshown, ...(destructive ? { destructive } : {}) }, compact });
+      expect(button("Allow once")).toBeUndefined();
+      await act(async () => { button("Deny").click(); });
+      await settle();
+      expect(answers).toEqual([{ decision: "deny" }]);
+    });
+  }
+});

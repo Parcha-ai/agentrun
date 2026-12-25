@@ -45,7 +45,8 @@ export type TaskKind = {
 // (an approval, its spend cap, a hand-back in its browser or on its computer) asks the client to open the run's page
 // when it can show a URL. A wait the client can show neither way stays working, its statusMessage saying what it waits
 // on and where. A paused workflow run is working too: its pause is a person's, so it asks for nothing, and its
-// statusMessage says how it is resumed.
+// statusMessage says how it is resumed. A run whose words can't be shown yet (`text_not_ready`) stays working, asking for
+// nothing, while its answer asks its reader back (poll_after_ms); a finished one is then completed, saying so.
 
 const runPath = (id: string) => `/runs/${encodeURIComponent(id)}`;
 /** A route's refusal, from its error body: its code, words and details. */
@@ -127,9 +128,15 @@ function waitOf(run: Json, client: Json): { requests: Json; said: string } {
 const RUNS: TaskKind = {
   async get(id, context, client) {
     const { result, run } = await readRun(id, context);
+    const unshown = isObject(run.text_not_ready) ? String(run.text_not_ready.message) : undefined;
+    if (unshown && (run.status === "input_required" || ((run.status === "completed" || run.status === "failed") && Number(run.poll_after_ms) > 0))) {
+      return { ...runTask(run, "working"), statusMessage: `${unshown} ${String(run.console_url ?? "")}`.trim() };
+    }
     switch (run.status) {
       case "completed":
-        return { ...runTask(run, "completed"), result };
+        return unshown
+          ? { ...runTask(run, "completed"), statusMessage: unshown, result: { ...result, content: [{ type: "text", text: unshown }, ...(Array.isArray(result.content) ? result.content : [])] } }
+          : { ...runTask(run, "completed"), result };
       case "failed": {
         const error = isObject(run.error) ? run.error : {};
         return { ...runTask(run, "completed"), statusMessage: `The run failed: ${String(error.message ?? "no message")}`, result: { ...result, isError: true } };

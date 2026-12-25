@@ -26,6 +26,7 @@ export interface FollowOptions {
 
 const MAX_WAIT_MS = 25_000; // the route's wait_ms maximum
 const IDLE_MS = 45_000; // three of the stream's 15 s keepalives missed: the connection is gone
+const WORDS_WAIT_MS = 600_000; // how long a wait asks again for a finished run's words (`text_not_ready`)
 const LAST_READ_MS = 1_000; // the read of the run once a wait's time is up
 const RETRIES = 5; // tries in a row that get no event before follow gives up
 
@@ -45,7 +46,17 @@ async function getJson<T>(send: Send, path: string, route: string, deadline: num
   throw new AgentRunRefused(route, response.status, "bad_answer", undefined, `The server's answer to ${route} is not a JSON object.`);
 }
 
-/** Long-polls the timeline from change to change and reads the run when a page says it ended or waits on a person. */
+/** Whether a read was refused because the run's words can't be shown yet: a 503 `unavailable` that says when to read again and names
+ *  no other reason. */
+const wordsRefused = (error: unknown): error is AgentRunRefused => {
+  if (!(error instanceof AgentRunRefused) || error.status !== 503 || error.code !== "unavailable") return false;
+  const details = error.error?.details as { retry_after_ms?: unknown; reason?: unknown } | undefined;
+  return typeof details?.retry_after_ms === "number" && details.reason === undefined;
+};
+
+/** Long-polls the timeline from change to change and reads the run when a page says it ended or waits on a person. A run
+ *  whose words can't be shown yet is asked for again for up to WORDS_WAIT_MS, and is then returned with `text_not_ready`:
+ *  its timeline may be refused all that while, so the run's own read says whether it ended. */
 export async function waitRun(send: Send, runId: string, options: WaitOptions = {}): Promise<Run> {
   const id = segmentOf(runId, "runId", false);
   const { timeoutMs, signal } = options;
@@ -54,6 +65,9 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
   let after = 0;
   let last: Run | undefined;
   let rechecking = false;
+  // A server asks a finished run's reader back for its words by poll_after_ms, and no longer once that is 0.
+  const wordsOver = (run: Run) => !run.text_not_ready || run.poll_after_ms === 0 || Date.now() >= wordsUntil!;
+  let wordsUntil: number | undefined; // once a read came without the run's words, or was refused for them
   const late = async (): Promise<never> => {
     try {
       last = await getJson<Run>(send, `/runs/${id}`, RUN, Date.now() + LAST_READ_MS, signal);
@@ -63,17 +77,47 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
     throw new AgentRunTimeout(runId, wholeMs(timeoutMs!), last);
   };
   const ended = (status: string, final: boolean) => (isTerminalStatus(status) && final) || isPersonWaitStatus(status);
+  const wordsLater = async (ms: number) => {
+    rechecking = false;
+    await pause(Math.min(ms, Math.max(1, deadline - Date.now()), Math.max(1, wordsUntil! - Date.now())), signal);
+  };
   try {
     for (let first = true; ; first = false) {
       const left = deadline - Date.now();
       if (left <= 0) return await late();
-      const waitMs = first ? 0 : Math.min(MAX_WAIT_MS, Math.ceil(left));
-      const page = await getJson<TimelinePage>(send, `/runs/${id}/timeline?after=${after}&wait_ms=${waitMs}`, TIMELINE, deadline, signal);
+      const waitMs = first || wordsUntil !== undefined ? 0 : Math.min(MAX_WAIT_MS, Math.ceil(left));
+      const page = await getJson<TimelinePage>(send, `/runs/${id}/timeline?after=${after}&wait_ms=${waitMs}`, TIMELINE, deadline, signal).catch((error: unknown) => {
+        if (wordsRefused(error)) return error;
+        throw error;
+      });
+      if (page instanceof AgentRunRefused) {
+        wordsUntil ??= Date.now() + WORDS_WAIT_MS;
+        let run: Run;
+        try {
+          last = run = await getJson<Run>(send, `/runs/${id}`, RUN, deadline, signal);
+        } catch (error) {
+          if (!wordsRefused(error) || Date.now() >= wordsUntil) throw error;
+          await wordsLater(error.retryAfterMs ?? 1000);
+          continue;
+        }
+        const over = ended(run.status, true);
+        if (over && wordsOver(run)) return run;
+        // At work, it is waited for as long as its caller waits.
+        if (!over) wordsUntil = Date.now() + WORDS_WAIT_MS;
+        await wordsLater(run.text_not_ready?.retry_after_ms ?? page.retryAfterMs ?? 1000);
+        continue;
+      }
       if (!Number.isInteger(page.next_after) || typeof page.status !== "string") throw new AgentRunRefused(TIMELINE, 200, "bad_answer", undefined, `The server's answer to ${TIMELINE} is not a timeline page.`);
       after = page.next_after;
       if (ended(page.status, page.final === true)) {
         const run = await getJson<Run>(send, `/runs/${id}`, RUN, deadline, signal);
         last = run;
+        if (run.text_not_ready && ended(run.status, true)) {
+          wordsUntil ??= Date.now() + WORDS_WAIT_MS;
+          if (wordsOver(run)) return run;
+          await wordsLater(run.text_not_ready.retry_after_ms);
+          continue;
+        }
         // Feedback can start between reads. Long-poll immediately so settlement can wake a short wait.
         // Back off only if the timeline and run keep disagreeing about settlement.
         if (run.status === "completed" && run.poll_after_ms > 0) {
@@ -83,6 +127,7 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
         }
         if (ended(run.status, true)) return run;
       }
+      wordsUntil = undefined;
       rechecking = false;
       if (page.unchanged && !page.has_more) await pause(Math.min(page.poll_after_ms ?? 1000, Math.max(1, deadline - Date.now())), signal);
     }

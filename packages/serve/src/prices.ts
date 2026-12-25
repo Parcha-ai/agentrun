@@ -110,7 +110,7 @@ export const TOOL_PROVIDERS: readonly string[] = [FAL_TOOL, MONID_PROVIDER];
 export const offKeyProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => new Set([...timeProviders(env), MONID_PROVIDER]);
 
 /** The web tools' engines (agentrun-web fees.ts), each asked on the server's own key or a host's relay. */
-const WEB_ENGINES: readonly string[] = ["parallel", "exa", "firecrawl"];
+export const WEB_ENGINES: readonly string[] = ["parallel", "exa", "firecrawl"];
 
 /** What stays of `absorbed` (absorbed.ts platformAbsorbed) on a run that holds its own model key: only the providers whose
  *  charges never reach that key (offKeyProviders, the web tools' engines), and Jev's, whose payer platformAbsorbed already

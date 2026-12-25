@@ -3,10 +3,11 @@
 // one at a time for a run, and the run is tried on a later round. Each holds its run's journal in memory, so at most
 // `lateReads.most` go on by themselves in the process, waits and ends together: past that the follower stands at its read.
 import { RowCutUnserved } from "./row-cut-pool.js";
+import { CutNotReadYet } from "./run-cut.js";
 
 /** `ms`: how long a follower stands at one run's read; twice as long after each late one that must be read afresh, so a
  *  read that always takes longer is answered too. `againMs`: how long a run whose read was refused
- *  (RowCutUnserved) is left before it is read again. `most`: how many late reads may be under way. A test sets less. */
+ *  (RowCutUnserved, CutNotReadYet) is left before it is read again. `most`: how many late reads may be under way. A test sets less. */
 export const lateReads = { ms: 5_000, againMs: 120_000, most: 4 };
 
 /** The late reads under way in this process, and the followers that stand until one of them ends. */
@@ -64,7 +65,7 @@ export class LateReads {
     this.#late.delete(runId);
     if (late?.made && mark !== undefined && late.mark === mark) return late.made.value as T;
     const refused = (error: unknown) => {
-      if (error instanceof RowCutUnserved) this.#late.set(runId, { mark: "", under: false, next: this.#now() + lateReads.againMs });
+      if (error instanceof RowCutUnserved || error instanceof CutNotReadYet) this.#late.set(runId, { mark: "", under: false, next: this.#now() + lateReads.againMs });
       else this.#late.delete(runId);
     };
     const ms = late?.ms ?? lateReads.ms;

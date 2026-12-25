@@ -64,6 +64,7 @@ export function ago(iso: string, now: number): string {
  *  given) has none to send: never an altered one. */
 export function rerunBody(run: Run): { body: { input: Record<string, unknown>; file_ids?: string[]; effort?: string; max_cost_usd?: number } } | { refusal: string } {
   if (run.kind === "workflow") return { refusal: `"${run.title}" is a workflow run: start it again from its agent's page` };
+  if (run.text_not_ready) return { refusal: "This run's words can't be shown yet, so it can't be started again from here: try again in a minute" };
   if (!run.input) return { refusal: `"${run.title}": its input can't be read back exactly as it was given; start it again from its agent's page` };
   const cap = run.cost?.cap_usd;
   return { body: { input: run.input, ...(run.file_ids?.length ? { file_ids: run.file_ids } : {}), ...(run.effort ? { effort: run.effort } : {}), ...(typeof cap === "number" ? { max_cost_usd: cap } : {}) } };

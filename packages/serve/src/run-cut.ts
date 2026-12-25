@@ -72,11 +72,21 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
 }
 
+/** Whether what run `runId` was handed can't be read back here, so it is withheld whatever its person's words are
+ *  (runCutValues' `unreadable`, told without counting those words). */
+export async function handedUnreadable(deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }, store: Pick<Store, "runs">, runId: string): Promise<boolean> {
+  const row = await launchRowOf(store, runId);
+  if (row === "unreadable") return true;
+  const runRow = await store.runs.get(runId).catch(() => undefined);
+  if (!runRow) return true;
+  return (await handedValuesOf(deps, store, runId, { runRow, launch: row.body })) === "unreadable" || launchValuesOf(deps.sealKey, runId, row.sealed) === "unreadable";
+}
+
 /** How long a client waits before it reads a run whose cut was not read in time again (CutNotReadYet). */
 export const CUT_RETRY_MS = 5_000;
 /** A run's cut not read in time (runCutValues: a count of its person's words refused for a reason that passes): 503,
- *  retryable, with Retry-After. Nothing of the run is served uncut. Its view (store-view.ts) is served withheld instead,
- *  since a run's start answers with its view. */
+ *  retryable, with Retry-After. Nothing of the run is served uncut. Its view (store-view.ts) is served withheld
+ *  instead to a start or a message, which answer with it; a reader that takes the run's result from it gets this. */
 export class CutNotReadYet extends ApiError {
   constructor() {
     super("unavailable", "This run's cut of the secrets its person typed was not read in time, so nothing of it is served: read it again.", { retry_after_ms: CUT_RETRY_MS }, { "retry-after": String(CUT_RETRY_MS / 1000) });

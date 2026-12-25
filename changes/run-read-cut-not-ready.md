@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client, @parcha/agentrun-slack
+kind: fix
+---
+When the check of what a person typed to a run can't be made in time, `GET /runs/{id}` answers 503 with `Retry-After`, as its timeline did, and no longer a run with nothing to show. A start or a message is still answered, with the run withheld. When the check stays unfinished, `GET /runs/{id}` and `GET /runs/{id}/usage` answer with the run's status, times and figures, every word withheld, and `text_not_ready` saying so in words and when to read again; the first read without it is whole. A finished run asks to be read again for 10 minutes at most, then reads as ended with `text_not_ready` still there. The clients' `wait`, tasks over MCP, the Slack bridge and the console say that the words can't be shown yet, never that there is no answer; a tool call that can't be shown can be denied, and allowed once it is shown. A schedule whose last run can't be read then still starts its next run, which is told that the last result can't be read yet.

@@ -376,17 +376,18 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
                 <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
                   <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
           )}
+          {run.text_not_ready && !approval && <p role="status" data-run-unshown className="text-body text-muted-foreground">{run.text_not_ready.message} This page shows it once it can.</p>}
           {approval ? <ApprovalCard key={approval.id} pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} />
             : ask ? <ComputerAskCard key={askKey} ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} />
-            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} />)}
+            : !native && view.needsYou && !(run.text_not_ready && !budget) && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}
           {/* What learning did on the run, in the server's one line (its learning receipt): none until the run settles. */}
           {tab === "report" && run.learning_receipt?.text && <p className="text-small text-muted-foreground" aria-label="What learning did">{run.learning_receipt.text}</p>}
           {tab === "report" && !run.result && !view.final && <Working {...beforeAnswer(run, view)} />}
-          {tab === "report" && view.final && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
+          {tab === "report" && view.final && !run.text_not_ready && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
           {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
@@ -406,8 +407,9 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {run.pane && !pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This pane kind is no longer supported. Stop this run and use a regular run instead.</p>}
       {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
-      {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
-      {view.canMessage && (
+      {/* While a call waits on an approval, a message declines it, as its reason: the box says so. A question that can't be shown yet has no
+          box: nobody answers what they can't read. */}
+      {view.canMessage && !(run.text_not_ready && run.status === "input_required" && !approval) && (
         <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}

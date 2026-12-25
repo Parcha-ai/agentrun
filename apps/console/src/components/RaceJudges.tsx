@@ -143,7 +143,12 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
 
 /** Runs as `getRun` reads them. A list of runs (the race's read) carries neither a run's input nor its result, and a
  *  judge needs both: the task each lane was given and the answer it gave. */
-const inFull = (v2: Pick<Client, "getRun">, runs: readonly Run[]) => Promise.all(runs.map((r) => v2.getRun(r.run_id)));
+const inFull = async (v2: Pick<Client, "getRun">, runs: readonly Run[]) => {
+  const full = await Promise.all(runs.map((r) => v2.getRun(r.run_id)));
+  // A lane whose words can't be shown yet is never judged as one that gave no answer.
+  if (full.some((r) => r.text_not_ready)) throw new Error("A lane's answer can't be shown yet. Try again in a minute.");
+  return full;
+};
 
 /** A run read whole, by its id, every second until it ends (Jev answers in seconds, sooner than the race is read again).
  *  A run waiting on a person (input_required: its cap to be raised, say) is not read again until the person comes back
@@ -162,6 +167,7 @@ function useRunRead(v2: Pick<Client, "getRun">, given: Run | undefined): Run | u
         const r = await v2.getRun(id);
         if (stopped) return;
         setRead(r);
+        if (r.text_not_ready) { timer = setTimeout(() => void again(), Math.max(1000, r.text_not_ready.retry_after_ms)); return; }
         if (runEnded(r.status)) return;
         if (r.status === "input_required") { waiting = true; return; }
       } catch { /* read again */ }
@@ -192,6 +198,7 @@ function QuickResult({ run, name }: { run: Run; name: (id: string) => ReactNode 
       </p>
     );
   }
+  if (runEnded(run.status) && run.text_not_ready) return <p role="status" className="text-body text-muted-foreground">{run.text_not_ready.message} {link}.</p>;
   if (!runEnded(run.status) || (run.status === "completed" && !run.result)) return <p role="status" className="inline-flex items-center gap-2 text-body text-muted-foreground"><Spinner />Jev is judging</p>;
   const card = run.status === "completed" ? fromDecisions(run.result?.output) : null;
   if (!card) return <p className="text-body text-destructive-text">The quick judge ended without a scorecard ({run.status}). {link}.</p>;
@@ -213,6 +220,7 @@ function DeepResult({ v2, run: first, now, name, latest }: { v2: Api; run: Run; 
         <RaceLane v2={v2} first={run} now={now} answer={false} onRun={setRun} />
         <div className="min-w-0">
           {card ? <Scorecard card={card} name={name} />
+            : runEnded(run.status) && run.text_not_ready ? <p role="status" className="text-body text-muted-foreground">{run.text_not_ready.message}</p>
             : run.status === "completed" && run.result ? <p className="text-body text-destructive-text">The judge's answer held no scorecard that meets its schema. Its answer is on <a className="underline underline-offset-2" href={`#/runs/${encodeURIComponent(run.run_id)}`}>its run</a>.</p>
             : runEnded(run.status) && run.status !== "completed" ? <p className="text-body text-destructive-text">The judge {run.status}.</p>
             : <p role="status" className="inline-flex items-center gap-2 text-body text-muted-foreground"><Spinner />The judge is reading the lanes. Its scorecard shows here when it ends.</p>}

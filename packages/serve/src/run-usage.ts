@@ -70,8 +70,9 @@ import { absorbedProviders, ownMcpChargers, platformAbsorbed } from "./absorbed.
 import type { RunLaunch } from "./run-launch.js";
 import { ApiError } from "./errors.js";
 import { redacted } from "./key-refusal.js";
-import { runCutValues } from "./run-cut.js";
-import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
+import type { OwnNames } from "./own-names.js";
+import { CUT_RETRY_MS, handedUnreadable, runCutValues } from "./run-cut.js";
+import { notReadyMessage, type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
 import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchOf, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
@@ -1570,6 +1571,62 @@ export async function servedRunUsage(deps: { serverSecrets: () => string[]; sign
       provider_id: redacted(one.provider_id, cut.values),
       kind: said(one.kind),
       gpu: one.gpu && { ...one.gpu, type: said(one.gpu.type) },
+    })),
+  };
+}
+
+/** What a usage read that answers before the run's cut is made adds: `text_not_ready` on the whole, and on each line,
+ *  session or computer the fields whose name it withholds (`names_not_ready`), so a null there is never read as no name. */
+export type NamesNotReady = { names_not_ready?: string[] };
+export type NotReadyUsage = Omit<RunUsage, "lines" | "browser_sessions" | "computer_intervals"> & {
+  text_not_ready: { retry_after_ms: number; message: string };
+  lines: (RunUsageLine & NamesNotReady)[] | null;
+  browser_sessions: (Omit<RunBrowserSession, "provider" | "tag"> & { provider: string | null; tag: string | null } & NamesNotReady)[] | null;
+  computer_intervals: (Omit<ComputerIntervalLine, "provider" | "provider_id"> & { provider: string | null; provider_id: string | null } & NamesNotReady)[] | null;
+};
+
+/** Whether `text` is an instant and nothing else, written just as a Date writes itself. */
+const plainTime = (text: string): boolean => {
+  const at = new Date(text);
+  return Number.isFinite(at.getTime()) && at.toISOString() === text;
+};
+
+/** servedRunUsage's answer for a run whose cut is not made yet (not-ready.ts): every figure as its booking has it, and a
+ *  name only when the whole of it is one this server knows by itself (own-names.ts). Any other is null and named in
+ *  `names_not_ready`, each judged alone; so is every other field the cut touches. A run withheld because what it was
+ *  handed can't be read back is refused (403), as on every read. */
+export async function usageNotReady(deps: Parameters<typeof servedRunUsage>[0], store: Store, runId: string, names: OwnNames): Promise<RunUsage | NotReadyUsage | undefined> {
+  if (await handedUnreadable(deps, store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  const usage = await runUsageOverStore(store, runId);
+  if (!usage) return undefined;
+  const withheld = new Set<string>();
+  const own = (field: string, name: string | null, known?: ReadonlySet<string>): string | null => {
+    if (name === null || name === "" || known?.has(name)) return name;
+    withheld.add(field);
+    return null;
+  };
+  // A time is served when the whole of it is one instant, written as this server writes them: it can hold no other word.
+  const time = (field: string, at: string | null): string | null => (at !== null && plainTime(at) ? at : own(field, at));
+  const marked = <T extends object>(one: T): T & NamesNotReady => {
+    const fields = [...withheld];
+    withheld.clear();
+    return fields.length ? { ...one, names_not_ready: fields } : one;
+  };
+  return {
+    ...usage,
+    text_not_ready: { retry_after_ms: CUT_RETRY_MS, message: notReadyMessage(undefined) },
+    lines: usage.lines && usage.lines.map((line) => marked({
+      ...line, model: own("model", line.model, names.models), provider: own("provider", line.provider, names.providers), charged_by: own("charged_by", line.charged_by, names.providers),
+      ...(line.gpu_type === undefined ? {} : { gpu_type: own("gpu_type", line.gpu_type, names.gpus) }),
+    })),
+    browser_sessions: usage.browser_sessions && usage.browser_sessions.map((one) => marked({
+      ...one, provider: own("provider", one.provider, names.providers), tag: own("tag", one.tag), provider_session_id: own("provider_session_id", one.provider_session_id),
+      started_at: time("started_at", one.started_at), ended_at: time("ended_at", one.ended_at), release_reason: own("release_reason", one.release_reason),
+      provider_record: one.provider_record && { ...one.provider_record, started_at: time("provider_record.started_at", one.provider_record.started_at), ended_at: time("provider_record.ended_at", one.provider_record.ended_at) },
+    })),
+    computer_intervals: usage.computer_intervals && usage.computer_intervals.map((one) => marked({
+      ...one, provider: own("provider", one.provider, names.providers), provider_id: own("provider_id", one.provider_id), kind: own("kind", one.kind, names.kinds),
+      gpu: one.gpu && { ...one.gpu, type: own("gpu.type", one.gpu.type, names.gpus) },
     })),
   };
 }

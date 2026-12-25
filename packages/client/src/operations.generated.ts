@@ -993,6 +993,10 @@ export type Run = {
     reason: string;
     refused_at: string;
   }>;
+  text_not_ready?: {
+    retry_after_ms: number;
+    message: string;
+  };
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -7389,6 +7393,10 @@ export type UnarchiveRunResponse = Record<string, unknown>;
 export type GetRunUsageResponse = {
   run_id: Id;
   ended_at: string | null;
+  text_not_ready?: {
+    retry_after_ms: number;
+    message: string;
+  };
   currency: "USD";
   total: {
     usd: number | null;
@@ -7432,10 +7440,12 @@ export type GetRunUsageResponse = {
     unheld_quantity?: number | null;
     open_computers?: number;
     measured_to?: string;
+    names_not_ready?: Array<string>;
   }> | null;
   browser_sessions: Array<{
-    provider: string;
-    tag: string;
+    provider: string | null;
+    tag: string | null;
+    names_not_ready?: Array<string>;
     provider_session_id: string | null;
     started_at: string | null;
     ended_at: string | null;
@@ -7455,8 +7465,9 @@ export type GetRunUsageResponse = {
     refused: number;
   } | null;
   computer_intervals: Array<{
-    provider: string;
-    provider_id: string;
+    provider: string | null;
+    provider_id: string | null;
+    names_not_ready?: Array<string>;
     kind: string | null;
     gpu: {
       type: string | null;

@@ -564,6 +564,17 @@ const ATTEMPT_FIELDS = {
   attempt: { type: ["integer", "null"], minimum: 1, description: "The attempt at its turn this was made in: 1 the turn's first, 2 its first redo, and so on. A turn is redone when the claim working it was cut (its runner drained for a deploy, crashed or lost its lease, or the turn was tried again) and another claim worked it again. Null for a run whose claims kept no attempt (one from before this server kept them).", "x-agentrun-serve": "runusage/5" },
   billable: { type: "boolean", description: "False for model requests an attempt sent and never finished (cut in flight, or cut off by a crash) when a later attempt worked its turn again: that attempt sends them again, so their cost is the infrastructure's (the run's `infra_usd`), not the task's. Also false on an absorbed line (`absorbed`), whose cost is the infrastructure's too. False on tokens paid by a plan. True for every other part: an answered request, a paid call, browser and computer time, which the attempt that takes a turn over reuses, and every part of a run whose claims kept no attempt. `usd`, `total` and the run's `cost.usd` hold it either way: the run's cost record is whole. A bill for the run's task is the billable lines.", "x-agentrun-serve": "runusage/5" },
 };
+/** On a read that answers before the run's cut is made: when to read it again. */
+const TEXT_NOT_READY: Json = {
+  type: "object", additionalProperties: false, required: ["retry_after_ms", "message"],
+  properties: {
+    retry_after_ms: { type: "integer", minimum: 0, description: "How long to wait before the next read." },
+    message: { type: "string", description: "What can't be shown yet, in a fixed sentence of this server's for a person to read." },
+  },
+  description: "Present only while the run's words can't be shown yet: this server cuts them of the secrets the run holds first, and that has not finished. Every word of the run is empty or withheld in this answer, `result` is null whatever the run's status, and `status`, `state`, the times, the cost and an error's `code` are as always. Read again after `retry_after_ms`: the first read without this field is whole. A finished run's `poll_after_ms` is above 0 for the first 10 minutes of such reads and 0 after them, so a caller that polls until 0 stops: this field beside it still says that the answer could not be shown, never that there is none.",
+  "x-agentrun-serve": "textnotready/1",
+};
+const NAMES_NOT_READY: Json = { type: "array", items: { type: "string" }, description: "Beside `text_not_ready`: the fields of this record whose value is withheld for now, so null there says nothing of the value: it is not known yet, never absent or free. Absent when none is.", "x-agentrun-serve": "textnotready/1" };
 const RUN_USAGE_LINE = {
   type: "object", additionalProperties: false, required: ["meter", "model", "provider", "charged_by", "quantity", "unit", "basis", "attempt", "billable", "usd"],
   properties: {
@@ -594,6 +605,7 @@ const RUN_USAGE_LINE = {
     unheld_quantity: { type: ["number", "null"], minimum: 0, description: "On `compute_time`: the part of `quantity` no claim of the run held, so no cap held and nothing booked: a computer kept past its claim for a follow-up, one deleted after its run ended, one whose delete failed, one still open. Its cost is in neither `usd` nor `total`. Null when `quantity` is, on a provider that bills; 0 on one that bills nothing (Docker), its `quantity` known or not: its time costs nothing, held or not." },
     open_computers: { type: "integer", minimum: 0, description: "On `compute_time`: how many of the line's computers no delete has ended yet (still running, or their delete failed), counted up to `measured_to`." },
     measured_to: { type: "string", format: "date-time", description: "On `compute_time` with an open computer: the moment its time is counted to, this read's." },
+    names_not_ready: NAMES_NOT_READY,
   },
 };
 /** One browser session on GET /runs/{run_id}/usage (browser-sessions.ts). */
@@ -601,8 +613,9 @@ const BROWSER_SESSION = {
   type: "object", additionalProperties: false,
   required: ["provider", "tag", "provider_session_id", "started_at", "ended_at", "release_reason", "charged_seconds", "provider_record", "provider_record_status", "attempt", "billable"],
   properties: {
-    provider: { type: "string", description: "The browser provider, as the `browser_time` line's `provider` names it." },
-    tag: { type: "string", description: "The run's own name for the session, the same on every read." },
+    provider: { type: ["string", "null"], description: "The browser provider, as the `browser_time` line's `provider` names it. Null only when `names_not_ready` names it." },
+    tag: { type: ["string", "null"], description: "The run's own name for the session, the same on every read. Null only when `names_not_ready` names it." },
+    names_not_ready: NAMES_NOT_READY,
     provider_session_id: { type: ["string", "null"], description: "The provider's id for the session, by which its own records and bill find it. Null when no session was made (its create failed) or its end is not recorded." },
     started_at: { type: ["string", "null"], format: "date-time", description: "When this server began opening the session. Null while its end is not recorded." },
     ended_at: { type: ["string", "null"], format: "date-time", description: "When this server let the session go. Null when its end is not recorded (a run whose process was lost before the release was told): unknown, never zero." },
@@ -626,8 +639,9 @@ const COMPUTER_INTERVAL = {
   type: "object", additionalProperties: false,
   required: ["provider", "provider_id", "kind", "gpu", "cpus", "memory_mb", "disk_gb", "started_at", "ended_at", "kept", "booked_seconds", "attempt", "billable"],
   properties: {
-    provider: { type: "string", description: "The computer provider, as this server's registry names it (the agent's computer setting's `provider`: `docker`, `e2b`, `daytona`, ...)." },
-    provider_id: { type: "string", description: "The provider's own id for the computer, by which its console, its API and its invoice find it." },
+    provider: { type: ["string", "null"], description: "The computer provider, as this server's registry names it (the agent's computer setting's `provider`: `docker`, `e2b`, `daytona`, ...). Null only when `names_not_ready` names it." },
+    provider_id: { type: ["string", "null"], description: "The provider's own id for the computer, by which its console, its API and its invoice find it. Null only when `names_not_ready` names it." },
+    names_not_ready: NAMES_NOT_READY,
     kind: { type: ["string", "null"], description: "`sandbox`, `desktop` or `phone`. Null when not known." },
     gpu: {
       type: ["object", "null"], additionalProperties: false, required: ["type", "count"],
@@ -655,6 +669,7 @@ const RUN_USAGE = {
   properties: {
     run_id: ref("schemas/Id"),
     ended_at: { type: ["string", "null"], format: "date-time", description: "When the run ended: the moment the lines cover. Null while it is at work. The lines change only while the run works (or, on a host whose booking settles after the end, until it leaves `settling`), and a follow-up can open an ended run again (a trigger's often does); its next end is a later one. Keep `ended_at` beside the lines: a later read with another `ended_at`, or null, means the run moved since. `run.ended` fires at each end." },
+    text_not_ready: TEXT_NOT_READY,
     currency: { const: "USD" },
     total: {
       type: ["object", "null"], additionalProperties: false, required: ["usd"], description: "The run's cost, joined from its lines. Null with no lines, except while `settling`: then `usd` is null beside what is known so far (`so_far_usd`, `unpriced`).",
@@ -6021,6 +6036,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       }),
       "x-agentrun-serve": "refusedmessages/1",
     },
+    text_not_ready: TEXT_NOT_READY,
     approvals: { enum: ["ask", "never"], description: "Whether the run runs unattended: its revision's approvals, as it started (a run keeps the revision it started on). never: each tool that would ask was allowed at its gate, a deny still refused; ask: a tool set to ask parks it for an approval.", "x-agentrun-serve": "unattended/1" },
     last_progress_at: {
       type: ["string", "null"],

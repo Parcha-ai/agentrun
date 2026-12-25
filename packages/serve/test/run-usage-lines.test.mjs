@@ -1482,3 +1482,62 @@ test("stoppedCostUsd moves nothing a limit reads: a line's usd, the total and th
   };
   assert.deepEqual(read({ stoppedCostUsd: 0.001 }), read({}));
 });
+
+test("a usage read before the run's cut is made serves every figure, and a name only when the whole of it is this server's own: any other is null and named, never priced as none (textnotready/1)", async () => {
+  const { runUsageOverStore, servedRunUsage, usageNotReady } = await import("../dist/run-usage.js");
+  const { ownNames } = await import("../dist/own-names.js");
+  const said = "zebrafinch";
+  const entries = [
+    ...keys(),
+    ...reported(7, 1, "anthropic/claude-sonnet-5-5", 0.03, usage(1000, 200)),
+    ...reported(7, 2, `anthropic/claude-sonnet-5-5 ${said}`, 0.02, usage(10, 1)),
+    ...paid(1, "monid:faux/one", "monid", 0.003),
+    ...paid(2, `mcp:${said}/paid`, said, 0.05),
+    ...paid(3, "mcp:near/paid", "Monid", 0.01),
+    e(0, "agentrun.browser_session_ended", { tag: said, provider: "browserbase", provider_session_id: said, started_at: "2026-11-19T10:00:00.000Z", ended_at: "2026-11-19T10:01:00.000Z", release_reason: said }),
+  ];
+  const intervals = [interval(`sbx-${said}`, { gpuType: said, gpuCount: 2, endedAt: ENDED }), interval("sbx-2", { kind: null, endedAt: ENDED })];
+  const { store } = snapshotStore(ended(), { entries, intervals });
+  const over = (launch) => new Proxy(store, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch } : key === "commands" ? async () => [] : target[key]) });
+  const served = over(async () => { throw new StoreLaunchMissing("run_1"); });
+  const names = ownNames({});
+  const whole = await runUsageOverStore(served, "run_1");
+  const read = await usageNotReady({ serverSecrets: () => [] }, served, "run_1", names);
+  assert.equal(JSON.stringify(read).includes(said), false, "no name of the run's own");
+  assert.deepEqual(read.text_not_ready, { retry_after_ms: 5000, message: "The run's words can't be shown yet." });
+  assert.deepEqual(read.total, whole.total);
+  const NAMES = ["model", "provider", "charged_by", "gpu_type"];
+  whole.lines.forEach((line, at) => {
+    const shown = read.lines[at];
+    const withheld = NAMES.filter((name) => typeof line[name] === "string" && line[name] !== "" && shown[name] === null);
+    assert.deepEqual(shown.names_not_ready ?? [], withheld, `line ${at}: each withheld name is said, and no other`);
+    const { names_not_ready: _, ...rest } = shown;
+    assert.deepEqual({ ...rest, ...Object.fromEntries(withheld.map((name) => [name, line[name]])) }, line, `line ${at}: the rest as it is`);
+  });
+  const tools = read.lines.filter((line) => line.meter === "tools");
+  assert.deepEqual(tools.map((line) => [line.charged_by, line.names_not_ready]).filter(([by]) => by !== null), [["monid", undefined]], "another spelling of a name is not the name");
+  assert.equal(read.lines.some((line) => line.meter === "tokens" && line.model === "anthropic/claude-sonnet-5-5"), true);
+  const [session] = read.browser_sessions;
+  assert.deepEqual([session.provider, session.tag, session.provider_session_id], ["browserbase", null, null]);
+  assert.deepEqual([session.started_at, session.ended_at], ["2026-11-19T10:00:00.000Z", "2026-11-19T10:01:00.000Z"], "a time is no word of the run's");
+  const figures = ({ started_at, ended_at, seconds, quantity, usd, meter }) => ({ started_at, ended_at, seconds, quantity, usd, meter });
+  assert.deepEqual(read.browser_sessions.map(figures), whole.browser_sessions.map(figures), "what a session is booked by is unchanged");
+  const odd = snapshotStore(ended(), { entries: [...keys(), e(0, "agentrun.browser_session_ended", { tag: "t", provider: "browserbase", provider_session_id: "s", started_at: `2026-11-19 ${said}`, ended_at: "2026-11-19", release_reason: "run_end" })] }).store;
+  const [oddly] = (await usageNotReady({ serverSecrets: () => [] }, new Proxy(odd, { get: (target, key) => (key === "runs" ? { get: async () => ended(), launch: async () => { throw new StoreLaunchMissing("run_1"); } } : key === "commands" ? async () => [] : target[key]) }), "run_1", names)).browser_sessions;
+  assert.deepEqual([oddly.started_at, oddly.ended_at], [null, null], "only a whole time as this server writes one is served");
+  const [first, second] = read.computer_intervals;
+  assert.deepEqual([first.provider, first.provider_id, first.kind, first.gpu, first.names_not_ready], ["e2b", null, "sandbox", { type: null, count: 2 }, ["provider_id", "gpu.type"]]);
+  assert.deepEqual([second.kind, second.names_not_ready], [null, ["provider_id"]], "a name that isn't there is not said to be withheld");
+  // By the cut itself: each field a whole read has something cut in is null here, so a field the cut comes to touch later is seen.
+  const cut = await servedRunUsage({ serverSecrets: () => [said] }, over(async () => { throw new StoreLaunchMissing("run_1"); }), "run_1");
+  const touched = [];
+  const walk = (value, shown, path) => {
+    if (typeof value === "string" && value.includes("[redacted]")) touched.push([path, shown]);
+    else if (value !== null && typeof value === "object") for (const [key, one] of Object.entries(value)) walk(one, shown?.[key], `${path}/${key}`);
+  };
+  walk(cut, read, "");
+  assert.ok(touched.length >= 8, `the whole read has fields the cut touched: ${touched.length}`);
+  assert.deepEqual(touched.filter(([, shown]) => shown !== null), []);
+  for (const paidByUs of ["jev", "typesafe"]) assert.ok(names.providers.has(paidByUs), `${paidByUs} is never withheld: a reader leaves its lines out by that name`);
+  await assert.rejects(usageNotReady({ serverSecrets: () => [] }, over(async () => { throw new Error("the store failed the read"); }), "run_1", names), (error) => error.status === 403, "a run withheld for good stays refused");
+});

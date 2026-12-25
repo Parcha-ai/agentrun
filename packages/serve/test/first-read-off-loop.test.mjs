@@ -6,7 +6,11 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn } from "./store-helpers.mjs";
+import { serve } from "./support.mjs";
+import { assistant, user } from "./timeline-lib-support.mjs";
 
 const { FIRST_READ_CHARS, firstReadBudget, firstReadJobs } = await import("../dist/first-read-pool.js");
 const { inputPasses, runViewOverStore } = await import("../dist/store-view.js");
@@ -57,7 +61,7 @@ test("a first read the worker refuses withholds the input for that read alone an
   assert.equal(inputPasses.count, at + 1, "kept once it was read");
 });
 
-test("a person's long text whose count the worker refused leaves the run's cut not read (503, read it again) and its view withheld, keeps nothing; the next read counts it and keeps what it holds", async (t) => {
+test("a person's long text whose count the worker refused leaves the run's cut and its own read not made (503, read it again), a start's or a message's view withheld, keeps nothing; the next read counts it and keeps what it holds", async (t) => {
   const budget = firstReadBudget.ms;
   t.after(() => { firstReadBudget.ms = budget; });
   const key = stripe();
@@ -76,7 +80,8 @@ test("a person's long text whose count the worker refused leaves the run's cut n
   const { store } = await storeOn(t);
   await startedRun(store, "run-2", { message: text });
   await assert.rejects(runCutValues(deps([]), store, "run-2"), (error) => error instanceof CutNotReadYet && error.status === 503, "refused: the cut is not read, read it again");
-  assert.equal((await runViewOverStore(store, "run-2", deps([]))).withheld, true, "and the run's view withheld");
+  await assert.rejects(runViewOverStore(store, "run-2", deps([])), (error) => error instanceof CutNotReadYet && error.status === 503, "nor the run");
+  assert.equal((await runViewOverStore(store, "run-2", deps([]), false)).withheld, true, "a start's or a message's view is withheld");
   firstReadBudget.ms = budget;
   const cut = await runCutValues(deps([]), store, "run-2");
   assert.notEqual(cut, "unreadable");
@@ -99,4 +104,45 @@ test("overlapping first reads of one run's long input send it to the worker once
   assert.equal(firstReadJobs.count - b, alone, "two reads at once ask the worker what one read asks");
   assert.equal(inputPasses.count, passes + 1, "the input read once");
   assert.deepEqual(one.view.input, two.view.input);
+});
+
+test("a completed run whose typed text can't be counted on the first read after a restart reads 503, never completed with no answer; a message and a start sent again are answered; the next read is whole", { timeout: 120_000 }, async (t) => {
+  const budget = firstReadBudget.ms;
+  t.after(() => { firstReadBudget.ms = budget; });
+  const typed = `${randomBytes(4).toString("hex")} ${"the notes say the order shipped on time. ".repeat(Math.ceil(FIRST_READ_CHARS / 40))}`;
+  // Never counted before the restart, as this process would keep it: a restarted server has counted nothing.
+  firstReadBudget.ms = 0;
+  const first = await serve(t, { runner: false });
+  assert.equal((await first.api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Answer.", tools: [] } })).status, 201);
+  const start = (api) => api("POST", "/agents/reader/runs", { input: { content: typed } }, { "idempotency-key": "start-once" });
+  const id = (await start(first.api)).body.run_id;
+  const claim = await first.store.claim(id, "runner-a", { leaseMs: 600_000 });
+  const journal = first.store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
+  for (const entry of [user(typed), assistant([{ type: "text", text: "The order shipped." }])]) await commitWrites(journal, [{ type: "entry", value: { ...entry, id: await journal.mintId(), conversationId: 1 } }], context);
+  await journal.close();
+  await first.store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Read.", costUsd: 0.01, endedAt: Date.now() });
+  await first.stop();
+
+  const { api, store } = await serve(t, { runner: false, data: first.data });
+  const refused = await api("GET", `/runs/${id}`);
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.headers.get("retry-after")], [503, "unavailable", "5"]);
+  assert.equal(JSON.stringify(refused.body).includes("shipped"), false);
+  // A repository scan made by such a run is not failed by it: it still reads running.
+  await store.settings.put("suggestions.scan.example/widgets", { repo: "example/widgets", run_id: id, agent_id: "reader", started_at: Date.now() });
+  const scans = await api("GET", "/suggestions");
+  assert.deepEqual([scans.status, scans.body.repositories?.[0]?.scan.status], [200, "running"], JSON.stringify(scans.body));
+  const again = await start(api);
+  assert.deepEqual([again.status < 300, again.body.run_id], [true, id], "the same run, never a refusal");
+  firstReadBudget.ms = budget;
+  const read = await api("GET", `/runs/${id}`);
+  assert.deepEqual([read.status, read.body.status, read.body.result?.final_answer], [200, "completed", "The order shipped."]);
+  // A message to a run whose typed text can't be counted now is answered, and written once.
+  firstReadBudget.ms = 0;
+  const other = (await api("POST", "/agents/reader/runs", { input: { content: `${randomBytes(4).toString("hex")} ${typed}` } })).body.run_id;
+  assert.equal((await api("GET", `/runs/${other}`)).status, 503);
+  const messages = (await store.commands(other, 0)).length;
+  const sent = await api("POST", `/runs/${other}/messages`, { content: "And the total?" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body).slice(0, 300));
+  assert.equal((await store.commands(other, 0)).length, messages + 1, "written once");
 });

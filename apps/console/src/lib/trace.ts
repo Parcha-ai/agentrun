@@ -93,10 +93,10 @@ export function stretches(usage: Pick<RunUsage, "computer_intervals" | "browser_
   const computers = (usage?.computer_intervals ?? []).map((c, i): Stretch => {
     const gpus = c.gpu && (c.gpu.count ?? 1) > 0 ? `${c.gpu.count ?? 1} ${c.gpu.type ?? ""} GPU`.replace("  ", " ") : null;
     const size = [c.cpus !== null ? `${c.cpus} vCPU` : null, c.memory_mb !== null ? `${(c.memory_mb / 1024).toLocaleString("en-US", { maximumFractionDigits: 1 })} GB` : null, gpus, c.disk_gb !== null ? `${c.disk_gb} GB disk` : null].filter((part) => part !== null);
-    return { key: `c:${i}:${c.provider_id}`, kind: "computer", name: `${c.provider} ${c.kind ?? "computer"}`, about: size.length ? size.join(" · ") : null, from: at(c.started_at), to: c.ended_at ? at(c.ended_at) : null, counted: c.booked_seconds, notes: [...(c.kept ? ["Kept while the run waited for a person"] : []), ...cut(c)] };
+    return { key: `c:${i}:${c.provider_id}`, kind: "computer", name: `${c.provider ?? "Unnamed"} ${c.kind ?? "computer"}`, about: size.length ? size.join(" · ") : null, from: at(c.started_at), to: c.ended_at ? at(c.ended_at) : null, counted: c.booked_seconds, notes: [...(c.kept ? ["Kept while the run waited for a person"] : []), ...cut(c)] };
   }).sort(byStart);
   const browsers = (usage?.browser_sessions ?? []).map((b, i): Stretch => ({
-    key: `b:${i}:${b.tag}`, kind: "browser", name: `${b.provider} browser`, about: b.provider_session_id, from: b.started_at ? at(b.started_at) : null, to: b.started_at && b.ended_at ? at(b.ended_at) : null, counted: b.charged_seconds,
+    key: `b:${i}:${b.tag}`, kind: "browser", name: `${b.provider ?? "Unnamed"} browser`, about: b.provider_session_id, from: b.started_at ? at(b.started_at) : null, to: b.started_at && b.ended_at ? at(b.ended_at) : null, counted: b.charged_seconds,
     notes: [...(b.release_reason ? [RELEASE_WORDS[b.release_reason] ?? b.release_reason] : []), ...cut(b)],
   })).sort(byStart);
   return { computers, browsers };

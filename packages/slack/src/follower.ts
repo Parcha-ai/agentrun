@@ -182,11 +182,13 @@ export class Followers {
       const view = await this.#link.run(run.runId, this.#stop.signal);
       const more = rest(action.streamed, action.answer, view.result?.final_answer);
       if (more) this.#push(run, more);
-      return this.#close(run);
+      await this.#close(run);
+      return view.text_not_ready && !action.streamed && !action.answer ? this.#unshown(run, view.text_not_ready.message) : undefined;
     }
     await this.#close(run);
     if (action.status === "cancelled") return this.#post(run, "The run was stopped.");
     const view = await this.#link.run(run.runId, this.#stop.signal);
+    if (view.text_not_ready) return this.#unshown(run, view.text_not_ready.message);
     const why = view.error?.message ? `: ${slackSafe(oneLine(view.error.message, 300))}` : ".";
     return this.#post(run, `The run failed${why} <${this.#link.consoleUrl(run.runId)}|Open it in the console>.`);
   }
@@ -241,6 +243,11 @@ export class Followers {
     await run.thread.post(text).catch((error: Error) => this.#log(`run ${run.runId}: posting to Slack failed: ${error.message}`));
   }
 
+  /** Words of the run's that can't be shown yet: `said`, and where they are read once they can. */
+  async #unshown(run: Followed, said: string): Promise<void> {
+    return this.#post(run, `${slackSafe(oneLine(said, 300))} <${this.#link.consoleUrl(run.runId)}|Open it in the console>.`);
+  }
+
   /** What the run waits on, posted once: a question to answer in the thread, or a card that opens the run in the console
    *  (an approval, its spend cap, a browser hand-over). */
   async #wait(run: Followed): Promise<void> {
@@ -259,6 +266,7 @@ export class Followers {
     const key = pending ? `${pending.kind}:${"id" in pending ? pending.id : "asked_at" in pending ? pending.asked_at : "at" in pending ? pending.at : ""}` : `stopped:${view.updated_at}`;
     if (run.shownWait === key) return;
     run.shownWait = key;
+    if (view.text_not_ready) return this.#unshown(run, view.text_not_ready.message);
     const open = Actions([LinkButton({ url: this.#link.consoleUrl(run.runId), label: "Open in console" })]);
     if (pending?.kind === "question") return this.#post(run, `*Question:* ${slackSafe(pending.question)}\nReply in this thread to answer.`);
     if (pending?.kind === "approval") {

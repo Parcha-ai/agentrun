@@ -56,14 +56,16 @@ test("a blocked count holds the values it found and the whole text: an answer th
   assert.ok(!answer.includes(key), "an answer quoting the found value alone has it cut");
 });
 
-test("a count past the scrub's time budget makes the run's cut not read in time: 503 to read again, the view withheld, nothing kept", async (t) => {
+test("a count past the scrub's time budget makes the run's cut not read in time: 503 to read again, on the run's own read too; a start's or a message's view is withheld; nothing kept", async (t) => {
   const { store } = await storeOn(t);
   const key = stripe();
   await startedRun(store, "run-busy", { message: `here is my password: Copper${randomBytes(3).toString("hex")}Lumen and STRIPE_KEY=${key}` });
   const restore = countWith(t, async () => { throw new ScrubOverBudget(); });
   await assert.rejects(runCutValues(deps([]), store, "run-busy"), (error) => error instanceof CutNotReadYet && error.status === 503 && error.headers["retry-after"] === "5" && error.body("r").error.retryable === true);
-  const read = await runViewOverStore(store, "run-busy", deps([]));
-  assert.equal(read.withheld, true, "the view is served, withheld");
+  // The run's own read says so: a run that ended would else read as ended with nothing to show.
+  await assert.rejects(runViewOverStore(store, "run-busy", deps([])), (error) => error instanceof CutNotReadYet && error.status === 503);
+  const read = await runViewOverStore(store, "run-busy", deps([]), false);
+  assert.equal(read.withheld, true, "a start or a message is answered, its view withheld");
   // A read guard (file reads, export) keeps it: 503 to read again, never withheld, which its route refuses as a sign-in's 403.
   await assert.rejects(withheldOverStore(store, "run-busy", deps([])), (error) => error instanceof CutNotReadYet && error.status === 503);
   restore();

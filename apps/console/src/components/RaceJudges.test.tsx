@@ -173,3 +173,31 @@ describe("RaceJudges", () => {
     expect(uploads).toHaveLength(8);
   });
 });
+
+describe("RaceJudges, words that can't be shown yet", () => {
+  const lanes = [1, 2].map((n) => run(`r${n}`, { race: "bench", lane: String(n), harness: `h${n}`, model: `m${n}` }));
+  const text_not_ready = { retry_after_ms: 5000, message: "The run finished. Its answer can't be shown yet." };
+  const show = async (v2: unknown, judges: Run[]) => {
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RaceJudges, { v2: v2 as never, label: "bench", lanes: lanes.map(listed), judges, harnesses: [], now: Date.now(), onStarted: () => {} })));
+    await settle();
+    return host;
+  };
+
+  it("starts no judge over a lane whose answer can't be shown", async () => {
+    const { v2, started, whole } = server(lanes);
+    whole.set("r1", { ...lanes[0]!, result: null, text_not_ready } as Run);
+    const host = await show(v2, []);
+    expect(started).toHaveLength(0);
+    expect(host.textContent).toContain("A lane's answer can't be shown yet. Try again in a minute.");
+  });
+
+  it("says a judge's own result can't be shown yet", async () => {
+    const { v2, whole } = server(lanes);
+    const judge = run("q", { race: "bench", role: QUICK_JUDGE }, { result: null, text_not_ready } as Partial<Run>);
+    whole.set("q", judge);
+    const host = await show(v2, [listed(judge)]);
+    expect(host.querySelector("[data-quick-judge]")?.textContent).toContain(text_not_ready.message);
+  });
+});
