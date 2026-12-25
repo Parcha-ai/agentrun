@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
 import { startModelProxy } from "@parcha/agentrun-kernel/host";
 import { codexPolicy } from "@parcha/agentrun-harness-codex";
+import { endsWith } from "./fixtures/endings.mjs";
 
 const codexAttachModule = await import("../dist/runner/codex-attach.js");
 const { attachPolicy, codexPaneSetup, runnerCodex, startCodexAttach, SUBAGENT_DEPTH_REFUSED } = codexAttachModule;
@@ -32,7 +33,7 @@ const sse = (item) => [{ type: "response.created", response: { id: "r" } }, { ty
 async function chain(t, binary, { model, maxDepth, namespace, codexDepth, argv = ["exec", "--skip-git-repo-check", "Use a helper to say hi."], repo = false }) {
   const MODEL = model;
   const home = mkdtempSync(join(tmpdir(), "codex-depth-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(home, { recursive: true, force: true }));
   const setup = codexPaneSetup({ model: { model: MODEL }, effort: "low", subagents: { enabled: true, maxDepth, maxThreads: 6 } }, codexPolicy);
   const refused = [];
   const seen = [];
@@ -63,7 +64,7 @@ async function chain(t, binary, { model, maxDepth, namespace, codexDepth, argv =
       return new Response(sse({ type: "message", id: "m", role: "assistant", content: [{ type: "output_text", text: "done" }] }), { status: 200, headers: { "content-type": "text/event-stream" } });
     },
   }, KEY);
-  t.after(() => proxy.close());
+  endsWith(t, () => proxy.close());
   const config = setup.config(proxy.url, "AGENTRUN_SESSION_MODEL_KEY").replace(/^max_depth = \d+$/m, (line) => (codexDepth === undefined ? line : `max_depth = ${codexDepth}`));
   assert.match(config, /max_concurrent_threads_per_session = 6/);
   writeFileSync(join(home, "config.toml"), config);
@@ -199,7 +200,7 @@ const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.
  *  to its pane's home, read as Codex reads it. The attach runs the stand-in app-server under the stand-in jail. */
 async function writtenAgents(t, subagents) {
   const root = mkdtempSync(join(tmpdir(), "codex-attach-agents-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(root, { recursive: true, force: true }));
   const session = await startCodexAttach({
     runId: "run-agents",
     home: join(root, "home"),
@@ -215,7 +216,7 @@ async function writtenAgents(t, subagents) {
     hand: { put: async () => true, drop: async () => {} },
     ...(subagents ? { subagents } : {}),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   // smol-toml makes its tables without a prototype: spread into a plain object, every key kept, to compare strictly.
   return { ...parseToml(readFileSync(join(root, "home", "config.toml"), "utf8")).agents };
 }
