@@ -95,6 +95,9 @@ const PROGRAMS = {
 };
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
 
+const origin = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+const EVENTS = { "a conversation's event": { origin }, "a trigger's event": { origin, answers: false } };
+
 async function row(t, harness, options) {
   const seen = await play(t, harness, options);
   t.diagnostic(`${harness} ${JSON.stringify({ ...options, ...seen })}`);
@@ -107,8 +110,10 @@ async function row(t, harness, options) {
  *  in flight alone (`expect_mode` steer), so it never opens the run again. `second`: another message waits behind it.
  *  `atTaken`: the Stop comes the moment the row says taken, before the request that holds the message. `lost`: no Stop,
  *  the runner is lost instead and the next one goes on. `failed`: no Stop, the model refuses the turn's request while the
- *  message waits behind it. `capped`: the message is too long for what the run's cap leaves. */
-async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false, failed = false, capped = false }) {
+ *  message waits behind it. `capped`: the message is too long for what the run's cap leaves.
+ *  `event`: a trigger's, not a person's: one that goes on with the run's conversation, or one that answers nothing.
+ *  `samePass`: the Stop is written right behind it, for the runner to read both at once. */
+async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false, failed = false, capped = false, event, samePass = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
   const opened = await stores({ runners: 2 });
   const { server } = opened;
@@ -136,11 +141,12 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   const requests = (n) => until(async () => ((last = await state()), llm.seen.length >= n), () => `request ${n}: ${last}`);
   const settled = async (since = 0) => until(async () => { const now = await server.runs.get(RUN); last = await state(); return now.runner === null && ((capped && now.state === "parked") || (["ended", "failed", "stopped"].includes(now.state) && (now.endedAt ?? 0) > since)) && now; }, () => `the run settles: ${last}`);
   await requests(1);
-  const waiting = await server.command(RUN, { kind: "steer", body: { text: capped ? `${WORDS} ${"x".repeat(300_000)}` : WORDS, message_id: "m-waiting", ...(alone ? { reopens: false } : {}) } });
+  const waiting = await server.command(RUN, { kind: "steer", body: { text: capped ? `${WORDS} ${"x".repeat(300_000)}` : WORDS, message_id: "m-waiting", ...(alone ? { reopens: false } : {}), ...EVENTS[event] } });
+  if (samePass) await sendCommand(server, RUN, { kind });
   if (second) await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", ...(alone ? { reopens: false } : {}) } });
   await server.flush?.();
   // The runner has read the row, and the program has it where it takes one mid-turn (the capped row's long one takes longer).
-  await new Promise((resolve) => setTimeout(resolve, capped ? 7_000 : 2_000));
+  if (!samePass) await new Promise((resolve) => setTimeout(resolve, capped ? 7_000 : 2_000));
   // What the run's own figures count: the requests booked with a usage, and those cut before one.
   const booked = async () => (({ requests = 0, unmetered = 0 } = {}) => ({ requests, unmetered }))((await server.runs.get(RUN)).metrics ?? undefined);
   const isTaken = async () => (await server.commands(RUN, 0)).find((one) => one.id === waiting.id).takenAt !== null;
@@ -183,10 +189,10 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     return { end: end.state, summary: end.summary, states: states.map((one) => one.split(" ")[0]), claims, booked: await booked(), sent: llm.seen.length, takenBefore, taken: await isTaken(), withIt: llm.seen.filter((text) => text.includes(WORDS)).length, inLastRequest: llm.seen.at(-1).split(WORDS).length - 1, refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
   }
   const before = llm.seen.length;
-  assert.equal((await server.runs.get(RUN)).state, "running", `the turn is still open at the Stop, after ${before} requests`);
+  if (!samePass) assert.equal((await server.runs.get(RUN)).state, "running", `the turn is still open at the Stop, after ${before} requests`);
   const hadIt = llm.seen.some((text) => text.includes(WORDS));
   const rowAtStop = (await server.commands(RUN, 0)).find((one) => one.id === waiting.id);
-  await sendCommand(server, RUN, { kind });
+  if (!samePass) await sendCommand(server, RUN, { kind });
   await server.flush?.();
   await settled();
   llm.answerAll();
@@ -338,6 +344,21 @@ for (const harness of Object.keys(PROGRAMS)) for (const handed of [false, true])
     assert.equal(seen.inNextRequest + seen.refused.length, 1, `once in the next request, or named as refused: ${JSON.stringify(seen)}`);
   });
 }
+
+// Whoever wrote it, and whether the runner read it before the Stop or with it.
+for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: what waits at a Stop`, { concurrency: 4 }, () => {
+  for (const event of [undefined, ...Object.keys(EVENTS)]) for (const samePass of [false, true]) for (const alone of [false, true]) {
+    if (!event && !samePass) continue;
+    test(`${event ?? "a message"} ${samePass ? "read together with" : "waiting at"} the Stop${alone ? ", sent for that turn alone, is named" : " is asked once"}`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed: false, alone, event, samePass });
+      assert.deepEqual([seen.end, seen.hadIt, seen.last, seen.inNextRequest, seen.byItself, seen.refused.length], ["ended", false, true, alone ? 0 : 1, alone ? 0 : 1, alone ? 1 : 0], JSON.stringify(seen));
+    });
+  }
+  for (const event of Object.keys(EVENTS)) for (const samePass of [false, true]) test(`${event} ${samePass ? "read together with" : "waiting at"} a cancel is named`, { timeout: 180_000 }, async (t) => {
+    const seen = await row(t, harness, { handed: false, alone: false, kind: "cancel", event, samePass });
+    assert.deepEqual([seen.end, seen.hadIt, seen.byItself, seen.refused.length], ["stopped", false, 0, 1], JSON.stringify(seen));
+  });
+});
 
 // A cancel ends the run for good, so there is no next request: a message the model never had is named.
 for (const harness of Object.keys(PROGRAMS)) {
