@@ -44,12 +44,20 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /** What the tools have shown of each computer's processes: `armed` while a start says one may still run (the runner looks
  *  only then), `starts` how many there were (a look that a start came in during keeps it armed), `quiet` since when none
- *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model,
+ *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model (for this process's
+ *  looks: the answer's `endsRead` says the same to the run's record),
  *  `listeners` who looks, each with whether the run now stays open to tell an end. */
 const watched = new WeakMap<Processes, { armed: boolean; starts: number; quiet?: number; read: Set<string>; alive: { id: string; command: string }[]; listeners: Map<() => void, () => string | undefined> }>();
 const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, starts: 0, read: new Set(), alive: [], listeners: new Map() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
+
+/** An answer says these processes ended: their keys, kept as read. */
+function noteRead(processes: Processes, ended: readonly ProcessInfo[]): string[] {
+  const keys = ended.map(keyOf);
+  for (const key of keys) watchOf(processes).read.add(key);
+  return keys;
+}
 
 type State = { state: "running" } | { state: "exited"; exit_code: number | null; signal?: string };
 
@@ -239,8 +247,8 @@ const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnsw
     : `Output bytes ${n(at)} to ${n(next)} of ${n(size)}${more ? `; call again with offset ${next} for the next part` : state.state === "running" ? `, all of it so far; call again with offset ${next} for what comes next` : ", the end"}.`;
   const cap = capped ? ` ${LOG_CAPPED}` : "";
   const text = new TextDecoder().decode(bytes);
-  if (state.state !== "running") watchOf(processes).read.add(keyOf(info));
-  return { text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
+  const endsRead = state.state === "running" ? [] : noteRead(processes, [info]);
+  return { endsRead, text: `Background process ${id} ${stateWords(state)}. ${where}${cap}${text ? `\n\n${text}` : ""}`, details: { id, ...state, offset: at, next_offset: next, size, ...(capped ? { capped } : {}) } };
 };
 
 /** Each terminal process's state of its line: whether input written so far ends in a partial line. */
@@ -292,16 +300,16 @@ const bashSignal = async (processes: Processes, args: unknown): Promise<ToolAnsw
   }
   const after = await settled(processes, info.handle, SIGNAL_WAIT_MS).catch((error: unknown) => Promise.reject(unanswered(error)));
   const state = after ? stateOf(after) : ({ state: "running" } as State);
-  if (state.state !== "running") watchOf(processes).read.add(keyOf(info));
+  const endsRead = state.state === "running" ? [] : noteRead(processes, [info]);
   changed(processes);
-  return { text: `Sent ${signal} to background process ${id}${note ? ` (${note})` : ""}: it ${stateWords(state)}.${state.state === "running" ? " Send KILL to end it at once." : ""}`, details: { id, signal, ...state } };
+  return { endsRead, text: `Sent ${signal} to background process ${id}${note ? ` (${note})` : ""}: it ${stateWords(state)}.${state.state === "running" ? " Send KILL to end it at once." : ""}`, details: { id, signal, ...state } };
 };
 
 const bashList = async (processes: Processes): Promise<ToolAnswer> => {
   const all = [...(await backgrounds(processes))].sort((a, b) => Number(idIn(b)) - Number(idIn(a)));
   const shown = [...all.filter((info) => info.running), ...all.filter((info) => !info.running)].slice(0, BACKGROUND_LIST_MAX);
   if (shown.length === 0) return { text: "No background processes in this run's box: bash_background starts one.", details: { processes: [] } };
-  for (const info of shown) if (!info.running) watchOf(processes).read.add(keyOf(info));
+  const endsRead = noteRead(processes, shown.filter((info) => !info.running));
   const sizes = await Promise.all(shown.map((info) => logSize(processes, info)));
   const listed = shown.map((info, i) => ({
     id: idIn(info),
@@ -314,7 +322,7 @@ const bashList = async (processes: Processes): Promise<ToolAnswer> => {
   const running = all.filter((info) => info.running).length;
   const lines = listed.map((p) => `${p.id}: ${stateWords(p)}; ${n(p.size)} bytes of output; started ${p.started}; ${JSON.stringify(p.command.replace(/\s+/g, " ").slice(0, 120))}${p.tty ? " (tty)" : ""}`);
   const left = all.length - shown.length;
-  return { text: `${running} of at most ${BACKGROUND_MAX} running.\n${lines.join("\n")}${left > 0 ? `\n(and ${left} older ones that ended)` : ""}`, details: { running, processes: listed } };
+  return { endsRead, text: `${running} of at most ${BACKGROUND_MAX} running.\n${lines.join("\n")}${left > 0 ? `\n(and ${left} older ones that ended)` : ""}`, details: { running, processes: listed } };
 };
 
 /** A background tool's run: refused in words where the run has no computer's processes. */

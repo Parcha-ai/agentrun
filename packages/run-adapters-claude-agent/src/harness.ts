@@ -712,8 +712,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
         const bridged = (name: string) => name.startsWith(`mcp__${MCP_SERVER}__`);
-        const server = await toolServer(MCP_SERVER, bridge.tools, async (name, args, callId) => {
+        const server = await toolServer(MCP_SERVER, bridge.tools, async (name, args, callId, cancelled) => {
           if (typeof callId !== 'string') return errorResult(`${name} was not run: the call carries no tool_use id`);
+          // The CLI no longer waits for this answer: the call runs and is booked as ever, and the host is told its model lacks it.
+          const lost = () => ctx.live({ type: 'answer_lost', callId });
+          if (cancelled.aborted) lost();
+          else cancelled.addEventListener('abort', lost, { once: true });
           let who: Talk;
           try {
             who = (await children?.caller(callId)) ?? main;

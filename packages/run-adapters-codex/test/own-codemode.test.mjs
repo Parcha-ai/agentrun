@@ -30,6 +30,12 @@ const spec = (tier) => ({ key: 'step:own', label: 'own', system: [], tools: [], 
 /** A stand-in for the binary, so the unit tests construct the adapter without Codex: they start no session. */
 const standIn = { command: process.execPath };
 
+test("a call a script made answers the script, not the model: the adapter says so by the id Codex gives it", () => {
+  const adapter = codexAdapter({ model: 'gpt-6-luna', provider, sessionsDir: ROOT, standIn });
+  assert.equal(adapter.answersScript('exec-0b9c6a1e-6d55-4f57-9a53-0f4f0a2d7c11'), true);
+  assert.equal(adapter.answersScript('call_abc123'), false);
+});
+
 test('Codex runs its own code mode only for a model its catalog marks code-mode only: a model it lists as classic, or does not list, is not', () => {
   for (const [model, own] of [
     ['gpt-6-luna', true],

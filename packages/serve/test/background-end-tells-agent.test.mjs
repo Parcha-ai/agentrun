@@ -19,6 +19,7 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { boundTools } from "./background-tools-support.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -69,7 +70,7 @@ const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 /** A CLI session that is idle between turns (or has its first turn open, `open`), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false }) {
+async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }) }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -82,9 +83,13 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   const state = { lists: [], sends: [], steers: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
   const adapter = real ? { ...real, open: async (...given) => (state.session = await real.open(...given)) } : {
     id: "held-cli", check: () => [],
-    async open(_spec, io) {
+    // As Codex says of a call its script made: the answer goes to the script.
+    answersScript: (callId) => callId.startsWith("script-"),
+    async open(spec, io) {
       state.io = io;
-      let phase = "new";
+      state.tools = spec.tools;
+      // `resumes`: the CLI's own session holds a turn the lost runner left open.
+      let phase = resumes ? "open_turn" : "new";
       let turn;
       const answer = (text) => {
         io.onEvent({ type: "text", delta: text });
@@ -96,10 +101,13 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           state.sends.push({ text, how });
           // The first turn stays open until the test finishes it; a later one answers at once.
           turn = new Promise((resolve) => {
-            const done = async () => (cap && (await pricedTurn(io.models)), answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
+            const done = async () => (cap && (await pricedTurn(io.models).catch(() => {})), answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
             if (open && state.sends.length === 1) {
               state.finish = done;
               // A person's Esc: the turn ends interrupted, its session left as it is.
+              state.fail = () => (io.onEvent({ type: "turn_end", status: "failed" }), (phase = "idle"), resolve({ status: "failed", error: "the model call failed" }));
+              // The model's output limit cut the turn, which ends completed.
+              state.cut = () => (io.onEvent({ type: "turn_end", status: "completed", stopReason: "length" }), (phase = "idle"), resolve({ status: "completed" }));
               state.esc = () => (io.onEvent({ type: "turn_end", status: "interrupted" }), (phase = "open_turn"), resolve({ status: "interrupted" }));
             }
             else queueMicrotask(done);
@@ -124,13 +132,13 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
   };
   const loop = createAdapterLoop(() => ({
     adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
-    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    session: { key: "root", label: "root", system: [], tools, context: "fresh" },
     runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? PRICED : undefined) },
     // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run;
     // in a `later` claim, whose front no terminal has joined, only one whose end was promised.
     attached: { tasks: (list) => state.lists.push(list), held: () => (nobody ? state.held && (!later || state.promised === true) && backgroundWatched(box.hands) : state.held), used: () => {}, promised: () => (state.promised = true) },
     hands: box.hands, backgroundLookMs: LOOK_MS, ...(steers === "landing in the hold" ? { stopSettleMs: 50 } : {}),
-    endPatch: async () => ({ costUsd: 0, metrics: {} }),
+    endPatch,
   }), { now: () => clock.now })({
     journal: () => journal, signal: lost.signal, delivered: Promise.resolve(),
     flush: () => store.flush(), redact: heldRedactor(redact),
@@ -227,6 +235,294 @@ test("an end the model already read (bash_output) is not told", { timeout: 30_00
   await until(() => run.sends.length === 2, "the second end");
   assert.doesNotMatch(run.sends[1].text, /Background process 1 /);
   await run.release();
+});
+
+test("the ends a tool's answer gave are read from pi's result entry and from a CLI's turn end, never from a call's end", () => {
+  const entries = [
+    { kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "p", toolName: "bash_output", content: [], details: { backgroundEndsRead: ["1@5"] } }] },
+    { kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "q", toolName: "bash_output", content: [] }] },
+    { kind: KINDS.turnEnd, data: { status: "completed", endsRead: ["2@6"] } },
+    { kind: KINDS.turnEnd, data: { status: "completed" } },
+    { kind: KINDS.callEnd, data: { callId: "c", status: "done", output: "it ended" } },
+  ];
+  assert.deepEqual([...backgroundIn(entries).told].sort(), ["1@5", "2@6"]);
+});
+
+/** The runner is lost. One lost with its turn open never settles, so it is waited for only so long. */
+const lose = async (run) => (run.lost.abort(), Promise.race([run.ended.catch(() => undefined), quiet()]));
+
+/** A first claim whose model starts a command and then does `during` in that turn, its runner lost once the turn is over;
+ *  `after` happens with no runner; then a later claim, with its own view of the box. */
+async function claimedAgain(t, { during, after, tools = boundTools, turn = "finish" }) {
+  const box = computer();
+  const signal = async (handle) => (box.end(handle.slice(1), 143), {});
+  box.hands.processes.signal = signal;
+  const first = await scenario(t, { box, open: true, tools: tools(box) });
+  await until(() => first.sends.length === 1, "the job's turn");
+  let calls = 0;
+  const call = (name, args, script, { callId = `call-${++calls}`, signal: own = first.io.signal } = {}) => {
+    if (script) first.io.ownCalls.nestedIn(callId, script);
+    return first.tools.find((one) => one.name === name).call(args, { callId, signal: own });
+  };
+  await call("bash_background", { command: "bash suite.sh" });
+  await during({ box, call, own: first.io.ownCalls, io: first.io });
+  // How the turn ends before the runner is lost; "none": the runner is lost with the turn still open.
+  if (turn !== "none") await first[turn]();
+  await quiet();
+  assert.equal(first.sends.length, 1, "the claim that made the calls tells nothing");
+  await lose(first);
+  after?.(box);
+  first.clock.now += 120_000;
+  const later = { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } };
+  const lists = box.lists;
+  const second = await scenario(t, { box: later, on: first });
+  await until(() => second.sends.length >= 1 && box.lists > lists, "the later claim's look");
+  await quiet();
+  const texts = second.sends.map((one) => one.text).filter((text) => /^Background process/.test(text));
+  await second.release();
+  return { box, texts, told: await second.told() };
+}
+const endedAsCalled = (box) => (name) => name !== "bash_background" && box.end("1", 1, "failed\n");
+
+for (const [tool, args] of [["bash_output", { id: "1" }], ["bash_list", {}], ["bash_signal", { id: "1", signal: "TERM" }]]) {
+  test(`an end the model read with ${tool} is not told by a later claim`, { timeout: 30_000 }, async (t) => {
+    const { texts, told } = await claimedAgain(t, {
+      during: async ({ box, call }) => {
+        if (tool !== "bash_signal") box.beforeCall = endedAsCalled(box);
+        assert.match((await call(tool, args)).text, /ended by signal TERM|exited with code 1/);
+      },
+    });
+    assert.deepEqual(texts, []);
+    assert.deepEqual(told, []);
+  });
+}
+
+const readIt = async ({ box, call }) => {
+  box.beforeCall = endedAsCalled(box);
+  assert.match((await call("bash_output", { id: "1" })).text, /exited with code 1/);
+};
+
+for (const [how, turn] of [["the runner was lost before its turn ended", "none"], ["the turn was stopped", "esc"]]) {
+  test(`an end read in a turn is told by a later claim when ${how}`, { timeout: 30_000 }, async (t) => {
+    const { told } = await claimedAgain(t, { during: readIt, turn });
+    assert.equal(told.length, 1);
+  });
+}
+
+test("an end read in a turn that failed is not on the record as read", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true, tools: boundTools(box) });
+  await until(() => first.sends.length === 1, "the job's turn");
+  const call = (name, args, callId) => first.tools.find((one) => one.name === name).call(args, { callId, signal: first.io.signal });
+  await call("bash_background", { command: "bash suite.sh" }, "call-1");
+  box.beforeCall = endedAsCalled(box);
+  await call("bash_output", { id: "1" }, "call-2");
+  first.fail();
+  await first.ended;
+  const entries = await first.entries();
+  assert.equal(entries.findLast((entry) => entry.kind === KINDS.turnEnd).data.status, "failed");
+  assert.deepEqual([...backgroundIn(entries).told], []);
+});
+
+test("an end read in a turn that failed, its runner lost before the run ended: a later claim tells it once", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  let ending;
+  // The run's end waits here, so the runner can be lost between the turn's end and the run's.
+  const first = await scenario(t, { box, open: true, tools: boundTools(box), endPatch: () => (ending = true, new Promise(() => {})) });
+  await until(() => first.sends.length === 1, "the job's turn");
+  const call = (name, args, callId) => first.tools.find((one) => one.name === name).call(args, { callId, signal: first.io.signal });
+  await call("bash_background", { command: "bash suite.sh" }, "call-1");
+  box.beforeCall = endedAsCalled(box);
+  await call("bash_output", { id: "1" }, "call-2");
+  first.fail();
+  await until(() => ending, "the run's end begun");
+  await lose(first);
+  first.clock.now += 120_000;
+  const lists = box.lists;
+  const second = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on: first, resumes: true });
+  await until(() => second.sends.length >= 1 && box.lists > lists, "the later claim's look");
+  await quiet();
+  assert.equal((await second.entries()).find((entry) => entry.kind === KINDS.turnEnd).data.status, "failed");
+  assert.equal((await second.told()).length, 1);
+  await second.release();
+});
+
+test("an answer whose caller had gone before the turn ended: the end is told", { timeout: 30_000 }, async (t) => {
+  const { told } = await claimedAgain(t, {
+    during: async ({ box, call }) => {
+      const gone = new AbortController();
+      box.beforeCall = endedAsCalled(box);
+      await call("bash_output", { id: "1" }, undefined, { signal: gone.signal });
+      gone.abort();
+    },
+  });
+  assert.equal(told.length, 1);
+});
+
+test("a tool's own nested call read the end, not the model: it is told", { timeout: 30_000 }, async (t) => {
+  const { told } = await claimedAgain(t, {
+    during: async ({ box, call }) => {
+      box.beforeCall = endedAsCalled(box);
+      await call("bash_output", { id: "1" }, undefined, { callId: "outer/1" });
+    },
+  });
+  assert.equal(told.length, 1);
+});
+
+test("a later claim that recovers the open turn and completes it writes nothing of the lost runner's reads: the end is told once in all", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true, tools: boundTools(box) });
+  await until(() => first.sends.length === 1, "the job's turn");
+  const call = (name, args, callId) => first.tools.find((one) => one.name === name).call(args, { callId, signal: first.io.signal });
+  await call("bash_background", { command: "bash suite.sh" }, "call-1");
+  box.beforeCall = endedAsCalled(box);
+  await call("bash_output", { id: "1" }, "call-2");
+  await lose(first);
+  const claimed = async (on, resumes) => {
+    first.clock.now += 120_000;
+    const lists = box.lists;
+    const next = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on, resumes });
+    await until(() => next.sends.length >= 1 && box.lists > lists, "the claim's look");
+    await quiet();
+    await lose(next);
+    return next;
+  };
+  const second = await claimed(first, true);
+  assert.equal(second.sends[0].again, true, "the open turn was recovered");
+  const third = await claimed(second, false);
+  assert.equal((await third.told()).length, 1);
+  const ends = (await third.entries()).filter((entry) => entry.kind === KINDS.turnEnd);
+  assert.deepEqual(ends.map((entry) => entry.data.endsRead).filter(Boolean), []);
+});
+
+// Codex's code mode: the model calls every tool from a script, and reads only what the script printed, which Codex may cut.
+for (const [says, callId, parent] of [["its adapter says is a script's", "script-1", undefined], ["names the script's call as its parent", "call-9", "exec-1"]]) {
+  test(`an end read by a call that ${says} is told by a later claim, though the script printed it whole`, { timeout: 30_000 }, async (t) => {
+    const { told } = await claimedAgain(t, {
+      during: async ({ box, call, own }) => {
+        if (parent) await own.opened(parent, "exec", { script: "await tools.bash_output({ id: '1' })" });
+        box.beforeCall = endedAsCalled(box);
+        const { text } = await call("bash_output", { id: "1" }, parent, { callId });
+        if (parent) await own.ended(parent, `Script completed\nOutput:\n${text}`, false);
+      },
+    });
+    assert.equal(told.length, 1);
+  });
+}
+
+for (const [how, during] of [
+  ["the harness was started again in the turn", async ({ box, call, io }) => (await readIt({ box, call }), io.answerLost())],
+  ["the harness was started again while the call ran", async ({ box, call, io }) => {
+    box.beforeCall = (name) => name !== "bash_background" && (box.end("1", 1, "failed\n"), io.answerLost());
+    await call("bash_output", { id: "1" });
+  }],
+  ["the harness gave up waiting for the answer", async ({ box, call, io }) => {
+    box.beforeCall = endedAsCalled(box);
+    await call("bash_output", { id: "1" }, undefined, { callId: "given-up" });
+    io.answerLost("given-up");
+  }],
+]) {
+  test(`an end read in a turn is told by a later claim when ${how}`, { timeout: 30_000 }, async (t) => {
+    const { told } = await claimedAgain(t, { during });
+    assert.equal(told.length, 1);
+  });
+}
+
+test("an end read after the harness was started again is not told by a later claim", { timeout: 30_000 }, async (t) => {
+  const { told } = await claimedAgain(t, { during: async ({ box, call, io }) => (io.answerLost(), readIt({ box, call })) });
+  assert.deepEqual(told, []);
+});
+
+test("an answer the harness was handed cut: the end is told", { timeout: 30_000 }, async (t) => {
+  const { told } = await claimedAgain(t, {
+    during: async ({ box, call, io }) => {
+      box.beforeCall = endedAsCalled(box);
+      await call("bash_output", { id: "1" }, undefined, { callId: "cut-1" });
+      io.onEvent({ type: "tool_end", callId: "cut-1", name: "bash_output", isError: false, result: "[not shown]", truncated: true });
+    },
+  });
+  assert.equal(told.length, 1);
+});
+
+/** A first turn that reads the end and then does `end`; the turn's end on the record. */
+async function turnEndAfterRead(t, { cap, tools = [], end }) {
+  const box = computer();
+  const first = await scenario(t, { box, open: true, cap, tools: [...boundTools(box), ...tools] });
+  await until(() => first.sends.length === 1, "the job's turn");
+  const call = (name, args, callId) => first.tools.find((one) => one.name === name).call(args, { callId, signal: first.io.signal });
+  await call("bash_background", { command: "bash suite.sh" }, "call-1");
+  box.beforeCall = endedAsCalled(box);
+  await call("bash_output", { id: "1" }, "call-2");
+  const written = [];
+  const watch = setInterval(() => first.entries().then((entries) => written.splice(0, written.length, ...entries), () => {}), 10);
+  t.after(() => clearInterval(watch));
+  await end({ first, call });
+  // The turn's end as it was written: a run that parks on it closes its record.
+  await until(() => written.some((entry) => entry.kind === KINDS.turnEnd), "the turn's end");
+  const found = written.find((entry) => entry.kind === KINDS.turnEnd).data;
+  await lose(first);
+  return found;
+}
+
+test("a turn that ends at a question to the person keeps no read: its model may not have been sent the answers", { timeout: 30_000 }, async (t) => {
+  const ask = { name: "ask_person", description: "ask_person", replay: "never", inputSchema: { type: "object" }, call: async () => ({ text: "Asked." }) };
+  const end = await turnEndAfterRead(t, { tools: [ask], end: async ({ first, call }) => (await call("ask_person", {}, "call-3"), first.finish()) });
+  assert.equal(end.status, "completed");
+  assert.equal(end.endsRead, undefined);
+});
+
+test("a turn whose request the run's cap refused keeps no read, though its harness ends it completed", { timeout: 30_000 }, async (t) => {
+  let cap = 100;
+  const end = await turnEndAfterRead(t, { cap: () => cap, end: async ({ first }) => ((cap = 0.000001), first.finish()) });
+  assert.equal(end.status, "completed");
+  assert.ok(end.stop, "the refusal is on the turn's end");
+  assert.equal(end.endsRead, undefined);
+});
+
+test("a turn the model's output limit cut, which ended completed, keeps no read", { timeout: 30_000 }, async (t) => {
+  const end = await turnEndAfterRead(t, { end: async ({ first }) => first.cut() });
+  assert.equal(end.status, "completed");
+  assert.equal(end.cut, "length");
+  assert.equal(end.endsRead, undefined);
+});
+
+test("a completed turn's end holds the read, in the one entry", { timeout: 30_000 }, async (t) => {
+  const end = await turnEndAfterRead(t, { end: async ({ first }) => first.finish() });
+  assert.equal(end.status, "completed");
+  assert.equal(end.endsRead.length, 1);
+});
+
+test("a command that ended after the model's last read is told by a later claim, once", { timeout: 30_000 }, async (t) => {
+  const { texts, told } = await claimedAgain(t, {
+    during: async ({ call }) => assert.match((await call("bash_output", { id: "1" })).text, /is running/),
+    after: (box) => box.end("1", 1, "failed\n"),
+  });
+  assert.equal(texts.length, 1);
+  assert.equal(told.length, 1);
+});
+
+test("an id given again to a new process: its end is told, though the old one's was read", { timeout: 30_000 }, async (t) => {
+  const { box, texts, told } = await claimedAgain(t, {
+    during: async ({ box, call }) => {
+      box.beforeCall = endedAsCalled(box);
+      await call("bash_output", { id: "1" });
+    },
+    // The box lost the run's files and gave the id to another process.
+    after: (box) => Object.assign(box.procs[0], { startedAt: box.procs[0].startedAt + 30_000 }),
+  });
+  assert.equal(texts.length, 1);
+  assert.deepEqual(told.map((entry) => entry.data.requestId), [backgroundRequest([`1@${box.procs[0].startedAt}`])]);
+});
+
+test("an answer that does not say which ends it gave leaves the end to be told", { timeout: 30_000 }, async (t) => {
+  const { texts } = await claimedAgain(t, {
+    during: async ({ box, call }) => {
+      box.beforeCall = endedAsCalled(box);
+      await call("bash_output", { id: "1" });
+    },
+    tools: (box) => boundTools(box).map((tool) => ({ ...tool, call: async (...given) => { const { endsRead, ...answer } = await tool.call(...given); return answer; } })),
+  });
+  assert.equal(texts.length, 1);
 });
 
 test("a turn in flight takes the text as a steer where its session steers, and none is sent as a turn", { timeout: 30_000 }, async (t) => {
