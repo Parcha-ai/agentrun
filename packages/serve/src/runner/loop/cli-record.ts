@@ -38,7 +38,7 @@ export interface CliRecord {
   input(text: string, origin: MessageOrigin, opens?: boolean): Promise<void>;
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
    *  before its model was sent an answer, so no background read of its is kept. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean): Promise<void>;
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
@@ -213,8 +213,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   const cutShort = new Set<string>();
   /** Of those, the ones the model was given whole: a call of its own, never a sub-agent's, a script's (one with a parent
    *  named) or a tool's nested call (`<callId>/<key>`), never one whose caller had gone or whose answer was cut. */
-  const readByModel = (calls: typeof answered): string[] => calls.flatMap(({ callId, ends: read, signal }) =>
-    !signal?.aborted && !cutShort.has(callId) && !callId.includes("/") && !parents.has(callId) && childOf(callId) === undefined ? read : []);
+  const readByModel = (calls: typeof answered): string[] => [...new Set(calls.flatMap(({ callId, ends: read, signal }) =>
+    !signal?.aborted && !cutShort.has(callId) && !callId.includes("/") && !parents.has(callId) && childOf(callId) === undefined ? read : []))];
   // The request ids of the follow-ups written (followUp): each is written once.
   const followUps = new Set<string>();
   // Each end-of-run turn's prompt the record wrote as it asked the turn, by its request id: a turn asked again (a later
@@ -456,12 +456,15 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       answered = [];
       cutShort.clear();
       stretch += 1;
+      // Given back once the turn's end holds them: the ends this turn read (none where it wrote no end).
+      let written: readonly string[] = [];
       return inTurn(async () => {
         if (turnsOpen === 0) return;
         const why = stop ? { stop } : { stop: null, ...(error === undefined ? {} : { error }) };
         await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why, ...(cut ? { cut: "length", ...cutSaid } : {}), ...(planLimit ? { planLimit } : {}), ...(endsRead.length ? { endsRead } : {}) } as unknown as JsonValue }), context);
         turnsOpen -= 1;
-      });
+        written = endsRead;
+      }).then(() => written);
     },
     answerLost(callId) {
       if (callId !== undefined) return void cutShort.add(callId);

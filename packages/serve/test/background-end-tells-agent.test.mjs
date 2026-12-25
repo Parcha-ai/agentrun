@@ -69,7 +69,7 @@ async function pricedTurn(models) {
 /** How long after its turn's end a first steer is placed, by `steers`. */
 const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 
-/** A CLI session that is idle between turns (or has its first turn open, `open`), and the run's loop over it, a client
+/** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
 async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }) }) {
@@ -101,10 +101,10 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
         get state() { return phase; },
         async send(text, how) {
           state.sends.push({ text, how });
-          // The first turn stays open until the test finishes it; a later one answers at once.
+          // An open turn stays so until the test finishes it; a later one answers at once.
           turn = new Promise((resolve) => {
             const done = async () => (cap && (await pricedTurn(io.models).catch(() => {})), answer("Answer."), (phase = "idle"), resolve({ status: "completed" }));
-            if (open && state.sends.length === 1) {
+            if (state.sends.length <= open) {
               state.finish = done;
               // A person's Esc: the turn ends interrupted, its session left as it is.
               state.fail = () => (io.onEvent({ type: "turn_end", status: "failed" }), (phase = "idle"), resolve({ status: "failed", error: "the model call failed" }));
@@ -639,6 +639,140 @@ test("a turn in flight on a session that cannot steer gets the text right after 
   await run.release();
 });
 
+/** A session that cannot steer, its turn open: the processes end, a look of the runner's takes them for the next turn, and
+ *  then the model reads some of them (`read`). */
+async function seenThenRead(t, { ids = ["1"], open = true, nobody = false } = {}) {
+  const box = computer();
+  for (const id of ids) box.start(id, `bash ${id}.sh`, "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open, nobody, tools: boundTools(box) });
+  await until(() => run.sends.length === 1, "the job's turn");
+  let calls = 0;
+  const read = async (id) => assert.match((await run.tools.find((one) => one.name === "bash_output").call({ id }, { callId: `call-${++calls}`, signal: run.io.signal })).text, /exited with code 1/);
+  const end = async () => {
+    const { lists } = box;
+    for (const id of ids) box.end(id, 1, "failed\n");
+    await until(() => box.lists >= lists + 2, "a look that saw the end");
+  };
+  return { box, run, read, end };
+}
+const turnsOver = async (run, count) => until(async () => (await run.entries()).filter((entry) => entry.kind === KINDS.turnEnd).length >= count, "the turn over");
+
+test("an end a look took during a turn, read later in it, is no next turn", { timeout: 30_000 }, async (t) => {
+  const { run, read, end } = await seenThenRead(t);
+  await end();
+  await read("1");
+  run.finish();
+  await turnsOver(run, 1);
+  await quiet(600);
+  assert.deepEqual([run.sends.length, (await run.told()).length], [1, 0]);
+  await run.release();
+});
+
+for (const [name, ids, turn] of [["read in a turn that then failed", ["1"], "fail"], ["read in a turn then stopped", ["1"], "esc"], ["read in a turn then cut at the output limit", ["1"], "cut"], ["one of two in one text read", ["1", "2"], "finish"]]) {
+  test(`an end a look took during a turn, ${name}, is told once as the next turn`, { timeout: 30_000 }, async (t) => {
+    const { run, read, end } = await seenThenRead(t, { ids });
+    await end();
+    await read("1");
+    run[turn]();
+    await until(() => run.sends.length === 2, "the text as the next turn");
+    await quiet(600);
+    for (const id of ids) assert.match(run.sends[1].text, new RegExp(`Background process ${id} ended`));
+    assert.deepEqual([run.sends.length, (await run.told()).length], [2, 1]);
+    await run.release();
+  });
+}
+
+test("a text behind a person's message, its ends read by the two turns, is dropped and the person's turn runs", { timeout: 30_000 }, async (t) => {
+  const { run, read, end } = await seenThenRead(t, { ids: ["1", "2"], open: 2 });
+  const body = { text: "and this", message_id: "m-1" };
+  const { id } = await run.store.command("run-1", { kind: "steer", body });
+  await run.loop.command({ id, kind: "steer", body });
+  await end();
+  await read("1");
+  run.finish();
+  await until(() => run.sends.length === 2, "the person's turn");
+  await read("2");
+  run.finish();
+  await turnsOver(run, 2);
+  await quiet(600);
+  assert.deepEqual([run.sends.length, run.sends[1].text, (await run.told()).length], [2, "and this", 0]);
+  await run.release();
+});
+
+test("a person's message behind a dropped text starts next, once", { timeout: 30_000 }, async (t) => {
+  const { run, read, end } = await seenThenRead(t, { open: 2 });
+  await end();
+  const body = { text: "and this", message_id: "m-1" };
+  const { id } = await run.store.command("run-1", { kind: "steer", body });
+  await run.loop.command({ id, kind: "steer", body });
+  await read("1");
+  run.finish();
+  await until(() => run.sends.length === 2, "the person's turn");
+  run.finish();
+  await turnsOver(run, 2);
+  await quiet(600);
+  assert.deepEqual([run.sends.length, run.sends[1].text, (await run.told()).length], [2, "and this", 0]);
+  await run.release();
+});
+
+test("with no terminal attached, a run whose only waiting text was dropped ends by itself after its one turn", { timeout: 30_000 }, async (t) => {
+  const { run, read, end } = await seenThenRead(t, { nobody: true });
+  await end();
+  await read("1");
+  run.finish();
+  await run.ended;
+  const turns = (await run.entries()).filter((entry) => entry.kind === KINDS.turnEnd);
+  assert.deepEqual([run.sends.length, turns.length, (await run.told()).length, (await run.store.runs.get("run-1")).state], [1, 1, 0, "ended"]);
+});
+
+test("with a terminal attached, a dropped text leaves the run in its idle hold, and a later claim does not bring it back", { timeout: 30_000 }, async (t) => {
+  const { box, run, read, end } = await seenThenRead(t);
+  await end();
+  await read("1");
+  run.finish();
+  await until(async () => (await run.entries()).some((entry) => entry.kind === HOLD_TURN), "the run held");
+  await quiet(600);
+  assert.deepEqual([run.sends.length, (await run.told()).length], [1, 0]);
+  await lose(run);
+  run.clock.now += 120_000;
+  const lists = box.lists;
+  const later = { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } };
+  armBackground(later.hands);
+  const second = await scenario(t, { box: later, on: run });
+  await until(() => box.lists > lists, "the later claim's look");
+  await quiet(600);
+  assert.deepEqual([second.sends.filter((one) => /^Background process/.test(one.text)).length, (await second.told()).length], [0, 0]);
+  await second.release();
+});
+
+test("an end two answers of one turn gave is on the turn's end once", { timeout: 30_000 }, async (t) => {
+  const end = await turnEndAfterRead(t, { end: async ({ first, call }) => (await call("bash_list", {}, "call-3"), first.finish()) });
+  assert.equal(end.endsRead.length, 1);
+});
+
+test("a look still at work when the turn that read its end is over places nothing", { timeout: 30_000 }, async (t) => {
+  const { box, run, read } = await seenThenRead(t);
+  // The look's own read of the log waits until the turn has ended.
+  const log = box.hands.processes.read;
+  let release;
+  let waiting;
+  box.hands.processes.read = async (...given) => {
+    if (!waiting) await (waiting = new Promise((resolve) => (release = resolve)));
+    return log(...given);
+  };
+  box.end("1", 1, "failed\n");
+  await until(() => release !== undefined, "the look reading the log");
+  await read("1");
+  run.finish();
+  await turnsOver(run, 1);
+  await quiet();
+  release();
+  await quiet(600);
+  assert.deepEqual([run.sends.length, (await run.told()).length], [1, 0]);
+  await run.release();
+});
+
 test("a run at its cap starts no turn for it, and the process stays untold", { timeout: 30_000 }, async (t) => {
   const box = computer();
   box.start("1", "bash suite.sh", "");
@@ -901,12 +1035,13 @@ test("the pinned Codex, idle, a terminal attached: a command that fails starts a
 // over, so a call's signal must not say "the caller had gone" after a turn that was answered well.
 const read = [{ call: "bash_background", args: { command: "bash suite.sh" } }, { call: "bash_output", args: { id: "1" } }];
 
-/** A first claim whose turn runs `script` on the fake agent, then a later claim. `held`: bash_output's answer waits for its
+/** A first claim whose turn runs `script` on the fake agent, then a later claim. `seen`: the process ends while the
+ *  agent sleeps, and a look of the runner's sees it before bash_output reads it. `held`: bash_output's answer waits for its
  *  call's signal. `act`: what happens to the turn once bash_output was reached. `ends`: the turn's failure ends the run, so
  *  the first runner is lost before the run's end is written. */
-async function throughAcp(t, { script, held = false, act, maxToolCalls = 50, ends: runEnds = false, told: expected }) {
+async function throughAcp(t, { script, seen = false, held = false, act, maxToolCalls = 50, ends: runEnds = false, told: expected }) {
   const box = computer();
-  box.beforeCall = (name) => name === "bash_output" && box.end("1", 1, "failed\n");
+  box.beforeCall = (name) => !seen && name === "bash_output" && box.end("1", 1, "failed\n");
   const dir = mkdtempSync(join(tmpdir(), "agentrun-acp-background-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { countFile, ...recipe } = fakeRecipe(dir, { script, tally: join(dir, "tally") }, { billing: { kind: "plan", maxTurns: 50, maxToolCalls } });
@@ -923,6 +1058,13 @@ async function throughAcp(t, { script, held = false, act, maxToolCalls = 50, end
   });
   const events = () => fakeEvents({ countFile });
   const first = await scenario(t, { box, real, tools, ...(runEnds ? { endPatch: () => new Promise(() => {}) } : {}) });
+  if (seen) {
+    await until(() => events().some((event) => event.type === "sleep"), "the agent asleep", 20_000);
+    const { lists } = box;
+    box.end("1", 1, "failed\n");
+    await until(() => box.lists >= lists + 2, "a look that saw the end");
+    assert.equal(signals.length, 0, "seen before the read");
+  }
   await until(() => signals.length === 1, "the model's read", 20_000);
   await act?.({ session: first.session, events });
   await until(async () => (await first.entries()).some((entry) => entry.kind === KINDS.turnEnd), "the turn over", 20_000);
@@ -950,6 +1092,11 @@ test("ACP: an end read in a turn answered well is told no more", { timeout: 60_0
   const { ends, aborted } = await throughAcp(t, { script: [...read, { say: "Done." }], told: 0 });
   assert.deepEqual(ends.map((end) => [end.status, end.endsRead?.length]), [["completed", 1]]);
   assert.equal(aborted, false);
+});
+
+test("ACP: an end a look saw during the turn, then read in it, is no next turn", { timeout: 60_000 }, async (t) => {
+  const { ends } = await throughAcp(t, { script: [read[0], { sleep: 2_000 }, read[1], { say: "Done." }], seen: true, told: 0 });
+  assert.deepEqual(ends.map((end) => [end.status, end.endsRead?.length]), [["completed", 1]]);
 });
 
 test("ACP: an end read by a call whose MCP request the agent dropped is told once", { timeout: 60_000 }, async (t) => {

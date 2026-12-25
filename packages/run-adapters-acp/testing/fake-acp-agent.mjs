@@ -499,6 +499,11 @@ async function takeTurn(client, session, prompt, signal) {
       process.stdout.end(() => setTimeout(() => process.stderr.write(`${s.lastWords}\n`, () => process.exit(1)), s.afterMs ?? 300));
       await new Promise(() => {});
     }
+    if ("sleep" in s) {
+      said({ type: "sleep" });
+      await new Promise((resolve) => setTimeout(resolve, s.sleep));
+      continue;
+    }
     if ("hang" in s) {
       // {once}: the step hangs the first time it is reached; a turn that takes it again (after a resume) goes past it.
       if (s.once && tally(step - 1) > 0) continue;
