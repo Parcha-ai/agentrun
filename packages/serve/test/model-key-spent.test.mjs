@@ -389,6 +389,46 @@ test("a person's stop holds on a run that waits on its key: no event starts it, 
   assert.ok(done.cost.usd > 0 && done.cost.usd < 0.0001, JSON.stringify(done.cost));
 });
 
+/** A seam that stops the run once it is armed, between an event's read of the run and the event's write. */
+function stopBetween() {
+  let stop;
+  return { arm: (value) => (stop = value), beforeSubmit: async () => {
+    const run = stop;
+    stop = undefined;
+    if (run) assert.deepEqual((await run.api("POST", `/runs/${run.runId}/stop`, {})).body.stopped, true);
+  } };
+}
+
+test("a stop written between a host event's read and its write refuses the event in words; a message with a new key goes on once", { timeout: 200_000 }, async (t) => {
+  const seam = stopBetween();
+  const at = await conversationRun(t, { server: { beforeSubmit: seam.beforeSubmit } });
+  assert.equal((await at.event(at, "Second.")).status, "sent");
+  const before = await at.written();
+  seam.arm(at);
+  const refused = await at.deliver(KEY_TWO);
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "not_continuable", STOPPED_EVENT], JSON.stringify(refused.body));
+  const run = (await at.api("GET", `/runs/${at.runId}`)).body;
+  assert.deepEqual([run.status, run.pending?.kind, await at.written(), at.posts().length], ["input_required", "stopped", before + 1, 1], "the stop alone is written, and nothing is asked");
+  assert.equal((await at.deliver(KEY_TWO)).status, 422, "the firing is settled");
+  assert.equal((await at.api("POST", `/runs/${at.runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
+  const done = await at.settle(at.runId, () => at.posts().length === 2);
+  assert.deepEqual([done.status, at.posts().length], ["completed", 2], JSON.stringify(done));
+});
+
+test("a stop written between the install's event's read and its write skips the event in the same words", { timeout: 200_000 }, async (t) => {
+  const dir = await scratch(t);
+  const data = join(dir, "agents");
+  const at = await conversationRun(t, { server: { data } });
+  const before = await at.written();
+  await at.close();
+  const seam = stopBetween();
+  const next = await serve(t, { data, faux: undefined, beforeSubmit: seam.beforeSubmit });
+  seam.arm({ api: next.api, runId: at.runId });
+  const fired = await at.event(next, "Second.");
+  assert.deepEqual([fired.status, fired.reason], ["skipped", STOPPED_EVENT], JSON.stringify(fired));
+  assert.deepEqual([(await next.store.commands(at.runId, 0)).length, (await next.api("GET", `/runs/${at.runId}`)).body.pending?.kind, at.posts().length], [before + 1, "stopped", 1]);
+});
+
 test("a stop of a run waiting on its key outlives its server, and the install's own event is skipped in words", { timeout: 200_000 }, async (t) => {
   const dir = await scratch(t);
   const data = join(dir, "agents");

@@ -59,7 +59,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, RunStopped, lastMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -544,6 +544,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
       await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}) });
       return { reopened: true };
     } catch (again) {
+      // A firing's alone, and the trigger's door words it (stoppedRefusal): sent again it would read as cancelled.
+      if (again instanceof RunStopped) throw again;
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw new ApiError("model_key_required", again.message, { fields: [{ field: "model_key", reason: "missing", message: again.message }] });
       if (!(again instanceof RunFinal)) throw again;

@@ -1662,7 +1662,8 @@ export interface Runs {
    *  transaction, its trigger's row locked after the run's agent and before the run (the order triggers.fire, a
    *  trigger's update and store.triggers.message keep); a firing that is gone, or neither due nor taken by its launch
    *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
-   *  again never opens the run twice. Its
+   *  again never opens the run twice. A firing never opens a run a person stopped whose row does not say so (one waiting on
+   *  its key, stopKeyWait): RunStopped, nothing written. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. */
@@ -2984,6 +2985,9 @@ export class RunFinal extends Error {
     this.runId = runId;
   }
 }
+
+/** A firing's reopen of a run a person stopped (runs.reopen `firing`): nothing written. */
+export class RunStopped extends RunFinal {}
 
 /** A run with no launch row: it was not started with one (an unknown run reads the same way). The runner's claim needs it to
  *  build the run's spec, so its absence is this named refusal, never a default. */
