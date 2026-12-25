@@ -14,7 +14,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_UNFINISHED, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
@@ -237,7 +237,7 @@ test("a summary's text is held to its end: whole at end_turn, and at any other e
   };
   const good = await run([...head, ...end('end_turn')]);
   assert.ok(good.after.slice(0, head.length).every((said) => !said.includes('content_block')), 'nothing of it before its end is known');
-  assert.deepEqual(eventsIn(good.said).filter((event) => event.type !== 'ping'), eventsIn([...head, ...end('end_turn')].join('')).map((event) => (event.type === 'message_delta' ? { ...event, delta: { ...event.delta, stop_sequence: null } } : event)));
+  assert.deepEqual(eventsIn(good.said).filter((event) => event.type !== 'ping'), eventsIn([...head.slice(0, 5), sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: text.join('') } }), ...head.slice(-1), ...end('end_turn')].join('')).map((event) => (event.type === 'message_delta' ? { ...event, delta: { ...event.delta, stop_sequence: null } } : event)));
   assert.deepEqual(good.ends, []);
   const streamed = counted([...head, ...end('end_turn')].join(''));
   assert.deepEqual(counted(good.said), streamed, 'counted once, as the provider streamed it');
@@ -249,6 +249,9 @@ test("a summary's text is held to its end: whole at end_turn, and at any other e
     assert.deepEqual(ends, [stop]);
     assert.deepEqual(counted(said), streamed, stop);
   }
+  const empty = await run([...head.slice(0, 5), ...head.slice(-1), ...end('end_turn')]);
+  assert.ok(!empty.said.includes('content_block') && empty.said.includes('"stop_reason":"max_tokens"'));
+  assert.deepEqual(empty.ends, ['no text']);
   const { said: cutOff } = await run(head);
   assert.ok(!cutOff.includes('content_block'), 'a stream that ends with no reason hands nothing on');
   const { said: late } = await run([...head, ...end('max_tokens').slice(0, 1), ...head.slice(4), ...end('end_turn')]);
@@ -257,8 +260,74 @@ test("a summary's text is held to its end: whole at end_turn, and at any other e
   assert.match(words, /event: error\ndata: the upstream went away/);
 });
 
-test("a summary cut at its output limit reaches Grok with no text, is booked once as billed, logged, and does not end the run; a step cut there keeps its text", async (t) => {
-  const { post, key, booking, ends, logged, halted } = await started(t, { step: () => ({ text: 'HALF_OF_IT', stop: 'max_tokens' }), usage: { input_tokens: 1000, output_tokens: 100 } });
+/** A summary's answer a word at a time: `count` pieces, the first half thinking and the rest text. */
+const wordByWord = (count, end = 'end_turn') => {
+  const words = Array.from({ length: count }, (_, n) => (n % 7 === 0 ? ' é🌉' : ` w${n % 1000}`));
+  const half = count / 2;
+  return {
+    thinking: words.slice(0, half).join(''),
+    text: words.slice(half).join(''),
+    pieces: [
+      sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+      sse({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }),
+      ...words.slice(0, half).map((thinking) => sse({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking } })),
+      sse({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'signed' } }),
+      sse({ type: 'content_block_stop', index: 0 }),
+      sse({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }),
+      ...words.slice(half).map((text) => sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text } })),
+      sse({ type: 'content_block_stop', index: 1 }),
+      sse({ type: 'message_delta', delta: { stop_reason: end }, usage: { output_tokens: 9 } }),
+      sse({ type: 'message_stop' }),
+    ],
+  };
+};
+
+test('a whole summary of 128,000 one-word pieces reaches Grok, its thinking and its text the same to the byte in a few events, its bytes counted once; a step passes each piece as it comes', async () => {
+  const { thinking, text, pieces } = wordByWord(128_000);
+  assert.ok(pieces.join('').length > 2 * GROK_EVENT_CAP, 'more than the cap, as events');
+  const calls = { server: 'agentrun', tools: new Set(['echo']) };
+  const through = async (unfinished) => {
+    const refused = [];
+    const source = new ReadableStream({ start: (controller) => { for (const piece of pieces) controller.enqueue(new TextEncoder().encode(piece)); controller.close(); } });
+    const said = await new Response(source.pipeThrough(grokToolCheck(calls, (call) => refused.push(call), unfinished))).text();
+    assert.deepEqual(refused, []);
+    return said;
+  };
+  const ends = [];
+  const said = await through((stop) => ends.push(stop));
+  const events = eventsIn(said).filter((event) => event.type !== 'ping');
+  const joined = (type, field) => events.filter((event) => event.delta?.type === type).map((event) => event.delta[field]).join('');
+  assert.ok(joined('thinking_delta', 'thinking') === thinking && joined('text_delta', 'text') === text, 'the same to the byte');
+  assert.equal(joined('signature_delta', 'signature'), 'signed');
+  assert.deepEqual(events.filter((event) => event.type !== 'content_block_delta').map((event) => event.type), ['message_start', 'content_block_start', 'content_block_stop', 'content_block_start', 'content_block_stop', 'message_delta', 'message_stop']);
+  assert.ok(events.length < 40, `${events.length} events`);
+  assert.deepEqual(ends, []);
+  const policy = grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' });
+  const counted = (stream) => stream.split('\n\n').filter(Boolean).reduce(([c, r], event) => [c + policy.contentBytesOf(event), r + policy.reasoningBytesOf(event)], [0, 0]);
+  assert.deepEqual(counted(said), counted(pieces.join('')), 'counted once');
+  assert.equal(eventsIn(await through()).filter((event) => event.type === 'content_block_delta').length, 128_001, 'a step is not held');
+});
+
+test('a summary whose text passes GROK_EVENT_CAP fails, none of it reaches Grok, and the report says it was a summary', async () => {
+  const word = 'x'.repeat(1024);
+  const refused = [];
+  const said = [];
+  const { readable, writable } = grokToolCheck({ server: 'agentrun', tools: new Set(['echo']) }, (call) => refused.push(call), () => {});
+  const reading = (async () => { for await (const piece of readable) said.push(new TextDecoder().decode(piece)); })();
+  const writer = writable.getWriter();
+  const writing = (async () => {
+    await writer.write(new TextEncoder().encode(wordByWord(2).pieces.slice(0, 1).join('')));
+    await writer.write(new TextEncoder().encode(sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })));
+    for (let n = 0; n < 4 * 1024 + 1; n++) await writer.write(new TextEncoder().encode(sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: word } })));
+  })();
+  await assert.rejects(reading, /kept a summary's text past 4194304 characters/);
+  await writing.catch(() => {});
+  assert.ok(!said.join('').includes('content_block'));
+  assert.deepEqual(refused, [{ over: 'summary' }]);
+});
+
+test("a summary cut at its output limit reaches Grok with no text, is booked once as billed, logged, and does not end the run; the same one asked again is refused unsent, the next message's is not; a step cut there keeps its text", async (t) => {
+  const { origin, post, key, booking, ends, logged, halted } = await started(t, { step: () => ({ text: 'HALF_OF_IT', stop: 'max_tokens' }), usage: { input_tokens: 1000, output_tokens: 100 } });
   const summed = await post(summaryOf(), headersOf('turn', key));
   assert.equal(summed.status, 200);
   assert.ok(!summed.text.includes('HALF_OF_IT') && summed.text.includes('"stop_reason":"max_tokens"'), summed.text);
@@ -266,9 +335,17 @@ test("a summary cut at its output limit reaches Grok with no text, is booked onc
   assert.deepEqual([ends[0].input, ends[0].output, ends[0].usd], [1000, 100, price(MODEL, { input: 1000, output: 100, cacheRead: 0 })]);
   assert.equal(booking.spentUsd(), ends[0].usd);
   assert.deepEqual(logged.filter(([message]) => message === GROK_SUMMARY_UNFINISHED), [[GROK_SUMMARY_UNFINISHED, { stop: 'max_tokens' }]]);
+  for (let n = 0; n < 2; n++) {
+    const again = await post(summaryOf(), headersOf('turn', key));
+    assert.deepEqual([again.status, again.text.includes(GROK_SUMMARY_AGAIN)], [400, true]);
+  }
+  assert.equal(origin.requests.length, 1, 'the same summary asked again is not sent');
   const step = await post(recorded('turn'), headersOf('turn', key));
   assert.ok(step.text.includes('HALF_OF_IT'));
-  assert.equal(ends.length, 2);
+  const next = summaryOf();
+  next.messages[0].content[0].text = 'the transcript, one message longer';
+  assert.equal((await post(next, headersOf('turn', key))).status, 200, "the next message's summary is sent");
+  assert.equal(ends.length, 3, 'one booked for each sent');
   assert.deepEqual(halted, []);
 });
 

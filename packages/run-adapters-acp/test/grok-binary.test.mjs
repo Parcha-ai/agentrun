@@ -150,10 +150,12 @@ test("a turn that nears its model's window goes on from its model's own summary,
 async function fullConversation(t, { summary, models, summaries }) {
   const asked = [];
   const spoken = [];
+  const bodies = [];
   const origin = await fakeAnthropic({
     step: (body, n) => {
       const input = JSON.stringify(body.messages);
       const kind = body.tools ? 'step' : 'summary';
+      bodies.push(input);
       asked.push({ kind, lacks: spoken.filter((each) => !input.includes(each)), summed: input.includes('A_SUMMARY') });
       if (kind === 'summary') return summary(body);
       spoken.push(`ANSWER_${n}.`);
@@ -180,28 +182,33 @@ async function fullConversation(t, { summary, models, summaries }) {
   }
   assert.ok(most > 0, 'Grok asked for a summary');
   t.diagnostic(`${asked.map(({ kind }) => kind).join(' ')} (most in a message: ${most}): ${ends.at(-1).slice(0, 200)}`);
-  return { asked, ends, ran };
+  return { asked, bodies, ends, ran, most };
 }
 
 const HALF = 'A_SUMMARY of';
-for (const [name, summary] of [
-  ['cut at its output limit', () => ({ text: HALF, stop: 'max_tokens' })],
-  ['stopped on safety part way', () => ({ text: HALF, stop: 'refusal' })],
-  ['ended for another reason', () => ({ text: HALF, stop: 'pause_turn' })],
-  ['broken off', () => ({ events: [{ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 190_000, output_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: HALF } }], cut: true })],
-  ['refused by the provider on safety', () => ({ refused: { status: 400, error: { type: 'invalid_request_error', message: 'refused by safety' } } })],
-  ['failed with a 500', () => ({ refused: { status: 500, error: { type: 'api_error', message: 'down' } } })],
-  ['empty', () => ({ text: '' })],
-  ['a call of our tool', () => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo', arguments: { text: 'x' } } })],
-  ['a call of a tool not ours', () => ({ tool: 'Shell', input: { command: 'id' } })],
-]) test(`a summary that comes back ${name}: Grok goes on with its conversation whole and runs nothing`, async (t) => {
-  const { asked, ends, ran } = await fullConversation(t, { summary });
+/** The summaries sent in a message whose summary fails. Grok asks three times, the second and third for a shorter one. Where
+ *  the model ended the second unfinished, the third is the same one again and is refused unsent (2). Where it failed with
+ *  no end, all are sent (3 a broken stream or a 400, 9 a 500). This conversation is short, only reported as full, so
+ *  Grok's own transcript of it is whole. */
+for (const [name, summary, paid] of [
+  ['cut at its output limit', () => ({ text: HALF, stop: 'max_tokens' }), 2],
+  ['stopped on safety part way', () => ({ text: HALF, stop: 'refusal' }), 2],
+  ['ended for another reason', () => ({ text: HALF, stop: 'pause_turn' }), 2],
+  ['broken off', () => ({ events: [{ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 190_000, output_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: HALF } }], cut: true }), 3],
+  ['refused by the provider on safety', () => ({ refused: { status: 400, error: { type: 'invalid_request_error', message: 'refused by safety' } } }), 3],
+  ['failed with a 500', () => ({ refused: { status: 500, error: { type: 'api_error', message: 'down' } } }), 9],
+  ['empty', () => ({ text: '' }), 2],
+  ['a call of our tool', () => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo', arguments: { text: 'x' } } }), 2],
+  ['a call of a tool not ours', () => ({ tool: 'Shell', input: { command: 'id' } }), 2],
+]) test(`a summary that comes back ${name}: no text of it stands in for the conversation, and nothing runs`, async (t) => {
+  const { asked, ends, ran, most } = await fullConversation(t, { summary });
+  assert.equal(most, paid, 'summaries sent in a message');
   assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
-  for (const [n, { kind, lacks, summed }] of asked.entries()) if (kind === 'step') assert.deepEqual([lacks, summed], [[], false], `step ${n + 1} holds the whole conversation`);
+  for (const [n, { kind, lacks, summed }] of asked.entries()) if (kind === 'step') assert.deepEqual([lacks, summed], [[], false], `step ${n + 1} holds the conversation`);
   assert.deepEqual(ran, []);
 });
 
-test("a summary the cap has no room for is refused, unsent and unbooked: Grok goes on with its conversation whole while a step fits, else its turn ends at the step the cap refuses", async (t) => {
+test("a summary the cap has no room for is refused, unsent and unbooked: Grok goes on while a step fits, else its turn ends at the step the cap refuses", async (t) => {
   for (const { atStep, fits } of [{ atStep: 10, fits: true }, { atStep: 0.6, fits: false }]) {
     const booked = [];
     const asks = [];
@@ -332,4 +339,68 @@ test('a session goes on in another start\'s folders once its first are gone, wit
   assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'each later start loaded the session');
   assert.deepEqual(calls, ['hello from the fake model', 'called again', 'called again'], 'our tool ran at each start, called on the name the first one gave its server');
   assert.deepEqual(logs.filter((l) => /^model proxy.*refused/.test(l.message) && l.status === 403), [], 'no start offered a tool of its own');
+});
+
+test('a summary of 128,000 one-word pieces, ended by itself, is sent once and Grok goes on from the whole of it', async (t) => {
+  const words = ['A_SUMMARY', ...Array.from({ length: 128_000 }, (_, n) => ` w${n % 1000}`), ' ITS_LAST_WORD'];
+  const events = [
+    { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, usage: { input_tokens: 190_000, output_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    ...words.map((text) => ({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })),
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 128_000 } },
+    { type: 'message_stop' },
+  ];
+  const { asked, ends, most, bodies } = await fullConversation(t, { summary: () => ({ events }) });
+  assert.ok(ends.every((end) => end === 'completed'), ends.join(' | '));
+  assert.equal(most, 1, 'one summary paid');
+  const after = bodies[asked.findIndex(({ kind }) => kind === 'summary') + 1];
+  assert.ok(after.includes(words.join('')), 'the step after it holds the whole of it');
+});
+
+/** A conversation of long messages, each request reporting its input as its size says, in a window of 50,000 tokens, up to
+ *  the `turns`th message: each request the origin saw (whether it is a summary's, the messages and answers it holds to
+ *  their ends, a summary's text in it, its size) and the summaries it saw in each message. */
+async function longConversation(t, { summary, models, turns }) {
+  // Its own words each time: Grok ends an answer that repeats itself.
+  let seed = 7;
+  const words = (count) => Array.from({ length: count }, () => (seed = (seed * 48271 + 11) % 2147483647).toString(36)).join(' ');
+  const asked = [];
+  let answers = 0;
+  const origin = await fakeAnthropic({
+    step: (body) => {
+      const input = JSON.stringify(body.messages);
+      const whole = (kind) => [...new Set([...input.matchAll(new RegExp(`${kind}_(\\d+)_START [a-z0-9 ]+ ${kind}_\\1_END`, 'g'))].map((found) => Number(found[1])))];
+      asked.push({ kind: body.tools ? 'step' : 'summary', messages: whole('MESSAGE'), answers: whole('ANSWER'), first: input.includes('MESSAGE_1_START'), summed: input.includes('A_SUMMARY'), size: input.length });
+      return body.tools ? { text: `ANSWER_${++answers}_START ${words(300)} ANSWER_${answers}_END` } : summary(body);
+    },
+    usage: (body) => ({ input_tokens: Math.ceil(JSON.stringify(body).length / 4), output_tokens: body.tools ? 1000 : Math.min(body.max_tokens, 128_000) }),
+  });
+  t.after(() => origin.close());
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, contextWindow: 50_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
+  const echo = { name: 'echo', description: 'Echo the text.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async () => ({ text: 'ECHO' }) };
+  const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [echo], gate: async () => 'allow' });
+  const sums = [];
+  let end;
+  for (let n = 1; n <= turns; n++) {
+    const before = asked.length;
+    await session.send(`MESSAGE_${n}_START ${words(2500)} MESSAGE_${n}_END`);
+    end = await session.turnEnd();
+    sums.push(asked.slice(before).filter(({ kind }) => kind === 'summary').length);
+    if (end.status !== 'completed') break;
+  }
+  return { asked, sums, end };
+}
+
+test("a long conversation whose summaries are cut: two are sent in a message (Grok's second asks for a shorter one), none of their text is used, and Grok goes on from its own shortened transcript, which holds the newest message whole and the first one's start", async (t) => {
+  const { asked, sums, end } = await longConversation(t, { summary: () => ({ text: 'A_SUMMARY of', stop: 'max_tokens' }), turns: 14 });
+  t.diagnostic(`summaries sent by message: ${sums}; sizes: ${asked.map(({ kind, size }) => `${kind} ${size}`).join(', ')}`);
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(sums.filter((count) => count > 0), [2, 2]);
+  let message = 0;
+  for (const [n, { kind, messages, first, summed }] of asked.entries()) {
+    if (kind !== 'step') continue;
+    message++;
+    assert.deepEqual([messages.includes(message), first, summed], [true, true, false], `request ${n + 1}, message ${message}`);
+  }
 });
