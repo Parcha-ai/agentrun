@@ -35,12 +35,15 @@ const SETTLED_MS = 60_000;
 const LIMITS = { sandboxEnabled: true, sandboxNetwork: "proxy-only", writesEnabled: true, shellEnabled: true, workspaceTrusted: true };
 const own = { mode: 0o600, flag: "wx" };
 
-/** A call's line on screen: the tool's name and what it is on. Muse has words of its own for a command (`bash`) alone. */
-function labelled(tool, args) {
-  if (tool === "bash") return {};
+/** A call's line on screen: the tool's name and what it is on. Muse has words of its own for a command (`bash`) alone, and
+ *  says "Ran" over one refused and never run too: one that `failed` goes to it as another tool, with a line that says so. */
+function labelled(tool, args, failed = false) {
+  const command = tool === "bash";
+  if (command && !failed) return {};
   const on = isObject(args) ? Object.values(args).find((value) => typeof value === "string" && value.trim()) : undefined;
-  const words = `${tool}${on ? ` ${on.trim().split("\n")[0].slice(0, 100)}` : ""}`;
-  return { displayLabel: { active: words, done: words, neutral: words } };
+  const call = [...(command && on ? [] : [tool]), ...(on ? [on.trim().split("\n")[0].slice(0, 100)] : [])].join(" ");
+  const words = failed ? `Failed: ${call}` : call;
+  return { ...(command ? { tool: "command" } : {}), displayLabel: { active: words, done: words, neutral: words } };
 }
 
 /** Holds `path` locked for as long as this process lives, as Muse holds a live session's entry: with flock(2), which Node
@@ -144,7 +147,7 @@ export async function startMuseHost({ runId, folder, work, model, settledMs = SE
     const { held: _held, heldFor: _for, ...was } = calls.get(toolCallId);
     calls.delete(toolCallId);
     const text = textOf(content);
-    put({ status: isError ? "failed" : "completed", visibleOutput: text, ...(isError ? { failureReason: text } : {}) }, was);
+    put({ status: isError ? "failed" : "completed", visibleOutput: text, ...(isError ? { failureReason: text, ...labelled(was.tool, JSON.parse(was.args), true) } : {}) }, was);
   };
   /** One message of the conversation, drawn: a person's starts a turn. */
   const draw = (message) => {

@@ -61,7 +61,7 @@ test("a run's conversation opens as a session another process hosts: its past, t
   const history = [user("first"), called("c0", "bash", { command: "false" }), { role: "toolResult", toolCallId: "c0", content: [{ type: "text", text: "no" }], isError: true }, said("done\u001b]0;x\u0007"), user("second"), called("c1", "read", { path: "a.txt\u001b[2J" })];
   const { host, muse, opened, sockets: [run], data } = await hosted(t, { history, open: true, truncated: true, model: "m-1" });
   const { state } = opened.history.snapshot;
-  assert.deepEqual(state.items.map(muse.itemWords), ["agentMessage agentrun: only the latest part of this run's conversation is shown", "userMessage first", "toolCall bash failed: no", "agentMessage done]0;x", "userMessage second", "toolCall read waits"]);
+  assert.deepEqual(state.items.map(muse.itemWords), ["agentMessage agentrun: only the latest part of this run's conversation is shown", "userMessage first", "toolCall command failed: no", "agentMessage done]0;x", "userMessage second", "toolCall read waits"]);
   assert.deepEqual([state.items.at(-1).displayLabel.done, opened.session.modelId, opened.session.status, state.activeTurn.turnId], ["read a.txt[2J", "m-1", "active", state.items.at(-1).turnId]);
   const { result } = await muse.ask("initialize");
   assert.deepEqual([result.serverInfo.version, result.schema.fingerprint], [MUSE_SPEAKS.version, MUSE_SPEAKS.fingerprint]);
@@ -76,6 +76,21 @@ test("a run's conversation opens as a session another process hosts: its past, t
   await once(second, "close");
   host.close();
   await host.gone;
+});
+
+test("a command that failed, one refused before it ran too, never stands under Muse's own \"Ran\": its line says Failed, in the past and live", async (t) => {
+  const refused = { content: [{ type: "text", text: "Permission denied: it was not run" }], isError: true };
+  const { muse, opened, sockets: [run] } = await hosted(t, { history: [user("one"), called("c0", "bash", { command: "echo a" }), { role: "toolResult", toolCallId: "c0", ...refused }], open: true, model: "m-1" });
+  const row = ({ tool, status, displayLabel }) => [tool, status, displayLabel?.done];
+  assert.deepEqual(row(opened.history.snapshot.state.items.at(-1)), ["command", "failed", "Failed: echo a"]);
+  const calls = [["c1", "bash", { command: "echo b" }, refused], ["c2", "read", { path: "b.txt" }, refused], ["c3", "bash", { command: "ls" }, { content: [{ type: "text", text: "b.txt" }], isError: false }]];
+  for (const [toolCallId, toolName, args, { content, isError }] of calls) {
+    run.event({ type: "message_end", message: called(toolCallId, toolName, args) });
+    run.event({ type: "tool_execution_end", toolCallId, toolName, result: { content }, isError });
+  }
+  const ended = () => muse.seen.filter(({ method }) => method === "item/completed").map(({ params }) => row(params.item));
+  await until(() => ended().length === 3, "three rows");
+  assert.deepEqual(ended(), [["command", "failed", "Failed: echo b"], ["read", "failed", "Failed: read b.txt"], ["bash", "completed", undefined]]);
 });
 
 test("the TUI's own message, one that waits behind it, and one sent from elsewhere: each a turn of its own, ended once", async (t) => {
