@@ -246,12 +246,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
   }
 
   /** An event's message to a run a person stopped: its row is final and no event opens it (RunFinal at the trigger's
-   *  door). Refused in words to the host that delivered it, skipped where the install did. Any other failure stands, a
-   *  run waiting on its key among them. */
-  async function stoppedRefusal(error: unknown, runId: string, handed: MessageHanded | undefined): Promise<{ skipped: string }> {
+   *  door). Skipped, never a failure of the trigger's; a host that delivered it is answered 409 in these words
+   *  (handedMessage). Any other failure stands, a run waiting on its key among them. */
+  async function stoppedRefusal(error: unknown, runId: string): Promise<{ skipped: string }> {
     const row = error instanceof RunFinal ? await store.runs.get(runId) : undefined;
     if (row?.state !== "stopped" || row.outcome !== "stopped" || (await deps.momentOf(runId))?.waitsOnKey) throw error;
-    if (handed) throw new ApiError("not_continuable", STOPPED_EVENT);
     return { skipped: STOPPED_EVENT };
   }
 
@@ -303,7 +302,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         const again = await deps.momentOf(run.id);
         if (again && opens(again)) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
       }
-      return stoppedRefusal(error, run.id, handed);
+      return stoppedRefusal(error, run.id);
     }
   }
   return {
@@ -432,7 +431,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // It ended between its write turn's read and its door: a delivery sent as a steer or an answer is refused as the
         // follow-up it would be now (412 mode_not_expected), nothing written, as a conversation's is.
         if (error instanceof RunFinal && (expected === "steer" || expected === "answer")) throw modeNotExpected("follow_up");
-        return stoppedRefusal(error, run.id, options?.handed);
+        return stoppedRefusal(error, run.id);
       }
     },
     statusOf(runId) {

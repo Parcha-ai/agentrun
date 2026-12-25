@@ -197,10 +197,11 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
   await refuseSdkStop(store, moment.id);
   for (let tries = 1; ; tries++) {
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
-    const after = moment.waitsOnKey ? ((await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0) : 0;
+    const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
-    // A run that waits on its spent key is final, so no command reaches it: the store keeps the stop on it (stopKeyWait).
-    if (sent === "final" && moment.waitsOnKey) {
+    // A run that waits on its spent key is final, so no command reaches it: the store keeps the stop on it (stopKeyWait),
+    // which judges that itself, since the wait may have begun after `moment` was read.
+    if (sent === "final") {
       const kept = await store.runs.stopKeyWait(moment.id, request.key === undefined ? {} : { key: request.key }, after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;

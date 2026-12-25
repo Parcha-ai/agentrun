@@ -1098,6 +1098,15 @@ function readOnly(tx: Tx): Tx {
   };
 }
 
+/** Whether run `runId`, stopped and idle, is one that waits on its spent key: its launch says so and its newest end has
+ *  the refusal. */
+async function waitsOnKey(tx: Pick<StoreConnection, "get">, d: Dialect, runId: string): Promise<boolean> {
+  if (JSON.parse((await tx.get<{ body: string }>("SELECT body FROM run_launch WHERE run_id = ?", runId))?.body ?? "null")?.on_model_key_spent !== "wait") return false;
+  const kind = d.jsonText(readableJson(d, "record"), ["kind"]);
+  const end = await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.end);
+  return end !== undefined && JSON.parse(end.record).data?.modelKeySpent !== undefined;
+}
+
 /** stopHolds over run `runId`'s commands as `tx` reads them. */
 async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> {
   return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
@@ -2719,9 +2728,11 @@ class SqliteStore implements Store, LeaseStore {
         return await db.transaction(async (tx) => {
           // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
           await lockCommandsOf(tx, runId);
-          if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return undefined;
+          // The run under way again reads as moved; any other that waits on no key has nothing to keep a stop on.
+          if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return (await tx.get("SELECT 1 FROM runs WHERE id = ? AND state IN ('queued', 'running', 'parked')", runId)) ? undefined : false;
+          if (!(await waitsOnKey(tx, d, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
-          if (await stopHeld(tx, runId)) return false;
+          if (await stopHeld(tx, runId)) return true;
           const written = now();
           await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'stop', ?, ?, ?, ?)", runId, json(body), written, written, endedReason("stopped"));
           // As cancelStopped's: the row's state does not move, so the change the followers read it again by is written here.
