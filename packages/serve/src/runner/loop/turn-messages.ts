@@ -161,6 +161,33 @@ export function createTurnMessages(live: {
     }
   };
 
+  /** At a claim's start, before its session opens. With no turn in flight nothing reads what pi still has queued: each
+   *  is taken back here, so its row alone says what becomes of it. With a turn in flight, or one this claim sends first
+   *  (`sends`: a raise's follow-up), what is queued is that turn's to read, and stays. Answers how the conversation's
+   *  last turn ended. */
+  const takeBackQueued = async (on: Harness, conversation: Conversation, sends: boolean): Promise<"answered" | "failed" | "aborted" | undefined> => {
+    const open = (await on.inspect(live.context)).submissions.filter((one) => one.conversationId === conversation.id);
+    if (sends || open.some((one) => one.status === "placed")) return undefined;
+    for (const one of open) if (one.type === "input") await (await on.submission(one.id, live.context))?.abort(live.context);
+    const last = await lastTurnInput(conversation);
+    return last === undefined ? undefined : last.status !== "unanswered" ? "answered" : last.reason === "aborted" ? "aborted" : "failed";
+  };
+
+  /** The newest input among the conversation's newest 10 submissions, over as many pages as they come in: a page holds
+   *  fewer than asked when its submissions are big. One taken back unread (settled with no entry) had no turn, and is
+   *  none of the 10, however many there are. */
+  async function lastTurnInput(conversation: Conversation): Promise<SubmissionRecord | undefined> {
+    for (let seen = 0, cursor: unknown = undefined; seen < 10; ) {
+      const page = await live.gate!.journal.scanSubmissions({ conversationId: conversation.id, order: "descending" }, 10 - seen, cursor as never, live.context);
+      const had = page.items.filter((one) => !(one.type === "input" && one.status === "unanswered" && one.entry === undefined));
+      const last = had.find((one) => one.type === "input");
+      if (last !== undefined || page.next === undefined || page.items.length === 0) return last;
+      seen += had.length;
+      cursor = page.next;
+    }
+    return undefined;
+  }
+
   /** Whether pi has placed the message of `requestId` in the conversation. */
   const isPlaced = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> =>
     (await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context) as { entry?: unknown } | undefined)?.entry !== undefined;
@@ -214,16 +241,7 @@ export function createTurnMessages(live: {
    *  earlier claim placed, whose turn this claim resumed, ends as that submission ended, never read as completed when it
    *  failed; with none such newest, completed, as before. */
   async function idleTurnOf(on: Harness, conversation: Conversation): Promise<TurnEnd> {
-    // The newest input among its newest 10 submissions, over as many pages as they come in: a page holds fewer than
-    // asked when its submissions are big.
-    let last: SubmissionRecord | undefined;
-    for (let seen = 0, cursor: unknown = undefined; seen < 10 && last === undefined; ) {
-      const page = await live.gate!.journal.scanSubmissions({ conversationId: conversation.id, order: "descending" }, 10 - seen, cursor as never, live.context);
-      last = page.items.find((submission) => submission.type === "input");
-      if (page.next === undefined || page.items.length === 0) break;
-      seen += page.items.length;
-      cursor = page.next;
-    }
+    const last = await lastTurnInput(conversation);
     if (!last?.requestId?.startsWith(COMMAND_REQUEST_PREFIX)) return { status: "completed" };
     return turnOfRequest(on, conversation, last.requestId);
   }
@@ -276,5 +294,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

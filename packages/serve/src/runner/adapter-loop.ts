@@ -1047,7 +1047,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -3258,9 +3258,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // worked out again now, which would move the end every reader served. A follow-up's turn after the run's last end
         // has kept none, so it is never taken for one.
         const rootFound = await harness.conversation(ROOT_CONVERSATION_ID, context);
-        const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen,
-          rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined);
+        const rootEntries = rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined;
+        const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen, rootEntries);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
+        if (restarts === 0 && spec.record !== "loop" && rootFound && rootEntries && !pendingLookBack) {
+          // A raise whose follow-up is not placed yet: that turn reads what is queued.
+          const { budget, lastRaise } = foldCapRaiseState(rootEntries);
+          const [journalOf, rootId] = [harness, rootFound.id];
+          const resumes = budget !== undefined || (lastRaise?.pause !== undefined && (await journalOf.commit((tx) => tx.submissionByRequest(rootId, raiseFollowUpId(lastRaise.pause!)), context)) === undefined);
+          const last = await takeBackQueued(harness, rootFound, resumes);
+          // The turn this claim picks up ended with no answer and its runner was lost before the run's end: that end is all
+          // that is left to write, and a message waits for it. A client's stop ends its turn alone, never the run.
+          if (claim.from === "running" && lastRootStep(rootEntries)?.kind !== KINDS.end && (last === "failed" || (last === "aborted" && !spec.attached))) turnsOver = true;
+        }
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).

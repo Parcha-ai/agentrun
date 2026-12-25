@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -210,6 +210,120 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   };
 }
 
+/** `journal` whose first commit that `cuts` picks calls `lose` and is never written (`written`: it is, first): the runner
+ *  is gone at that very commit. */
+const lostAt = (journal, cuts, lose, written = false) => {
+  let done = false;
+  return new Proxy(journal, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      if (key !== "commit") return value.bind(target);
+      return async (batches, ...rest) => {
+        if (done || !cuts(batches.flat())) return value.call(target, batches, ...rest);
+        done = true;
+        if (written) await value.call(target, batches, ...rest);
+        lose();
+        throw new Error("the runner is lost at this commit");
+      };
+    },
+  });
+};
+/** Where a runner is lost: as it writes the run's end, or once it took a message back from pi. */
+const CUTS = {
+  end: { cuts: (writes) => writes.some((one) => one.type === "entry" && one.value?.kind === "agentrun.end") },
+  "take-back": { cuts: (writes) => writes.some((one) => one.type === "submission" && one.value?.status === "unanswered" && one.value.entry === undefined), written: true },
+};
+
+/** pi's turn ends with a message waiting in it (`ends`: it fails, is answered, or a person's stop or cancel), and each runner in turn
+ *  is lost where `cut` says, before the run's end is written. `message`: none, one for that turn alone, or a free one.
+ *  `more`: that many others behind it. `behind`: another message sent after the Stop. `gap`: one sent while no runner is there. Then the run rests, and a
+ *  stopped one is sent "Go on." and the waiting
+ *  message's words again. */
+async function cutPlay(t, { ends, cut, message, behind = false, gap = false, more = 0 }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
+  const opened = await stores({ runners: cut.length + 1 });
+  const { server } = opened;
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await release(opened);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const llm = await model(t, [ends === "failed" ? "fail" : ends === "answered" ? "text" : "silent"]);
+  let released = 0;
+  let made = 0;
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "pi", tools: ["read"] } });
+  await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "pi", model: PROGRAMS.pi.model, max_cost_usd: 5 } });
+  await server.flush?.();
+  let lostLast = 0;
+  const startOne = (n) => {
+    const store = opened.runners[n];
+    const at = CUTS[cut[n]];
+    const lose = () => {
+      lostLast = Date.now();
+      runners[n].kill();
+      if (gap && n === 0) void send(SECOND, "m-gap");
+      startOne(n + 1);
+    };
+    const deps = {
+      env: { [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
+      routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
+      computerForClaim: async () => (made++, { release: async () => void released++ }),
+    };
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => PROGRAMS.pi.spec(given, run, deps, claim)) : undefined) });
+    // The journal the loop itself writes: the runner hands it over.
+    const createLoop = (given) => loop(at ? { ...given, journal: (claim) => lostAt(given.journal(claim), at.cuts, lose, at.written) } : given);
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+  };
+  startOne(0);
+  // At rest: ended, and with nothing that opens it again by itself.
+  const settled = async (since = 0) => {
+    let quiet = 0;
+    return until(async () => {
+      const now = await server.runs.get(RUN);
+      const rests = now.runner === null && ["ended", "failed", "stopped"].includes(now.state) && (now.endedAt ?? 0) > since && runners.length === cut.length + 1;
+      quiet = rests ? quiet || Date.now() : 0;
+      return rests && Date.now() - quiet > 1_500 && now;
+    }, "the run rests", 40_000 * (cut.length + 1));
+  };
+  await until(() => llm.seen.length >= 1, "the turn's request");
+  const send = (text, id, more = {}) => server.command(RUN, { kind: "steer", body: { text, message_id: id, ...more } });
+  if (message !== "none") {
+    await send(WORDS, "m-waiting", message === "alone" ? { reopens: false } : {});
+    for (let n = 1; n <= more; n++) await send(`Also this, ${n}.`, `m-more-${n}`);
+    await server.flush?.();
+    // The runner has read the row, and pi has it queued.
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
+  if (ends === "stop" || ends === "cancel") await sendCommand(server, RUN, { kind: ends });
+  if (behind) await send(SECOND, "m-second");
+  await server.flush?.();
+  llm.go();
+  let end = await settled();
+  const restMs = lostLast ? end.endedAt - lostLast : undefined;
+  const count = (words) => llm.seen.map((body) => body.split(words).length - 1);
+  const booked = async () => (await server.runs.get(RUN)).metrics?.requests ?? 0;
+  const named = refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => [one.message_id, one.reason]);
+  const rest = { end: end.state, summary: end.summary, bodies: count(WORDS), ...(behind || gap ? { second: count(SECOND) } : {}), booked: await booked(), named };
+  const later = [];
+  if (ends === "stop") for (const [text, id] of [["Go on.", "m-next"], [WORDS, "m-again"]]) {
+    await server.runs.reopen(RUN, { kind: "steer", body: { text, message_id: id } });
+    await server.flush?.();
+    end = await settled(end.endedAt);
+    const last = llm.seen.at(-1);
+    later.push({ end: end.state, words: last.split(WORDS).length - 1, last: last.includes("Go on."), booked: await booked(), sent: llm.seen.length });
+  }
+  // An exact figure of the clock is no part of what two rows compare.
+  t.diagnostic(`pi ${JSON.stringify({ ends, cut, message, behind, restMs, made, released, ...rest, later })}`);
+  // A failed run is over for good: no later message can carry the named one along.
+  if (ends === "failed") await assert.rejects(server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on.", message_id: "m-next" } }), { name: "RunFinal" });
+  // The next runner waits out the lost one's claim (10 s), then the run rests by itself.
+  if (lostLast) assert.ok(restMs < 30_000, `the run rests within 30 s of its last lost runner: ${restMs} ms`);
+  assert.equal(released, made, "no computer is still held after the end");
+  return { ...rest, later };
+}
+
 for (const harness of Object.keys(PROGRAMS)) for (const handed of [false, true]) for (const alone of [false, true]) {
   // OpenCode takes no message mid-turn: there is no request of the turn in flight that could hold it.
   if (harness === "opencode" && handed) continue;
@@ -274,4 +388,62 @@ test("codex: a message waiting in a turn that fails by itself is not sent past t
   const seen = await row(t, "codex", { handed: false, alone: true, failed: true, capped: true });
   assert.deepEqual([seen.end, seen.sent, seen.withIt, seen.states.length, seen.claims], ["parked", 1, 0, 2, 1], JSON.stringify(seen));
   assert.match(seen.summary, /this run's cap is \$0\.15/, "refused at the cap, for no other reason");
+});
+
+// A turn of pi's is over, and its runner is lost before the run's end is written: the next one writes that end. The
+// message that waited is the row's to say, never pi's to ask, and the run rests as it does with no message.
+describe("pi: a runner lost before the end of a turn a message waited in", { concurrency: 4 }, () => {
+  for (const message of ["alone", "free"]) for (const cut of [["end"], ["end", "take-back"], ["end", "end"]]) {
+    test(`the turn failed, the message ${message}, lost at ${cut.join(" and ")}: failed, one request, the message named`, { timeout: 180_000 }, async (t) => {
+      const [seen, twin] = await Promise.all([cutPlay(t, { ends: "failed", cut, message }), cutPlay(t, { ends: "failed", cut: ["end"], message: "none" })]);
+      assert.deepEqual([seen.end, seen.summary, seen.bodies, seen.booked], [twin.end, twin.summary, twin.bodies, twin.booked]);
+      assert.deepEqual([seen.end, seen.bodies, seen.booked], ["failed", [0], 1]);
+      assert.deepEqual(seen.named.map(([id]) => id), ["m-waiting"]);
+    });
+  }
+
+  test("the turn failed, twelve messages waiting, lost at the end: no request, all named", { timeout: 180_000 }, async (t) => {
+    const seen = await cutPlay(t, { ends: "failed", cut: ["end"], message: "alone", more: 11 });
+    assert.deepEqual([seen.end, seen.bodies, seen.booked, seen.named.length], ["failed", [0], 1, 12]);
+  });
+
+  for (const message of ["alone", "free"]) for (const cut of [["end"], ["end", "end"]]) {
+    test(`a person's Stop, the message ${message}, lost at ${cut.join(" and ")}: as a Stop whose end was written`, { timeout: 180_000 }, async (t) => {
+      const [seen, twin] = await Promise.all([cutPlay(t, { ends: "stop", cut, message }), cutPlay(t, { ends: "stop", cut: [], message })]);
+      assert.deepEqual(seen, twin);
+      assert.equal(seen.booked, seen.bodies.length, "each request booked once, the one the Stop cut too");
+      // Alone: named, in no request, the next message's included, until the person sends it again.
+      if (message === "alone") assert.deepEqual([seen.end, seen.bodies, seen.named.map(([id]) => id), seen.later.map((one) => one.words)], ["stopped", [0], ["m-waiting"], [0, 1]]);
+      // Free: it opens the run again by itself, once.
+      else assert.deepEqual([seen.end, seen.bodies, seen.named, seen.later[0].words], ["ended", [0, 1], [], 1]);
+    });
+  }
+
+  test("a person's Stop and a message sent after it, lost at the end: each asked once, in order", { timeout: 180_000 }, async (t) => {
+    const [seen, twin] = await Promise.all([cutPlay(t, { ends: "stop", cut: ["end"], message: "free", behind: true }), cutPlay(t, { ends: "stop", cut: [], message: "free", behind: true })]);
+    assert.deepEqual([seen.bodies.at(-1), seen.second.at(-1), seen.named], [1, 1, []]);
+    assert.ok(Math.max(...seen.bodies, ...seen.second) === 1, JSON.stringify(seen));
+    assert.deepEqual(seen, twin);
+  });
+
+  test("the turn answered, lost at the end: the message is asked once and not named", { timeout: 180_000 }, async (t) => {
+    const seen = await cutPlay(t, { ends: "answered", cut: ["end"], message: "alone" });
+    assert.deepEqual([seen.end, seen.bodies, seen.booked, seen.named], ["ended", [0, 1], 2, []]);
+  });
+
+  test("the turn answered, another message sent while no runner is there: each asked once, none named", { timeout: 180_000 }, async (t) => {
+    const seen = await cutPlay(t, { ends: "answered", cut: ["end"], message: "alone", gap: true });
+    assert.deepEqual([seen.end, seen.bodies.at(-1), seen.second.at(-1), seen.booked, seen.named], ["ended", 1, 1, seen.bodies.length, []]);
+  });
+
+  test("the turn failed, another message sent while no runner is there: no request, both named", { timeout: 180_000 }, async (t) => {
+    const seen = await cutPlay(t, { ends: "failed", cut: ["end"], message: "alone", gap: true });
+    assert.deepEqual([seen.end, seen.bodies, seen.second, seen.booked, seen.named.map(([id]) => id)], ["failed", [0], [0], 1, ["m-waiting", "m-gap"]]);
+  });
+
+  for (const cut of [["end"], ["end", "end"]]) test(`a cancel, lost at ${cut.join(" and ")}: nothing is asked, the message is named`, { timeout: 180_000 }, async (t) => {
+    const [seen, twin] = await Promise.all([cutPlay(t, { ends: "cancel", cut, message: "free" }), cutPlay(t, { ends: "cancel", cut: [], message: "free" })]);
+    assert.deepEqual([seen.bodies, seen.booked, seen.named.map(([id]) => id)], [[0], 1, ["m-waiting"]]);
+    assert.deepEqual(seen, twin);
+  });
 });
