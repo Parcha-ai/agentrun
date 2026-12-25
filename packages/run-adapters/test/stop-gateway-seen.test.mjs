@@ -91,12 +91,12 @@ const piece = 'data: {"delta":"The answer is"}\n\n';
 test("the proxy marks a stop answered through LiteLLM seen-only: what streamed, no unshown reasoning; one through any other origin counts that reasoning as before", async (t) => {
   const bytes = Buffer.byteLength(piece);
   const litellm = await stoppedThrough(t, { "x-litellm-call-id": "call-1" });
-  assert.deepEqual(litellm.ended, { end: "stopped", streamedTokens: bytes, seenOnly: true });
+  assert.deepEqual(litellm.ended, { end: "stopped", streamedTokens: bytes, writtenTokens: 9, seenOnly: true });
   assert.equal(litellm.usage.stoppedAfterBytes, bytes);
   assert.equal(litellm.usage.stoppedHiddenTokens, undefined, "no unshown reasoning told");
   assert.deepEqual(litellm.usage.providerIds, { "x-litellm-call-id": "call-1" });
 
   const direct = await stoppedThrough(t, { "x-request-id": "req-1" });
-  assert.deepEqual(direct.ended, { end: "stopped", streamedTokens: bytes + 8_192 });
+  assert.deepEqual(direct.ended, { end: "stopped", streamedTokens: bytes + 8_192, writtenTokens: 9 + 8_192 });
   assert.equal(direct.usage.stoppedHiddenTokens, 8_192);
 });

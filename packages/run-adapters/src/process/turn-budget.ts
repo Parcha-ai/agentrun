@@ -28,6 +28,21 @@ export const ANSWER_RESERVE_MAX_TOKENS = 16_384;
 /** The tokens a turn on a window of `contextWindow` keeps for the model's answer after its results. */
 export const answerReserve = (contextWindow: number): number => Math.min(Math.floor(contextWindow * ANSWER_RESERVE_SHARE), ANSWER_RESERVE_MAX_TOKENS);
 
+/** The tokens of context past which a turn hands no more results, on a window of `contextWindow`. */
+export const resultsEnd = (contextWindow: number): number => contextWindow - answerReserve(contextWindow);
+
+/**
+ * Where a harness that summarises its own conversation must do it on a window of `contextWindow`, given `own`, the tokens
+ * it would summarise at by itself; undefined where `own` is within resultsEnd and can stay. A harness whose own point is
+ * past resultsEnd may never reach it: the turn's results stop first, and every call after that is answered with nothing
+ * while the model goes on asking. It is told to summarise one more reserve under resultsEnd, so an ordinary result still
+ * fits whole in the request before the summary.
+ */
+export function summariseAt(contextWindow: number, own: number): number | undefined {
+  if (own <= resultsEnd(contextWindow)) return undefined;
+  return resultsEnd(contextWindow) - answerReserve(contextWindow);
+}
+
 /** The most a call waits for an answer still being read (`ready`) before it is bound on what is known: the proxy reads an
  *  answer's usage the moment it ends, so this is only reached if that reading never ends. */
 const READY_WAIT_MS = 10_000;
@@ -208,7 +223,7 @@ export class TurnBudget {
     const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
-    const room = contextWindow - facts.inputTokens - facts.outputTokens - answerReserve(contextWindow);
+    const room = resultsEnd(contextWindow) - facts.inputTokens - facts.outputTokens;
     const left = Math.max(0, room * RESULT_CHARS_PER_TOKEN - this.#held);
     const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
     const max = Math.min(share, Math.floor(left / unanswered));

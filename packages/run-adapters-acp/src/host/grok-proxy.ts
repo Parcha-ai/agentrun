@@ -29,7 +29,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { messagesCachedAfter, outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
-import { deltaBytesOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
+import { deltaBytesOf, deltaTokensOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
 
 /** The two tools Grok reaches MCP servers through, the only ones its model is offered. */
 export const GROK_MCP_TOOLS: readonly string[] = Object.freeze(["GetMcpTools", "CallMcpTool"]);
@@ -197,17 +197,18 @@ const JOINED = 64 * 1024;
 const PING = `event: ping\ndata: ${JSON.stringify({ type: "ping" })}\n\n`;
 /** The comment line the check writes on an event of its own in place of content it held or dropped (Grok reads past it,
  *  as every SSE client reads past a comment): the content and reasoning bytes the provider streamed there, as
- *  `deltaBytesOf` reads them. The policy counts an event that has it by it alone (grokWithheld), so a stop, or an answer
+ *  `deltaBytesOf` reads them, and the content's estimated tokens (deltaTokensOf). The policy counts an event that has it by
+ *  it alone (grokWithheld), so a stop, or an answer
  *  that said no usage, counts what the provider streamed, never only what Grok got. No comment of the provider's passes
  *  (each event is written from its data), so every mark is the check's. */
-const MARK = /^: withheld (\d{1,15}) (\d{1,15})$/m;
-const marked = (content: number, reasoning: number, event: string): string => `: withheld ${content} ${reasoning}\n${event}`;
+const MARK = /^: withheld (\d{1,15}) (\d{1,15}) (\d{1,15}(?:\.\d{1,4})?)$/m;
+const marked = (content: number, reasoning: number, tokens: number, event: string): string => `: withheld ${content} ${reasoning} ${tokens}\n${event}`;
 
-/** The content and reasoning bytes the provider streamed in place of an event the check wrote, from its mark; undefined
+/** The content and reasoning bytes, and the content's estimated tokens, the provider streamed in place of an event the check wrote, from its mark; undefined
  *  for an event with none, whose own content is what streamed. */
-export function grokWithheld(event: string): { content: number; reasoning: number } | undefined {
+export function grokWithheld(event: string): { content: number; reasoning: number; tokens: number } | undefined {
   const mark = MARK.exec(event);
-  return mark ? { content: Number(mark[1]), reasoning: Number(mark[2]) } : undefined;
+  return mark ? { content: Number(mark[1]), reasoning: Number(mark[2]), tokens: Number(mark[3]) } : undefined;
 }
 const written = (event: Record<string, unknown>): string => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
 const cut = (value: unknown): string => String(value).slice(0, 64);
@@ -344,7 +345,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     told = true;
     const at = next++;
     // Its input was counted as it was held (each piece's mark): its delta here counts nothing again.
-    return [written({ type: "content_block_start", index: at, content_block: block }), marked(0, 0, written({ type: "content_block_delta", index: at, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index: at })];
+    return [written({ type: "content_block_start", index: at, content_block: block }), marked(0, 0, 0, written({ type: "content_block_delta", index: at, delta: { type: "input_json_delta", partial_json: JSON.stringify(ok ? input : {}) } })), written({ type: "content_block_stop", index: at })];
   };
   const onEvent = (text: string): string[] => {
     if (text.length > GROK_EVENT_CAP) throw new Over("event");
@@ -367,7 +368,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     // ping marked with it, or as nothing when it streamed none.
     const content = deltaBytesOf(event, false);
     const reasoning = deltaBytesOf(event, true);
-    const instead = (): string[] => (content > 0 || reasoning > 0 ? [marked(content, reasoning, PING)] : []);
+    const instead = (): string[] => (content > 0 || reasoning > 0 ? [marked(content, reasoning, deltaTokensOf(event), PING)] : []);
     if (typeof event.type !== "string" || !STREAM_EVENTS.has(event.type)) return instead();
     if (event.type === "message_start") {
       if (started || !isPlain(event.message)) return [];
@@ -445,10 +446,10 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     if (!/^event: (content_block_|message_delta$)/m.test(out)) return [out];
     const event = JSON.parse(out.slice(out.lastIndexOf("\ndata: ") + 7)) as Record<string, unknown>;
     if (String(event.type).startsWith("content_block_")) {
-      const streamed = grokWithheld(out) ?? { content: deltaBytesOf(event, false), reasoning: deltaBytesOf(event, true) };
+      const streamed = grokWithheld(out) ?? { content: deltaBytesOf(event, false), reasoning: deltaBytesOf(event, true), tokens: deltaTokensOf(event) };
       if (kept) keep(kept, event, out.length);
       told = false;
-      return [marked(streamed.content, streamed.reasoning, PING)];
+      return [marked(streamed.content, streamed.reasoning, streamed.tokens, PING)];
     }
     const stop = event.type === "message_delta" && isPlain(event.delta) ? event.delta.stop_reason : null;
     if (stop === null || !kept) return [out];
@@ -458,7 +459,7 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     if (stop === "end_turn" && texted) {
       told = true;
       // Their bytes were counted as they streamed (each piece's mark): here they count nothing again.
-      return [...whole.map((each) => marked(0, 0, written(each))), out];
+      return [...whole.map((each) => marked(0, 0, 0, written(each))), out];
     }
     unfinished?.(stop === "end_turn" ? "no text" : cut(stop));
     lastDelta = written({ ...event, delta: { stop_reason: "max_tokens", stop_sequence: null } });
@@ -628,6 +629,7 @@ export function grokPolicy(options: GrokPolicyOptions): ProviderPolicy {
     usageOf: grokUsage,
     // What streamed: an event the check marked counts its mark alone (grokWithheld), any other its own content.
     contentBytesOf: (event) => grokWithheld(event)?.content ?? goose.contentBytesOf!(event),
+    contentTokensOf: (event) => grokWithheld(event)?.tokens ?? goose.contentTokensOf!(event),
     reasoningBytesOf: (event) => grokWithheld(event)?.reasoning ?? goose.reasoningBytesOf!(event),
   };
 }

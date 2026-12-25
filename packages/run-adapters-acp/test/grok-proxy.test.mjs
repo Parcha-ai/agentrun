@@ -2,6 +2,7 @@
 // its headers and bodies, with the vendor's prompt and tool texts and every id replaced by stand-ins), on the kernel's
 // booking: what reaches the provider, what is answered here, what is refused, what an answer may ask Grok to run, and how
 // each paid request is booked and capped. No binary, no model: the provider is the fake origin.
+import { estimatedTokens } from '@parcha/agentrun-kernel/host';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -201,7 +202,7 @@ const summaryOf = (turn = recorded('turn')) => {
   return { ...rest, temperature: 1, system: [{ type: 'text', text: `${GROK_COMPACTION} You MUST follow the instructions.` }], messages: [{ role: 'user', content: [{ type: 'text', text: 'the transcript', cache_control: { type: 'ephemeral' } }] }] };
 };
 
-test("a summary's text is held to its end: whole at end_turn, and at any other end none of it, however far it came; each piece gives a ping meanwhile, and its bytes count as they stream", async () => {
+test("a summary's text is held to its end: whole at end_turn, and at any other end none of it, however far it came; each piece gives a ping meanwhile, and its bytes and tokens count as they stream", async () => {
   const text = ['The task: ', 'build the red ', 'bridge é.'];
   const thought = 'thinking it over';
   const head = [
@@ -215,7 +216,7 @@ test("a summary's text is held to its end: whole at end_turn, and at any other e
   ];
   const end = (stop) => [sse({ type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: 9 } }), sse({ type: 'message_stop' })];
   const policy = grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' });
-  const counted = (said) => said.split('\n\n').filter(Boolean).reduce(([c, r], event) => [c + policy.contentBytesOf(event), r + policy.reasoningBytesOf(event)], [0, 0]);
+  const counted = (said) => said.split('\n\n').filter(Boolean).reduce(([c, r, w], event) => [c + policy.contentBytesOf(event), r + policy.reasoningBytesOf(event), w + policy.contentTokensOf(event)], [0, 0, 0]);
   const run = async (pieces) => {
     const ends = [];
     const outs = [];
@@ -240,6 +241,7 @@ test("a summary's text is held to its end: whole at end_turn, and at any other e
   assert.deepEqual(eventsIn(good.said).filter((event) => event.type !== 'ping'), eventsIn([...head.slice(0, 5), sse({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: text.join('') } }), ...head.slice(-1), ...end('end_turn')].join('')).map((event) => (event.type === 'message_delta' ? { ...event, delta: { ...event.delta, stop_sequence: null } } : event)));
   assert.deepEqual(good.ends, []);
   const streamed = counted([...head, ...end('end_turn')].join(''));
+  assert.equal(streamed[2], estimatedTokens(thought + text.join('')));
   assert.deepEqual(counted(good.said), streamed, 'counted once, as the provider streamed it');
   assert.deepEqual(counted(good.after[head.length - 1]), streamed, 'and as it streamed');
   for (const stop of ['max_tokens', 'refusal', 'stop_sequence', 'pause_turn', 'tool_use', 'model_context_window_exceeded']) {
@@ -303,7 +305,7 @@ test('a whole summary of 128,000 one-word pieces reaches Grok, its thinking and 
   assert.ok(events.length < 40, `${events.length} events`);
   assert.deepEqual(ends, []);
   const policy = grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' });
-  const counted = (stream) => stream.split('\n\n').filter(Boolean).reduce(([c, r], event) => [c + policy.contentBytesOf(event), r + policy.reasoningBytesOf(event)], [0, 0]);
+  const counted = (stream) => stream.split('\n\n').filter(Boolean).reduce(([c, r, w], event) => [c + policy.contentBytesOf(event), r + policy.reasoningBytesOf(event), w + policy.contentTokensOf(event)], [0, 0, 0]);
   assert.deepEqual(counted(said), counted(pieces.join('')), 'counted once');
   assert.equal(eventsIn(await through()).filter((event) => event.type === 'content_block_delta').length, 128_001, 'a step is not held');
 });
@@ -822,7 +824,7 @@ test('the stream check never passes what it did not read: a call whose block nev
   // after it is Grok's first block.
   assert.deepEqual(hosted.events.map((e) => `${e.type}:${e.index}`), ['ping:undefined', 'content_block_start:0', 'content_block_delta:0', 'content_block_stop:0']);
   // Before any message_start, the dropped block's start gave a bare comment line; its input, the marked ping.
-  assert.match(hosted.text, /^:\n\n: withheld 13 0\nevent: ping\n/);
+  assert.match(hosted.text, /^:\n\n: withheld 13 0 [\d.]+\nevent: ping\n/);
   assert.deepEqual(hosted.refused, [{ block: 'server_tool_use' }]);
   for (const json of [['{"server":"agentrun",'], ['[1]'], ['"x"']]) {
     const { text, refused } = await checked([toolStream('CallMcpTool', json)]);
@@ -950,6 +952,8 @@ test('what streamed is counted as the provider streamed it: content and reasonin
   const { text } = await checked([raw]);
   for (const of of ['contentBytesOf', 'reasoningBytesOf']) assert.equal(counted(text, of), raws(raw, of), of);
   assert.equal(raws(raw, 'contentBytesOf'), Buffer.byteLength(`mullingmorestrayhi\n: withheld 777 0\n${allowed}{"command":"id"}{"query":"x"}`));
+  // Their estimated tokens come through the marks too.
+  assert.equal(raws(raw, 'contentTokensOf'), estimatedTokens(`mullingmorestrayhi\n: withheld 777 0\n${allowed}{"command":"id"}{"query":"x"}`));
   assert.ok(!/^: withheld (999999|777)/m.test(text), "no mark of the provider's passes");
   assert.deepEqual(callsIn(text), [{ name: 'CallMcpTool', input: JSON.parse(allowed) }, { name: GROK_REFUSED_TOOL, input: {} }]);
   // A piece cut out of the stream at any byte reads the same (a mark is written whole, with its event).
@@ -1331,7 +1335,7 @@ test("grokProxy's types refuse a proxy with no caller", { timeout: 120_000 }, ()
 
 /** A run of Grok's recorded turn under a cap: its first step answered whole with `usage`, its second (the recorded turn's
  *  tool result after it) stopped once its text began. The second's runner.turn, and what it was held at. */
-async function stoppedStep(t, usage, change = (body) => body) {
+async function stoppedStep(t, usage, change = (body) => body, text = 'BEGUN') {
   let release;
   const open = new Promise((resolve) => (release = resolve));
   t.after(() => release());
@@ -1339,7 +1343,7 @@ async function stoppedStep(t, usage, change = (body) => body) {
   const begun = [
     { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'BEGUN' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
   ];
   const answered = [...begun, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 100, ...usage } }, { type: 'message_stop' }];
   const s = await started(t, { cap: 50, step: (_body, n) => (n === 1 ? { events: answered } : { events: begun, open }) });
@@ -1349,7 +1353,7 @@ async function stoppedStep(t, usage, change = (body) => body) {
   const response = await fetch(`${s.url}/messages`, { method: 'POST', headers: headersOf('turn', s.key), body: JSON.stringify(change(whole)), signal: leave.signal });
   let read = '';
   try {
-    for await (const piece of response.body) if ((read += Buffer.from(piece).toString()).includes('BEGUN')) leave.abort();
+    for await (const piece of response.body) if (/BEGUN|: withheld /.test((read += Buffer.from(piece).toString()))) leave.abort(); // a summary's text comes as its count alone
   } catch { /* left */ }
   const turns = async () => (await s.writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
   for (let waited = 0; (await turns()).length < 2; waited += 5) {
@@ -1374,4 +1378,11 @@ test("a step stopped once its text began counts what the answer before it report
     return body;
   });
   assert.equal(edited.stoppedCachedTokens, undefined, 'the answer before was not of this conversation: its first message differs');
+});
+
+test("a summary stopped once its text began is booked and priced from the tokens it wrote, though none of its text had reached Grok", async (t) => {
+  const [short, long] = [await stoppedStep(t, {}, () => summaryOf()), await stoppedStep(t, {}, () => summaryOf(), `BEGUN${'abcd'.repeat(1000)}`)];
+  assert.deepEqual([short.rule, long.rule], ['stopped', 'stopped']);
+  assert.ok(short.stoppedCostUsd > 0 && long.stoppedCostUsd < long.bookedUsd, 'its own cost, below what the cap holds');
+  assert.equal(Math.round((long.stoppedCostUsd - short.stoppedCostUsd) * 1e6), 1000 * 15, '4,000 letters more are 1,000 tokens more');
 });
