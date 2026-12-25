@@ -406,6 +406,23 @@ class Rules(unittest.TestCase):
                     self.assertEqual(client.runs.wait("r1", timeout=60), unshown if comes is None else whole)
                     self.assertGreaterEqual(reads, 2)
 
+    def test_runs_wait_returns_a_finished_run_without_its_words_at_once_when_the_server_asks_for_them_no_longer(self) -> None:
+        said = {"retry_after_ms": 5000, "message": "The run finished. Its answer can't be shown yet."}
+        refused = json_answer(503, {"error": {"code": "unavailable", "message": "Read it again.", "retryable": True, "details": {"retry_after_ms": 5000}}})
+        unshown = {"run_id": "r1", "status": "completed", "result": None, "poll_after_ms": 0, "text_not_ready": said}
+        for timeline_refused in (False, True):
+            with self.subTest(timeline_refused=timeline_refused):
+
+                def answer(request: Request, reply: Reply) -> Any:
+                    if request.url.startswith("/v2/runs/r1/timeline"):
+                        return refused if timeline_refused else json_answer(200, page(status="completed", final=True))
+                    return json_answer(200, unshown)
+
+                server = Listener(self, answer)
+                client = AgentRun(base_url=server.base, api_key=KEY, max_retries=0)
+                self.assertEqual(client.runs.wait("r1", timeout=30), unshown)
+                self.assertEqual(len([r for r in server.requests if r.url == "/v2/runs/r1"]), 1)
+
     def test_runs_wait_long_polls_the_timeline_tries_a_gateways_502_again_returns_a_run_waiting_on_a_person_and_past_its_timeout_raises_with_the_run_as_it_is(self) -> None:
         # r1 ends on the server's say-so, never the clock's: its first timeline request is a gateway's 502, tried again, then
         # one more page says it still works, and the fourth request's page says it ended. So the polls are counted by what

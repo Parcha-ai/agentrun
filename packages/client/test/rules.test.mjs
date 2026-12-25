@@ -306,6 +306,17 @@ test("runs.wait on a run whose words never come returns it after 10 minutes, mar
   }
 });
 
+test("runs.wait returns a finished run without its words at once when the server asks for them no longer, within a short timeout too", async (t) => {
+  for (const [name, timeline] of [["timeline read", json(200, page({ status: "completed", final: true }))], ["timeline refused", refusedWords()]]) {
+    await t.test(name, async (t) => {
+      const server = await listener(t, (req) => (req.url.startsWith("/v2/runs/r1/timeline") ? timeline : unshownRun({ poll_after_ms: 0 })));
+      const answer = await new AgentRun({ baseUrl: server.base, apiKey: KEY }).runs.wait("r1", { timeoutMs: 30_000 });
+      assert.deepEqual([answer.poll_after_ms, answer.text_not_ready], [0, SAID]);
+      assert.equal(server.requests.filter((r) => r.url === "/v2/runs/r1").length, 1);
+    });
+  }
+});
+
 test("runs.wait returns a run's words when they come in minute 5, whole", async (t) => {
   const { answer, minutes } = await waited(t, {
     timeline: (minute) => (minute < 5 ? refusedWords() : json(200, page({ status: "completed", final: true }))),

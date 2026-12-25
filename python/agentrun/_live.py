@@ -49,8 +49,11 @@ def _get_json(send: Send, path: str, route: str, deadline: float) -> Dict[str, A
 def _words_refused(error: AgentRunRefused) -> bool:
     """Whether a read was refused because the run's words can't be shown yet: a 503 `unavailable` that says when to read
     again and names no other reason."""
-    details = (error.error or {}).get("details")
-    if error.status != 503 or error.code != "unavailable" or not isinstance(details, dict) or details.get("reason") is not None:
+    said = (error.error or {}).get("details")
+    if error.status != 503 or error.code != "unavailable" or not isinstance(said, dict):
+        return False
+    details = cast(Dict[str, object], said)
+    if details.get("reason") is not None:
         return False
     after = details.get("retry_after_ms")
     return isinstance(after, (int, float)) and not isinstance(after, bool)
@@ -109,7 +112,8 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
                     continue
                 unshown = last.get("text_not_ready")
                 over = ended(last.get("status"), True)
-                if over and (not unshown or time.monotonic() >= words_until):
+                # At poll_after_ms 0 the server asks a finished run's reader back for its words no longer.
+                if over and (not unshown or last.get("poll_after_ms") == 0 or time.monotonic() >= words_until):
                     return last
                 if not over:  # at work, it is waited for as long as its caller waits
                     words_until = time.monotonic() + WORDS_WAIT
@@ -129,7 +133,7 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
                     rechecking = False
                     if words_until is None:
                         words_until = time.monotonic() + WORDS_WAIT
-                    if time.monotonic() >= words_until:
+                    if last.get("poll_after_ms") == 0 or time.monotonic() >= words_until:
                         return last
                     words_later(unshown["retry_after_ms"] / 1000)
                     continue

@@ -2402,14 +2402,23 @@ async function ranOnce(ctx: Ctx, one: EvalCase, n: number, fakes: readonly Fake[
   return { ...base, pass: graded && graders.every((g) => g.pass), ...(error ? { error } : {}), graders };
 }
 
-/** A run's read with its words: one whose words can't be shown yet is read again while the server asks for it, and is
- *  then an error, never graded as a run that gave no answer. */
-export async function readWhole(api: Api, runId: string, what: string, signal?: AbortSignal): Promise<Json> {
+/** How long a run that waits on a person is read again for its words: as long as a server asks a finished run's reader
+ *  back for them, which it says of a finished run alone. */
+const WAITING_WORDS_MS = 600_000;
+
+/** A run's read with its words: one whose words can't be shown yet is read again (a finished one while the server asks for
+ *  it, one that waits on a person's answer for `waitingMs`), and is then an error, never graded as a run that gave no
+ *  answer or asked nothing. A run that stopped for anything else is not graded, so its read is taken without them. */
+export async function readWhole(api: Api, runId: string, what: string, signal?: AbortSignal, waitingMs = WAITING_WORDS_MS): Promise<Json> {
+  const until = Date.now() + waitingMs;
   for (;;) {
     const view = expectOk(what, await api("GET", `/runs/${runId}`));
     const unshown = isObject(view.text_not_ready) ? view.text_not_ready : undefined;
-    if (!unshown || view.status === "input_required") return view;
-    if (!(Number(view.poll_after_ms) > 0)) throw new ApiFailure(`${what}: ${String(unshown.message)}`);
+    if (!unshown) return view;
+    const waits = view.status === "input_required";
+    const kind = isObject(view.pending) ? view.pending.kind : undefined;
+    if (waits && kind !== "question" && kind !== "approval") return view;
+    if (waits ? Date.now() >= until : !(Number(view.poll_after_ms) > 0)) throw new ApiFailure(`${what}: ${String(unshown.message)}`);
     signal?.throwIfAborted();
     await sleep(Math.max(1_000, Number(unshown.retry_after_ms)));
   }

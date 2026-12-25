@@ -65,6 +65,8 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
   let after = 0;
   let last: Run | undefined;
   let rechecking = false;
+  // A server asks a finished run's reader back for its words by poll_after_ms, and no longer once that is 0.
+  const wordsOver = (run: Run) => !run.text_not_ready || run.poll_after_ms === 0 || Date.now() >= wordsUntil!;
   let wordsUntil: number | undefined; // once a read came without the run's words, or was refused for them
   const late = async (): Promise<never> => {
     try {
@@ -99,7 +101,7 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
           continue;
         }
         const over = ended(run.status, true);
-        if (over && (!run.text_not_ready || Date.now() >= wordsUntil)) return run;
+        if (over && wordsOver(run)) return run;
         // At work, it is waited for as long as its caller waits.
         if (!over) wordsUntil = Date.now() + WORDS_WAIT_MS;
         await wordsLater(run.text_not_ready?.retry_after_ms ?? page.retryAfterMs ?? 1000);
@@ -112,7 +114,7 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
         last = run;
         if (run.text_not_ready && ended(run.status, true)) {
           wordsUntil ??= Date.now() + WORDS_WAIT_MS;
-          if (Date.now() >= wordsUntil) return run;
+          if (wordsOver(run)) return run;
           await wordsLater(run.text_not_ready.retry_after_ms);
           continue;
         }
