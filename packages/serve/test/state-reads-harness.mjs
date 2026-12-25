@@ -65,11 +65,15 @@ export function readsWithoutState(subject, closeOpenSessions, { keeps = true } =
           assert.ok(found.answers.servedTimeline.value.length > 0, JSON.stringify(found.answers.servedTimeline).slice(0, 400));
           left += found.left.length;
         } finally {
-          for (const store of stores) await store.close();
-          for (const cleanup of cleanups) await cleanup();
-          await closeOpenSessions();
-          process.env.TMPDIR = before;
-          rmSync(dir, { recursive: true, force: true });
+          try {
+            for (const store of stores) await store.close();
+            for (const cleanup of cleanups) await cleanup();
+            await closeOpenSessions();
+          } finally {
+            if (before === undefined) delete process.env.TMPDIR;
+            else process.env.TMPDIR = before;
+            rmSync(dir, { recursive: true, force: true });
+          }
         }
       });
     },
