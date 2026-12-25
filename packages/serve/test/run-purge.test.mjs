@@ -293,7 +293,7 @@ function hostOver(rows, turnOver, { waitMs = 5_000, flips = {} } = {}) {
     store,
     madeFrom: async () => [],
     forgetCopies: async () => {},
-    forgetRun: async () => {},
+    forgetRun: async () => {}, forgetLeftMark: async () => {},
     kept: async () => ({ meters: null, spend: { usd: null }, learning: null }),
     turnOver: async (id) => {
       asked[id] = (asked[id] ?? 0) + 1;
@@ -397,12 +397,15 @@ for (const step of ["run_made_from_gone", "run_forgotten"]) {
     const [gone] = await twoRuns(api, store);
     await halt();
     crash.run = gone;
+    mkdirSync(scratchLeftFolder(data), { recursive: true });
+    writeFileSync(join(scratchLeftFolder(data), gone), "");
     await storedRun(store, "calc", shadowRunId(gone), { state: "ended", costUsd: 0.07 });
     const before = await money(api, store, [gone, shadowRunId(gone)]);
     const stopped = await api("DELETE", `/runs/${gone}`);
     assert.deepEqual([stopped.status, stopped.body.error?.code], [500, "internal"], JSON.stringify(stopped.body));
     assert.ok(crash.done, "it stopped where it was told to");
     assert.equal((await store.runs.get(gone)).purgedAt, null, "the run is not purged yet");
+    assert.deepEqual(readdirSync(scratchLeftFolder(data)), [gone], "so its mark stays: a follow-up's claim still reads it");
     assert.ok((await store.runs.get(shadowRunId(gone))).purgedAt !== null, "the run made from it went first");
 
     assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
@@ -410,6 +413,11 @@ for (const step of ["run_made_from_gone", "run_forgotten"]) {
     assert.deepEqual(await money(api, store, [gone, shadowRunId(gone)]), before, "its money is where it was");
     assert.deepEqual(mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
     assert.ok(!existsSync(dirname(runFolder(data, "calc", gone))), "nor its folder");
+    assert.deepEqual(readdirSync(scratchLeftFolder(data)), [], "nor its mark");
+    // As a DELETE that stopped right after its purge committed leaves it.
+    writeFileSync(join(scratchLeftFolder(data), gone), "");
+    assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
+    assert.deepEqual(readdirSync(scratchLeftFolder(data)), [], "a purged run's DELETE takes a mark left behind");
   });
 }
 
@@ -829,7 +837,7 @@ test("a purged run's answer and input stay in no in-process cache of its store: 
     store,
     madeFrom: async () => [],
     forgetCopies: async () => {},
-    forgetRun: async () => {},
+    forgetRun: async () => {}, forgetLeftMark: async () => {},
     kept: async () => ({ meters: null, spend: { usd: null }, learning: null }),
     turnOver: async () => false,
     waitMs: 0,
@@ -858,7 +866,7 @@ test("a purge that commits and then throws keeps none of the run's text in memor
     store,
     madeFrom: async () => [],
     forgetCopies: async () => {},
-    forgetRun: async () => {},
+    forgetRun: async () => {}, forgetLeftMark: async () => {},
     kept: async () => ({ meters: null, spend: { usd: null }, learning: null }),
     turnOver: async () => false,
     waitMs: 0,
@@ -923,7 +931,7 @@ test("a read begun before a run's purge and finished after it keeps none of the 
     store,
     madeFrom: async () => [],
     forgetCopies: async () => {},
-    forgetRun: async () => {},
+    forgetRun: async () => {}, forgetLeftMark: async () => {},
     kept: async () => ({ meters: null, spend: { usd: null }, learning: null }),
     turnOver: async () => false,
     waitMs: 0,
