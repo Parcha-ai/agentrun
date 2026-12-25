@@ -75,8 +75,8 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
 /** How long a client waits before it reads a run whose cut was not read in time again (CutNotReadYet). */
 export const CUT_RETRY_MS = 5_000;
 /** A run's cut not read in time (runCutValues: a count of its person's words refused for a reason that passes): 503,
- *  retryable, with Retry-After. Nothing of the run is served uncut. Its view (store-view.ts) is served withheld instead,
- *  since a run's start answers with its view. */
+ *  retryable, with Retry-After. Nothing of the run is served uncut. Its view (store-view.ts) is served withheld
+ *  instead to a start or a message, which answer with it; a reader that takes the run's result from it gets this. */
 export class CutNotReadYet extends ApiError {
   constructor() {
     super("unavailable", "This run's cut of the secrets its person typed was not read in time, so nothing of it is served: read it again.", { retry_after_ms: CUT_RETRY_MS }, { "retry-after": String(CUT_RETRY_MS / 1000) });

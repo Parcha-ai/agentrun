@@ -11,7 +11,8 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { HELD_WAIT_REREAD_MS, heldWaitRereadMsOf, MAX_HELD_WAIT_REREAD_MS, MIN_HELD_WAIT_REREAD_MS, Waits } from "../dist/held-waits.js";
-import { LateReads, lateReads } from "../dist/late-reads.js";
+import { LateReads, lateReads, ReadLater } from "../dist/late-reads.js";
+import { CutNotReadYet } from "../dist/run-cut.js";
 import { ASK_PERSON_WAITING, HANDOVER_WAITING } from "../dist/runner/journal-kinds.js";
 import { SlackPosts } from "../dist/slack.js";
 import { openSqliteStore } from "../dist/store/index.js";
@@ -612,6 +613,18 @@ test("a run whose read is late or refused holds back no other: another run's end
   await until(() => told.length === 3, "told");
   assert.equal(await waits.tell(row), true);
   assert.deepEqual([told, reads], [["end other", "end third", "wait stuck"], 3]);
+});
+
+test("a run whose typed text could not be counted in time is left alone for a while, as one whose cut is refused, and is read again after it", async () => {
+  let now = 0;
+  let reads = 0;
+  const late = new LateReads(() => {}, () => now);
+  const refused = async () => { reads++; throw new CutNotReadYet(); };
+  await assert.rejects(late.of("a", refused), CutNotReadYet);
+  await assert.rejects(late.of("a", refused), ReadLater);
+  assert.equal(reads, 1, "not read again before its time");
+  now += lateReads.againMs;
+  assert.equal(await late.of("a", async () => "read"), "read");
 });
 
 test("an end whose read is late holds back no other, and is told once from what that read made", async (t) => {

@@ -11,6 +11,7 @@ import { isObject, type Json } from "../validate.js";
 import type { StoreTurn } from "../store-turn.js";
 import { scopedSettings, WORKSPACE_NO_GITHUB, workspaceNow } from "../workspace-scope.js";
 import { RowCutUnserved } from "../row-cut-pool.js";
+import { CutNotReadYet } from "../run-cut.js";
 
 interface GitHubRouteDeps extends Pick<SuggestionsDeps, "settings" | "startScan" | "cancelScan" | "makeAgent" | "publicUrl" | "used"> {
   readonly github: Pick<GitHubConnection, "view" | "settingsUrl" | "remove">;
@@ -76,7 +77,7 @@ export function githubSuggestionRoutes({
     readRun: async (runId) => {
       // A refused cut is no answer yet: the scan is as it was, read again at the next read, and the page's others stand.
       const view = await readView(runId).catch((error: unknown) => {
-        if (error instanceof RowCutUnserved) return "not yet" as const;
+        if (error instanceof RowCutUnserved || error instanceof CutNotReadYet) return "not yet" as const;
         throw error;
       });
       if (view === "not yet") return { status: "running" };

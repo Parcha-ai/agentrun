@@ -276,10 +276,11 @@ const wholeReading = new WeakMap<object, Map<string, { readonly key: string; rea
  *  again reads none. */
 export const inputPasses = { count: 0 };
 /** A run's cut not read in time (run-cut.ts CutNotReadYet), or its rows not cut (row-cut-pool.ts RowCutUnserved), read as
- *  withheld: a run's view is served withheld, never refused, since a run's start answers with its view
- *  and a refusal there would read as a start that failed. */
-const withheldWhenNotRead = (error: unknown): "unreadable" => {
-  if (error instanceof CutNotReadYet || error instanceof RowCutUnserved) return "unreadable";
+ *  withheld: a start or a message answers with the run's view, and a refusal there would read as one that failed.
+ *  `readAgain`, for a reader that takes the run's result from it: the refusal is thrown (503), so a run that ended is
+ *  never read as ended with nothing to show. */
+const withheldWhenNotRead = (readAgain: boolean) => (error: unknown): "unreadable" => {
+  if (!readAgain && (error instanceof CutNotReadYet || error instanceof RowCutUnserved)) return "unreadable";
   throw error;
 };
 
@@ -498,8 +499,8 @@ async function viewCut(store: Store, runId: string, deps: ViewDeps) {
  *  (the run's cut, which reads the agent's sign-ins, and the learning statuses of its folder) is read outside the snapshot,
  *  before and after it: neither is part of the run's moment, and neither may wait on the snapshot's connection. `since`
  *  is what the run's text was forgotten as before anything was read (servedSince): what the read made of that text is
- *  kept only while it is the same (keptOnce, wholeAnswers), so a read a purge overtook keeps none of it. `readAgain`: rows
- *  whose cut is refused refuse the read (503), for a reader that takes the run's result from it and reads it again. */
+ *  kept only while it is the same (keptOnce, wholeAnswers), so a read a purge overtook keeps none of it. `readAgain`: a
+ *  cut not read in time, or rows whose cut is refused, refuse the read (503), for a reader that takes the run's result from it and reads it again. */
 async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false, readAgain = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
   const since = servedSince(store);
   // The run's one cut (run-cut.ts): the pointers it was handed read back and every secret this server never shows, so a
@@ -512,11 +513,9 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   const under = (cut: RunCut) =>
     outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut, withPauseRequest, withRefused), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since, withPauseRequest, withRefused), readAheadSaid("view", runId),
       FINAL_STATES.includes(initial.state) ? undefined : { runId, since, keep: lightJournalOf(cut)?.keep });
-  const snapshotRun = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) =>
-    under(cut).catch((error: unknown) => {
-      if (readAgain) throw error;
-      return under(withheldWhenNotRead(error));
-    }));
+  const notRead = withheldWhenNotRead(readAgain);
+  const snapshotRun = await underCut(() => viewCut(store, runId, deps).catch(notRead), (cut) =>
+    under(cut).catch((error: unknown) => under(notRead(error))));
   const run = snapshotRun?.checkCost ? { ...snapshotRun, ...await snapshotRun.checkCost(store) } : snapshotRun;
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
@@ -1315,11 +1314,11 @@ export async function healedOverStore(store: Store, runId: string): Promise<bool
 }
 
 /** GET /runs/{id}'s answer from the store, byte-identical to runs.ts's view for the same run. Undefined for an unknown run.
- *  `readAgain`, for a reader that takes the run's result from it: a refused row cut is thrown (503), never a view with no
+ *  `readAgain`, for a reader that takes the run's result from it: a cut not read in time or a refused row cut is thrown (503), never a view with no
  *  result in it. */
 export async function viewOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = false): Promise<Record<string, unknown> | undefined> {
   const run = await storeRunOf(store, runId, deps, false, false, readAgain);
-  return run && viewOfRun(store, runId, deps, run);
+  return run && viewOfRun(store, runId, deps, run, { withheld: false, readAgain });
 }
 
 /** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended
@@ -1344,13 +1343,13 @@ export async function statusOverStore(store: Store, runId: string, deps: ViewDep
 
 /** viewOverStore's answer with, while the run is at work, the non-billable cost as that read found it
  *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
- *  can't be read back here), so nothing of its learning is said beside it. Rows whose cut is refused answer 503, read it
- *  again (row-cut-pool.ts RowCutUnserved): a run that ended is never read as ended with no answer for it. `readAgain`
+ *  can't be read back here), so nothing of its learning is said beside it. A cut not read in time (run-cut.ts
+ *  CutNotReadYet) and rows whose cut is refused (row-cut-pool.ts RowCutUnserved) answer 503, read it again: a run that ended is never read as ended with no answer for it. `readAgain`
  *  false: the run is withheld instead, for a reader that takes no result from it. */
 export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = true): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
   const run = await storeRunOf(store, runId, deps, false, true, readAgain);
   if (!run) return undefined;
-  const read = { withheld: false };
+  const read = { withheld: false, readAgain };
   const view = await viewOfRun(store, runId, deps, run, read);
   return { view, withheld: read.withheld, ...(run.checked && { checked: run.checked }),
     ...(run.absorbedAtWork === undefined ? {} : { absorbedAtWork: run.absorbedAtWork }) };
@@ -1361,7 +1360,7 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
  *  "summary": the view only a summary is taken of (summaryOfView: a listing, an end's notice), its `result` and `input`
  *  null: they are never cut or read, as the summary keeps neither. A listing and a notice are built on the server's
  *  event loop on each change of a run, and a large output read whole for each held value held it for seconds. */
-async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }, part: "view" | "summary" = "view"): Promise<Record<string, unknown>> {
+async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean; readonly readAgain?: boolean }, part: "view" | "summary" = "view"): Promise<Record<string, unknown>> {
   const { row, runRow, launch, view, unshown, values, output, review: kept, structured, outputSchema, outputSelects } = run;
   const { status, state } = statusOf(view, factsOf(run));
   const terminal = isTerminalStatus(status);
@@ -1425,7 +1424,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // quoted never shows, as main serves the run's error.
   const errorRow = status !== "failed" ? undefined : row.kind === "workflow" ? run.rows.findLast((r) => r.kind === "error") : endErrorOf(run, row.summary ?? null);
   const failedReason = errorRow?.text ?? row.summary ?? null;
-  const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }).catch(withheldWhenNotRead) : undefined;
+  const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }).catch(withheldWhenNotRead(read?.readAgain ?? false)) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
   const rowError = mediaRunError(run.mediaFailure) ?? errorOfRow(failedReason, run.stop?.reason, keptFailureCause(row.kind === "workflow", errorRow, run));
