@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { AGY_MODELS, agyAdapter, STEP_AGAIN, STEP_BROKE_OFF, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST } from '../dist/index.js';
+import { AGY_MODELS, agyAdapter, STEP_AGAIN, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST } from '../dist/index.js';
 import { contextNote, NOTE_UNFINISHED } from '../dist/harness.js';
 import { givenUp, openSession, scratch, stateOf, transcript, until } from './helpers.mjs';
 
@@ -111,7 +111,7 @@ for (const [what, raw] of [['before any words', ''], ['after words', `data: ${JS
     t.diagnostic(`${api.asked.length} asked, ${seen.booked.length} booked, ${end.status} ${end.error ?? ''}`);
     assert.ok(api.asked.length <= STEP_TRIES_MOST);
     assert.deepEqual([end.status, seen.booked.length, seen.open], ['failed', api.asked.length, 0]);
-    assert.match(end.error, new RegExp(`^${STEP_FAILED_CODE}: `));
+    assert.equal(end.error, `${STEP_FAILED_CODE}: ${api.asked.length === 1 ? STEP_BROKE_ONCE : STEP_FAILED}`);
     assert.deepEqual(await answers(), []);
   });
 

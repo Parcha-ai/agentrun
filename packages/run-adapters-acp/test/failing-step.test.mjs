@@ -2,7 +2,7 @@
 // tries fail.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AGY_STEPS, failingStep, saysNotAnswering, STEP_BROKE_OFF, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
+import { AGY_STEPS, failingStep, saysNotAnswering, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, stepRefused } from '@parcha/agentrun-harness-acp';
 
 const APIS = {
   Antigravity: {
@@ -106,13 +106,18 @@ for (const name of Object.keys(APIS)) {
   test(`${name}: why its last try gave no whole answer is said in our words, never the provider's`, async () => {
     const at = ruled(name);
     const why = async (answer, how) => (await at.ask(String(Math.random()), answer, how), at.steps.failed());
-    assert.equal(await why(...WAYS['an answer that breaks off']), `${STEP_FAILED_CODE}: ${STEP_BROKE_OFF}`);
+    assert.equal(await why(...WAYS['an answer that breaks off']), `${STEP_FAILED_CODE}: ${STEP_BROKE_ONCE}`);
+    // Asked again, and broken off again: only then do the words say so.
+    for (const words of [STEP_BROKE_ONCE, STEP_BROKE_OFF]) {
+      await at.ask('twice', ...WAYS['an answer that breaks off']);
+      assert.equal(at.steps.failed(), `${STEP_FAILED_CODE}: ${words}`);
+    }
     assert.equal(await why(error(503)), `${STEP_FAILED_CODE}: ${STEP_FAILED}`);
     assert.equal(await why(error(429)), `${STEP_FAILED_CODE}: ${STEP_TURNED_AWAY}`);
     assert.equal(await why(error(422, 'invalid_request_error')), stepRefused(422));
     // Left by its client: a stop, or the proxy's own bound, which says so itself.
     assert.equal(await why(...WAYS['a request its client left']), undefined);
-    for (const words of [STEP_BROKE_OFF, STEP_FAILED, STEP_TURNED_AWAY]) assert.ok(saysNotAnswering(`${STEP_FAILED_CODE}: ${words}`));
+    for (const words of [STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_FAILED, STEP_TURNED_AWAY]) assert.ok(saysNotAnswering(`${STEP_FAILED_CODE}: ${words}`));
     assert.equal(saysNotAnswering(stepRefused(422)), false);
   });
 
@@ -217,7 +222,10 @@ test('Antigravity: answers that give nothing count together whatever the step, i
     }
     for (const answer of nothing) {
       steps.begin();
-      for (let k = 0; k < STEP_TRIES_MOST; k++) assert.equal(await ask(answer, k % 2 ? 'the same' : undefined), undefined);
+      for (let k = 0; k < STEP_TRIES_MOST; k++) {
+        assert.equal(await ask(answer, k % 2 ? 'the same' : undefined), undefined);
+        if (k === 0) assert.equal(steps.nothing(), `${STEP_FAILED_CODE}: ${STEP_BROKE_ONCE}`);
+      }
       assert.equal(steps.nothing(), `${STEP_FAILED_CODE}: ${STEP_BROKE_OFF}`);
       assert.equal(await ask(something[0]), STEP_FAILED, JSON.stringify(answer));
       assert.deepEqual([steps.nothing(), steps.failed()], Array(2).fill(`${STEP_FAILED_CODE}: ${STEP_FAILED}`));

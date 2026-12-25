@@ -25,4 +25,4 @@ export { acpPlatform, AcpBinaryRefused, AGY_PIN, CURSOR_PIN, GOOSE_PIN, MUSE_PIN
 export { CURSOR_CODES, CURSOR_INSTALL, CURSOR_LIMITS, cursorCard, cursorFacts, type CursorLimits } from "./cursor-facts.js";
 export { BUNDLED_RECIPES, bundledRecipePath } from "./bundled.js";
 export { cursorAdapter, cursorRecipe, cursorRelease, cursorRootOf, type CursorAdapterOptions, type CursorRecipeOptions, type CursorRelease } from "./cursor.js";
-export { failingStep, mayAskAgain, saysNotAnswering, STEP_AGAIN, STEP_BROKE_OFF, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_FAILING_MS, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, STEP_WAITING_MS, stepRefused, type FailingStep, type FailingStepOptions, type StepApi, type StepTold } from "./host/failing-step.js";
+export { failingStep, mayAskAgain, saysNotAnswering, STEP_AGAIN, STEP_BROKE_OFF, STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE, STEP_FAILING_MS, STEP_TRIES_MOST, STEP_TURNED_AWAY, STEP_WAITING, STEP_WAITING_MS, stepRefused, type FailingStep, type FailingStepOptions, type StepApi, type StepTold } from "./host/failing-step.js";

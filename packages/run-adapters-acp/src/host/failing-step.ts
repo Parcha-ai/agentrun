@@ -34,7 +34,9 @@ export const STEP_FAILED_CODE = "MODEL_NOT_ANSWERING";
 const LATER = "Try again in a few minutes";
 /** The words a turn ends in when a step of it kept failing. */
 export const STEP_FAILED = `the model service is not answering: this step was tried again and kept failing. ${LATER}`;
-/** The words a turn ends in when the last answer to its step broke off, or held nothing. */
+/** The words a turn ends in when the one answer to its step broke off, or held nothing, and its agent did not ask again. */
+export const STEP_BROKE_ONCE = `the model's answer broke off before its end. ${LATER}`;
+/** The same after more than one. */
 export const STEP_BROKE_OFF = `the model's answer broke off before its end, and asking again did not mend it. ${LATER}`;
 /** The words a turn ends in when the provider turned its last try away for asking too often. */
 export const STEP_TURNED_AWAY = `the model service is turning requests away for now. ${LATER}`;
@@ -228,6 +230,8 @@ export function failingStep(options: FailingStepOptions): FailingStep {
     };
   };
   const named = (words: string) => `${STEP_FAILED_CODE}: ${words}`;
+  /** Why a step is not over whose `tries`th paid answer broke off or held nothing. */
+  const broken = (tries: number) => named(tries > 1 ? STEP_BROKE_OFF : STEP_BROKE_ONCE);
   /** `body`'s pieces as they come, its end counted. One its client left was paid as one that broke off is. */
   const counted = (body: ReadableStream<Uint8Array>, tell: ReturnType<typeof trying>, reads: ((event: string) => boolean) | undefined): ReadableStream<Uint8Array> => {
     const reader = body.getReader();
@@ -244,7 +248,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
     };
     if (reads) tell.reads(false);
     // One its agent left itself (Grok, an answer that says one thing over and over) broke off for the person too.
-    const broke = () => tell.paid(named(STEP_BROKE_OFF));
+    const broke = () => tell.paid(broken(paid + 1));
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -327,7 +331,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       }
       if (response.ok) {
         if (!response.body) {
-          tell.paid(named(STEP_BROKE_OFF));
+          tell.paid(broken(paid + 1));
           return response;
         }
         return new Response(counted(response.body, tell, api.reads?.(body)), { status: response.status, statusText: response.statusText, headers: response.headers });
@@ -344,7 +348,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       headers.delete("content-length");
       return new Response(text, { status: response.status, statusText: response.statusText, headers });
     },
-    nothing: () => (ended === undefined ? why : empty ? named(STEP_BROKE_OFF) : undefined),
+    nothing: () => (ended === undefined ? why : empty ? broken(ended + 1) : undefined),
     failed: () => why,
     close: quiet,
   };
