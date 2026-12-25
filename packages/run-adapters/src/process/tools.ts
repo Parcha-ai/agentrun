@@ -392,8 +392,9 @@ export function resultMaxChars(budget?: ResultBudget): number {
 /** A harness's `resultBudget` option for a model of `contextWindow`, with the session's turn budget (its fixed text,
  *  `system`, counted while no answer is read), or none when no window is known (the host's bound alone): what each
  *  adapter spreads into its harness's options, the session's window or its own. Its `turn` is what the adapter hands
- *  the session's model proxy (ModelProxyOptions.turn), which reads each answer's facts into it. */
-export const windowBudget = (contextWindow: number | undefined, system: readonly string[] = []): { resultBudget?: ResultBudget } => (contextWindow ? { resultBudget: { contextWindow, turn: new TurnBudget(system) } } : {});
+ *  the session's model proxy (ModelProxyOptions.turn), which reads each answer's facts into it. `share`: the part of what is
+ *  left that one turn's results may take (TurnBudget); default all. */
+export const windowBudget = (contextWindow: number | undefined, system: readonly string[] = [], share?: number): { resultBudget?: ResultBudget } => (contextWindow ? { resultBudget: { contextWindow, turn: new TurnBudget(system, share) } } : {});
 
 /** The line a cut result ends with: the host's bound's, as it always read, or the window's, which says why and how to go on. */
 function cutNote(kept: number, total: number, windowed: boolean): string {

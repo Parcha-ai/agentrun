@@ -15,7 +15,7 @@ import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, type SubagentsOption } from "./children.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
@@ -498,7 +498,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
       const contextWindow = spec.contextWindow ?? options.contextWindow;
-      const budget = windowBudget(contextWindow, spec.system);
+      // The CLI summarises by itself and gives up when it must do so again and again: a turn takes a part of what is left.
+      const budget = windowBudget(contextWindow, spec.system, contextWindow ? summarisedTurnShare(contextWindow) : undefined);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.

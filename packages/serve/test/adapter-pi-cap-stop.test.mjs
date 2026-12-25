@@ -181,7 +181,7 @@ for (const kind of ["cancel", "stop"]) {
     assert.equal(tokens.length, 1, `one tokens line: ${JSON.stringify(usage)}`);
     assert.deepEqual({ usd: eight(tokens[0].usd ?? NaN), unpriced: tokens[0].unpriced, requests: tokens[0].requests, billable: tokens[0].billable }, { usd: figure, unpriced: undefined, requests: 1, billable: true }, `the line bills the stopped request: ${JSON.stringify(tokens[0])}`);
     assert.equal(tokens[0].basis, "estimate", "its figure is an estimate, not the provider's");
-    assert.deepEqual({ requests: tokens[0].stopped_requests, usd: eight(tokens[0].stopped_usd ?? NaN) }, { requests: 1, usd: figure }, "the line names the stopped request and its figure, for a host whose meter lacks it");
+    assert.deepEqual({ requests: tokens[0].stopped_requests, usd: eight(tokens[0].stopped_usd ?? NaN) }, { requests: 1, usd: eight(4 * PER_TOKEN) }, "the line names the stopped request and what it used, the 14 bytes as 4 estimated tokens, for a host whose meter lacks it");
     assert.equal(eight(usage.total?.usd ?? NaN), figure, `the run's usage total: ${JSON.stringify(usage.total)}`);
   });
 }

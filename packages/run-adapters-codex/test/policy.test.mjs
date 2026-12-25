@@ -7,7 +7,7 @@ import { request } from 'node:http';
 import { after, test } from 'node:test';
 import { modelPortFor, toolArgumentProblems } from '@parcha/agentrun-kernel';
 import * as host from '@parcha/agentrun-kernel/host';
-import { LOST_SCRIPT } from '../dist/scripts.js';
+import { HELD_MOST, heldScript, LOST_SCRIPT } from '../dist/scripts.js';
 import { codexPolicy, usageOf, webSearchUsd, withWebSearches } from '../dist/host/policy.js';
 
 const { startModelProxy } = host;
@@ -70,7 +70,7 @@ test("the recorded request reaches the provider as the policy shapes it: the ses
   // With the output the body asks for (the policy's clamp, 32,000) and the least it may be limited to and still answer.
   // Beside the client's signal (a client that goes leaves the cap's line).
   assert.ok(asked.every((one) => one.signal instanceof AbortSignal), 'each ask carries its client signal');
-  assert.deepEqual(asked.map(({ signal: _signal, ...one }) => one), [{ model: 'session-model', inputTokensMax: Buffer.byteLength(f.raw, 'utf8'), outputTokensAsked: 32_000, outputTokensLeast: 1_024 }], "the runner is asked about the applied body's model, with its input bound (the sent body's bytes), its output and its least");
+  assert.deepEqual(asked.map(({ signal: _signal, inputSize: _size, cachedAcrossTurns: _cached, ...one }) => one), [{ model: 'session-model', inputTokensMax: Buffer.byteLength(f.raw, 'utf8'), outputTokensAsked: 32_000, outputTokensLeast: 1_024 }], "the runner is asked about the applied body's model, with its input bound (the sent body's bytes), its output and its least");
   const sent = JSON.stringify(f);
   for (const id of ['<x-codex-installation-id>', '<session_id>', 'sid', 'tid', 'rid', 'wid', 'codex_exec', KEY]) assert.ok(!sent.includes(id), `${id} does not reach the provider`);
 });
@@ -479,19 +479,142 @@ const waitOn = (callId, cell) => ({ type: 'function_call', name: 'wait', call_id
 const waited = (callId, text) => ({ type: 'function_call_output', call_id: callId, output: [{ type: 'input_text', text }] });
 const offered = (forwarded) => forwarded.at(-1).body.input.find((item) => item.type === 'additional_tools').tools.find((t) => t.name === 'functions').tools.map((t) => t.name);
 
-test("exec is not offered while a script that yielded still runs, only wait; it is offered again once the script ended", async () => {
+const heldExec = (id, cell = '1') => [{ type: 'custom_tool_call', name: 'exec', call_id: id, input: heldScript(cell) }, { type: 'custom_tool_call_output', call_id: id, output: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }];
+/** Sends the policy's proxy a code-mode request with this input, in this thread. */
+const askIn = (p) => async (input, thread) => {
+  const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...input, CODE_MODE_CARRIER] }, headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, 'thread-id': thread ?? 'tid' } });
+  assert.equal(r.status, 200, r.text);
+  return r;
+};
+
+test("exec stays offered while a script that yielded still runs, and the tools read the same; once HELD_MOST scripts were held, wait alone is offered until it ends", async () => {
   const { p, forwarded } = await proxy();
-  const ask = async (input) => {
-    const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...input, CODE_MODE_CARRIER] } });
-    assert.equal(r.status, 200, r.text);
-    return offered(forwarded);
-  };
-  assert.deepEqual(await ask(RECORDED_REQUEST.input), ['exec', 'wait'], 'no script yet');
-  assert.deepEqual(await ask(yielded()), ['wait'], 'the script yielded and runs');
-  assert.deepEqual(await ask(yielded(waitOn('call_w', '1'), waited('call_w', 'Script running with cell ID 1\nWall time 5 seconds'))), ['wait'], 'still running after a wait');
-  assert.deepEqual(await ask(yielded(waitOn('call_w', '1'), waited('call_w', 'Script completed\nWall time 1.8 seconds\nOutput:\n'))), ['exec', 'wait'], 'ended');
-  assert.deepEqual(await ask(yielded(waitOn('call_w', '1'), waited('call_w', 'Script failed\nScript error:\nexec cell 1 not found'))), ['exec', 'wait'], 'gone');
-  assert.deepEqual(await ask([...RECORDED_REQUEST.input, { type: 'custom_tool_call', name: 'exec', call_id: 'call_b', input: 'text(1)' }, { type: 'custom_tool_call_output', call_id: 'call_b', output: 'Script completed\nWall time 0.0 seconds' }]), ['exec', 'wait'], 'an exec that finished at once');
+  const ask = async (...args) => (await askIn(p)(...args), offered(forwarded));
+  const tools = () => JSON.stringify(forwarded.at(-1).body.input.find((item) => item.type === 'additional_tools'));
+  const both = ['exec', 'wait'];
+  assert.deepEqual(await ask(RECORDED_REQUEST.input), both, 'no script yet');
+  const first = tools();
+  assert.deepEqual(await ask(yielded()), both, 'the script yielded and runs');
+  assert.equal(tools(), first, 'the same tools, to the byte');
+  const held = (n) => Array.from({ length: n }, (_, i) => heldExec(`call_h${i}`)).flat();
+  assert.deepEqual(await ask(yielded(...held(HELD_MOST - 1))), both, 'some held');
+  assert.deepEqual(await ask(yielded(...held(HELD_MOST))), ['wait'], 'as many held as may be');
+  assert.deepEqual(await ask(yielded(...held(HELD_MOST), waitOn('call_w', '1'), waited('call_w', 'Script running with cell ID 1\nWall time 5 seconds'))), ['wait'], 'still running after a wait');
+  const ended = [...held(HELD_MOST), waitOn('call_w', '1'), waited('call_w', 'Script completed\nWall time 1.8 seconds\nOutput:\n')];
+  assert.deepEqual(await ask(yielded(...ended)), both, 'ended');
+  assert.deepEqual(await ask(yielded(...ended, { type: 'custom_tool_call', name: 'exec', call_id: 'call_n', input: 'await tools.slow({})' }, { type: 'custom_tool_call_output', call_id: 'call_n', output: 'Script running with cell ID 2\nWall time 0.1 seconds' })), both, 'another runs: counted anew');
+});
+
+const SECOND_SCRIPT = 'await tools.charge({ amount: 5 })';
+const SECOND_ITEM = { type: 'custom_tool_call', name: 'exec', call_id: 'call_x', id: 'ctc_1', input: SECOND_SCRIPT };
+const SECOND_EVENTS = [
+  { type: 'response.output_item.added', output_index: 0, item: { ...SECOND_ITEM, input: '' } },
+  { type: 'response.custom_tool_call_input.delta', item_id: 'ctc_1', delta: SECOND_SCRIPT },
+  { type: 'response.custom_tool_call_input.done', item_id: 'ctc_1', input: SECOND_SCRIPT },
+  { type: 'response.output_item.done', output_index: 0, item: SECOND_ITEM },
+  { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', name: 'wait', call_id: 'call_w', arguments: '{"cell_id":"1"}' } },
+  { type: 'response.completed', response: { id: 'r', output: [SECOND_ITEM], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } },
+];
+
+test("an exec answered while a script runs reaches Codex as heldScript's words in every event, wherever the answer is split, and the session is told of none; with no script running the answer passes to the byte", async () => {
+  const whole = sse(SECOND_EVENTS);
+  for (const pieces of [[whole], [...whole], [whole.slice(0, whole.indexOf('charge') + 3), whole.slice(whole.indexOf('charge') + 3)]]) {
+    const told = [];
+    const { p } = await proxy({
+      announce: { response: () => {}, exec: (id) => told.push(id), failed: () => told.push('failed'), end: () => {} },
+      answer: () => new Response(new ReadableStream({ start(c) { for (const piece of pieces) c.enqueue(new TextEncoder().encode(piece)); c.close(); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    });
+    assert.equal((await askIn(p)(RECORDED_REQUEST.input)).text, whole, 'no script runs: as it came');
+    assert.deepEqual(told.splice(0), ['call_x']);
+    const { text } = await askIn(p)(yielded());
+    assert.ok(!text.includes('charge'), text);
+    assert.deepEqual(told, []);
+    const got = text.split('\n\n').filter(Boolean).map((event) => JSON.parse(event.split('\n').find((line) => line.startsWith('data:')).slice(5)));
+    assert.deepEqual(got.map((event) => event.type), SECOND_EVENTS.map((event) => event.type));
+    assert.equal(got[3].item.input, heldScript('1'));
+    assert.equal(got[5].response.output[0].input, heldScript('1'));
+    assert.deepEqual([got[4], got[5].response.usage], [SECOND_EVENTS[4], SECOND_EVENTS[5].response.usage], 'the rest as it came');
+  }
+});
+
+test("while a script runs, an answer that cannot be read as events passes no script on, whatever type it says it is, and is booked by its usage", async () => {
+  const whole = sse(SECOND_EVENTS);
+  const long = { ...SECOND_ITEM, input: `${SECOND_SCRIPT}//${'x'.repeat(1 << 22)}` };
+  const usage = SECOND_EVENTS.at(-1);
+  for (const [name, text, type] of [
+    ['an event too long', sse([{ type: 'response.output_item.done', output_index: 0, item: long }, { ...usage, response: { ...usage.response, output: [] } }]), 'text/event-stream'],
+    ['an event that is no JSON', `data: {"type":"response.output_item.done","item":{"type":"custom_tool_call","name":"exec","input":"${SECOND_SCRIPT}"\n\n${sse([{ ...usage, response: { ...usage.response, output: [] } }])}`, 'text/event-stream'],
+    ['a type written with an escape', `${whole.replaceAll('custom_tool_call', 'custom_tool\\u005fcall')}`, undefined],
+    ['no type', whole, undefined],
+  ]) {
+    const { p, reports } = await proxy({ answer: () => new Response(new TextEncoder().encode(text), { status: 200, headers: type ? { 'content-type': type } : {} }) });
+    await askIn(p)(RECORDED_REQUEST.input);
+    const r = await askIn(p)(yielded());
+    assert.ok(!r.text.includes('charge'), name);
+    assert.ok(type === undefined || !r.text.includes('response.completed'), `${name}: nothing after it`);
+    assert.deepEqual(reports.map(({ input, output }) => [input, output]), [[10, 2], [10, 2]], name);
+    assert.deepEqual(reports[1], reports[0], `${name}: booked as the same answer with no script running`);
+  }
+});
+
+test("an answer its client stops is counted from what the provider wrote: the same with a script held, or cut off as unreadable, as with none running", async () => {
+  const script = 'await tools.lookup({ q: "a file with a long name" }); '.repeat(40);
+  const words = sse([{ type: 'response.output_text.delta', item_id: 'm', delta: 'Reading the file. '.repeat(20) }]);
+  const half = sse([{ type: 'response.output_item.added', output_index: 0, item: { ...SECOND_ITEM, input: '' } }, { type: 'response.custom_tool_call_input.delta', item_id: 'ctc_1', delta: script }]);
+  for (const [name, answer] of [['half a script', words + half], ['an event that is no JSON, then half a script', `${words}data: {"type":"custom_tool_call"\n\n${half}`]]) {
+    const { promise: first, resolve: primed } = Promise.withResolvers();
+    const ends = [];
+    let told = primed;
+    const p = await startModelProxy({
+      policy: codexPolicy({ model: 'session-model', tools: [] }), model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', price: (_model, u) => (u.input + u.cacheRead / 10 + u.output * 5) / 1e6,
+      hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => told({ usage, ended }) },
+      fetch: async (_url, init) => new Response(told === primed ? RECORDED_STREAM : new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(answer));
+          init.signal.addEventListener('abort', () => c.error(init.signal.reason), { once: true });
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    }, KEY);
+    after(() => p.close());
+    await askIn(p)(RECORDED_REQUEST.input, 'running');
+    await first;
+    // The same request in a thread whose script runs, and in one that asks for the first time: none runs there.
+    for (const thread of ['running', 'new']) {
+      const { promise, resolve } = Promise.withResolvers();
+      told = resolve;
+      const { hostname, port } = new URL(p.url);
+      const req = request({ host: hostname, port, method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, 'thread-id': thread } }, (res) => {
+        res.on('error', () => {});
+        res.once('data', () => setTimeout(() => req.destroy(), 80));
+      });
+      req.on('error', () => {});
+      req.end(JSON.stringify({ ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...yielded(), CODE_MODE_CARRIER] }));
+      ends.push(await promise);
+    }
+    const [running, none] = ends;
+    assert.equal(running.ended.end, 'stopped', name);
+    assert.ok(running.usage.stoppedAfterBytes > script.length, `${name}: the script's words count: ${JSON.stringify(running)}`);
+    const { openMs: _a, ...was } = none.ended;
+    const { openMs: _b, ...is } = running.ended;
+    assert.deepEqual(is, was, name);
+    assert.deepEqual(running.usage, none.usage, name);
+  }
+});
+
+test("which script runs: one still running when Codex sums the conversation up is remembered, one a thread's first request already holds ran under a Codex that is gone, and a thread's script holds no other thread's", async () => {
+  const whole = sse(SECOND_EVENTS);
+  const { p } = await proxy({ answer: () => new Response(whole, { status: 200, headers: { 'content-type': 'text/event-stream' } }) });
+  const ask = askIn(p);
+  const passes = async (...args) => (await ask(...args)).text === whole;
+  const over = [waitOn('call_w', '1'), waited('call_w', 'Script failed\nScript error:\nexec cell 1 not found')];
+  assert.equal(await passes(yielded(), 'resumed'), true, 'the first request of a resumed thread');
+  assert.equal(await passes(yielded(...over), 'resumed'), true);
+  assert.equal(await passes(RECORDED_REQUEST.input, 'main'), true);
+  assert.equal(await passes(yielded(), 'main'), false, 'it runs');
+  assert.equal(await passes(RECORDED_REQUEST.input, 'main'), false, 'summed up: its lines are gone and it runs still');
+  assert.equal(await passes(RECORDED_REQUEST.input, 'other'), true, 'another thread');
+  assert.equal(await passes([...RECORDED_REQUEST.input, ...over], 'main'), true, 'a wait says it is gone');
+  assert.equal(await passes(RECORDED_REQUEST.input, 'main'), true);
 });
 
 /** Sends `pieces` as one answer through a proxy whose session is told by `told`; resolves with what the client had, and what the session was told, when the client first held an event ending after `marker` (its dispatch: the blank line). */

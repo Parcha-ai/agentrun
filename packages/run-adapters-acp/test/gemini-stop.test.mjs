@@ -140,13 +140,13 @@ test("an agy request stopped part way says the input its last usageMetadata repo
   const cachedFrame = (parts) => `data: ${JSON.stringify({ candidates: [{ content: { parts, role: 'model' }, index: 0 }], usageMetadata: { promptTokenCount: 101_200, cachedContentTokenCount: 100_000, candidatesTokenCount: 12, totalTokenCount: 101_212 }, modelVersion: MODEL, responseId: 'resp-0123456789abcdef' })}\r\n\r\n`;
   const stream = cachedFrame([{ text: 'Planning.', thought: true }]) + cachedFrame([{ text: 'The essay begins.' }]);
   const { ended } = await escAt(t, stream, 3_000);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('Planning.') + Buffer.byteLength('The essay begins.'), input: { input: 1_200, cacheRead: 100_000 } });
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('Planning.') + Buffer.byteLength('The essay begins.'), writtenTokens: 7, input: { input: 1_200, cacheRead: 100_000 } });
 });
 
 test("an agy request through a gateway's translation, whose pieces say no usage until its end, says no input: priced by its bound", { timeout: 30_000 }, async (t) => {
   const bare = (parts) => `data: ${JSON.stringify({ candidates: [{ content: { parts, role: 'model' }, index: 0 }], modelVersion: MODEL })}\r\n\r\n`;
   const { ended } = await escAt(t, bare([{ text: 'The essay begins.' }]), 3_000);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The essay begins.') });
+  assert.deepEqual(ended, { end: 'stopped', streamedTokens: Buffer.byteLength('The essay begins.'), writtenTokens: 4 });
 });
 
 test("the input a usageMetadata reports, read by the Gemini policy: a cache count that is not a count makes the reading none, never 0", async () => {

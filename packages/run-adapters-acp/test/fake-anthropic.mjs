@@ -87,7 +87,13 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       }
       const usage = typeof usageOf === 'function' ? usageOf(body, id) : usageOf;
       const block = plan.tool ? { type: 'tool_use', id: `toolu_fake_${id}`, name: plan.tool, input: plan.input } : { type: 'text', text: plan.text };
-      const stop = plan.tool ? 'tool_use' : 'end_turn';
+      // `stop`: why the answer ended, as the provider says it; `refused`, `{ status, error }`: an error in its place.
+      if (plan.refused) {
+        res.writeHead(plan.refused.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: plan.refused.error }));
+        return;
+      }
+      const stop = plan.stop ?? (plan.tool ? 'tool_use' : 'end_turn');
       const message = { id: `msg_fake_${id}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: usage.input_tokens, output_tokens: 1 } };
       // `whole`: a JSON body even for a streamed request, as a provider that ignores `stream` would answer.
       if (!body.stream || plan.whole) {

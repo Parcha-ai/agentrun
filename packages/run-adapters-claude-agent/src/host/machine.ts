@@ -23,7 +23,7 @@ import { gatewayKeyRefusalOf, parentWatched, peerModeOf, watchedEnv, watchedProc
 import { EgressRefused, type Forwarder, jailRefused, type LoginEgress, startForwarder } from "./egress.js";
 import type { AcquireMachine, CacheDir, KillSignal, MachineSpawn, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
-import { anthropicPolicy, type AnthropicPolicyOptions, withWebSearches } from "./policy.js";
+import { anthropicPolicy, type AnthropicPolicyOptions, CLAUDE_REFUSAL_CREDIT_BETA, withWebSearches } from "./policy.js";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -223,6 +223,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         ...(po.webSearch ? { webSearch: true, ...(po.webSearchAllowance !== undefined ? { webSearchAllowance: po.webSearchAllowance } : {}) } : {}),
         ...(po.auth ? { auth: po.auth } : {}),
         ...(po.toolSearch ? { toolSearch: true } : {}),
+        betas: [CLAUDE_REFUSAL_CREDIT_BETA],
         ...(po.subagents ? { subagents: true } : {}),
         ...(po.day ? { day: po.day } : {}),
         onThinkingDisabled: ({ model: main }) => po.log?.("claude-agent: thinking.disabled", { model: main }),

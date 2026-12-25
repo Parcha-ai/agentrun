@@ -28,6 +28,33 @@ export const ANSWER_RESERVE_MAX_TOKENS = 16_384;
 /** The tokens a turn on a window of `contextWindow` keeps for the model's answer after its results. */
 export const answerReserve = (contextWindow: number): number => Math.min(Math.floor(contextWindow * ANSWER_RESERVE_SHARE), ANSWER_RESERVE_MAX_TOKENS);
 
+/** The tokens of context past which a turn hands no more results, on a window of `contextWindow`. */
+export const resultsEnd = (contextWindow: number): number => contextWindow - answerReserve(contextWindow);
+
+/**
+ * Where a harness that summarises its own conversation must do it on a window of `contextWindow`, given `own`, the tokens
+ * it would summarise at by itself; undefined where `own` is within resultsEnd and can stay. A harness whose own point is
+ * past resultsEnd may never reach it: the turn's results stop first, and every call after that is answered with nothing
+ * while the model goes on asking. It is told to summarise one more reserve under resultsEnd, so an ordinary result still
+ * fits whole in the request before the summary.
+ */
+export function summariseAt(contextWindow: number, own: number): number | undefined {
+  if (own <= resultsEnd(contextWindow)) return undefined;
+  return resultsEnd(contextWindow) - answerReserve(contextWindow);
+}
+
+/** The largest window whose turns `summarisedTurnShare` holds to a part of what is left. */
+export const SUMMARISED_TURN_MAX_WINDOW = 200_000;
+
+/**
+ * The part of what a window of `contextWindow` has left that one turn's results may take together, in a harness that
+ * summarises its conversation by itself, well under resultsEnd, and gives up when it must do so again and again (Claude
+ * Code: three times in a row, each within three turns of the last). With all of it, a few long results at once fill the
+ * window in the turn after every summary, and the run fails. Half leaves it several turns between two summaries. A larger
+ * window has the turns as it is, and keeps all of what is left.
+ */
+export const summarisedTurnShare = (contextWindow: number): number => (contextWindow <= SUMMARISED_TURN_MAX_WINDOW ? 0.5 : 1);
+
 /** The most a call waits for an answer still being read (`ready`) before it is bound on what is known: the proxy reads an
  *  answer's usage the moment it ends, so this is only reached if that reading never ends. */
 const READY_WAIT_MS = 10_000;
@@ -72,8 +99,12 @@ export class TurnBudget {
   /** A record the sink could not keep: the next sink is given the turn again (journal). */
   #lost = false;
 
-  /** `fixed`: the session's own text every request carries (its system prompt), counted when no answer was read. */
-  constructor(fixed: readonly string[] = []) {
+  readonly #share: number;
+
+  /** `fixed`: the session's own text every request carries (its system prompt), counted when no answer was read. `share`:
+   *  the part of what the window has left that one turn's results may take together (summarisedTurnShare); default all. */
+  constructor(fixed: readonly string[] = [], share = 1) {
+    this.#share = share;
     if (fixed.length) this.#fixed.set('system', fixed.join('\n\n'));
   }
 
@@ -197,7 +228,7 @@ export class TurnBudget {
   /**
    * The most characters call `callId`'s result may reach the model with, on a window of `contextWindow` tokens: its share
    * of the window left after what the context holds, and, in a turn whose answer was read, at most what is left of the
-   * turn over the calls still unanswered, which this call then holds until `settle`. A call claimed again in the same turn
+   * turn (the budget's `share` of the room) over the calls still unanswered, which this call then holds until `settle`. A call claimed again in the same turn
    * gets the same figure. No usable window: HOST_RESULT_MAX_CHARS.
    */
   claim(callId: string, contextWindow: number | undefined): number {
@@ -208,8 +239,8 @@ export class TurnBudget {
     const held = facts ? facts.inputTokens : (this.#fixedTokens ?? 0);
     const share = resultMaxChars({ contextWindow, baseInputTokens: held });
     if (!facts) return share;
-    const room = contextWindow - facts.inputTokens - facts.outputTokens - answerReserve(contextWindow);
-    const left = Math.max(0, room * RESULT_CHARS_PER_TOKEN - this.#held);
+    const room = resultsEnd(contextWindow) - facts.inputTokens - facts.outputTokens;
+    const left = Math.max(0, room * this.#share * RESULT_CHARS_PER_TOKEN - this.#held);
     const unanswered = Math.max(1, (facts.calls ?? 0) - this.#claims.size);
     const max = Math.min(share, Math.floor(left / unanswered));
     this.#claims.set(callId, { max, settled: false });

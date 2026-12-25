@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { gatewayKeyRefusalOf, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, gatewayKeyRefusalOf, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
@@ -237,10 +237,16 @@ function eventParts(event: string): Record<string, unknown>[] {
   return isPlain(content) && Array.isArray(content.parts) ? content.parts.filter(isPlain) : [];
 }
 
-/** The content bytes one event carries (ProviderPolicy.contentBytesOf): its parts' text, thought summaries included, and
- *  each function call's JSON, UTF-8; never the candidate, usage and model fields Gemini frames every piece in. */
-const geminiContentBytes = (event: string): number =>
-  eventParts(event).reduce((sum, part) => sum + (typeof part.text === "string" ? Buffer.byteLength(part.text) : 0) + (isPlain(part.functionCall) ? Buffer.byteLength(JSON.stringify(part.functionCall)) : 0), 0);
+/** The content pieces one event carries: its parts' text, thought summaries included, and each function call's JSON;
+ *  never the candidate, usage and model fields Gemini frames every piece in. */
+const geminiContent = (event: string): string[] =>
+  eventParts(event).flatMap((part) => [...(typeof part.text === "string" ? [part.text] : []), ...(isPlain(part.functionCall) ? [JSON.stringify(part.functionCall)] : [])]);
+
+/** Their bytes, UTF-8 (ProviderPolicy.contentBytesOf). */
+const geminiContentBytes = (event: string): number => geminiContent(event).reduce((sum, piece) => sum + Buffer.byteLength(piece), 0);
+
+/** Their estimated tokens (ProviderPolicy.contentTokensOf). */
+const geminiContentTokens = (event: string): number => geminiContent(event).reduce((sum, piece) => sum + estimatedTokens(piece), 0);
 
 /** The thought bytes one event carries (ProviderPolicy.reasoningBytesOf): its thought parts' text (a summary, asked
  *  with includeThoughts), UTF-8. */
@@ -866,6 +872,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // A stop has no usage (Gemini says it once a candidate finished): it counts the content that streamed, never the
     // framing, and the thinking it was not shown, at most a Gemini model's speed for the time it was open.
     contentBytesOf: geminiContentBytes,
+    contentTokensOf: geminiContentTokens,
     reasoningBytesOf: geminiThoughtBytes,
     reasoningHidden: geminiThinkingHidden,
     outputTokensPerSecondMost: () => GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST,

@@ -110,8 +110,14 @@ function claimWaitingOn(url) {
   return undefined;
 }
 
+/** The most of ps's listing read: a busy box's whole process list runs past exec's default 1 MiB, which throws ENOBUFS. */
+const PS_MAX_BUFFER = 256 * 1024 * 1024;
+
 /** Processes whose command line names `text`. */
-const procsNaming = (text) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8" }).split("\n").filter((line) => line.includes(text) && !line.includes("ps -eo"));
+const procsNaming = (text) => execFileSync("ps", ["-eo", "args="], { encoding: "utf8", maxBuffer: PS_MAX_BUFFER }).split("\n").filter((line) => line.includes(text) && !line.includes("ps -eo"));
+
+/** Copy-step processes (`git`, `git-remote-http`, `sh`, `sleep`) whose command line names `text`. */
+const copyProcsNaming = (text) => execFileSync("ps", ["-eo", "comm=,args="], { encoding: "utf8", maxBuffer: PS_MAX_BUFFER }).split("\n").filter((line) => /^(git|git-remote-http|sh|sleep)\b/.test(line) && line.includes(text));
 
 /** A fetch with no depth and no "have" lines: a copy's build, never a run's one-deep checkout. */
 const isFullFetch = (req, body) => req.method === "POST" && body.includes("command=fetch") && !body.includes("deepen");
@@ -514,7 +520,7 @@ test("a stop (a lost claim) during the copy step ends every process of it, nothi
   assert.equal(readFileSync(join(folder, CHECKOUT_DIR, "main.txt"), "utf8"), "base 1\n");
   assert.deepEqual(revoked, [TOKEN], "the token is revoked once, at the stop");
   await new Promise((resolve) => setTimeout(resolve, 1500));
-  const left = execFileSync("ps", ["-eo", "comm=,args="], { encoding: "utf8" }).split("\n").filter((line) => /^(git|git-remote-http|sh|sleep)\b/.test(line) && line.includes(web));
+  const left = copyProcsNaming(web);
   assert.deepEqual(left, [], "no process of the copy step is left");
   // This claim's private folders alone: another run on the machine leaves its own.
   assert.deepEqual(claimFolders(claimOf(join(folder, CHECKOUT_DIR))), [], "the checkout's and the copy step's private folders are gone");
@@ -1284,4 +1290,28 @@ test("Mode 1: a run's repository checkout through the claim is as it always was:
   assert.equal(git(join(folder, CHECKOUT_DIR), "rev-list", "--count", "HEAD"), "1");
   assert.deepEqual([made.warm, made.copy], ["none", undefined], "no copy borrowed and no copy step");
   assert.equal(existsSync(join(data, "disk", "repos")), false, "nothing under repos/");
+});
+
+test("process-list checks read a ps listing past exec's 1 MiB default and still find a leftover process", async (t) => {
+  const bin = await scratch(t);
+  const web = "http://127.0.0.1:42424";
+  const filler = `node            node --test-concurrency=8 ${"--some-long-flag=value ".repeat(4)}test/other-lane.test.mjs`;
+  const leftoverArgs = `git fetch ${web}/acme/widgets.git`;
+  const leftoverCommArgs = `git             ${leftoverArgs}`;
+  // 25,000 filler lines (~3.8 MiB, well past Node's 1 MiB default), then a leftover copy-step process at the tail.
+  writeFileSync(
+    join(bin, "ps"),
+    `#!/bin/sh\nyes '${filler}' | head -n 25000\ncase "$*" in\n  *comm=,args=*) printf '%s\\n' '${leftoverCommArgs}' ;;\n  *) printf '%s\\n' '${leftoverArgs}' ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+  const wasPath = process.env.PATH;
+  t.after(() => {
+    if (wasPath === undefined) delete process.env.PATH;
+    else process.env.PATH = wasPath;
+  });
+  process.env.PATH = `${bin}:${wasPath ?? ""}`;
+  assert.deepEqual(procsNaming(web), [leftoverArgs]);
+  assert.deepEqual(copyProcsNaming(web), [leftoverCommArgs]);
+  assert.deepEqual(procsNaming("http://127.0.0.1:59999"), []);
+  assert.deepEqual(copyProcsNaming("http://127.0.0.1:59999"), []);
 });

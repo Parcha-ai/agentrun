@@ -131,5 +131,7 @@ test("a capped pi run cancelled while its answer streams is billed for the cut r
   assert.equal(tokens.length, 1, `one tokens line: ${JSON.stringify(lines)}`);
   assert.deepEqual({ usd: tokens[0].usd, unpriced: tokens[0].unpriced, requests: tokens[0].requests, billable: tokens[0].billable }, { usd: row.costUsd, unpriced: undefined, requests: 1, billable: true }, `its tokens line bills it: ${JSON.stringify(tokens[0])}`);
   assert.equal(lines.total?.usd, row.costUsd, `the usage total: ${JSON.stringify(lines.total)}`);
-  assert.deepEqual({ requests: tokens[0].stopped_requests, usd: tokens[0].stopped_usd }, { requests: 1, usd: row.costUsd }, "the line names the stopped request and its figure");
+  // "Working on it, " is 15 bytes and 4 estimated tokens: what it used is 11 tokens of output and the 1,024 of the stop's allowance less than its figure.
+  assert.equal(tokens[0].stopped_requests, 1);
+  assert.ok(Math.abs(tokens[0].stopped_usd - (row.costUsd - (11 + 1_024) * 10 / 1e6)) < 1e-9, `the line names the stopped request and what it used: ${tokens[0].stopped_usd} beside ${row.costUsd}`);
 });

@@ -348,8 +348,10 @@ export async function policyFor(provider: PiAdapterOptions["provider"], model: s
   const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean; maxOutputTokens?: number }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
   // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`); a gateway model's asks up to its ceiling.
   const own = { ...(provider.plan ? { plan: true } : {}), ...(provider.maxOutputTokens ? { maxOutputTokens: provider.maxOutputTokens } : {}) };
-  if (!webSearch) return codexPolicy({ model, tools, ...own });
-  return searchOnce(codexPolicy({ model, tools, webSearch: "live", ...own }), codexPolicy({ model, tools, ...own }), webSearchUsd(model));
+  // Codex's cached share across turns is its CLI's: pi's requests claim none.
+  const unshared = ({ cachedAcrossTurns: _, ...policy }: ProviderPolicy): ProviderPolicy => policy;
+  if (!webSearch) return unshared(codexPolicy({ model, tools, ...own }));
+  return unshared(searchOnce(codexPolicy({ model, tools, webSearch: "live", ...own }), codexPolicy({ model, tools, ...own }), webSearchUsd(model)));
 }
 
 /** Codex's live-search policy (`live`) as pi's session takes it. The Codex CLI offers its search on every request; pi

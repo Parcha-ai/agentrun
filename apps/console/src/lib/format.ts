@@ -1,9 +1,10 @@
 import { embedKind } from "./artifact";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { Marked, type MarkedExtension } from "marked";
 import type { MouseEvent } from "react";
 import { PLAN_NO_DOLLARS } from "./chatgpt";
 import { LOGIN_NO_DOLLARS } from "./claudeLogin";
+import { markCitations } from "./citations";
 import { chipRedactions } from "./redaction";
 import { isTerminalStatus } from "./run-status";
 import type { Cost } from "./v2";
@@ -28,11 +29,24 @@ const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
 // through as HTML and DOMPurify then removed it unseen. Tags DOMPurify keeps (<b>, <br>, <img>, a table's cells) stay
 // HTML, and DOMPurify stays the last pass over everything. A block marked read as HTML that turns wholly into text (a
 // template whose first line is "<name>") is a paragraph, its lines kept as `breaks` keeps a paragraph's.
-marked.use({ breaks: true, renderer: { html: ({ text, block }) => {
+const AS_READ: MarkedExtension = { breaks: true, renderer: { html: ({ text, block }) => {
   let kept = 0;
   const out = text.replace(/<\/?([A-Za-z][\w:-]*)[^<>]*>/g, (tag, name: string) => (keeps(name) ? (kept++, tag) : escapeHtml(tag)));
   return block && !kept && out !== text ? `<p>${out.trim().replace(/\n/g, "<br>\n")}</p>\n` : out;
-} } });
+} } };
+const plain = new Marked(AS_READ);
+// A report's own source line written `[S1]: https://…` is Markdown for a link definition: marked would draw no line and
+// make each `[S1]` a link off the page. In a report it is a line of the source list, a paragraph of its own.
+const SOURCE_LINE = /^ {0,3}(\[S\d{1,4}\]:[ \t]*\S[^\n]*)(?:\n|$)/;
+const cites = new Marked(AS_READ, { extensions: [{
+  name: "sourceLine",
+  level: "block",
+  start: (src) => { const m = /\n {0,3}\[S\d{1,4}\]:/.exec(src); return m ? m.index + 1 : undefined; },
+  tokenizer(src) {
+    const m = SOURCE_LINE.exec(src);
+    return m ? { type: "paragraph", raw: m[0], text: m[1]!, tokens: this.lexer.inline(m[1]!) } : undefined;
+  },
+}] });
 
 /** A run's short label, the one every place that shows one uses: the id's last 8 characters. Run ids are UUIDv7s, whose
  *  leading digits are the start time (the same for runs started within about a minute); the tail is random. */
@@ -217,9 +231,10 @@ const NO_IMAGES = {
  *  own address and take its tab away (a fragment changes its route), so it is never a link here: one that names a run
  *  file in `files` becomes a button carrying `data-run-file` (the page opens the file on its click), any other reads as
  *  its text. A link to a page (http:, https:, ftp:) opens in a new tab, with no opener and no referrer; one that hands off
- *  to another app (mailto:, tel:) is as marked and the sanitizer leave it. */
-export function markdown(text: string, files?: LinkedFiles): string {
-  const body = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, { RETURN_DOM: true, ...(files?.images === false ? NO_IMAGES : {}) }) as HTMLElement;
+ *  to another app (mailto:, tel:) is as marked and the sanitizer leave it. `cited`: a run's report, whose `[S1]` leads to
+ *  its source (citations.tsx), one of these ids or a line of its own list. */
+export function markdown(text: string, files?: LinkedFiles, cited?: ReadonlySet<string>): string {
+  const body = DOMPurify.sanitize((cited ? cites : plain).parse(text, { async: false }) as string, { RETURN_DOM: true, ...(files?.images === false ? NO_IMAGES : {}) }) as HTMLElement;
   if (files?.images === false) for (const img of [...body.querySelectorAll("img")]) img.replaceWith(img.getAttribute("alt") ?? "");
   // An image that names a run file is one of the run's deliverables, embedded: an image draws from the file's route, a
   // video or a sound plays from it, and anything else (a page, a PDF, a deck) is a button that opens it in the viewer,
@@ -270,6 +285,7 @@ export function markdown(text: string, files?: LinkedFiles): string {
       a.replaceWith(open);
     } else a.replaceWith(...a.childNodes);
   }
+  if (cited) markCitations(body, cited);
   return body.innerHTML;
 }
 

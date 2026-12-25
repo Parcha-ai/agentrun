@@ -7,6 +7,8 @@
  * features turned off.
  */
 
+import { summariseAt } from '@parcha/agentrun-kernel/process';
+
 export type TomlValue = string | number | boolean | TomlValue[] | { [key: string]: TomlValue };
 
 /**
@@ -72,6 +74,13 @@ export const BUILTINS_ON: Record<string, boolean> = {
   view_image: true,
 };
 
+/** The share of its window at which Codex 0.179 summarises a conversation by itself (`model_auto_compact_token_limit` unset). */
+export const CODEX_SUMMARY_SHARE = 0.9;
+
+/** `model_auto_compact_token_limit` for a window of `contextWindow` (the kernel's summariseAt): set where Codex's own point
+ *  lies past the last result a turn may hand it, which is every window under 163,840 tokens. Undefined: Codex's own. */
+export const codexSummaryLimit = (contextWindow: number): number | undefined => summariseAt(contextWindow, contextWindow * CODEX_SUMMARY_SHARE);
+
 export interface CodexConfigOptions {
   model: string;
   /** The Responses API base URL (`…/v1`): the VM's model port, relayed to the driver's gateway handler. */
@@ -98,7 +107,7 @@ export interface CodexConfigOptions {
   /** Codex's own sub-agents on (V2, with the host's tools in each and a finished one waking its parent), `maxThreads` of
    *  them at once at most; absent, off. How deep they go is Codex's: V2 has no depth setting. */
   subagents?: SubagentsOption;
-  /** Merged over the generated config, last. */
+  /** Merged over the generated config, last. Its `model_auto_compact_token_limit` can only lower the harness's. */
   extra?: Record<string, TomlValue>;
 }
 
@@ -151,7 +160,11 @@ export function codexConfig(options: CodexConfigOptions): Record<string, TomlVal
     // collaboration tools and a developer message saying it can spawn sub-agents: `enabled = false` turns off both.
     agents: options.subagents ? { enabled: true, ...(options.subagents.maxThreads !== undefined ? { max_concurrent_threads_per_session: options.subagents.maxThreads } : {}) } : { enabled: false, max_depth: 0 },
   };
-  return merge(base, options.extra ?? {});
+  const config = merge(base, options.extra ?? {});
+  const summaryLimit = codexSummaryLimit(options.contextWindow);
+  const asked = config.model_auto_compact_token_limit;
+  if (summaryLimit !== undefined && !(typeof asked === 'number' && asked > 0 && asked < summaryLimit)) config.model_auto_compact_token_limit = summaryLimit;
+  return config;
 }
 
 /** The harness reserves configuration keys that control where code runs or where data goes.
