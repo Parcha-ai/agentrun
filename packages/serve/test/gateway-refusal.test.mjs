@@ -70,7 +70,10 @@ async function behindGateway(t, harness, { definition = {}, kind = "litellm", ..
   const state = { refusal: undefined };
   const gw = await startFauxGateway({ text: "Answered.", call: (request) => state.call?.(request), wait: () => state.wait?.(), refuse: () => (typeof state.refusal === "function" ? state.refusal() : state.refusal) });
   t.after(() => gw.close());
-  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode", AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_GATEWAY_KIND: kind, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, [...NAMES, "AGENTRUN_SERVE_HARNESSES"]);
+  // A shared server requires an immutable installation for code mode. The test's temporary
+  // Codex is user-owned, so test the refusal through its classic protocol there.
+  const model = harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra";
+  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode", AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_GATEWAY_KIND: kind, AGENT_MODEL: model, AGENT_MODEL_PRICE: "1,2" }, [...NAMES, "AGENTRUN_SERVE_HARNESSES"]);
   const [host, scoped] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
   const server = await serve(t, { faux: undefined, apiOnly: true, tokens: [{ id: "host", token: host }, { id: "scoped", token: scoped }], workspaceTokens: ["scoped"], ...options });
   const api = client(server.baseUrl, host);
@@ -596,7 +599,8 @@ test("pi: a fresh trigger turn's ordinary failure reads an explicit null", { tim
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   const created = await open("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "fired", input: { content: "Answer the thread." }, max_cost_usd: 1 } });
   assert.equal(created.status, 201, JSON.stringify(created.body));
-  await first.close();
+  // Stopped whole: close() leaves its runner, which would claim the run before the mark is set.
+  await first.stop();
   const [host, scoped] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
   const at = await serve(t, { data, launchHook, faux: undefined, runner: false, apiOnly: true, tokens: [{ id: "host", token: host }, { id: "scoped", token: scoped }], workspaceTokens: ["scoped"] });
   api = client(at.baseUrl, host);
@@ -608,6 +612,9 @@ test("pi: a fresh trigger turn's ordinary failure reads an explicit null", { tim
   assert.ok(sent.ok, `${sent.status} ${await sent.text()}`);
   while (opened === undefined) await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(opened.status, 202, JSON.stringify(opened.body));
+  // Longer than a runner's poll: a runner still up would have claimed the run by now.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal((await at.store.runs.get(opened.body.run_id)).state, "queued", "no runner has the run before its mark");
   await at.store.settings.put(gatewayRefusalAskedKey(opened.body.run_id), true);
   t.after(await startInProcessRunner(data, { faux: undefined }));
   await follow(api, opened.body.run_id, ["completed", "failed"], { deadlineMs: 150_000 });
