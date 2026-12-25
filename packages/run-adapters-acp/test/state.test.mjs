@@ -7,8 +7,10 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { foldSqlite, MAX_SQLITE_WAL, MAX_STATE_FILE, readSqlitePair, SQLITE_PAIR_TRIES, StateMirror, STATE_BASE, STATE_BUDGET, stateBudgetPassed, stateCeilingPassed, stateClaimPassed, stateDropped, stateFiles, restoreState } from '../dist/state.js';
-import { fakeEvents, fakeRecipe, openSession, resolvedRecords, scratch, sessionBytes, streamRecords, transcript } from './helpers.mjs';
+import { contextNote, NOTE_BYTES, NOTE_CUT } from '../dist/harness.js';
+import { fakeEvents, fakeRecipe, openSession, resolvedRecords, scratch, sessionBytes, stateOf, streamRecords, tool, transcript } from './helpers.mjs';
 
 /** The bytes records hold in the journal, as their JSON. */
 const bytesOf = (records) => records.reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0);
@@ -477,6 +479,95 @@ test("a fake agent whose store passes the budget: the run is told in words, ever
   assert.equal(starts.at(-1), 'new', `the next process started fresh: ${starts.join(', ')}`);
   assert.equal((await streamRecords(first.store, 'acp.state')).length, records.length, 'and mirrors nothing more');
   assert.ok(!(await transcript(first.store)).some((e) => e.type === 'turn' && e.status !== 'completed'), 'every turn completed');
+});
+
+test('a session whose state was given up is never asked for again, by an agent that answers any load: each later start is a new one, told the conversation once', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ say: 'one' }, { say: 'two' }, { say: 'three' }], grow: { bytes: STATE_BUDGET }, loadUnknown: true });
+  const sessionsDir = join(scratch(), 'sessions');
+  let store;
+  for (const [n, say] of ['say heron', 'say egret', 'say stork'].entries()) {
+    const { session, store: now, events } = await openSession(t, recipe, { sessionsDir, ...(store ? { store } : {}) });
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+    assert.deepEqual(events.filter((e) => e.type === 'notice').map((e) => e.text), store ? [] : [stateBudgetPassed()], say);
+    store = now;
+    const all = fakeEvents(recipe);
+    assert.deepEqual(all.filter((e) => e.type === 'new' || e.type === 'load').map((e) => e.type), Array(n + 1).fill('new'));
+    const text = JSON.stringify(all.filter((e) => e.type === 'prompt').at(-1).text);
+    for (const [at, each] of ['say heron', 'say egret', 'say stork'].entries()) assert.equal(text.split(each).length - 1, at <= n ? 1 : 0, `${each} in ${text}`);
+  }
+});
+
+for (const [script, letter] of [['English', 'x'], ['Japanese', '会'], ['characters of two halves', '🦩']]) test(`the note a fresh start carries is bounded whole, in bytes (${script}): the first message and the newest kept, those between left out and counted, no character cut in two`, async (t) => {
+  // An odd head, so the cut at 2,000 falls inside a character of two halves.
+  const script = Array.from({ length: 50 }, () => ({ say: `a${letter.repeat(3_000)}` }));
+  const [dir, sessionsDir] = [scratch(), join(scratch(), 'sessions')];
+  const recipe = fakeRecipe(dir, { script });
+  const say = async ({ session }, turn) => {
+    await session.send(`turn ${turn} ${turn % 2 ? '' : '.'}${letter.repeat(3_000)}`);
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'completed', `turn ${turn}: ${end.error}`);
+  };
+  const first = await openSession(t, recipe, { sessionsDir });
+  for (let turn = 1; turn <= 48; turn++) await say(first, turn);
+  await first.session.close();
+  // Its last step grows its store past what one take holds.
+  const last = await openSession(t, fakeRecipe(dir, { script, grow: { bytes: STATE_BUDGET } }), { sessionsDir, store: first.store });
+  await say(last, 49);
+  await last.session.close();
+  const second = await openSession(t, recipe, { sessionsDir, store: first.store });
+  await second.session.send('the newest message');
+  const end = await second.session.turnEnd();
+  assert.equal(end.status, 'completed', end.error);
+  const text = [fakeEvents(recipe).filter((e) => e.type === 'prompt').at(-1).text].flat().join('\n');
+  const note = text.slice(text.indexOf('- user: turn 1 '), text.indexOf('Carry on from there.'));
+  const bytes = Buffer.byteLength(note);
+  assert.ok(bytes <= NOTE_BYTES + 200 + NOTE_CUT.length && bytes > NOTE_BYTES - 9_000, `the note is ${bytes} bytes`);
+  assert.equal(note.isWellFormed() && !note.includes('\uFFFD'), true, 'no half of a character');
+  const left = Number(/the (\d+) messages and calls after it are left out here/.exec(note)?.[1]);
+  assert.equal(left + note.split('- user: ').length - 1 + note.split('\n- assistant: ').length - 1, 98, 'each entry kept or counted');
+  assert.ok(note.includes('turn 49 ') && !note.includes('turn 2 '));
+  assert.ok(note.includes(NOTE_CUT), 'the agent is told that only the note is cut');
+  assert.equal(text.split('the newest message').length - 1, 1);
+});
+
+test('a short conversation is told whole, and a session whose state is kept is loaded', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'effect' }, { say: 'one' }, { say: 'two' }] });
+  const sessionsDir = join(scratch(), 'sessions');
+  const tools = [tool('effect', () => 'done')];
+  const first = await openSession(t, recipe, { sessionsDir, tools });
+  await first.session.send('say heron');
+  assert.equal((await first.session.turnEnd()).status, 'completed');
+  await first.session.close();
+  const { store } = first;
+  const second = await openSession(t, recipe, { sessionsDir, store, tools });
+  await second.session.send('say egret');
+  assert.equal((await second.session.turnEnd()).status, 'completed');
+  await second.session.close();
+  assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'new' || e.type === 'load').map((e) => e.type), ['new', 'load']);
+  const note = contextNote(await stateOf(store));
+  assert.equal(note.replace(/- effect\([^\n]*\)/, '- effect(…)'), '[Context] This conversation began in an earlier session of yours, which this one does not hold. What was said and done so far:\n- user: say heron\n- effect(…), call call_0: completed. Its result:\n    done\n- assistant: one\n- user: say egret\n- assistant: two\n\nCarry on from there.');
+});
+
+test('a new session is told what the record holds: a secret blanked before the note is cut, a result held back as its words, never what they stand for', async (t) => {
+  const SECRET = 'heron-secret-0123456789abcdef';
+  const HELD = '[withheld: this result is not shown]';
+  const blank = (data) => JSON.parse(JSON.stringify(data).replaceAll(SECRET, '[redacted]'));
+  const store = memorySessionStore();
+  const writer = await store.open('s1');
+  const blanking = new Proxy(writer, { get: (target, name) => (name === 'cut' ? blank : name === 'append' ? (records) => target.append(records.map((r) => ({ ...r, data: blank(r.data) }))) : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) });
+  // The note cuts a result at 2,000 characters: inside the secret.
+  const results = [`${'x'.repeat(1_990)}${SECRET}${'y'.repeat(500)}`, HELD];
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'effect' }, { call: 'effect' }, { say: 'one' }] });
+  const { session } = await openSession(t, recipe, { store, writer: blanking, tools: [tool('effect', () => results.shift())] });
+  await session.send(`the key is ${SECRET}`);
+  assert.equal((await session.turnEnd()).status, 'completed');
+  await session.close();
+  const note = contextNote(await stateOf(store));
+  assert.ok(!note.includes('heron-secret') && note.includes('- user: the key is [redacted]'), note);
+  assert.ok(note.includes(HELD));
 });
 
 test('a mirror that fails at the turn end never costs the turn its outcome', async (t) => {
