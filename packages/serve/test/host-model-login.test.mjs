@@ -969,7 +969,7 @@ test("a run's cap holds the key it moved to: the turn its login ran took none of
   const sent = await run.api("POST", `/runs/${run.runId}/messages`, { content: "Go on.", model_access: { kind: "model_key" }, model_key: `not-a-secret-key-${randomBytes(4).toString("hex")}` });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   const view = await run.settled();
-  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, JSON.stringify(view));
+  assert.match(JSON.stringify([view.status, view.pending, view.error]), /cap/, `${JSON.stringify(view)}; the gateway saw ${JSON.stringify(gateway.seen)}`);
   assert.deepEqual(gateway.keys, [], `nothing was spent past the cap; the gateway saw ${JSON.stringify(gateway.seen)}`);
 });
 
