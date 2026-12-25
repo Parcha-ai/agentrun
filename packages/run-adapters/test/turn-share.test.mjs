@@ -1,7 +1,9 @@
 // The part of what a window has left that one turn's results may take together (TurnBudget's `share`).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RESULT_CHARS_PER_TOKEN, RESULT_LEAST_KEPT_CHARS, resultsEnd, SUMMARISED_TURN_MAX_WINDOW, summarisedTurnShare, TurnBudget, windowBudget } from '@parcha/agentrun-kernel/process';
+import { openDrive } from '@parcha/agentrun-kernel/kernel';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { ChildTurns, RESULT_CHARS_PER_TOKEN, RESULT_LEAST_KEPT_CHARS, resultMaxChars, resultsEnd, SUMMARISED_TURN_MAX_WINDOW, summarisedTurnShare, toolBridge, TurnBudget, windowBudget } from '@parcha/agentrun-kernel/process';
 
 const claims = (turn, window, calls) => Array.from({ length: calls }, (_, i) => turn.claim(`call-${i}`, window));
 const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
@@ -50,4 +52,35 @@ test('a small window still has room for a result right after a summary', () => {
     turn.open({ inputTokens: Math.floor(window * 0.4), outputTokens: 100, calls: 5 });
     for (const claim of claims(turn, window, 5)) assert.ok(claim > RESULT_LEAST_KEPT_CHARS * 2, `${claim} characters at ${window}`);
   }
+});
+
+test("each sub-agent's budget is its own, comes with its first answer and goes when it ends", () => {
+  const turns = new ChildTurns(0.5);
+  assert.equal(turns.get('a'), undefined, 'none before its first answer');
+  turns.begin('a').open({ inputTokens: 10_000, outputTokens: 0, calls: 1 });
+  turns.begin('b').open({ inputTokens: 90_000, outputTokens: 0, calls: 1 });
+  const half = (held) => Math.floor(((resultsEnd(128_000) - held) * RESULT_CHARS_PER_TOKEN) / 2);
+  assert.equal(turns.get('b').claim('call', 128_000), Math.min(half(90_000), resultMaxChars({ contextWindow: 128_000, baseInputTokens: 90_000 })));
+  assert.equal(turns.get('a').claim('call', 128_000), Math.min(half(10_000), resultMaxChars({ contextWindow: 128_000, baseInputTokens: 10_000 })), "the same call id in another's budget holds nothing of it");
+  turns.end('a');
+  assert.equal(turns.get('a'), undefined);
+  assert.equal(turns.size, 1);
+  // Sent more work, it starts from its next answer, with nothing of its last turn held.
+  turns.begin('a').open({ inputTokens: 50_000, outputTokens: 0, calls: 4 });
+  assert.equal(turns.get('a').claim('call', 128_000), Math.floor(half(50_000) / 4));
+  turns.clear();
+  assert.equal(turns.size, 0);
+});
+
+test('a bridge with a budget read at each call: the per-result bound alone while there is none, then the budget', async () => {
+  const store = memorySessionStore();
+  const drive = await openDrive({ writer: await store.open('now'), signal: new AbortController().signal });
+  let turn;
+  const long = { name: 'long', description: 'Long.', inputSchema: { type: 'object' }, replay: 'safe', execute: async () => 'r'.repeat(100_000) };
+  const bridge = toolBridge(drive, [long], { budget: { contextWindow: 128_000 }, turnNow: () => turn });
+  assert.equal((await bridge.call('long', {}, 'before')).text.length, resultMaxChars({ contextWindow: 128_000 }), 'as without a turn budget, never nothing');
+  turn = new TurnBudget([], 0.5);
+  turn.open({ inputTokens: 80_000, outputTokens: 0, calls: 2 });
+  const cut = (await bridge.call('long', {}, 'after')).text.length;
+  assert.equal(cut, Math.floor(((resultsEnd(128_000) - 80_000) * RESULT_CHARS_PER_TOKEN) / 4));
 });

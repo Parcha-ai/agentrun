@@ -15,7 +15,7 @@ import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, type SubagentsOption } from "./children.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
@@ -499,7 +499,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // bound), and a turn's results to what the window has left, which the session's model proxy reads from each answer.
       const contextWindow = spec.contextWindow ?? options.contextWindow;
       // The CLI summarises by itself and gives up when it must do so again and again: a turn takes a part of what is left.
-      const budget = windowBudget(contextWindow, spec.system, contextWindow ? summarisedTurnShare(contextWindow) : undefined);
+      const share = contextWindow ? summarisedTurnShare(contextWindow) : 1;
+      const budget = windowBudget(contextWindow, spec.system, share);
+      // A sub-agent summarises and gives up as the main conversation does, on the same window (env.ts contextWindow).
+      const childTurns = options.subagents && share < 1 ? new ChildTurns(share) : undefined;
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
@@ -515,6 +518,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(provider ? { proxy: {
           hooks: capCuts.hooks,
           ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
+          ...(childTurns ? { childTurns } : {}),
           tools: tools.map((t) => t.name),
           ...(builtins.length ? { builtins } : {}),
           ...(webSearch ? { webSearch: true, ...(options.webSearchAllowance !== undefined ? { webSearchAllowance: options.webSearchAllowance } : {}) } : {}),
@@ -565,6 +569,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         tools: tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls)),
         ...(spec.deferCatalog === undefined ? {} : { deferCatalog: spec.deferCatalog }),
         ...budget,
+        ...(childTurns ? { childTurns } : {}),
         ...(options.subagents ? { subagents: { ...options.subagents, tools: (conversation: string) => tools.map((tool) => claudeTool(tool, io, maxImageBytes, calls, conversation)) } } : {}),
         builtins: false,
         // Off by name too, besides tools: []: the pinned CLI's tools that neither the harness's allowlist nor its off list
