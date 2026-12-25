@@ -496,7 +496,7 @@ test("an event to a run a person stopped is refused in words and writes nothing,
   const before = await at.written();
   assert.equal((await at.event(at, "Second.")).status, "sent");
   const refused = await at.deliver(KEY_TWO);
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "not_continuable", STOPPED_EVENT], JSON.stringify(refused.body));
+  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable, refused.body.error?.message], [409, "not_continuable", false, STOPPED_EVENT], JSON.stringify(refused.body));
   assert.deepEqual([await at.written(), at.posts().length], [before, 1]);
 });
 
