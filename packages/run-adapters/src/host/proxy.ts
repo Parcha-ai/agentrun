@@ -1498,7 +1498,19 @@ export function outputBeganIn(text: string): boolean {
 }
 
 export class ProxyRefusal extends Error {
-  constructor(readonly status: number, message: string) { super(message); this.name = "ProxyRefusal"; }
+  /** `unlisted`: the values a policy's list lacked, for the proxy's own log alone (unlistedNames), never its answer. */
+  constructor(readonly status: number, message: string, readonly unlisted?: readonly string[]) { super(message); this.name = "ProxyRefusal"; }
+}
+
+/** A dated capability name, as a provider names its betas: lowercase words joined by hyphens, then a date. */
+const DATED_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*-(?:\d{4}-\d{2}-\d{2}|\d{8})$/;
+
+/** `values` as a log may name them: a dated capability name whole, up to 60 characters, and at most eight. Anything else
+ *  is the client's own text and is only counted, so a refusal's log line never carries a request's content. */
+export function unlistedNames(values: readonly string[]): string {
+  const names = values.filter((v) => v.length <= 60 && DATED_NAME.test(v)).slice(0, 8);
+  const rest = values.length - names.length;
+  return [...names, ...(rest ? [`${rest} not named here`] : [])].join(", ");
 }
 
 /** Match a request's method and path text against the routes, never parsing the path as a URL: the route, and the
@@ -2334,12 +2346,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   };
   /** `code`: the refusal's own code, when it has one (the run's spend cap: `spend_cap_reached`), in the body beside the
    *  message, so a reader tells the proxy's refusal by its fields, never by its words. */
-  const refuse = (res: ServerResponse, status: number, message: string, req?: IncomingMessage, code?: string) => {
+  const refuse = (res: ServerResponse, status: number, message: string, req?: IncomingMessage, code?: string, unlisted?: readonly string[]) => {
     // Every refusal is reported, so a client that calls something the table does not hold is seen, not silently refused.
     // The client's user-agent names who called: the session's own harness, or another local process that found the port.
     const agent = req?.headers["user-agent"];
     say(`model proxy (${policy.id}): refused`, {
       status, method: String(req?.method ?? "").slice(0, 16), path: String(req?.url ?? "").slice(0, 200), ...(code ? { code } : {}), reason: message.slice(0, 200),
+      ...(unlisted?.length ? { unlisted: unlistedNames(unlisted) } : {}),
       ...(typeof agent === "string" && agent ? { userAgent: agent.slice(0, 120) } : {}),
     });
     // Only the typed admission refusal supplies this code to refuse(). Upstream replies use the relay below.
@@ -2407,8 +2420,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // nothing, not even its count.
     const admitted = host === undefined ? fromSession(req, res) : undefined;
     /** A refusal before the verdict is awaited: a client the check refuses is told only that. */
-    const refuseChecked = async (status: number, message: string) =>
-      admitted !== undefined && !(await admitted) ? refuse(res, 403, NOT_THE_SESSION, req) : refuse(res, status, message, req);
+    const refuseChecked = async (status: number, message: string, unlisted?: readonly string[]) =>
+      admitted !== undefined && !(await admitted) ? refuse(res, 403, NOT_THE_SESSION, req) : refuse(res, status, message, req, undefined, unlisted);
     // The conversation its client names for it, told to the host with its admission; no header sent on carries it.
     let conversation = conversationLabel(req.headers[CONVERSATION_HEADER]);
     let ofChild = false;
@@ -2451,7 +2464,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           say(`model proxy (${policy.id}): onRefused threw`, { error: String((thrown as Error)?.message ?? thrown).slice(0, 200) });
         }
       }
-      return refuseChecked(status, message);
+      return refuseChecked(status, message, e instanceof ProxyRefusal ? e.unlisted : undefined);
     }
     // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
     // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
