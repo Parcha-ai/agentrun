@@ -84,6 +84,8 @@ const lookupBy = (model, q) => (model === CODE ? { type: 'custom_tool_call', nam
 const until = async (what, ms = 20_000) => {
   for (const end = Date.now() + ms; !(await what()); await new Promise((r) => setTimeout(r, 25))) if (Date.now() > end) assert.fail(`not within ${ms} ms: ${what}`);
 };
+/** The rollout items the session's log holds, as a restart reads them: a record still being written is not among them. */
+const kept = async (w) => journalRecords(foldSession('s1', await w.store.read('s1'))).flatMap(({ stream, data }) => (stream.startsWith('rollout:') ? [JSON.parse(data).payload] : []));
 const outputs = (body) => body.input.filter((item) => /_output$/.test(item.type)).map((item) => JSON.stringify(item.output));
 
 for (const model of [CODE, CLASSIC]) {
@@ -468,16 +470,21 @@ test('no call of an interrupted sub-agent runs after a crash', { skip, timeout: 
   t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => every(ms === 2000 ? () => {} : work, ms, ...args));
   let calling;
   const called = new Promise((resolve) => (calling = resolve));
+  const lookups = async () => (await kept(w)).flatMap((item) => (item?.type === 'function_call' && item.name === 'lookup' ? [item.call_id] : []));
   const w = world(t, CLASSIC, async (who, k) => {
     if (w.crashed) return [words('done')];
     if (who !== ROOT) return [lookupBy(CLASSIC, 'x'), lookupBy(CLASSIC, 'y')];
-    return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, [agent('interrupt_agent', { target: '/root/child_a' })]) : new Promise(() => {});
+    return k === 0 ? [spawn('child_a')] : k === 1 ? (await called, await until(async () => (await lookups()).length === 2), [agent('interrupt_agent', { target: '/root/child_a' })]) : new Promise(() => {});
   }, { replay: 'safe', call: (_args, { signal }) => (w.crashed ? 'again' : (calling(), new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })))) });
   const stop = new AbortController();
   const a = await w.open_(stop.signal);
   await a.send('go');
   await until(() => w.children().get('child_a')?.state === 'idle');
-  await until(async () => (await w.store.read('s1')).some((r) => /_call_output.*aborted/.test(JSON.stringify(r))), 5_000).catch(() => undefined);
+  // The crash comes once the log holds the end of both calls. One before that finds a sub-agent still at work, and its calls go on.
+  await until(async () => {
+    const [items, calls] = [await kept(w), await lookups()];
+    return calls.every((id) => items.some((item) => item?.type === 'function_call_output' && item.call_id === id));
+  });
   w.crashed = true;
   stop.abort();
   await a.turnEnd().catch(() => undefined);
