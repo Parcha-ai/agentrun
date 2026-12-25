@@ -12,7 +12,9 @@
 //    and booked as a step is, and Muse's next step carries the summary in place of what it summed up. Muse takes its text
 //    alone: a call in it, of our tool or another, is never run (measured). Its history stays whole when the summary fails
 //    or comes back empty, but it takes the text of one cut short for the whole: such a one is handed on with no text
-//    (finishedSummary);
+//    (finishedSummary). Where it does not sum up from a step's body, Muse writes the conversation out in one message of
+//    its own, with no tools, under the key `tbh:summarizer:<session>`: after two failed summaries in a row, and in a
+//    session loaded again that already goes on from a summary (measured). It is held to the same rules;
 //  - side calls on the same route, told apart by their role: its approval judge (`judge`, before each tool call in its
 //    default permission mode) and its reminder observers (`reminder:<name>`), each offering the model Muse's own tools
 //    (a `muse` namespace). Each is answered 400 here (MUSE_SIDE_REFUSED), never sent and never booked: Muse does not ask
@@ -63,6 +65,8 @@ export const MUSE_ROLE_HEADER = "x-tbh-agent-role";
 const PARENT_HEADER = "x-tbh-parent-thread-id";
 /** The `prompt_cache_key` of a step of Muse's turn: `tbh:main:<session>`. */
 const MAIN_CACHE_KEY = "tbh:main:";
+/** The `prompt_cache_key` of a summary Muse asks with the conversation written out in one message: `tbh:summarizer:<session>`. */
+const SUMMARY_CACHE_KEY = "tbh:summarizer:";
 /** The words a side call of Muse's is refused in, at 400. */
 export const MUSE_SIDE_REFUSED = "a side call of Muse's (its approval judge, a reminder) is not sent: this session pays for its turn's steps alone";
 /** The proxy's log line for each side call of Muse's it answered 400. */
@@ -182,7 +186,10 @@ export function applyMuse(body: unknown, options: MusePolicyOptions, context?: P
   if (role === undefined) return refuse(403, "not a step of Muse's turn: only its turn's steps and its summary are sent");
   if (!isPlain(body)) return refuse(400, "the body is not an object");
   for (const key of Object.keys(body)) if (!MUSE_BODY_KEYS.has(key)) refuse(403, "responses: a key Muse does not send is not allowed");
-  if (typeof body.prompt_cache_key !== "string" || !body.prompt_cache_key.startsWith(MAIN_CACHE_KEY)) refuse(403, "not a step of Muse's turn: only its turn's steps are sent");
+  const cacheKey = typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : "";
+  const writtenOut = role === "summary" && cacheKey.startsWith(SUMMARY_CACHE_KEY);
+  if (!writtenOut && !cacheKey.startsWith(MAIN_CACHE_KEY)) refuse(403, "not a step of Muse's turn: only its turn's steps and its summary are sent");
+  if (writtenOut && body.tools !== undefined) refuse(403, "the pinned Muse offers no tools with a summary under its own key");
   if (body.model !== options.model) refuse(403, "the model is not this session's");
   if (body.instructions !== undefined && typeof body.instructions !== "string") refuse(400, "instructions must be a string");
   // A step's answer is watched as it streams (watchCalls): one not streamed would reach Muse unread. A summary's is one

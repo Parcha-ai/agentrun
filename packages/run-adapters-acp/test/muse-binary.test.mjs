@@ -336,3 +336,58 @@ for (const when of ['session/new', 'a turn', 'session/load']) {
     assert.equal(existsSync(ran), false, "its .mcp.json server never ran");
   });
 }
+
+/** Real Muse through a long conversation (each message some 17,000 characters), its sizes counted as a provider would,
+ *  every summary answered by `summary(n)`; before message `reload` the session is closed and loaded again. Returns each
+ *  request the provider got: its message, whether it is a step, its cache key's kind, its tools and which messages it holds. */
+async function longConversation(t, { summary, messages, reload }) {
+  const asked = [];
+  let [message, steps, sums, k] = [0, 0, 0, 7];
+  const many = (count) => Array.from({ length: count }, () => (k = (k * 48271 + 11) % 2147483647).toString(36)).join(' ');
+  const origin = await fakeResponses({
+    step: (body) => {
+      const input = JSON.stringify(body.input);
+      const step = body.stream === true;
+      asked.push({ message, step, key: body.prompt_cache_key.split(':')[1], tools: body.tools?.length ?? 0, whole: Array.from({ length: message }, (_, i) => i + 1).filter((m) => input.includes(`MESSAGE_${m}_START`) && input.includes(`MESSAGE_${m}_END`)), summed: [...new Set(input.match(/THE_SUMMARY_\d+|HALF_SUMMARY/g))] });
+      return step ? { text: `ANSWER_${++steps} ${many(300)}` } : summary(++sums);
+    },
+    usage: (body) => ({ input_tokens: Math.ceil(JSON.stringify(body).length / 4), output_tokens: 1_000, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
+  });
+  t.after(() => origin.close());
+  const sessionsDir = join(scratch(), 'sessions');
+  let store;
+  const open = async () => {
+    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: () => 0.01, sessionsDir, env: HOST_ENV });
+    const opened = await openSession(t, undefined, { adapter, ...(store ? { store } : {}), tools: [{ ...ECHO, call: async () => ({ text: 'ECHO' }) }], gate: async () => 'allow' });
+    store = opened.store;
+    return opened.session;
+  };
+  let session = await open();
+  for (message = 1; message <= messages; message++) {
+    if (message === reload) {
+      await session.close();
+      session = await open();
+    }
+    await session.send(`MESSAGE_${message}_START ${many(2_500)} MESSAGE_${message}_END`);
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'completed', `message ${message}: ${end.error}`);
+  }
+  t.diagnostic(asked.map(({ message, step, key }) => `${message}:${step ? 'step' : `summary(${key})`}`).join(' '));
+  return asked;
+}
+
+test('a conversation already summed up, loaded again and full again, is summed up from its written-out messages and goes on', async (t) => {
+  const asked = await longConversation(t, { summary: (n) => ({ text: `THE_SUMMARY_${n} so far` }), messages: 7, reload: 6 });
+  const sums = asked.filter(({ step }) => !step);
+  const written = sums.filter(({ key }) => key === 'summarizer');
+  assert.deepEqual(written.map(({ message, tools }) => [message, tools]), [[6, 0]], 'the first one after the load, with no tools');
+  const after = asked.find(({ message, step }) => step && message === 6);
+  assert.ok(after.summed.includes(`THE_SUMMARY_${sums.indexOf(written[0]) + 1}`), 'the step after it goes on from it');
+  assert.ok(after.whole.includes(6), 'with the newest message whole');
+});
+
+test('after two summaries cut at their output limit Muse sums up the written-out conversation; cut too, it goes on with every message whole', async (t) => {
+  const asked = await longConversation(t, { summary: () => half('max_output_tokens'), messages: 7 });
+  assert.deepEqual(asked.filter(({ step }) => !step).map(({ key }) => key), ['main', 'main', 'summarizer']);
+  for (const { message, step, whole, summed } of asked) if (step) assert.deepEqual([whole.length, summed], [message, []], `message ${message}`);
+});

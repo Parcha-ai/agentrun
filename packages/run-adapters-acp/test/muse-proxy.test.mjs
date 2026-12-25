@@ -157,6 +157,37 @@ test("Muse's summary of a full conversation reaches the provider checked as a st
   assert.equal(ends.length, 1, 'none of them booked');
 });
 
+/** Muse's summary of a conversation it wrote out in one message: its own cache key, no tools and no instructions. */
+const writtenOut = () => {
+  const { headers, body } = summary();
+  const { tools: _tools, instructions: _instructions, ...rest } = body;
+  return { headers: { ...headers, 'x-tbh-invocation-kind': 'side_call:summarizer' }, body: { ...rest, prompt_cache_key: body.prompt_cache_key.replace('tbh:main:', 'tbh:summarizer:'), input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '<cold-summary-context>THE CONVERSATION</cold-summary-context> Summarize it.' }] }] } };
+};
+
+test('a summary Muse asks under its own cache key, the conversation written out, is sent and booked as its other one; with tools, streamed or as a step it is refused', async (t) => {
+  const { origin, post, ends, halted } = await started(t, { step: () => ({ text: 'THE_SUMMARY' }) });
+  const { headers, body } = writtenOut();
+  assert.match(body.prompt_cache_key, /^tbh:summarizer:/);
+  const answer = await post({ headers, body });
+  assert.equal(answer.status, 200);
+  assert.equal(JSON.parse(answer.text).output[0].content[0].text, 'THE_SUMMARY');
+  const [sent] = origin.responses();
+  assert.deepEqual([sent.body.store, sent.body.tools, sent.headers['x-tbh-invocation-kind']], [false, undefined, undefined]);
+  assert.equal(ends.length, 1);
+  assert.deepEqual(halted, []);
+  for (const [name, bad] of [
+    ['with our tools', { headers, body: { ...body, tools: summary().body.tools } }],
+    ['with no tool in its list', { headers, body: { ...body, tools: [] } }],
+    ['streamed', { headers, body: { ...body, stream: true } }],
+    ['as a step', { headers: { ...headers, 'x-tbh-agent-role': 'main' }, body: { ...body, stream: true } }],
+    ['a sub-agent\'s', { headers: { ...headers, 'x-tbh-parent-thread-id': 'p1' }, body }],
+    ['another model', { headers, body: { ...body, model: 'another-model' } }],
+    ['another cache key', { headers, body: { ...body, prompt_cache_key: 'tbh:judge:s1' } }],
+  ]) assert.equal((await post(bad)).status, 403, name);
+  assert.equal(origin.responses().length, 1, 'none of them sent');
+  assert.equal(ends.length, 1, 'none of them booked');
+});
+
 test("the host's one-time note goes on the step after the summary, never on the summary, which is marked as no answer of the turn", async (t) => {
   const NOTE = 'About $0.02 left of this run: finish now with your answer.';
   const origin = await fakeResponses();
