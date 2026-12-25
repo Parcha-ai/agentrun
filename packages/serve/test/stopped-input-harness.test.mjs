@@ -62,8 +62,10 @@ const HARNESSES = {
   },
 };
 
-/** One process over `store`'s journal: one request through its own proxy, finished, or left once its answer began. */
-async function ask(t, store, harness, body, stop) {
+/** One process over `store`'s journal, with its own proxy: what sends it one request, finished, or left once its answer
+ *  began. */
+async function open(t, store, harness) {
+  let stop;
   let billed;
   const writer = await store.open("chat:s");
   const booking = await modelPortFor(writer, {
@@ -85,27 +87,31 @@ async function ask(t, store, harness, body, stop) {
     },
   }, KEY);
   t.after(() => proxy.close());
-  const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
-  const before = (await turns()).length;
-  const { hostname, port } = new URL(proxy.url);
-  let said = "";
-  const status = await new Promise((resolve, reject) => {
-    const req = request({ host: hostname, port, method: "POST", path: harness.path, headers: { ...harness.headers, "content-type": "application/json" } }, (res) => {
-      let read = "";
-      res.on("data", (chunk) => { said = read += chunk; if (stop && read.includes("BEGUN")) { req.destroy(); resolve(res.statusCode); } });
-      res.on("end", () => resolve(res.statusCode));
+  return async (body, stopped) => {
+    stop = stopped;
+    const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    const before = (await turns()).length;
+    const { hostname, port } = new URL(proxy.url);
+    let said = "";
+    const status = await new Promise((resolve, reject) => {
+      const req = request({ host: hostname, port, method: "POST", path: harness.path, headers: { ...harness.headers, "content-type": "application/json" } }, (res) => {
+        let read = "";
+        res.on("data", (chunk) => { said = read += chunk; if (stop && read.includes("BEGUN")) { req.destroy(); resolve(res.statusCode); } });
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
     });
-    req.on("error", reject);
-    req.end(JSON.stringify(body));
-  });
-  assert.equal(status, 200, said);
-  for (let waited = 0; (await turns()).length === before; waited += 5) {
-    assert.ok(waited < 5_000, "never booked");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  const records = await writer.read();
-  return { billed, turn: (await turns()).at(-1), requests: records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data) };
+    assert.equal(status, 200, said);
+    for (let waited = 0; (await turns()).length === before; waited += 5) {
+      assert.ok(waited < 5_000, "never booked");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const records = await writer.read();
+    return { billed, turn: (await turns()).at(-1), requests: records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data) };
+  };
 }
+const ask = async (t, store, harness, body, stop) => (await open(t, store, harness))(body, stop);
 
 // `usd`, `bookedUsd` and the holds as the parent commit writes them for these bytes.
 const FIGURES = {
@@ -131,6 +137,19 @@ for (const [name, harness] of Object.entries(HARNESSES)) {
     assert.ok(Math.abs(two.turn.stoppedCostUsd - finished) / finished <= 0.05, `${two.turn.stoppedCostUsd} against ${finished}`);
   });
 }
+
+test("a stopped request that is no answer of the turn, and carries a billed one whole, costs no more than its expected cache read leaves it", async (t) => {
+  const codex = HARNESSES.codex;
+  const send = await open(t, memorySessionStore(), { ...codex, policy: () => ({ ...codex.policy(), answers: () => false }) });
+  const one = await send(codex.first);
+  const two = await send({ ...codex.first, input: [...codex.first.input, asItem("Go on.")] }, { cached: one.billed.tokens });
+  const { inputTokensMax: bound, unanswered } = two.requests.at(-1);
+  // OpenAI's cache is read in steps of 128 tokens.
+  const cached = Math.floor(one.billed.tokens / 128) * 128;
+  t.diagnostic(`bound ${bound}, ${cached} of it expected cached; stop cost ${two.turn.stoppedCostUsd}`);
+  assert.equal(unanswered, true);
+  assert.equal(two.turn.stoppedCostUsd, price(codex.model, { input: bound - cached, cacheRead: cached, output: 2 }));
+});
 
 test("only Codex's own Responses policy gives a cached share across processes", () => {
   const options = { model: "m", tools: [] };

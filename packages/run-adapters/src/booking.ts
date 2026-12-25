@@ -128,8 +128,10 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       if (unmetered === undefined) return { usd: null, rule };
       const booked: Booked = stopped !== undefined && stopped < unmetered ? { usd: stopped, rule } : { usd: unmetered, rule, atMost: true };
       // What it used takes no allowance for the stop on any route: those tokens were never seen.
-      const cost = priceOf(ended.writtenTokens, true, priced.usedInput ?? ended.input);
-      return cost === undefined ? booked : { ...booked, stoppedCostUsd: Math.min(cost, booked.usd!) };
+      const cost = priceOf(ended.writtenTokens, true);
+      // The session's estimate of its input only lowers it: one with no cached part can price above the bound's own.
+      const estimated = priced.usedInput ? priceOf(ended.writtenTokens, true, priced.usedInput) : undefined;
+      return cost === undefined ? booked : { ...booked, stoppedCostUsd: Math.min(cost, estimated ?? cost, booked.usd!) };
     }
   }
 }

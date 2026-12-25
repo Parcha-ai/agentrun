@@ -308,3 +308,13 @@ test('a free model and a request with no hold take no estimate', () => {
   assert.deepEqual(bookRequest(ended, { hold: 1, free: true, usedInput }), { usd: 0, rule: 'stopped' });
   assert.deepEqual(bookRequest(ended, { usedInput, stoppedPrice: () => 1 }), { usd: null, rule: 'stopped' });
 });
+
+test('the estimate never raises the cost of a stop: the smaller of its price and the price without it stands', () => {
+  // 21,000 tokens at most, 20,000 of them expected from the cache, 100 written, at 2 / 10 / 0.2 a million.
+  const stoppedPrice = (written, input, _seenOnly, cached = 0) => ((input ? input.input : 21_000 - cached) * 2 + (input ? input.cacheRead : cached) * 0.2 + written * 10) / 1e6;
+  const ended = { end: 'stopped', streamedTokens: 400, writtenTokens: 100, cachedInput: 20_000 };
+  const cost = (usedInput) => bookRequest(ended, { hold: 1, stoppedPrice, ...(usedInput ? { usedInput } : {}) }).stoppedCostUsd;
+  assert.equal(cost(), 0.007);
+  assert.equal(cost(uncached(21_000)), 0.007, 'dearer: the price without it');
+  assert.equal(cost(uncached(1_000)), 0.003, 'cheaper: its own price');
+});
