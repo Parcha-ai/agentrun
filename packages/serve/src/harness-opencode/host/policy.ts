@@ -16,7 +16,7 @@
 // `input_tokens`; they are booked apart. The watch reads each `function_call` item of an answer before OpenCode has it:
 // its call id, name and arguments, which tie the MCP call OpenCode makes next (it carries no call id) to the model's own.
 import type { IncomingHttpHeaders } from "node:http";
-import { addResponsesNote, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesContentBytes, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix OpenCode gives the adapter's MCP tools: the server is `hands`. */
 export const TOOL_PREFIX = "hands_";
@@ -281,5 +281,6 @@ export function openCodePolicy(options: OpenCodePolicyOptions): ProviderPolicy {
     reasoningHidden: (body) => responsesReasoningHidden(body, maxOutputTokens),
     reasoningBytesOf: responsesReasoningBytes,
     contentBytesOf: responsesContentBytes,
+    contentTokensOf: responsesContentTokens,
   };
 }

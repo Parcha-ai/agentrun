@@ -36,7 +36,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { lostScript } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -610,6 +610,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     reasoningHidden: (body) => responsesReasoningHidden(body, maxOutputTokens),
     reasoningBytesOf: responsesReasoningBytes,
     contentBytesOf: responsesContentBytes,
+    contentTokensOf: responsesContentTokens,
     // A plan request is held at $0, so it is never counted. A body that offers the live search has no input bound
     // (below), and is never counted into one.
     ...(plan ? {} : {
