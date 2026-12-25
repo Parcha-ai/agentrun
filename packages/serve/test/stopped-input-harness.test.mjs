@@ -90,7 +90,14 @@ async function open(t, store, harness) {
     },
   }, KEY);
   t.after(() => proxy.close());
-  return async (body, stopped, headers = harness.headers, cached = 0) => {
+  /** The status `body` is refused with, nothing of it sent. */
+  const refused = async (body, headers) => {
+    billed = undefined;
+    const { status } = await fetch(`${proxy.url}${harness.path}`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(billed, undefined, "nothing sent");
+    return status;
+  };
+  return Object.assign(async (body, stopped, headers = harness.headers, cached = 0) => {
     stop = stopped;
     read = cached;
     const turns = async () => (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
@@ -113,7 +120,7 @@ async function open(t, store, harness) {
     }
     const records = await writer.read();
     return { billed, turn: (await turns()).at(-1), requests: records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data) };
-  };
+  }, { refused });
 }
 const ask = async (t, store, harness, body, stop) => (await open(t, store, harness))(body, stop);
 /** What the fake provider reads from its cache of a request it bills at `tokens`, after one it billed at `before`: the
@@ -192,6 +199,12 @@ const OTHER = {
   grok: onModel(HARNESSES.grok, "grok-4.5", () => grokPolicy({ model: "grok-4.5", tools: ["echo"], server: "agentrun" })),
   muse: onModel(HARNESSES.muse, "muse-spark-1.1", () => musePolicy({ model: "muse-spark-1.1", tools: ["echo"] })),
 };
+/** What each asks beside its turn, as recorded: a title, a judge of its calls, a reminder of its goal. */
+const headersOf = (recorded, model) => ({ ...Object.fromEntries(Object.entries(recorded).map(([k, v]) => [k, v.replace("<key>", KEY).replace("<model>", model)])), authorization: `Bearer ${KEY}` });
+const SIDE_CALLS = {
+  grok: [grok.title, grok.summary, grok.retitle].map((each) => ({ body: each.body, headers: { ...headersOf(each.headers, "grok-4.7"), "x-api-key": KEY } })),
+  muse: [muse.judge, muse.goalReminder].map((each) => ({ body: each.body, headers: headersOf(each.headers, "muse-spark-1.3") })),
+};
 for (const [name, other] of Object.entries(OTHER)) {
   const harness = HARNESSES[name];
   /** The stop's cost beside its input's at `cached` tokens read from the cache: within 5 %, or 10 % where nothing billed
@@ -224,6 +237,16 @@ for (const [name, other] of Object.entries(OTHER)) {
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     t.mock.timers.tick(CACHE_WARM_MS + 1_000);
     costs(t, await ask(t, late, harness, harness.next(harness.first), {}), 0);
+  });
+
+  test(`${name}: its side calls between two messages are refused unsent and leave no record of a request, so the next one still counts its cached share`, async (t) => {
+    const store = memorySessionStore();
+    const send = await open(t, store, harness);
+    const one = await send(harness.first);
+    for (const each of SIDE_CALLS[name]) assert.equal(await send.refused({ ...each.body, model: harness.model }, each.headers), 400);
+    const two = await ask(t, store, harness, harness.next(harness.first), {});
+    assert.equal(two.requests.length, 2, 'the two messages alone');
+    costs(t, two, readOf(harness, one.billed.tokens, two.billed.tokens));
   });
 
   test(`${name}: a new process's first step after a summary, larger than the full request before it, costs its whole input when stopped`, async (t) => {

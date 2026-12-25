@@ -471,7 +471,7 @@ function stopBases(records: readonly SessionRecord[]) {
     if (base && size.n >= base.n) {
       const age = request.at - base.at;
       if (!counted && ended.cachedInput !== undefined) cacheRead = Math.min(ended.cachedInput, tokens);
-      else if (share !== undefined && age >= 0 && age < CACHE_WARM_MS && !earlier.some(([t, e]) => t > base.turn && e.unanswered !== request.unanswered)) cacheRead = Math.min(base.billed, Math.floor(share * tokens));
+      else if (share !== undefined && age >= 0 && age < CACHE_WARM_MS && !earlier.some(([t, e]) => t > base.turn && e.thread === request.thread && e.unanswered !== request.unanswered)) cacheRead = Math.min(base.billed, Math.floor(share * tokens));
     }
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });
