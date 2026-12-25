@@ -427,7 +427,12 @@ async function takeTurn(client, session, prompt, signal) {
           const cancelled = new Promise((resolve) => (signal.aborted ? resolve("cancelled") : signal.addEventListener("abort", () => resolve("cancelled"), { once: true })));
           answer = await Promise.race([call, cancelled]);
           if (answer === "cancelled") return { stopReason: "cancelled" };
-        } else answer = await session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }, signal);
+        } else if (s.leaveOpen) {
+          // A call the agent does not wait for: its MCP request stays open while the turn goes on and ends.
+          session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, s.leaveOpen));
+          continue;
+        } else answer = await session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }, s.dropAfterMs ? AbortSignal.any([signal, AbortSignal.timeout(s.dropAfterMs)]) : signal);
       } catch (error) {
         entry.status = "failed";
         save(session);
@@ -495,6 +500,8 @@ async function takeTurn(client, session, prompt, signal) {
       await new Promise(() => {});
     }
     if ("hang" in s) {
+      // {once}: the step hangs the first time it is reached; a turn that takes it again (after a resume) goes past it.
+      if (s.once && tally(step - 1) > 0) continue;
       said({ type: "hang" });
       await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true })));
       return { stopReason: "cancelled" };

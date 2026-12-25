@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { armBackground, backgroundWatched, createRegistry, lookBackground } from "@parcha/agentrun-kernel/kernel";
+import { acpAdapter } from "@parcha/agentrun-harness-acp";
 import { codexAdapter } from "@parcha/agentrun-harness-codex";
 import { WebSocket } from "ws";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
@@ -20,6 +21,7 @@ import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { boundTools } from "./background-tools-support.mjs";
+import { fakeEvents, fakeRecipe } from "../../run-adapters-acp/test/helpers.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -894,3 +896,76 @@ test("the pinned Codex, idle, a terminal attached: a command that fails starts a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// The same rule through the ACP adapter, with its fake agent: that adapter aborts its turn's own signal once the prompt is
+// over, so a call's signal must not say "the caller had gone" after a turn that was answered well.
+const read = [{ call: "bash_background", args: { command: "bash suite.sh" } }, { call: "bash_output", args: { id: "1" } }];
+
+/** A first claim whose turn runs `script` on the fake agent, then a later claim. `held`: bash_output's answer waits for its
+ *  call's signal. `act`: what happens to the turn once bash_output was reached. `ends`: the turn's failure ends the run, so
+ *  the first runner is lost before the run's end is written. */
+async function throughAcp(t, { script, held = false, act, maxToolCalls = 50, ends: runEnds = false, told: expected }) {
+  const box = computer();
+  box.beforeCall = (name) => name === "bash_output" && box.end("1", 1, "failed\n");
+  const dir = mkdtempSync(join(tmpdir(), "agentrun-acp-background-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { countFile, ...recipe } = fakeRecipe(dir, { script, tally: join(dir, "tally") }, { billing: { kind: "plan", maxTurns: 50, maxToolCalls } });
+  const real = acpAdapter({ recipe, sessionsDir: join(dir, "sessions") });
+  const signals = [];
+  const tools = boundTools(box).map((one) => one.name !== "bash_output" ? one : {
+    ...one,
+    call: async (args, context) => {
+      const answer = await one.call(args, context);
+      signals.push(context.signal);
+      if (held && !context.signal.aborted) await new Promise((resolve) => context.signal.addEventListener("abort", resolve, { once: true }));
+      return answer;
+    },
+  });
+  const events = () => fakeEvents({ countFile });
+  const first = await scenario(t, { box, real, tools, ...(runEnds ? { endPatch: () => new Promise(() => {}) } : {}) });
+  await until(() => signals.length === 1, "the model's read", 20_000);
+  await act?.({ session: first.session, events });
+  await until(async () => (await first.entries()).some((entry) => entry.kind === KINDS.turnEnd), "the turn over", 20_000);
+  await quiet();
+  // As the record read it at the turn's end, before the runner is lost.
+  const aborted = signals[0].aborted;
+  await lose(first);
+  first.clock.now += 120_000;
+  const lists = box.lists;
+  const second = await scenario(t, { box: { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } }, on: first, real, tools });
+  await until(() => box.lists > lists, "the later claim's look", 20_000);
+  if (expected) await until(async () => (await second.told()).length >= expected, "the end told", 20_000);
+  await quiet(1_000);
+  const entries = await second.entries();
+  const ends = entries.filter((entry) => entry.kind === KINDS.turnEnd).map((entry) => entry.data);
+  const asked = events().filter((event) => event.type === "prompt").length;
+  assert.equal((await second.told()).length, expected, JSON.stringify(ends));
+  // A turn resumed after a stop is asked again under the entry it already has.
+  if (!expected) assert.equal(ends.length, asked, "turns booked = turns asked");
+  await second.release();
+  return { ends, aborted };
+}
+
+test("ACP: an end read in a turn answered well is told no more", { timeout: 60_000 }, async (t) => {
+  const { ends, aborted } = await throughAcp(t, { script: [...read, { say: "Done." }], told: 0 });
+  assert.deepEqual(ends.map((end) => [end.status, end.endsRead?.length]), [["completed", 1]]);
+  assert.equal(aborted, false);
+});
+
+test("ACP: an end read by a call whose MCP request the agent dropped is told once", { timeout: 60_000 }, async (t) => {
+  const { aborted } = await throughAcp(t, { script: [read[0], { ...read[1], dropAfterMs: 500 }], held: true, told: 1 });
+  assert.equal(aborted, true);
+});
+
+for (const [name, given] of [
+  ["interrupted after the answer", { script: [...read, { hang: true, once: true }], act: async ({ session, events }) => (await until(() => events().some((event) => event.type === "hang"), "the agent waiting", 20_000), session.interrupt()) }],
+  ["whose agent died after the answer", { script: [...read, { die: true }], ends: true }],
+  ["past the plan's tool-call limit", { script: [...read, { call: "bash_list" }], maxToolCalls: 2, ends: true }],
+  ["that ended with the call still open", { script: [read[0], { ...read[1], leaveOpen: 500 }], held: true }],
+  ["stopped while the call was open", { script: read, held: true, act: ({ session }) => session.interrupt() }],
+]) {
+  test(`ACP: an end read in a turn ${name} is told once`, { timeout: 60_000 }, async (t) => {
+    const { aborted } = await throughAcp(t, { ...given, told: 1 });
+    assert.equal(aborted, true, "the call's signal says its caller was gone");
+  });
+}

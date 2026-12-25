@@ -254,6 +254,8 @@ interface Turn {
   ownSaid?: boolean;
   /** Aborted when the turn ends or is cancelled: a permission request still waiting is answered cancelled. */
   stop: AbortController;
+  /** For each call of ours that answered in this turn: takes it off `stop`. */
+  answered: (() => void)[];
   ended: Promise<void>;
 }
 
@@ -850,10 +852,18 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (turn.limitHit) return { text: turn.limitHit, isError: true };
     // The call stops with its MCP request, the drive, or the turn (a cancel, the plan's limit): an agent that answers its
     // prompt `cancelled` and leaves the request open does not keep the tool running. The turn's end waits for it.
-    const running = runMcpCall(rt, cur, name, args, AbortSignal.any([callSignal, cur.signal, turn.stop.signal]));
+    // The turn's stop reaches the call through a signal of its own, so that a turn answered well can let an answered call
+    // go: its signal then stays unaborted, which tells a host that its caller was still there.
+    const own = new AbortController();
+    const stop = () => own.abort(turn.stop.signal.reason);
+    if (turn.stop.signal.aborted) stop();
+    else turn.stop.signal.addEventListener("abort", stop, { once: true });
+    const running = runMcpCall(rt, cur, name, args, AbortSignal.any([callSignal, cur.signal, own.signal]));
     cur.inflight.add(running);
     try {
-      return await running;
+      const result = await running;
+      turn.answered.push(() => turn.stop.signal.removeEventListener("abort", stop));
+      return result;
     } finally {
       cur.inflight.delete(running);
     }
@@ -1436,7 +1446,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       await journal.flush();
       const prompt: ContentBlock[] = [...agent.firstBlocks.splice(0), ...body].map((text) => ({ type: "text", text }));
       let ended!: () => void;
-      const turn: Turn = { final: "", kept: "", stop: new AbortController(), ended: new Promise<void>((resolve) => (ended = resolve)) };
+      const turn: Turn = { final: "", kept: "", stop: new AbortController(), answered: [], ended: new Promise<void>((resolve) => (ended = resolve)) };
       cur.turn = turn;
       let answer: { stopReason?: string } | undefined;
       let failure: unknown;
@@ -1469,6 +1479,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       } finally {
         clearTimeout(limitTimer);
         cur.turn = undefined;
+        // On a prompt answered well the abort is only tidying up: the calls that had answered are let go first. A call still
+        // running stays on the signal, and so does every call of a turn that ended any other way.
+        if (!failure && answer?.stopReason === "end_turn") for (const letGo of turn.answered) letGo();
         turn.stop.abort();
         // The calls of ours still running were told to stop (the turn's signal): the turn ends once they did, so none
         // writes to the records after it.
