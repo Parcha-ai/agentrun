@@ -46,7 +46,7 @@ async function job(t, { window, size, reads = 40, together = 1, capUsd, system =
     return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   // GPT-4.1 takes 1,047,576 tokens itself, so the session's window alone decides.
-  const route = await routeOf("openrouter/openai/gpt-4.1", { OPENROUTER_API_KEY: "not-a-secret-x" }, "default", PI_WIRES, fetch);
+  const route = await routeOf("openrouter/openai/gpt-4.1", { OPENROUTER_API_KEY: "not-a-secret" }, "default", PI_WIRES, fetch);
   const tools = hostTools({ read: { name: "read", replaySafe: true, run: async () => tokens(size) } });
   const specOf = () => (_claim, run) => ({
     adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: route.model, provider: route.provider, like: { ...route.like, contextWindow: window }, price: route.price, fetch: route.fetch }),
