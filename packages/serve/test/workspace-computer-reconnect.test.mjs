@@ -24,7 +24,7 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const ok = (value) => ({ ok: true, value });
 const err = (code, more = {}) => ({ ok: false, error: { code, message: "SECRET vendor words", ...more } });
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
-const BOUNDS = { withinMs: 400, pausesMs: [10], sayMs: 40, pingMs: 40 };
+const BOUNDS = { withinMs: 400, pausesMs: [10], sayMs: 40, pingMs: 40, deleteAgainMs: 60_000 };
 const STAT = ["files.stat", { path: "/workspace" }];
 const RUN = ["exec.run", { argv: ["true"], timeoutMs: 1_000 }];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -122,7 +122,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       if (how === "stop") return ok();
       seen.released.push(id);
       assert.equal(how, "delete");
-      return machines.get(id).releaseFails ? err("vendor") : ok();
+      const machine = machines.get(id);
+      return machine.releasing ?? (machine.releaseFails ? err("vendor") : ok());
     },
   };
   /** The run's claim at `epoch`, by the same runner: a later one takes back what the one before kept or left. */
@@ -241,6 +242,101 @@ test("never back and its delete fails: charged up to its last answer only, and t
   assert.deepEqual(await booked(), { c1: 10_000, c2: 1_000 });
   await answer.release();
   assert.deepEqual(seen.released.slice(tried).sort(), ["c1", "c2"], "and once more as the claim ends");
+});
+
+const AGAIN = { ...BOUNDS, deleteAgainMs: 40 };
+/** The sandbox c1 given up with its delete failing, `tries` of them made and no call of the run's between them. */
+async function leftOn(t, tries, more = {}) {
+  const one = await claim(t, { reconnect: AGAIN, ...more });
+  one.pass(10_000);
+  await one.call(...STAT);
+  one.machine.releaseFails = true;
+  one.machine.cut();
+  await one.call(...STAT);
+  await until(() => one.seen.released.length >= tries);
+  return one;
+}
+
+test("given up and its delete fails: asked again while the run goes on, with no call of the run's, until its vendor took it, and never after; its time stays as it was", async (t) => {
+  const { seen, answer, call, pass, machine, booked, charges } = await leftOn(t, 3);
+  pass(600_000);
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]], "the same one, and no new one made for it");
+  machine.releaseFails = false;
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  await pause(150);
+  assert.equal(seen.released.length, tried + 1, "deleted, so asked no more");
+  assert.deepEqual(await booked(), { c1: 10_000 }, "no wait for its delete is booked");
+  assert.equal((await call(...STAT)).ok, true);
+  pass(4_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 4_000 });
+  assert.equal((await charges()).length, 2);
+  await answer.release();
+  assert.deepEqual(seen.released.slice(tried), ["c1", "c2"], "each deleted once");
+});
+
+test("given up and its delete still failing beside the new one: asked again while the new one works, which nothing deletes", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await leftOn(t, 1);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  const beside = seen.released.length;
+  await until(() => seen.released.length >= beside + 2);
+  machine.releaseFails = false;
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  await pause(150);
+  assert.deepEqual([...new Set(seen.released)], ["c1"], "never the one in use");
+  assert.equal(seen.released.length, tried + 1);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  pass(2_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 2_000 });
+  await answer.release();
+  assert.deepEqual(seen.released.slice(tried), ["c1", "c2"]);
+});
+
+test("a delete that fails to the end is asked once more as the claim ends, and by this claim never again", async (t) => {
+  const { seen, answer } = await leftOn(t, 2);
+  const tried = seen.released.length;
+  await answer.release().catch(() => undefined);
+  const ended = seen.released.length;
+  assert.ok(ended > tried, "asked at the end");
+  await pause(200);
+  assert.equal(seen.released.length, ended);
+});
+
+test("the claim's end finds the delete asked again under way: that one fails, and it is asked once more", async (t) => {
+  const { seen, answer, call, machine } = await leftOn(t, 1);
+  assert.equal((await call(...STAT)).ok, true);
+  let give;
+  machine.releasing = new Promise((resolve) => (give = resolve));
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  const ending = answer.release();
+  await pause(20);
+  machine.releasing = undefined;
+  give(err("vendor"));
+  machine.releaseFails = false;
+  await ending;
+  assert.deepEqual(seen.released.slice(tried).sort(), ["c1", "c1", "c2"]);
+});
+
+test("the claim's end never waits for a delete of its last computer that hangs: it sends its own, and ends", async (t) => {
+  const { seen, answer, machine, booked } = await leftOn(t, 1);
+  let give;
+  machine.releasing = new Promise((resolve) => (give = resolve));
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  machine.releasing = undefined;
+  machine.releaseFails = false;
+  await answer.release();
+  assert.equal(seen.released.length, tried + 2);
+  assert.deepEqual(await booked(), { c1: 10_000 });
+  give(err("vendor"));
+  await pause(150);
+  assert.equal(seen.released.length, tried + 2, "and the late answer starts no other");
 });
 
 test("a connection that comes after its time is closed and never used", async (t) => {
