@@ -253,6 +253,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
+    // A run that ended, or one that waits on its spent key: a message opens it again, by the firing's own write.
+    const opens = (at: RunMoment): boolean => at.terminal || at.waitsOnKey === true;
     // The run as the write turn last read it: what the catch below decides on, since the door it took was read off it.
     let seen = run;
     try {
@@ -267,9 +269,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
-        // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
+        // A completed run, or one that waits on its key, opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...(now.terminal && !steerOnly ? { firing } : {}),
+        queue, ...(opens(now) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
@@ -284,9 +286,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // message; a steer alone is refused instead, nothing written. The read is the write turn's (`seen`), never the one
       // before it: a run read completed, opened again since, took the queue's door and may have ended once more.
       if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
-      if (error instanceof RunFinal && !seen.terminal) {
+      if (error instanceof RunFinal && !opens(seen)) {
         const again = await deps.momentOf(run.id);
-        if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
+        if (again && opens(again)) return conversationMessage(again, input, key, from, bound, conversation, handed, expected);
       }
       throw error;
     }
