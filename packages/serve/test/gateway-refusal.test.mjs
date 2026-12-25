@@ -165,6 +165,29 @@ for (const [harness, where, options] of [["claude-agent", "", {}], ["claude-agen
   });
 }
 
+// Claude Code and Codex have no halt at a spent key: each may ask a few more times before its turn ends. The gateway
+// refuses every request, so nothing is booked; the bounds are on what the real programs were measured to send.
+for (const [harness, models, counts] of [["claude-agent", 4, 0], ["codex", 6, 6]]) {
+  test(`${harness}: a key spent at 422 ends the run once in the fixed sentence, books nothing and asks a bounded number of times`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
+    const at = await behindGateway(t, harness);
+    at.state.refusal = { ...SPENT, status: 422 };
+    const runId = await at.start();
+    const run = await at.settle(runId);
+    assert.equal(run.status, "failed", JSON.stringify(run));
+    assert.ok(run.error.message.includes(REFUSAL_OVER), run.error.message);
+    assert.deepEqual([run.gateway_refusal?.state, run.cost.usd, run.cost.billable_usd], ["over", 0, 0], JSON.stringify(run));
+    // Anything the program still sends after the run's end is counted too.
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    const paths = at.gw.requests.filter((request) => request.method === "POST").map((request) => request.path);
+    const counted = paths.filter((path) => /\/(input_tokens|count_tokens)$/.test(path)).length;
+    assert.ok(paths.length > counted && paths.length - counted <= models && counted <= counts, JSON.stringify(paths));
+    const db = await rawStore(at);
+    t.after(() => db.close());
+    const entries = await db.all("SELECT record FROM pi_entries");
+    assert.equal(entries.filter(({ record }) => (typeof record === "string" ? JSON.parse(record) : record).kind === KINDS.end).length, 1);
+  });
+}
+
 test("claude-agent: a run a workspace token starts keeps the gateway's words and has no facts", { timeout: 400_000, skip: noSetpriv }, async (t) => {
   const at = await behindGateway(t, "claude-agent");
   at.state.refusal = SPENT;

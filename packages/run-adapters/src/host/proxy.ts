@@ -752,6 +752,10 @@ export interface ProxyRequest {
   signal?: AbortSignal;
 }
 
+/** The statuses on which the gateway's key refusal halts a harness, read after its words (gatewayKeyRefusalOf). Measured on
+ *  LiteLLM 1.112.2: a blocked key answers 401, a spent one 422. 400 is kept for other releases. */
+const KEY_REFUSAL_STATUSES: Readonly<Record<"blocked" | "spent", readonly number[]>> = { blocked: [401], spent: [400, 422] };
+
 /** The gateway's own words when its error answer refuses the request's key for a spent budget or a block (LiteLLM's shapes),
  *  before any provider was called; undefined for every other answer: an upstream provider's refusal (LiteLLM passes one on
  *  under its own exception's name), a rate limit, a revoked key. */
@@ -2943,8 +2947,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // refusal (onKeyRefused) is halted on a side call's too, on the gateway's two key refusals alone.
           const helpers = options.onKeyRefused !== undefined && hooks.refusalWords !== undefined && options.gateway === "litellm" && host === undefined && !route.free;
           const found = (hooks.keySpent || hooks.refusalWords) && (turnsOwn || helpers) ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
-          // A blocked key answers 401 and a spent one 400.
-          const keyStatus = (words: string) => upstream.status === (/\bis blocked\b/i.test(words) ? 401 : 400);
+          const keyStatus = (words: string) => KEY_REFUSAL_STATUSES[/\bis blocked\b/i.test(words) ? "blocked" : "spent"].includes(upstream.status);
           const refusedKey = found !== undefined && (turnsOwn || keyStatus(found)) ? found : undefined;
           const said = credential && refusedKey !== undefined ? refusedKey.split(credential).join("[redacted]") : refusedKey;
           const own = said !== undefined && options.gateway === "litellm" ? hooks.refusalWords?.(said, conversation) : undefined;

@@ -219,3 +219,22 @@ test('a request already answering when another is refused for the key finishes, 
   assert.deepEqual(booked.sort(), [0, 1]);
   assert.deepEqual(told, ['the sentence']);
 });
+
+test('a spent key answered 400 or 422 halts the harness, whether or not the request streams; any other 422 passes unchanged', async (t) => {
+  const spent = body('Budget has been exceeded!', 'budget_exceeded');
+  const other = body('max_tokens is too large', 'invalid_request_error');
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, refusalWords: (said) => (said === undefined ? undefined : 'the sentence') };
+  for (const stream of [true, false]) {
+    for (const [status, sent, halts] of [[400, spent, true], [422, spent, true], [422, other, false]]) {
+      const told = [];
+      const fetch = async () => new Response(sent, { status, headers: { 'content-type': 'application/json' } });
+      const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, gateway: 'litellm', hooks, price: () => 1, log: () => {}, fetch, onKeyRefused: (words) => told.push(words) }, KEY);
+      t.after(() => p.close());
+      const got = await globalThis.fetch(`${p.url}/v1/test`, { method: 'POST', headers: { authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm', stream }) });
+      const text = await got.text();
+      assert.deepEqual(told, halts ? ['the sentence'] : [], `${status}, stream ${stream}`);
+      if (halts) assert.match(text, /the sentence/);
+      else assert.deepEqual([got.status, text], [status, sent]);
+    }
+  }
+});

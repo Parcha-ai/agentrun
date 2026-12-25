@@ -24,7 +24,8 @@ process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "off";
 const fixture = (name) => JSON.parse(readFileSync(new URL(`../../run-adapters-acp/test/fixtures/${name}.json`, import.meta.url), "utf8"));
 const GROK = fixture("grok-requests");
 const MUSE = fixture("muse-requests");
-const REFUSED = { status: 400, body: JSON.stringify({ error: { message: "Budget has been exceeded! Current cost: 1.2, Max budget: 1.0", type: "budget_exceeded" } }) };
+const SPENT = JSON.stringify({ error: { message: "Budget has been exceeded! Current cost: 1.2, Max budget: 1.0", type: "budget_exceeded" } });
+// A spent budget is answered 422, and 400 is kept for other releases: every row runs at both.
 const SENTENCE = refusalSentence(gatewayRefusalOf("Budget has been exceeded!"));
 const price = (model, u) => (u.input + u.output * 5) / 1e6;
 const ANSWER = price("", { input: 1000, output: 100 });
@@ -34,7 +35,7 @@ const WAIT = { call: "wait", args: {} };
 /** A run of the fake agent doing `script` behind `program`'s proxy, on a loop that waits on a spent key. `refused(n)`:
  *  whether the gateway refuses its nth request. `bites: false`: the proxy's halt is held back (`bite` sends it), as when
  *  the program's turn ends before it lands. `asked`: whether the starter asked for the refusal field. */
-async function run(t, { program = "grok", script, refused, hold, bites = true, asked = true, atTurnEnd }) {
+async function runRefusing(t, { program = "grok", script, refused, hold, bites = true, asked = true, atTurnEnd, REFUSED }) {
   let n = 0;
   const grok = program === "grok";
   const origin = await (grok ? fakeAnthropic : fakeResponses)({ step: async () => {
@@ -139,119 +140,124 @@ const asked_of = (got) => got.all.filter((r) => r.kind === KINDS.message && r.da
 /** What the run's journal booked, request by request, in dollars. */
 const booked = (got) => got.all.filter((r) => r.kind === "runner.turn").map((r) => r.data.usd);
 
-test("(a) an answer finished, a helper refused, the turn completed before the halt: the run does not wait", { timeout: 60_000 }, async (t) => {
-  const at = await run(t, { script: [WAIT, { say: "done" }], refused: (n) => n === 2, bites: false });
-  await at.waiting();
-  assert.equal((await at.post()).status, 200);
-  await at.post(true);
-  at.release();
-  const got = await at.settled();
-  completed(got);
-  assert.equal(at.origin.requests.length, 2);
-  assert.deepEqual(booked(got).filter(Boolean), [ANSWER]);
-  assert.deepEqual((await at.opened.server.settings.get(gatewayRefusalKey("run-1")))?.refusal, null);
-  // A key reaches a run only with a message, and a host sends one to a run that reads as waiting for its key. This one
-  // does not, so nothing is sent and the runner, still polling, asks and books nothing more.
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  const after = await at.settled();
-  completed(after);
-  assert.equal(at.origin.requests.length, 2);
-  assert.deepEqual(booked(after), booked(got));
-});
+for (const status of [400, 422]) {
+  const REFUSED = { status, body: SPENT };
+  const run = (t, options) => runRefusing(t, { ...options, REFUSED });
 
-test("(b) a request of the turn's under way, a helper refused, then the request's answer: the run waits", { timeout: 60_000 }, async (t) => {
-  let answer;
-  const held = new Promise((resolve) => (answer = resolve));
-  const at = await run(t, { script: [WAIT, WAIT, { say: "done" }], refused: (n) => n === 2, bites: false, hold: (n) => (n === 1 ? held : undefined) });
-  await at.waiting();
-  const own = at.post();
-  await until(() => at.origin.requests.length === 1, "the turn's request at the gateway", 10_000);
-  await at.post(true);
-  answer();
-  assert.equal((await own).status, 200);
-  at.bite();
-  const got = await at.settled();
-  waits(got);
-  assert.equal(at.origin.requests.length, 2);
-  assert.deepEqual(booked(got).filter(Boolean), [ANSWER]);
-  assert.equal((await at.opened.server.settings.get(gatewayRefusalKey("run-1")))?.refusal?.state, "over");
-  // Going on: the run is asked the new message and nothing over again, the helper's refused request is not sent again by
-  // the run, and the one request the next turn makes is booked beside the first answer, which stays booked once.
-  await at.opened.server.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } });
-  await at.waiting(2);
-  assert.equal(at.origin.requests.length, 2);
-  assert.equal((await at.post()).status, 200);
-  at.release();
-  const next = await at.settled(2);
-  completed(next);
-  assert.deepEqual(asked_of(next), ["go", "Go on."]);
-  assert.equal(at.origin.requests.length, 3);
-  assert.deepEqual(booked(next).filter(Boolean), [ANSWER, ANSWER]);
-});
-
-// Muse's proxy sends no helper's request (muse-proxy.ts applyMuse refuses a side call itself), so it has no helper row.
-for (const [name, program, side] of [
-  ["(c) a helper refused in the middle of a turn", "grok", true],
-  ["(d) the turn's own request refused", "grok", false],
-  ["(d) the turn's own request refused", "muse", false],
-]) {
-  test(`${program}: ${name}: the run waits once, and goes on with a new key`, { timeout: 60_000 }, async (t) => {
-    const at = await run(t, { program, script: [WAIT, WAIT, { say: "done" }], refused: (n) => n === 1 });
+  test(`${status}: (a) an answer finished, a helper refused, the turn completed before the halt: the run does not wait`, { timeout: 60_000 }, async (t) => {
+    const at = await run(t, { script: [WAIT, { say: "done" }], refused: (n) => n === 2, bites: false });
     await at.waiting();
-    await at.post(side);
+    assert.equal((await at.post()).status, 200);
+    await at.post(true);
+    at.release();
+    const got = await at.settled();
+    completed(got);
+    assert.equal(at.origin.requests.length, 2);
+    assert.deepEqual(booked(got).filter(Boolean), [ANSWER]);
+    assert.deepEqual((await at.opened.server.settings.get(gatewayRefusalKey("run-1")))?.refusal, null);
+    // A key reaches a run only with a message, and a host sends one to a run that reads as waiting for its key. This one
+    // does not, so nothing is sent and the runner, still polling, asks and books nothing more.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const after = await at.settled();
+    completed(after);
+    assert.equal(at.origin.requests.length, 2);
+    assert.deepEqual(booked(after), booked(got));
+  });
+
+  test(`${status}: (b) a request of the turn's under way, a helper refused, then the request's answer: the run waits`, { timeout: 60_000 }, async (t) => {
+    let answer;
+    const held = new Promise((resolve) => (answer = resolve));
+    const at = await run(t, { script: [WAIT, WAIT, { say: "done" }], refused: (n) => n === 2, bites: false, hold: (n) => (n === 1 ? held : undefined) });
+    await at.waiting();
+    const own = at.post();
+    await until(() => at.origin.requests.length === 1, "the turn's request at the gateway", 10_000);
+    await at.post(true);
+    answer();
+    assert.equal((await own).status, 200);
+    at.bite();
     const got = await at.settled();
     waits(got);
-    assert.equal(at.origin.requests.length, 1);
-    assert.deepEqual(booked(got).filter(Boolean), []);
+    assert.equal(at.origin.requests.length, 2);
+    assert.deepEqual(booked(got).filter(Boolean), [ANSWER]);
+    assert.equal((await at.opened.server.settings.get(gatewayRefusalKey("run-1")))?.refusal?.state, "over");
+    // Going on: the run is asked the new message and nothing over again, the helper's refused request is not sent again by
+    // the run, and the one request the next turn makes is booked beside the first answer, which stays booked once.
     await at.opened.server.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } });
     await at.waiting(2);
+    assert.equal(at.origin.requests.length, 2);
     assert.equal((await at.post()).status, 200);
     at.release();
     const next = await at.settled(2);
     completed(next);
+    assert.deepEqual(asked_of(next), ["go", "Go on."]);
+    assert.equal(at.origin.requests.length, 3);
+    assert.deepEqual(booked(next).filter(Boolean), [ANSWER, ANSWER]);
+  });
+
+  // Muse's proxy sends no helper's request (muse-proxy.ts applyMuse refuses a side call itself), so it has no helper row.
+  for (const [name, program, side] of [
+    ["(c) a helper refused in the middle of a turn", "grok", true],
+    ["(d) the turn's own request refused", "grok", false],
+    ["(d) the turn's own request refused", "muse", false],
+  ]) {
+    test(`${status} ${program}: ${name}: the run waits once, and goes on with a new key`, { timeout: 60_000 }, async (t) => {
+      const at = await run(t, { program, script: [WAIT, WAIT, { say: "done" }], refused: (n) => n === 1 });
+      await at.waiting();
+      await at.post(side);
+      const got = await at.settled();
+      waits(got);
+      assert.equal(at.origin.requests.length, 1);
+      assert.deepEqual(booked(got).filter(Boolean), []);
+      await at.opened.server.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } });
+      await at.waiting(2);
+      assert.equal((await at.post()).status, 200);
+      at.release();
+      const next = await at.settled(2);
+      completed(next);
+      assert.equal(at.origin.requests.length, 2);
+      assert.deepEqual(booked(next).filter(Boolean), [ANSWER]);
+    });
+  }
+
+  test(`${status}: (e) the turn's own request refused and the turn written up as completed: the run still waits`, { timeout: 60_000 }, async (t) => {
+    const at = await run(t, { script: [WAIT, { say: "done" }], refused: () => true, bites: false });
+    await at.waiting();
+    await at.post();
+    at.release();
+    const got = await at.settled();
+    waits(got);
+    assert.equal(at.origin.requests.length, 1);
+  });
+
+  test(`${status}: (f) a helper's refusal told after its turn's end: the next turn does not read as waiting`, { timeout: 60_000 }, async (t) => {
+    let told = 0;
+    const at = await run(t, {
+      script: [WAIT, { say: "done" }, { lastWords: "the agent broke" }], refused: () => false,
+      // Told to the loop's own port, as the proxy tells it, while the first turn's end is being written.
+      atTurnEnd: async () => {
+        at.port().keySpent(SENTENCE, { side: true });
+        told += 1;
+      },
+    });
+    await at.waiting();
+    assert.equal((await at.post()).status, 200);
+    await at.opened.server.command("run-1", { kind: "steer", body: { text: "and on" } });
+    at.release();
+    const got = await at.settled();
+    assert.equal(told, 1, "the refusal was told at the first turn's end");
+    assert.equal(got.end.state, "failed", JSON.stringify(got.end));
+    assert.equal(got.end.modelKeySpent, undefined, JSON.stringify(got.end));
+  });
+
+  test(`${status}: without the refusal field a helper's refusal is its own affair, as before`, { timeout: 60_000 }, async (t) => {
+    const at = await run(t, { script: [WAIT, { say: "done" }], refused: (n) => n === 2, asked: false });
+    await at.waiting();
+    assert.equal((await at.post()).status, 200);
+    assert.deepEqual(await at.post(true), { status: REFUSED.status, text: REFUSED.body });
+    at.release();
+    const got = await at.settled();
+    completed(got);
     assert.equal(at.origin.requests.length, 2);
-    assert.deepEqual(booked(next).filter(Boolean), [ANSWER]);
+    assert.deepEqual(booked(got).filter(Boolean), [ANSWER]);
   });
 }
-
-test("(e) the turn's own request refused and the turn written up as completed: the run still waits", { timeout: 60_000 }, async (t) => {
-  const at = await run(t, { script: [WAIT, { say: "done" }], refused: () => true, bites: false });
-  await at.waiting();
-  await at.post();
-  at.release();
-  const got = await at.settled();
-  waits(got);
-  assert.equal(at.origin.requests.length, 1);
-});
-
-test("(f) a helper's refusal told after its turn's end: the next turn does not read as waiting", { timeout: 60_000 }, async (t) => {
-  let told = 0;
-  const at = await run(t, {
-    script: [WAIT, { say: "done" }, { lastWords: "the agent broke" }], refused: () => false,
-    // Told to the loop's own port, as the proxy tells it, while the first turn's end is being written.
-    atTurnEnd: async () => {
-      at.port().keySpent(SENTENCE, { side: true });
-      told += 1;
-    },
-  });
-  await at.waiting();
-  assert.equal((await at.post()).status, 200);
-  await at.opened.server.command("run-1", { kind: "steer", body: { text: "and on" } });
-  at.release();
-  const got = await at.settled();
-  assert.equal(told, 1, "the refusal was told at the first turn's end");
-  assert.equal(got.end.state, "failed", JSON.stringify(got.end));
-  assert.equal(got.end.modelKeySpent, undefined, JSON.stringify(got.end));
-});
-
-test("without the refusal field a helper's refusal is its own affair, as before", { timeout: 60_000 }, async (t) => {
-  const at = await run(t, { script: [WAIT, { say: "done" }], refused: (n) => n === 2, asked: false });
-  await at.waiting();
-  assert.equal((await at.post()).status, 200);
-  assert.deepEqual(await at.post(true), { status: REFUSED.status, text: REFUSED.body });
-  at.release();
-  const got = await at.settled();
-  completed(got);
-  assert.equal(at.origin.requests.length, 2);
-  assert.deepEqual(booked(got).filter(Boolean), [ANSWER]);
-});
