@@ -1454,7 +1454,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** Serve's words for each lost one, where the loss was not its provider's to explain (gaveUpWords and the like). */
   const lossWords = new WeakMap<ProviderComputer, string>();
-  /** The computers this claim is done with whose delete failed: tried again at the next new one and at the release. */
+  /** The computers this claim is done with whose delete failed: tried again every bounds.deleteAgainMs while the claim
+   *  goes on, at the next new one and at the release. */
   const unfreed = new Set<ProviderComputer>();
   const lettingGo = new WeakMap<ProviderComputer, Promise<boolean>>();
   /** `gone` let go: whether its delete answered ok and its interval ended. One delete at a time. */
@@ -1469,11 +1470,32 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         if (ended) unfreed.delete(gone);
         else unfreed.add(gone);
         lettingGo.delete(gone);
+        if (!ended) askAgain();
         return ended;
       })();
       lettingGo.set(gone, going);
     }
     return going;
+  };
+  /** `gone` let go with no call waiting for it. A new one may be the current one by then, with a loss of its own, which
+   *  this says nothing of. */
+  const letGoAside = async (gone: ProviderComputer): Promise<void> => {
+    if ((await letGoOf(gone)) && state.current === gone) record({ type: "let-go", ended: gone });
+  };
+  /** The wait before the failed deletes are asked again: one for all, and none once the claim ends or leaves its
+   *  computer, which the release or a later claim takes on from there. */
+  let again: NodeJS.Timeout | undefined;
+  const askAgain = (): void => {
+    if (again || kept || state.released) return;
+    again = setTimeout(() => {
+      again = undefined;
+      for (const gone of unfreed) void letGoAside(gone);
+    }, renewal.bounds.deleteAgainMs);
+    again.unref?.();
+  };
+  const askNoMore = (): void => {
+    clearTimeout(again);
+    again = undefined;
   };
   /** The answer of a call in flight on `held` when it was lost, `why` its own, in serve's words for it (renewal.words,
    *  never the provider's): inside one of the run's tool calls, gone in lostInCallWords; outside one (the run's end, the
@@ -1509,7 +1531,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     renewal.lost?.(words);
     await renewal.untimed(held).catch(() => undefined);
     // Given up with no word of what became of it: it may run on, so it goes now, not at the next call.
-    if (end.gaveUp && end.is === "lost") void letGoOf(held).then((ended) => ended && record({ type: "let-go", ended: held }));
+    if (end.gaveUp && end.is === "lost") void letGoAside(held);
     if (spent) await renewal.stop(state.spent!.message);
   };
   const lost = new WeakSet<ProviderComputer>();
@@ -1525,6 +1547,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   let kept = false;
   const keep = (): void => {
     kept = true;
+    askNoMore();
     cut?.stop.abort();
   };
   /** The last loss no call of the run's was answered yet: the next one is, before anything runs on a new computer. */
@@ -1804,11 +1827,13 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const held = state.current;
       const waiting = held && cutOf(held);
       record({ type: "released" });
+      askNoMore();
       // The wait ends with the claim: nothing connects to the computer again, and its delete goes out now.
       waiting?.stop.abort();
       if (held && !waiting && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
       await waiting?.done;
-      const others = [...unfreed].filter((one) => one !== held).map(letGoOf);
+      // Its own ask of each, never a wait for one under way that may hang, as for the current one below.
+      const others = [...unfreed].filter((one) => one !== held).map((one) => one.release().catch(() => undefined));
       await (held === undefined || foreign.has(held) || (state.loss && state.loss.ended === held) ? undefined : held.release());
       await Promise.all(others);
     },

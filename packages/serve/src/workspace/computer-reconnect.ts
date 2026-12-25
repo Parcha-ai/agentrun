@@ -8,10 +8,11 @@
 import type { ComputerClient, ComputerConnection, ComputerError, ComputerProvider, ComputerRef, DaemonMethod, DaemonMethods, Result } from "@parcha/agentrun-computer";
 
 /** How long a claim waits for a computer whose connection died, from when it found so (`withinMs`), the pauses between its
- *  tries (the last one repeats), how long the call it cut waits to say more than that it was cut (`sayMs`), and how long
- *  a computer that was asked for a sign of life has to give one (`pingMs`). */
-export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number };
-export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_000, 2_000, 4_000, 5_000], sayMs: 5_000, pingMs: 5_000 };
+ *  tries (the last one repeats), how long the call it cut waits to say more than that it was cut (`sayMs`), how long a
+ *  computer that was asked for a sign of life has to give one (`pingMs`), and how long after a failed delete of one the
+ *  claim is done with its provider is asked again (`deleteAgainMs`). */
+export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number };
+export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_000, 2_000, 4_000, 5_000], sayMs: 5_000, pingMs: 5_000, deleteAgainMs: 180_000 };
 
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
  *  and an attach runs it again. lost: its vendor no longer has it, says it failed, or stopped it; or it started again,
