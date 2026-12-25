@@ -139,8 +139,10 @@ export type LoopEnd =
    *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
    *  selfClosed). `computerRefused`: handed back because its computer could not be started on a claim that resumes a
    *  cut turn (adapter-loop.ts, run-failure.ts computerStartRefused), in the run's end's words were it ended so: the
-   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string }
+   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). `uncut`: told to stop before its
+   *  session opened, and the turn left open could not be cut, so no end was written over it: handed back under the budget
+   *  of a Session that closed itself, and past it the run ends stopped on its row alone (runner.ts selfClosed). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string; readonly uncut?: true }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
@@ -257,6 +259,13 @@ export function endedBy(cancel: boolean | undefined): string {
  *  stop leaves a run: a message reopens it) or 'cancelled' (over for good). */
 export function stopEnd(cancel: boolean | undefined): { readonly state: "stopped"; readonly summary: string; readonly outcome: "stopped" | "cancelled" } {
   return { state: "stopped", summary: endedBy(cancel), outcome: cancel ? "cancelled" : "stopped" };
+}
+
+/** Whether `end` is a person's stop (stopEnd), not another end that stands as stopped and waits for a message (a turn its
+ *  harness interrupted on its own, a model login or key at its limit). */
+export function stoppedByPerson(end: { readonly state: string; readonly summary?: string; readonly outcome?: string }): boolean {
+  const stop = stopEnd(false);
+  return end.state === stop.state && end.outcome === stop.outcome && end.summary === stop.summary;
 }
 
 /** The refusal a denied call's model reads: serve's own words for a call a person denied (refusal-words.ts refusedText,

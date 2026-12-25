@@ -634,8 +634,11 @@ export interface AdapterSession {
   /** Record the open turn as ended, interrupted, and send nothing: the turn is not to be resumed (a person stopped it, and
    *  an interrupt writes no end in the session). Only when `state` is `open_turn`; the session is `idle` after, here and
    *  when a later process opens it, and the next `send` is a turn of its own. A host that closes a cut turn of its own
-   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. */
-  settleOpenTurn(options?: { opening?: string }): Promise<void>;
+   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
+   *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
+   *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
+   *  ended turn left has nothing to do for it. */
+  settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
   /** Resolves when the turn in flight ends. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
   /** Stop the turn in flight; calls it left open end interrupted. With `drainMs`, a pause: no new turn is sent, and the

@@ -25,6 +25,7 @@ import {
   restartEvent,
   type ResultBudget,
   resumeUnstartedCalls,
+  STOPPED_CALL,
   type SessionMachine,
   type SessionProcess,
   settleAbandonedModelSteps,
@@ -2276,8 +2277,7 @@ const quote = (t: string) =>
     .map((l) => `> ${l}`)
     .join('\n');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-/** What Codex is told of a host call its turn's stop came before: the call was never run. */
-export const STOPPED_CALL = 'agentrun: not run: the turn was stopped before this call ran';
+export { STOPPED_CALL };
 
 /** How long a halted drive's final mirror may take for each of its reads and writes (finalMirror). */
 const FINAL_MIRROR_MS = 2_000;

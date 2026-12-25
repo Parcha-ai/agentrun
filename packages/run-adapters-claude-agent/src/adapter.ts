@@ -17,7 +17,8 @@ import { abortedOutcome, createSessionController, openDrive, pendingSubmissions,
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, capCutOf, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
-import { AGENT_TOOLS, type SubagentsOption } from "./children.js";
+import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
+import { answerStoppedCalls } from "./resume.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
@@ -844,6 +845,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const folded = drive.state();
           const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) for (const child of [undefined, ...childIds(new NativeJournal(drive))]) await answerStoppedCalls(drive, transcript, child);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
         },

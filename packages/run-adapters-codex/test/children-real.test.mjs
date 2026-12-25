@@ -65,7 +65,7 @@ function world(t, model, script, { gate = async () => 'allow', call = async () =
   w.store = store;
   w.open_ = async (signal = new AbortController().signal, as = gate) => {
     const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
-      writer: await store.open('s1'), signal,
+      writer: (w.writer ?? ((one) => one))(await store.open('s1')), signal,
       models: { beforeRequest: async (request) => { w.asked.push(request.conversation); return { turn: 0 }; }, afterRequest: async () => {} },
       onEvent: (event) => w.events.push(event),
       ...(ownCalls ? { ownCalls } : {}),
@@ -208,6 +208,73 @@ for (const model of [CODE, CLASSIC]) {
     assert.equal(note.length, 1);
     assert.match(JSON.stringify(note[0]), /\/root\/child_a.*\/root\/child_b/);
     await a.close();
+  });
+}
+
+// The person stopped the run after its process was lost, and then wrote again: the host settles the open turn as stopped.
+// A call the lost turn left is answered once, in its own thread, and the message's turn runs none of them.
+for (const model of [CODE, CLASSIC]) for (const whose of ['its own', "a sub-agent's"]) for (const [what, says] of [['held', /agentrun: not run: the turn was stopped/g], ['begun', /agentrun: stopped: this call had begun/g]]) for (const lost of model === CODE ? [undefined, 1] : [undefined, 1, 2]) {
+  test(`${model}: a turn a person stopped: ${whose} ${what} call is not run by the next message${lost ? `, a process lost again ${lost === 1 ? 'as the turn was settled' : 'between its answer and the end of the turn'}` : ''}`, { skip, timeout: 120_000 }, async (t) => {
+    let reached;
+    const there = new Promise((resolve) => (reached = resolve));
+    const w = world(t, model, async (who, k) => (k > 0 ? [words('done')] : who === ROOT && whose !== 'its own' ? [spawn('child_a')] : [lookupBy(model, 'x')]), {
+      replay: 'safe',
+      gate: async () => (what === 'held' ? (reached(), { park: true }) : 'allow'),
+      call: async (_args, io) => (reached(), new Promise((_, no) => io.signal.addEventListener('abort', () => no(io.signal.reason), { once: true }))),
+    });
+    const crash = new AbortController();
+    const a = await w.open_(crash.signal);
+    await a.send('go');
+    await there;
+    crash.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const said = async () => (await kept(w)).filter((item) => JSON.stringify(item).match(says)).length;
+    const ran = [...w.ran];
+    assert.deepEqual(ran, what === 'held' ? [] : ['x']);
+    if (lost) {
+      // A batch of the log's is two writes: its lines, and that they landed. A script's call has none here.
+      let writes;
+      w.writer = (one) => ({ ...one, append: async (records) => { if (writes !== undefined && writes++ >= (model === CODE ? 0 : lost)) throw new Error('the process was lost'); return one.append(records); } });
+      const cut = await w.open_(undefined, async () => 'allow');
+      writes = 0;
+      await assert.rejects(cut.settleOpenTurn({ stopped: true }));
+      await cut.close().catch(() => undefined);
+      w.writer = undefined;
+      if (model === CLASSIC) assert.equal(await said(), lost - 1);
+    }
+    const [asked, gated] = [w.asked.length, w.gated.length];
+    const b = await w.open_(undefined, async () => 'allow');
+    assert.equal(b.state, 'open_turn', 'still the turn that was stopped');
+    await b.settleOpenTurn({ stopped: true });
+    await b.send('and now?');
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await b.close();
+    assert.deepEqual([w.ran, w.gated.length - gated, w.asked.length - asked], [ran, 0, 1], 'no call run or asked about, and one request, the message\'s');
+    if (model === CLASSIC) assert.equal(await said(), 1, 'answered once');
+    const { input } = w.bodies.at(-1).body;
+    for (const call of input.filter((item) => /_call$/.test(item.type))) assert.equal(input.filter((item) => item.type === `${call.type}_output` && item.call_id === call.call_id).length, 1, 'each call the provider reads has one output');
+  });
+}
+
+for (const whose of ['its own', "a sub-agent's"]) {
+  test(`a turn that ended any other way: ${whose} held call runs once with the next message, as before`, { skip, timeout: 120_000 }, async (t) => {
+    let parked;
+    const wasParked = new Promise((resolve) => (parked = resolve));
+    const w = world(t, CLASSIC, async (who, k) => (k > 0 ? [words('done')] : who === ROOT && whose !== 'its own' ? [spawn('child_a')] : [lookupBy(CLASSIC, 'x')]), { gate: async () => (parked(), { park: true }) });
+    const crash = new AbortController();
+    const a = await w.open_(crash.signal);
+    await a.send('go');
+    await wasParked;
+    crash.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const b = await w.open_(undefined, async () => 'allow');
+    await b.settleOpenTurn();
+    await b.send('and now?');
+    assert.equal((await b.turnEnd()).status, 'completed');
+    await b.close();
+    assert.deepEqual(w.ran, ['x']);
   });
 }
 

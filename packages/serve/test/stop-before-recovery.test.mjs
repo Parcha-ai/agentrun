@@ -4,20 +4,24 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { claudeAgentSpec, closeOpenSessions as closeClaude } from "./conformance-claude-agent.mjs";
+import { closeOpenSessions as closeCodex, codexSpec } from "./conformance-codex.mjs";
 import { observed, queue, recorder, release, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { RUN_SELF_CLOSE_RESUMES } = await import("../dist/runner/run-death.js");
+const { Harness } = await import("@earendil-works/pi-durable");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
-after(closeOpenSessions);
+after(async () => { for (const close of [closeOpenSessions, closeClaude, closeCodex]) await close(); });
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 
 /** A harness whose first turn stays open with a call that never began; opened again, it makes that call, as the CLIs'
  *  adapters do for a call their log holds open. `child`: the call is a sub-agent's. */
-function leavesACall({ child, opened, recovered }) {
+function leavesACall({ child, opened, recovered, settled }) {
   return {
     id: "made-up",
     check: () => [],
@@ -59,7 +63,7 @@ function leavesACall({ child, opened, recovered }) {
           state = "idle";
           turn = Promise.race([goesOn(), cut()]);
         },
-        async settleOpenTurn() { state = "idle"; },
+        async settleOpenTurn(options) { await settled(options); state = "idle"; },
         turnEnd: () => turn,
         async interrupt() { closing.abort(); },
         async close() { closing.abort(); },
@@ -74,7 +78,7 @@ const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
  *  never began; pi's began, and may run again (replay-safe). */
 const harnesses = {
   CLI: ({ child, opened, ran, seen }) => () => ({
-    adapter: leavesACall({ child, opened, recovered: () => (seen.recovered += 1) }),
+    adapter: leavesACall({ child, opened, recovered: () => (seen.recovered += 1), settled: (options) => seen.settling(options) }),
     session: { key: "root", label: "root", system: [], tools: [{ name: "lookup", description: "Look it up.", inputSchema: { type: "object" }, replay: "never", call: async ({ q }) => (ran.push(q), { text: "found" }) }], context: "fresh" },
     input: "Find it.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
@@ -82,6 +86,14 @@ const harnesses = {
     hooks,
     gate: () => "allow",
   }),
+  // The two real CLI adapters, their CLIs the stand-ins: the call is held at the gate, its line in the CLI's record.
+  ...Object.fromEntries(["Codex", "Claude Code"].map((name) => [name, ({ approval, opened, ran, seen }) => {
+    const setup = { script: [{ call: "lookup" }, { say: "Done." }], hooks, tools: { lookup: { name: "lookup", replaySafe: false, run: async () => (ran.push("x"), "found") } } };
+    // Each claim's own session folder, as on another machine.
+    const spec = () => (name === "Codex" ? codexSpec(setup, { requests: seen.requests, price: () => 0.125 }) : claudeAgentSpec({ ...setup, received: (message) => seen.requests.push(message) }))();
+    let held = false;
+    return async () => ({ ...(await spec()), gate: () => (approval ? (opened(), "ask") : held ? "allow" : ((held = true), opened(), new Promise(() => {}))) });
+  }])),
   pi: ({ asking, opened, ran, seen }) => {
     let calls = 0;
     const lookup = { name: "lookup", replaySafe: true, run: async () => {
@@ -101,15 +113,16 @@ const harnesses = {
 /** The run left with a call open by a lost runner, `between` what is written before the next claim, and that claim, whose
  *  runner's reads of the run's rows go through `reads(n, read)`, the n-th from 0. By default the first, the claim's first
  *  delivery, comes only after the turn would long have gone on. `lost: false`: the first runner stays, and is the one that
- *  reads what `between` writes. `later`: a message written once the run has ended stopped. */
-async function afterLoss(t, { lost = true, asking = false, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
-  const all = await stores({ runners: 2 });
+ *  reads what `between` writes. `later`: a message written once the run has ended stopped. `lostSettling`: that claim's runner is lost too, as the
+ *  stopped turn is settled for the message. `approval`: a real CLI adapter's call waits for a person's approval. */
+async function afterLoss(t, { lost = true, lostSettling = false, asking = false, approval = false, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
+  const all = await stores({ runners: 3 });
   await queue(all.server, "run-1");
-  const [ran, seen, events] = [[], { recovered: 0, requests: [], released: 0 }, []];
+  const [ran, seen, events] = [[], { recovered: 0, requests: [], released: 0, settled: [], settling: async (options) => void seen.settled.push(options) }, []];
   let begun;
   const open = new Promise((resolve) => (begun = resolve));
-  const specOf = harnesses[harness]({ asking, child, opened: () => begun(), ran, seen });
-  const loops = createAdapterLoop((claim, run) => ({ ...specOf(claim, run), release: async () => void (claim.runner === "runner-b" && (seen.released += 1)) }));
+  const specOf = harnesses[harness]({ asking, approval, child, opened: () => begun(), ran, seen });
+  const loops = createAdapterLoop(async (claim, run) => ({ ...(await specOf(claim, run)), release: async () => void (claim.runner === "runner-b" && (seen.released += 1)) }));
   const createLoop = (deps) => {
     const loop = loops(deps);
     const stop = loop.stop.bind(loop);
@@ -132,7 +145,15 @@ async function afterLoss(t, { lost = true, asking = false, stopTakes = 0, comman
     const commands = store.commands;
     store.commands = (...args) => reads(count++, () => commands(...args));
     const next = startRunner({ store, createLoop, name: "runner-b", ...STEADY, commandPollMs, onEvent: (event) => events.push(event) });
-    t.after(async () => { try { await next.close(); } finally { await release(all); } });
+    let third;
+    t.after(async () => { try { await next.close(); await third?.close(); } finally { await release(all); } });
+    if (lostSettling) {
+      await new Promise((resolve) => (seen.settling = (options) => (seen.settled.push(options), resolve(), new Promise(() => {}))));
+      next.kill();
+      seen.settling = async (options) => void seen.settled.push(options);
+      all.clock.skewMs += STEADY.leaseMs + 1;
+      third = startRunner({ store: observed(all.runners[2], recorder()), createLoop, name: "runner-c", ...STEADY });
+    }
   }
   const over = (state) => until(async () => {
     const now = await all.server.runs.get("run-1");
@@ -207,6 +228,59 @@ for (const [harness, asking, what] of [["CLI", false, "a CLI run's open call"], 
     assert.deepEqual(booked(entries), asking ? [null, 0.125] : [0.125, 0.125], "each request booked once");
   });
 }
+
+// Both real CLI adapters: the call the lost runner left held at the gate.
+for (const harness of ["Codex", "Claude Code"]) {
+  for (const later of [false, true]) test(`${harness}: a message ${later ? "after the run ended stopped" : "sent before the stop"} is a turn of its own: its held call never runs in it`, async (t) => {
+    const { ran, seen, entries } = await afterLoss(t, { harness, later, want: "ended", between: later ? stopping("stop") : messageThen("stop") });
+    assert.deepEqual([ran, ends(entries), seen.requests.length], [[], ["stopped", "ended"], 1], "no call, and one request, the message's");
+    assert.match(JSON.stringify(seen.requests), /And this\./);
+    if (harness === "Codex") {
+      assert.match(JSON.stringify(seen.requests), /agentrun: not run: the turn was stopped/);
+      assert.deepEqual(booked(entries), [0.125, 0.125], "each request booked once");
+    }
+  });
+
+  test(`${harness}: a call whose approval the stop withdrew is answered once, and a message after it neither asks for it again nor runs it`, async (t) => {
+    const parked = async (server) => {
+      await until(async () => { const now = await server.runs.get("run-1"); return now.state === "parked" && now.runner === null; }, "the run parked on its approval", 30_000);
+      await stopping("stop")(server);
+    };
+    const { ran, seen, entries } = await afterLoss(t, { harness, approval: true, lost: false, later: true, want: "ended", between: parked });
+    const kinds = (kind) => entries.filter((entry) => entry.kind === kind).length;
+    assert.deepEqual([ran, ends(entries), kinds(KINDS.ask), kinds(KINDS.answer)], [[], ["stopped", "ended"], 1, 1]);
+    if (harness === "Codex") assert.equal(JSON.stringify(seen.requests.at(-1)).split("function_call_output").length - 1, 1, "one output for the call");
+  });
+
+  test(`${harness}: with no stop, its held call runs once in the next claim`, async (t) => {
+    const { ran, entries } = await afterLoss(t, { harness, want: "ended" });
+    assert.deepEqual([ran, ends(entries)], [["x"], ["ended"]]);
+  });
+}
+
+test("a runner lost as the stopped turn is settled leaves the next claim to settle it the same way, as a person's stop", async (t) => {
+  const { ran, seen, entries } = await afterLoss(t, { lostSettling: true, want: "ended", between: messageThen("stop") });
+  assert.deepEqual([ran, seen.recovered, seen.settled, ends(entries)], [[], 0, [{ stopped: true }, { stopped: true }], ["stopped", "ended"]]);
+});
+
+for (const asking of [false, true]) test(`a stopped pi run whose open ${asking ? "request" : "call"} is never cut ends after a counted number of claims, for good, and nothing of it runs`, async (t) => {
+  const open = Harness.open;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const conversation = harness.conversation;
+    harness.conversation = async (...of) => {
+      const found = await conversation.apply(harness, of);
+      if (found) found.abort = async () => { throw new Error("not cut"); };
+      return found;
+    };
+    return harness;
+  });
+  const { ran, seen, row, entries, commands } = await afterLoss(t, { harness: "pi", asking, want: "stopped", between: messageThen("stop") });
+  assert.deepEqual([ran, seen.requests.length, seen.released], [[], 0, RUN_SELF_CLOSE_RESUMES + 1]);
+  assert.notEqual(row.outcome, "stopped", "never reopened, so its open turn never goes on");
+  assert.deepEqual(commands.map((command) => [command.kind, command.refused !== null]), [["steer", true], ["stop", false]], "the message is refused, the stop taken");
+  assert.deepEqual(booked(entries), [asking ? null : 0.125], "what it owed is booked once");
+});
 
 for (const harness of ["CLI", "pi"]) {
   test(`with no stop, a ${harness} run's open call runs once in the next claim, a message waiting or not`, async (t) => {
