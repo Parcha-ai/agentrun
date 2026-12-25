@@ -768,9 +768,13 @@ export function gatewayKeyRefusalOf(status: number, body: string): string | unde
 export interface ModelProxyHooks {
   /** Given by a host whose run waits, rather than ends, when the gateway refuses the run's own key (gatewayKeyRefusalOf):
    *  told the gateway's words, the key cut from them. The refusal is then final: its client is answered those words and
-   *  never asks again. Only the turn's own requests tell it, never a side call's; told nothing (undefined) when one of them
-   *  is answered, as a refusal before that answer no longer stands. */
-  keySpent?(said?: string): void;
+   *  never asks again. The turn's own requests tell it; so does a side call's (`by.side`) on the two refusals that halt the
+   *  harness (ModelProxyOptions.onKeyRefused), and no other. Told nothing (undefined) when one of the turn's own is
+   *  answered, as a refusal before that answer no longer stands; never after such a halt. */
+  keySpent?(said?: string, by?: { readonly side: true }): void;
+  /** Told the same words, on a LiteLLM gateway, by a host that keeps the refusal as data: what it answers is said to the
+   *  client in their place, under the gateway's status. Told nothing (undefined) as each of the turn's requests is sent. */
+  refusalWords?(said?: string, conversation?: string): string | undefined;
   /** Before a paid request leaves; a throw refuses it. What it returns (a ticket) is handed back to this request's
    *  `afterRequest`, since requests may be in flight together. A ticket's `outputTokensMax` limits the request's output
    *  (thinking included) to that many tokens, written into its body by the policy's `limitOutput` before it is sent. */
@@ -974,6 +978,10 @@ export interface ModelProxyOptions {
    *  (MODEL_STALLED), as its client is answered those words: the harness ends the turn in them. Given, the turn's next
    *  answer request after a stall is refused until the harness opens its next turn. */
   onFinal?: (message: string, code: string) => void;
+  /** Told the host's sentence (ModelProxyHooks.refusalWords) when the gateway refused a request of the session's own for
+   *  the run's key, spent (400) or blocked (401), a helper's included, for a harness that would end in words of its own:
+   *  it ends the turn in these. Given, no further model request of the session is sent until it opens its next turn. */
+  onKeyRefused?: (words: string) => void;
   /** Told when the policy refuses a request of the session's own before it is sent (`ProviderPolicy.apply` threw), with
    *  the status and words its client is answered, and the body as its client sent it (parsed; undefined when it was no
    *  JSON): a host whose harness writes such a refusal up as its answer ends the turn on it. Only once the request is the
@@ -2238,6 +2246,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  refused, unsent and unbooked, until it opens its next turn (openTurn). A client that asks again (Codex retries an
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
+  /** The harness was told the run's key is refused (onKeyRefused): no model request is sent, whoever asks. Cleared by
+   *  openTurn alone: whoever keeps the agent alive over a halt must call it. */
+  let keyRefused = false;
   const inflight = new Set<AbortController>();
   /** The requests taken and not yet answered to their end, each from its arrival (onInflight). */
   let taking = 0;
@@ -2558,6 +2569,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The turn's answer stopped and the harness was told: its client asking again is refused (no retry), never sent, never
     // admitted or booked, until the harness opens its next turn.
     if (answering && !route.free && stopTold !== undefined) return refuse(res, refusedStatus, `refused: the turn's answer was ${stopTold}, and the turn ends there`, req);
+    const KEY_REFUSED = "refused: the gateway refused the run's key, and the turn ends there";
+    if (keyRefused && !route.free) return refuse(res, refusedStatus, KEY_REFUSED, req);
     // An answer request on an upstream that is its provider's own (policy.countInput): its input bound is the provider's
     // exact count when that is below its bytes, so a small cap admits a turn its bytes would not: the cap holds each
     // request at its whole input uncached, and the count is that input to the token. A count that fails or times out
@@ -2708,6 +2721,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     };
     // Admitted while the proxy was closing, and never sent.
     if (closing) return release(503, "the model proxy is closing");
+    // Admitted while another request's refusal of the key was told.
+    if (keyRefused) return release(refusedStatus, KEY_REFUSED);
     // Admitted after its client left (a stop or a cancel while its hold was made durable): never sent, booked at nothing.
     // Sent anyway it would be a paid answer for no one, and one never stopped (its client's close came before the proxy
     // listened for it, below), booked only once the provider ended it: past the run's end, which then read the request as
@@ -2867,14 +2882,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // From here a paid request may be paid, so every way out below books it exactly once.
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
+      const turnsOwn = answering && host === undefined && !route.free && asked === model;
+      // A turn that goes on past a refusal has heard none since, however this request ends.
+      if (turnsOwn) hooks.refusalWords?.(undefined, conversation);
       downstream.waitProvider();
       move({ kind: "send", at: clock() });
       if (options.gateway === "litellm") stopCount?.start();
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       downstream.waitProvider();
-      const turnsOwn = answering && host === undefined && !route.free && asked === model;
-      if (upstream.ok && turnsOwn) {
+      if (upstream.ok && turnsOwn && !keyRefused) {
         try {
           hooks.keySpent?.(undefined);
         } catch (error) {
@@ -2916,16 +2933,35 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A refusal of the request's model is one too, whatever the policy (modelRefusalOf): its client is answered this
       // proxy's words naming the model, so the provider's body (a gateway's JSON, its user id) never reaches the run. So is
       // the provider's refusal of the request on its safety policies (providerRefusalOf), in CONTENT_FILTERED.
-      if (!upstream.ok && (policy.finalError || hooks.keySpent || upstream.status === 400 || upstream.status === 404)) {
-        const text = await upstream.text();
+      if (!upstream.ok && (policy.finalError || hooks.keySpent || hooks.refusalWords || upstream.status === 400 || upstream.status === 404)) {
+        let text = await upstream.text();
         let final: { message: string; code: string } | undefined;
+        /** The sentence the harness is told once the answer is built (onKeyRefused). */
+        let halting: string | undefined;
         try {
-          // Only the turn's own request: a side call's refusal is its client's, and ends no turn.
-          const refusedKey = hooks.keySpent && turnsOwn ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
-          if (refusedKey !== undefined) {
-            final = { message: credential ? refusedKey.split(credential).join("[redacted]") : refusedKey, code: "model_key_spent" };
-            hooks.keySpent!(final.message);
-          } else final = policy.finalError?.(upstream.status, text, { answering });
+          // Only the turn's own request: a side call's refusal is its client's, and ends no turn. A harness told of the
+          // refusal (onKeyRefused) is halted on a side call's too, on the gateway's two key refusals alone.
+          const helpers = options.onKeyRefused !== undefined && hooks.refusalWords !== undefined && options.gateway === "litellm" && host === undefined && !route.free;
+          const found = (hooks.keySpent || hooks.refusalWords) && (turnsOwn || helpers) ? gatewayKeyRefusalOf(upstream.status, text) : undefined;
+          // A blocked key answers 401 and a spent one 400.
+          const keyStatus = (words: string) => upstream.status === (/\bis blocked\b/i.test(words) ? 401 : 400);
+          const refusedKey = found !== undefined && (turnsOwn || keyStatus(found)) ? found : undefined;
+          const said = credential && refusedKey !== undefined ? refusedKey.split(credential).join("[redacted]") : refusedKey;
+          const own = said !== undefined && options.gateway === "litellm" ? hooks.refusalWords?.(said, conversation) : undefined;
+          if (own !== undefined && options.onKeyRefused && keyStatus(said!)) {
+            keyRefused = true;
+            halting = own;
+          }
+          if (said !== undefined && hooks.keySpent) {
+            final = { message: own ?? said, code: "model_key_spent" };
+            hooks.keySpent(final.message, turnsOwn ? undefined : { side: true });
+          } else {
+            final = policy.finalError?.(upstream.status, text, { answering });
+            if (own !== undefined) {
+              if (final) final = { message: own, code: final.code };
+              else text = JSON.stringify({ type: "error", error: { type: providerErrorOf(text).type, message: own } });
+            }
+          }
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
@@ -2943,6 +2979,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         upstream = final
           ? new Response(JSON.stringify({ error: { message: final.message, type: "agentrun_proxy", code: final.code } }), { status: refusedStatus, headers: { ...providerIdsOf(upstream.headers), "content-type": "application/json" } })
           : new Response(text, { status: upstream.status, headers });
+        if (halting !== undefined) {
+          try {
+            options.onKeyRefused?.(halting);
+          } catch (error) {
+            say(`model proxy (${policy.id}): onKeyRefused threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          }
+        }
         // The harness ends the turn in the policy's words, whatever its client makes of the answer.
         if (final) {
           try {
@@ -3335,6 +3378,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     },
     openTurn: () => {
       stopTold = undefined;
+      keyRefused = false;
     },
     close: async () => {
       closing = true;

@@ -56,6 +56,12 @@ export async function fakeAnthropic({ step = defaultStep, usage: usageOf = { inp
       const id = ++n;
       // A step may hold its answer (a promise): the request stays open until it settles, as a turn that works long.
       const plan = await step(body, id);
+      // A step may refuse the request: a status and an error body, as a gateway answers one it will not take.
+      if (plan.refusal) {
+        res.writeHead(plan.refusal.status, { 'content-type': 'application/json' });
+        res.end(plan.refusal.body);
+        return;
+      }
       // A step may give its answer's events as written (a gateway's translation, say): sent as they are, in order.
       // It may then hold the stream open (`open`, a promise: it ends once that settles, as a provider still at work when
       // its client leaves) or cut it (`cut`: the connection ends with no end to the stream, a provider gone mid-answer).

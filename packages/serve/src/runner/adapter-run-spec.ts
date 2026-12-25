@@ -1,4 +1,5 @@
 import { drainReportsFor } from "./end-reports.js";
+import { keepsRefusalOf } from "../gateway-refusal.js";
 import { loweringOf } from "./journal-kinds.js";
 import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
@@ -1546,6 +1547,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The rest of the spec after its route: the adapter, its session, its gate, its learned first choice and its tiers.
   mark("child.session", at);
 
+  const keepsRefusal = await keepsRefusalOf(deps.store.settings, claim.runId);
   return {
     adapter,
     facts,
@@ -1581,6 +1583,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // The run's own model key: a command row opens it again before the next model request (a message's new key).
     ...(runKey ? { modelKey: runKey } : {}),
     ...(launch.onModelKeySpent === "wait" ? { waitsOnSpentKey: true as const } : {}),
+    ...(keepsRefusal ? { keepsRefusal: true as const } : {}),
     // The run's end-of-run step, when it learns (the spec's, which the loop prefers over its deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
     ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),

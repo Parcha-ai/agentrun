@@ -2938,6 +2938,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  (no AgentRun-Caller). A key made in the console, the owner's or the console's session, or a server token sent for a
    *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY in routes/run-commands.ts). */
   const byHost = (req: IncomingMessage): boolean => byServerToken(req) && req.headers[CALLER_HEADER] === undefined;
+  /** A server token that no workspace holds, on a server that has workspace tokens: the start or message asks for the
+   *  model gateway's refusal as data, and the run read gives it (gateway-refusal.ts). */
+  const refusalAsker = (req: IncomingMessage): boolean => workspaceTokens.size > 0 && !workspaceTokens.has(tokenUsed.get(req) ?? "") && byServerToken(req);
   const embeddedBackend = (req: IncomingMessage): boolean => options.apiOnly === true && byHost(req) &&
     workspaceTokens.has(tokenUsed.get(req) ?? "") && !!embeddedGrant?.some((grant) => grant.workspace === workspaceNow());
   const byServerToken = (req: IncomingMessage): boolean =>
@@ -4049,6 +4052,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { startCreatedRun, startInlineRun } = runCreateRoutes({
     env: base,
     byServerToken,
+    refusalAsker,
     store, runnerApart: options.runnerApart === true, agents, harnesses, log, bodyOf: runStartBody, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, settings,
@@ -4237,7 +4241,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runCommands = runCommandRoutes({
     store, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
-    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal,
+    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, refusalAsker, messageSeal,
     keyMove: async (run, key, keys) => {
       await refuseLoginMoveWhileEarlierRunner(store.runners);
       const row = await store.runs.get(run.id);
@@ -4760,7 +4764,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listAllRuns":
         return listAllRuns(req, res, url);
       case "getRun":
-        return getRun(res, id, linkOrigin(req), ended, byHost(req));
+        return getRun(res, id, linkOrigin(req), ended, byHost(req), byHost(req) && refusalAsker(req));
       case "getTimeline":
         // The router already checked workspace and purge. Check existence before query validation or SSE
         // headers, without decoding a whole journal for a moment the page immediately reads again.

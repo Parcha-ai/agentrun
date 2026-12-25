@@ -409,6 +409,7 @@ export function museProxy(options: MuseProxyOptions): (session: AcpProxySession)
       ...(options.fetch ? { fetch: options.fetch } : {}),
       onFiltered: halt,
       onFinal: halt,
+      onKeyRefused: halt,
       onRefused: (refusal) => {
         const words = museRefusedWords(refusal);
         if (words) halt(words);

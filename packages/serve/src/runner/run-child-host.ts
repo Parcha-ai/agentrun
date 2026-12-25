@@ -42,6 +42,7 @@ import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { gatewayRefusalAskedKey } from "../store/gateway-refusal-mark.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -726,6 +727,7 @@ const ownSettings = (bound: Bound): ReadonlySet<string> => new Set([
   keptKeyOf(bound.claim.runId),
   waitEndedKey(bound.claim.runId),
   browserHoldKey(bound.claim.runId),
+  gatewayRefusalAskedKey(bound.claim.runId),
   `archil.agent.${bound.agentId}`,
 ]);
 

@@ -43,6 +43,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget): Promise<LaunchSealed | undefined>;
   byServerToken(req: IncomingMessage): boolean;
+  refusalAsker(req: IncomingMessage): boolean;
   /** The run's move from its host's model login to the model key and tool keys (by name) a message hands
    *  (model-access-move.ts keyMoveOf); throws its refusal, nothing written. */
   keyMove(run: RunMoment, key: string, keys: readonly string[]): Promise<AccessMove>;
@@ -67,7 +68,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, refusalAsker, messageSeal, keyMove, signInMove,
   triggers, targets, runWrite, cutHeld, heldValues, beforeSubmit, purgeInTurn, checkMessage,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
@@ -293,7 +294,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(move ? { relaunch: move.relaunch } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
-          ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+          refusalAsked: refusalAsker(req), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);

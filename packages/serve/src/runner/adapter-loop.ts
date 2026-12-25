@@ -11,6 +11,7 @@
 //   beforeResult point), on the host-tool path every adapter's calls take;
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
+import { gatewayRefusalOf, refusalSentence, refusalRecordOf, refusalsOfTurn } from "../gateway-refusal.js";
 import { held as heldSeam, setProcessHolds } from "./held.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
@@ -22,7 +23,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { heldForClients } from "../store-view.js";
+import { heldForClients, startsTurn } from "../store-view.js";
 import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
@@ -417,6 +418,8 @@ export interface AdapterRunSpec {
   readonly modelKey?: { fresh(): Promise<void>; everHeld(): boolean };
   /** The run's start asked to wait, not end, when the gateway refuses its own model key (RunCreate `on_model_key_spent`). */
   readonly waitsOnSpentKey?: true;
+  /** The run's starter asked for a gateway's refusal as data (gateway-refusal.ts): its ends record it. */
+  readonly keepsRefusal?: true;
   /** The JSON Schema the run's final answer's last json block meets (its revision's definition.output_schema). An answer
    *  that misses it is asked again once, in the same session under the same cap (the output contract's retry); absent:
    *  the run's answer is never checked here. */
@@ -724,6 +727,15 @@ const piModelError = (entries: readonly unknown[]): string | undefined => {
   return answer?.stopReason === "error" && typeof answer.errorMessage === "string" ? answer.errorMessage : undefined;
 };
 
+/** pi's model error of the turn its end closes: none of an earlier turn's, before this one's last end, and none written
+ *  after a job's kept end (the turns that follow it are not the job's). */
+export const piTurnError = (entries: readonly unknown[]): string | undefined => {
+  const all = entries as readonly { kind?: string }[];
+  const turn = all.slice(all.findLastIndex((entry) => entry.kind === KINDS.end) + 1);
+  const kept = turn.findLastIndex((entry) => entry.kind === KINDS.jobEnd);
+  return piModelError(kept < 0 ? turn : turn.slice(0, kept));
+};
+
 /** Whether pi's newest answer in `entries` is its provider's refusal of the answer: pi-ai's error stop on the provider's
  *  own `refusal` (Anthropic's Messages API, `stop_reason: "refusal"`), read from that stop, never from the words, which
  *  are the provider's explanation and have no fixed form. Such a turn ends in the kernel's CONTENT_FILTERED, as a CLI
@@ -950,6 +962,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const reports = new EndReports(deps.signal);
   /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
   let runnerNow: string | undefined;
+  /** The gateway's refusals of the turn's own requests, on a run that keeps them (AdapterRunSpec.keepsRefusal). */
+  const turnRefusals = refusalsOfTurn();
+  /** Whether this claim has the run's open turn from its start, so it knows of every refusal the turn heard. */
+  let sawWholeTurn = false;
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
   let hostReleased = false;
   /** A tool host's beforeRelease, once per claim: before a park's seal and before the end's commit (the end is the
@@ -2138,8 +2154,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let refusedOwn = false;
         /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
         let pendingPause: Refusal | undefined;
-        /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
-        let spentKey: { said: string; at: string } | undefined;
+        /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads
+         *  it. `side`: a helper's, never put over one of the turn's own, and dropped when the next turn is sent. */
+        let spentKey: { said: string; at: string; side?: true } | undefined;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
          *  booked spend summed, as the cap reads it; the bound, its model session's requests' since the cost last fit, so a
          *  cache miss within that bound pauses the run at its next request instead. Undefined while it fits, with no cap, or
@@ -2560,6 +2577,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
         // makes that record and everything before it durable first (each send, a retry's included).
         const startMarks = new Map<number, Promise<unknown>>();
+        // A run that waits for its key holds one of its own: a run on the server's key ends on a refusal, as before.
+        const waitsOnKey = !!(spec.waitsOnSpentKey && spec.modelKey?.everHeld());
         const booking = await modelPortFor(writer, {
           key: spec.session.key,
           label: spec.session.label,
@@ -2571,9 +2590,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),
-          // The gateway refused the run's own key on a run that waits for it: the turn's end below says so. A run that
-          // holds no key of its own spends the server's, and its refusal ends it as before.
-          ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said?: string) => void (spentKey = said === undefined ? undefined : { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
+          // The gateway refused the run's own key on a run that waits for it: the turn's end below says so.
+          ...(waitsOnKey ? { keySpent: (said?: string, by?: { readonly side: true }) => {
+            if (said === undefined) spentKey = undefined;
+            else if (!by || !spentKey || spentKey.side) spentKey = { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString(), ...by };
+          } } : {}),
+          ...(spec.keepsRefusal ? { refusalWords: (said?: string, conversation?: string) => {
+            if (said === undefined) return void turnRefusals.sent(conversation);
+            const refusal = gatewayRefusalOf(deps.redact(said));
+            turnRefusals.heard(refusal, conversation);
+            return refusalSentence(refusal);
+          } } : {}),
           // A request that took it and left before its admission gives it back: the next request may take it at once.
           noteReturned: (note) => {
             if (carried?.turn === undefined && carried?.words === note) carried = undefined;
@@ -3038,6 +3065,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(port.noteReturned ? { noteReturned: port.noteReturned.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
           ...(port.keySpent ? { keySpent: port.keySpent.bind(port) } : {}),
+          ...(port.refusalWords ? { refusalWords: port.refusalWords.bind(port) } : {}),
         };
         // What the request that just answered cost, once the session's requests are booked (bookingOfAnswer): its own
         // booking's figure, null when unknown; a side request's is given and never read. A refused request's record is its $0.
@@ -3254,11 +3282,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
         // Where the runner captures content, each message the model is given (its input, a follow-up, a steer) is its trace's.
         const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        // On a run that waits, a message sent to a session with no turn open begins one: a helper's key refusal heard before
+        // it is not that turn's.
         session = observation.inputs(sessionOpened);
+        if (waitsOnKey) session = new Proxy(session, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target) as unknown;
+            if (typeof value !== "function") return value;
+            if (key !== "send") return value.bind(target);
+            return (...args: unknown[]) => {
+              if (target.state !== "open_turn" && spentKey?.side) spentKey = undefined;
+              return Reflect.apply(value, target, args) as unknown;
+            };
+          },
+        });
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
         const foundEntries = restarts === 0 ? await entriesOf(gate.journal, root.id, context) : [];
+        if (restarts === 0) sawWholeTurn = !foundEntries.slice(foundEntries.findLastIndex((entry) => entry.kind === KINDS.end) + 1).some((entry) => startsTurn(entry.kind));
         falDelivery.restore(restarts === 0 ? foundEntries : await entriesOf(gate.journal, root.id, context), KINDS.end);
         // A continue whose turn an earlier claim saw end is had: this claim never asks again (continueRan).
         if (continueRan(foundEntries)) continueSent = true;
@@ -3876,9 +3918,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           askCut.done();
           // What the model said last, on the record before the run's end.
           await record?.flushText();
-          // The gateway's refusal of the run's key, told while this turn ran; a turn that completed all the same (a side
-          // call's refusal) is not waiting on it.
-          const keyRefused = spentKey;
+          // The gateway's refusal of the run's key, told while this turn ran; a turn that completed all the same is not
+          // waiting on a helper's. One of the turn's own requests still waits, however the program wrote the turn up.
+          const keyRefused = spentKey && !(spentKey.side && outcome.status === "completed") ? { said: spentKey.said, at: spentKey.at } : undefined;
           spentKey = undefined;
           // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
           // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live
@@ -4975,6 +5017,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const lateStop = late?.kind === "command" && !take.includes(late.commandId) ? late : undefined;
     if (lateStop) take = [...take, lateStop.commandId];
     // An end that keeps the job's takes it too, and stays the job's.
+    // The record of the refusal this end says: the one its turn's latest request heard, when the end says its sentence;
+    // null when the turn heard none and this claim had all of it; none when it can't be told.
+    // pi's end that gave no answer says why only in its model error, which the run read shows (store-view endErrorOf).
+    const why = specNow?.record !== "loop" && base.summary !== undefined && isNoAnswerEnd(base.summary) ? async () => piTurnError(await entriesOf(theGate.journal, conversation.id, context)) : undefined;
+    const gatewayRefusal = specNow?.keepsRefusal ? await refusalRecordOf(turnRefusals, base, sawWholeTurn, why) : undefined;
     const data: EndData = { ...base, ...(projectCheckpoint ? { projectCheckpoint } : {}), ...(patch.outcome !== undefined ? { outcome: patch.outcome } : {}), ...(costUsd !== undefined ? { costUsd, ...(costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}), ...(lateStop && keptAt === undefined ? stopEnd(lateStop.cancel) : {}) };
     // An end written with its cost or metrics unknown for want of an answer: its runner reads them again (end-repair.ts),
     // its repair's mark pending in the end's own commit (RunPatch.endRepair).
@@ -4987,6 +5034,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const run = {
       ...(endRepair && runnerNow !== undefined ? { endRepair: { runner: runnerNow, cost: endRepair.cost, metrics: endRepair.metrics, forMs: endRepairMs() } } : {}),
       state: data.state,
+      ...(gatewayRefusal ? { gatewayRefusal } : {}),
       ...(keptAt !== undefined ? { endedAt: keptAt, keepsEnd: true } : {}),
       // An end's summary is its own: with none, a wait's summary the row still says (a question's, a hand-over's: HELD_WAITS
       // and the park's) goes, so an ended run never reads as waiting on its person.

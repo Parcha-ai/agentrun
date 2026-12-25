@@ -155,7 +155,7 @@ const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed:
 type HoldEntry = { readonly kind: string; readonly conversationId?: unknown; readonly data?: unknown };
 /** Whether an entry of `kind` starts a turn: a CLI's turn start, or the message pi opens each of its turns with (a
  *  trigger's under the host's kind, KINDS.input). */
-const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
+export const startsTurn = (kind: string): boolean => kind === KINDS.turnStart || kind === "pi.user" || kind === KINDS.input;
 /** Whether the newest hold `isHold` finds is still in force: no entry `ends` it later in its own conversation, the
  *  root's. A run's entries come a conversation at a time, so a subagent's come after every one of the root's. */
 const holdStands = (entries: readonly HoldEntry[], isHold: (entry: HoldEntry) => boolean, ends: (kind: string) => boolean): boolean => {

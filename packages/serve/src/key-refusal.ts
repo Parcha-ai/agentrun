@@ -2,6 +2,7 @@
 // in place of the provider's raw answer as each harness passes it on. Formed where a run's error is (runs.ts), so it
 // holds on every harness. Only the shapes the harnesses give count (STATUS, a 401); a 401 anywhere else in an error (a
 // count, a file name, a duration, another service's status) is no refused key, and the error is left as it is.
+import { REFUSAL_BLOCKED, REFUSAL_OVER } from "./gateway-refusal.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
@@ -53,7 +54,9 @@ function detailOf(rest: string): string {
     }
   }
   const text = rest.replace(/^[\s:.-]*(unauthorized\b)?[\s:.-]*/i, "").replace(/,?\s*url:.*$/is, "").trim();
-  return (text.split(/(?<=[.!?])\s/)[0] ?? "").slice(0, 200).replace(/[.\s]+$/, "");
+  // The two sentences serve says of a gateway's refusal are kept whole.
+  const own = [REFUSAL_OVER, REFUSAL_BLOCKED].find((sentence) => text.includes(sentence));
+  return own ?? (text.split(/(?<=[.!?])\s/)[0] ?? "").slice(0, 200).replace(/[.\s]+$/, "");
 }
 
 /** How many texts redacted and withheldWhole have read in this process: a test reads it to see a read of a run's rows

@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
+import { gatewayKeyRefusalOf, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
@@ -636,7 +636,8 @@ const NO_ANSWER_STATUS = 502;
  *  (answersTurn): a side call neither fails the turn nor starts its count again; the turn's next answer, a stream that
  *  ends clean, does. A stream that began 200 and ends in an error event fails it (streamFailureOf). A fetch
  *  that throws counts as the proxy's 502, unless the proxy aborted it (a stall, which ends the turn itself, or agy gone).
- *  A refusal of the spent budget is the policy's (gatewayFinal) and is left to it. */
+ *  A refusal of the spent budget is the policy's (gatewayFinal) and is left to it. One the host words itself
+ *  (`hostWords`: its own sentence for the answer, when it has one) fails the run in those words at once. */
 /** Whether a fetch goes to a generation endpoint (`:generateContent`, `:streamGenerateContent`): only those can be the
  *  turn's request. A count of a stopped request's input (geminiStoppedCounter, `:countTokens`) carries the turn's
  *  contents and tools, but its answer is no turn's, and its failure fails no turn. */
@@ -645,7 +646,7 @@ const generates = (input: string | URL | Request): boolean => {
   return /:(?:streamGenerateContent|generateContent)(?:\?|$)/.test(url);
 };
 
-export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fetch = fetch): typeof fetch {
+export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fetch = fetch, hostWords?: (status: number, body: string) => string | undefined): typeof fetch {
   let failedInARow = 0;
   const failed = (status: number, how: TurnFailure = {}) => {
     failedInARow += 1;
@@ -669,7 +670,10 @@ export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fe
     }
     if (!turn) return response;
     if (response.status >= 400) {
-      if (!gatewayFinal(response.status, await response.clone().text().catch(() => ""))) failed(response.status);
+      const text = await response.clone().text().catch(() => "");
+      const own = hostWords?.(response.status, text);
+      if (own !== undefined) halt(new Error(own));
+      else if (!gatewayFinal(response.status, text)) failed(response.status);
       return response;
     }
     if (!response.body) {
@@ -1059,6 +1063,11 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
     const replies = interruptedReplies();
     const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
+    // A host that keeps a gateway's refusal of the run's key says a sentence of its own for it (refusalWords).
+    const hostWords = (status: number, body: string): string | undefined => {
+      const said = options.provider.gateway === "litellm" ? gatewayKeyRefusalOf(status, body) : undefined;
+      return said === undefined ? undefined : session.models.refusalWords?.(said);
+    };
     const proxy = await startModelProxy({
       policy,
       hooks: session.models,
@@ -1072,7 +1081,7 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).
-      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)),
+      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch, hostWords)),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.

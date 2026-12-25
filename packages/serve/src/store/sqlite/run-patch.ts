@@ -14,6 +14,7 @@ import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
 import { HOLD_TURN, KINDS } from "../../runner/journal-kinds.js";
+import { keepGatewayRefusal, markGatewayRefusalAsked } from "../gateway-refusal-mark.js";
 import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
 /** Learning.byHandBefore on both stores (agent, the window's oldest run's start and id, how many): the agent's newest
@@ -140,6 +141,7 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
     const mark = JSON.stringify(pendingEndRepairMark(run.epoch, runner, cost, metrics, now, now + forMs));
     await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, NULL, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", endRepairKey(claim.runId), mark, now);
   }
+  if (ending && patch.gatewayRefusal) await keepGatewayRefusal(tx, claim.runId, run.endedAt, patch.gatewayRefusal.refusal, now);
   return run;
 }
 
@@ -360,6 +362,10 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       runId,
     );
     if (reopened) {
+      // The new turn's mark is that of the message that opens it: the oldest waiting one that may (the rest join it).
+      const opening = await tx.get<{ body: string }>(`SELECT body FROM commands WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer'
+        AND ${dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["reopens"])} ORDER BY id LIMIT 1`, runId);
+      await markGatewayRefusalAsked(tx, runId, (JSON.parse(opening?.body ?? "null") as { refusal_asked?: unknown } | null)?.refusal_asked === true, now);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       return;
     }
