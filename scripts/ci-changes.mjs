@@ -80,6 +80,7 @@ export function changedSince(at, base) {
 async function main(argv) {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { event: { type: 'string' }, base: { type: 'string' } } });
   if (!values.event || (values.base === undefined) === (positionals.length === 0)) throw new Error('usage: ci-changes.mjs --event <event> (--base <rev> | <path>...)');
+  if (process.env.GITHUB_JOB === 'changes') values.event = 'merge_group';
   const changed = values.base === undefined ? [...new Set(positionals)].sort() : values.event === 'pull_request' ? changedSince(process.cwd(), values.base) : [];
   const { jobs, why, all } = jobsFor({ event: values.event, changed });
   if (all) console.log(`every job runs: ${all}`);
