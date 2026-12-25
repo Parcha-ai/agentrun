@@ -137,8 +137,8 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   const waiting = await server.command(RUN, { kind: "steer", body: { text: capped ? `${WORDS} ${"x".repeat(300_000)}` : WORDS, message_id: "m-waiting", ...(alone ? { reopens: false } : {}) } });
   if (second) await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", ...(alone ? { reopens: false } : {}) } });
   await server.flush?.();
-  // The runner has read the row, and the program has it where it takes one mid-turn.
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  // The runner has read the row, and the program has it where it takes one mid-turn (the capped row's long one takes longer).
+  await new Promise((resolve) => setTimeout(resolve, capped ? 7_000 : 2_000));
   // What the run's own figures count: the requests booked with a usage, and those cut before one.
   const booked = async () => (({ requests = 0, unmetered = 0 } = {}) => ({ requests, unmetered }))((await server.runs.get(RUN)).metrics ?? undefined);
   const isTaken = async () => (await server.commands(RUN, 0)).find((one) => one.id === waiting.id).takenAt !== null;
@@ -178,7 +178,7 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     watching = false;
     await watch;
     const claims = (await runTimeline(server, RUN, ctx)).filter((one) => one.kind === "phase" && /^Run by runner/.test(one.text ?? one.summary ?? "")).length;
-    return { end: end.state, states: states.map((one) => one.split(" ")[0]), claims, booked: await booked(), sent: llm.seen.length, takenBefore, taken: await isTaken(), withIt: llm.seen.filter((text) => text.includes(WORDS)).length, inLastRequest: llm.seen.at(-1).split(WORDS).length - 1, refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
+    return { end: end.state, summary: end.summary, states: states.map((one) => one.split(" ")[0]), claims, booked: await booked(), sent: llm.seen.length, takenBefore, taken: await isTaken(), withIt: llm.seen.filter((text) => text.includes(WORDS)).length, inLastRequest: llm.seen.at(-1).split(WORDS).length - 1, refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
   }
   const before = llm.seen.length;
   assert.equal((await server.runs.get(RUN)).state, "running", `the turn is still open at the Stop, after ${before} requests`);
@@ -272,5 +272,6 @@ for (const harness of ["pi", "claude-agent", "codex"]) for (const alone of [fals
 // The same turn, with no room under the run's cap for a request that holds the message: nothing is sent past the cap.
 test("codex: a message waiting in a turn that fails by itself is not sent past the run's cap", { timeout: 180_000 }, async (t) => {
   const seen = await row(t, "codex", { handed: false, alone: true, failed: true, capped: true });
-  assert.deepEqual([seen.sent, seen.withIt, seen.states.length, seen.claims], [1, 0, 2, 1], JSON.stringify(seen));
+  assert.deepEqual([seen.end, seen.sent, seen.withIt, seen.states.length, seen.claims], ["parked", 1, 0, 2, 1], JSON.stringify(seen));
+  assert.match(seen.summary, /this run's cap is \$0\.15/, "refused at the cap, for no other reason");
 });
