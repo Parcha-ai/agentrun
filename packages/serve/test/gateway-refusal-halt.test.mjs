@@ -22,13 +22,19 @@ const summary = { ...step, temperature: 1, max_tokens: 500_000, system: [{ type:
 
 /** A turn of the fake agent doing `script`, its proxy Grok's on a LiteLLM gateway that answers its nth request by
  *  `refused(n)`, the refusals held as the run's loop holds them. */
-async function turn(t, script, refused) {
+async function turn(t, script, refused, { hold } = {}) {
   let n = 0;
-  const origin = await fakeAnthropic({ step: () => (refused(++n) ? { refusal: REFUSED } : { text: "done" }) });
+  const origin = await fakeAnthropic({ step: async () => {
+    const nth = ++n;
+    await hold?.(nth);
+    return refused(nth) ? { refusal: REFUSED } : { text: "done" };
+  } });
   t.after(() => origin.close());
   const store = memorySessionStore();
   const writer = await store.open("s1");
-  const booking = await modelPortFor(writer, { key: "s1" });
+  const seen = [];
+  const booking = await modelPortFor(writer, { key: "s1", onEvent: (event) => event.type === "request_end" && seen.push({ usd: event.usage.usd, output: event.usage.output, cut: event.usage.cut }) });
+  booking.seen = seen;
   const refusals = refusalsOfTurn();
   const models = { ...booking.models, refusalWords: (said, conversation) => {
     if (said === undefined) return void refusals.sent(conversation);
@@ -39,9 +45,9 @@ async function turn(t, script, refused) {
   const factory = grokProxy({ model: "grok-4.7", provider: { origin: origin.url, credential: () => "dummy-provider-secret", gateway: "litellm" }, price, log: () => {}, caller: async () => undefined });
   let made;
   const proxy = async (drive) => (made = await factory({ ...drive, models, tools: ["echo"] }));
-  let waiting = false;
+  let waiting = 0;
   const wait = tool("wait", (_args, context) => new Promise((_, reject) => {
-    waiting = true;
+    waiting += 1;
     context?.signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
   }));
   const recipe = fakeRecipe(scratch(), { script }, { billing: { kind: "proxy" } });
@@ -53,7 +59,7 @@ async function turn(t, script, refused) {
     const answer = await fetch(`${made.env[GROK_PROXY_ENV.url]}/messages`, { method: "POST", headers, body: JSON.stringify(body) });
     return { status: answer.status, text: await answer.text() };
   };
-  return { origin, booking, refusals, events, ended, post, waiting: () => until(() => waiting, "the turn to be in its call") };
+  return { session, origin, booking, refusals, events, ended, post, waiting: (times = 1) => until(() => waiting >= times, "the turn to be in its call") };
 }
 
 const SENTENCE = refusalSentence(gatewayRefusalOf("Budget has been exceeded!"));
@@ -92,7 +98,40 @@ test("an answer finished and the turn over, then a helper refused: the turn stay
   const end = await ended;
   assert.equal(end.status, "completed", JSON.stringify(end));
   const helper = await post(summary).then((answer) => answer.text, (error) => `no proxy: ${error.cause?.code}`);
-  console.error("PROBE", helper.slice(0, 200), origin.requests.length, JSON.stringify(events.filter((event) => event.type === "turn_end")));
+  assert.ok(helper.includes("gateway_refusal"), helper);
+  assert.equal(origin.requests.length, 1);
   assert.deepEqual(events.filter((event) => event.type === "turn_end").map((event) => event.status), ["completed"]);
   assert.deepEqual(refusals.record({ state: "ended" }, true), { refusal: null });
+});
+
+test("a request already under way when the refusal lands: the halt ends the turn once, and the request is booked once", { timeout: 60_000 }, async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const { origin, booking, events, ended, post, waiting } = await turn(t, [{ call: "wait", args: {} }], (n) => n === 2, { hold: (n) => (n === 1 ? held : undefined) });
+  await waiting();
+  const first = post({ ...GROK.turn.body, model: "grok-4.7" }).then((answer) => answer, (error) => ({ cut: String(error.cause?.code ?? error.message) }));
+  await until(() => origin.requests.length === 1, "the first request at the gateway");
+  await post(summary);
+  const end = await ended;
+  release();
+  const answer = await first;
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(answer.status, 200, "the halt does not cut it here: it finishes after the turn ended");
+  assert.deepEqual(booking.seen.map((each) => each.usd), [0, price("", { input: 1000, output: 100 })], "the refused one at nothing, this one once");
+  assert.deepEqual(events.filter((event) => event.type === "turn_end").map((event) => event.status), ["failed"]);
+});
+
+test("the next turn after a halt asks the gateway again, hears one refusal and ends once", { timeout: 60_000 }, async (t) => {
+  const { session, origin, events, ended, post, waiting } = await turn(t, [{ call: "wait", args: {} }, { call: "wait", args: {} }], () => true);
+  await waiting();
+  await post(summary);
+  await ended;
+  await session.send("and on");
+  const next = session.turnEnd().then((end) => end, (error) => ({ status: "failed", error: String(error?.message ?? error) }));
+  await waiting(2);
+  await post({ ...GROK.turn.body, model: "grok-4.7" });
+  const end = await next;
+  assert.equal(times(end.error), 1, JSON.stringify(end));
+  assert.equal(origin.requests.length, 2);
+  assert.deepEqual(events.filter((event) => event.type === "turn_end").map((event) => event.status), ["failed", "failed"]);
 });

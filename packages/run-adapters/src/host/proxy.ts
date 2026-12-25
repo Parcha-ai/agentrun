@@ -2929,6 +2929,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (!upstream.ok && (policy.finalError || hooks.keySpent || hooks.refusalWords || upstream.status === 400 || upstream.status === 404)) {
         let text = await upstream.text();
         let final: { message: string; code: string } | undefined;
+        /** The sentence the harness is told once the answer is built (onKeyRefused). */
+        let halting: string | undefined;
         try {
           // Only the turn's own request: a side call's refusal is its client's, and ends no turn. A harness told of the
           // refusal (onKeyRefused) is halted on a side call's too, on the gateway's two key refusals alone.
@@ -2941,7 +2943,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           const own = said !== undefined && options.gateway === "litellm" ? hooks.refusalWords?.(said, conversation) : undefined;
           if (own !== undefined && options.onKeyRefused && keyStatus(said!)) {
             keyRefused = true;
-            options.onKeyRefused(own);
+            halting = own;
           }
           if (said !== undefined && hooks.keySpent) {
             final = { message: own ?? said, code: "model_key_spent" };
@@ -2970,6 +2972,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         upstream = final
           ? new Response(JSON.stringify({ error: { message: final.message, type: "agentrun_proxy", code: final.code } }), { status: refusedStatus, headers: { ...providerIdsOf(upstream.headers), "content-type": "application/json" } })
           : new Response(text, { status: upstream.status, headers });
+        if (halting !== undefined) {
+          try {
+            options.onKeyRefused?.(halting);
+          } catch (error) {
+            say(`model proxy (${policy.id}): onKeyRefused threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+          }
+        }
         // The harness ends the turn in the policy's words, whatever its client makes of the answer.
         if (final) {
           try {

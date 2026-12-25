@@ -188,3 +188,34 @@ test('a side call refused for the key is answered and asked again as before, on 
   assert.equal(n, 2);
   assert.deepEqual(heard, []);
 });
+
+test('a harness that throws on being told leaves its client the host\'s sentence alone, and the next request is still refused here', async (t) => {
+  const { sent, post } = await refusing(t, { onKeyRefused: () => { throw new Error('the harness failed'); } });
+  const answer = await post();
+  assert.deepEqual(answer, { status: 400, text: JSON.stringify({ type: 'error', error: { type: 'budget_exceeded', message: 'the sentence' } }) });
+  assert.match((await post()).text, /the gateway refused the run's key/);
+  assert.equal(sent.length, 1);
+});
+
+test('a request already answering when another is refused for the key finishes, is counted once, and the harness is told once', async (t) => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const told = [];
+  const booked = [];
+  let n = 0;
+  const fetch = async () => (++n === 1
+    ? (await held, new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } }))
+    : new Response(body('Budget has been exceeded!', 'budget_exceeded'), { status: 400, headers: { 'content-type': 'application/json' } }));
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage.usd), refusalWords: (said) => (said === undefined ? undefined : 'the sentence') };
+  const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.invalid', credential: () => CREDENTIAL, gateway: 'litellm', hooks, price: () => 1, log: () => {}, fetch, onKeyRefused: (words) => told.push(words) }, KEY);
+  t.after(() => p.close());
+  const post = () => globalThis.fetch(`${p.url}/v1/test`, { method: 'POST', headers: { authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm' }) }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  const first = post();
+  while (n < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  await post();
+  release();
+  assert.deepEqual(await first, { status: 200, text: '{"ok":true}' });
+  await p.close();
+  assert.deepEqual(booked.sort(), [0, 1]);
+  assert.deepEqual(told, ['the sentence']);
+});

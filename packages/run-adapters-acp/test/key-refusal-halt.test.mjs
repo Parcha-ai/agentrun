@@ -25,7 +25,7 @@ const MUSE = fixture('muse-requests');
 
 /** The program's proxy on a LiteLLM gateway, on a host that keeps the gateway's refusal as data. `step(n)`: the gateway's
  *  plan for its nth request, or nothing for an answer. */
-async function started(t, program, step) {
+async function started(t, program, step, { asked = true } = {}) {
   let n = 0;
   const grok = program === 'grok';
   const origin = await (grok ? fakeAnthropic : fakeResponses)({ step: () => step(++n) ?? { text: 'done' } });
@@ -34,7 +34,8 @@ async function started(t, program, step) {
   const halted = [];
   const factory = (grok ? grokProxy : museProxy)({ model: grok ? 'grok-4.7' : 'muse-spark-1.3', provider: { origin: origin.url, credential: () => KEY, gateway: 'litellm' }, price, log: () => {}, ...(grok ? { caller: async () => undefined } : {}) });
   const heard = [];
-  const models = { ...booking.models, refusalWords: (said) => (said === undefined ? undefined : (heard.push(said), SENTENCE)) };
+  // `asked`: whether the run's starter asked for the refusal field, without which the host gives no refusalWords.
+  const models = asked ? { ...booking.models, refusalWords: (said) => (said === undefined ? undefined : (heard.push(said), SENTENCE)) } : booking.models;
   const proxy = await factory({ models, tools: ['echo'], halt: (reason) => halted.push(String(reason?.message ?? reason)) });
   t.after(() => proxy.close());
   const key = grok ? proxy.env[GROK_PROXY_ENV.key] : proxy.env.META_API_KEY;
@@ -73,6 +74,15 @@ for (const program of ['grok', 'muse']) {
       assert.equal(booking.spentUsd() ?? 0, 0);
     });
   }
+
+  test(`${program}: on a run whose starter did not ask for the refusal field, a refused key halts nothing and is answered as before`, async (t) => {
+    for (const refused of [SPENT, BLOCKED]) {
+      const { origin, halted, post } = await started(t, program, () => ({ refusal: refused }), { asked: false });
+      for (const _ of [1, 2]) assert.deepEqual(await post(), { status: refused.status, text: refused.body.replace(KEY, '[redacted]') });
+      assert.equal(origin.requests.length, 2);
+      assert.deepEqual(halted, []);
+    }
+  });
 
   test(`${program}: any other refusal, and these words on another status, halt nothing and are asked again`, async (t) => {
     const others = [
