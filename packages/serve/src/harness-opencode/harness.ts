@@ -387,7 +387,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
             ? { status: "completed", ...cutOf(stop.answered) }
             : "refused" in stop
               ? { status: "failed", error: `${turn.error.kind === "present" ? turn.error.value : "The provider refused the request as too long."} (refused for length again after the conversation was summed up ${stop.refused} times)` }
-              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}. The next message sums it up again.` };
+              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}, so the run ends here.` };
           void abort(turn, outcome);
           throw new Error("the turn ends at its summary: nothing more is asked before the next message");
         }
