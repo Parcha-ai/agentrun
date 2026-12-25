@@ -118,7 +118,7 @@ const harnesses = {
  *  stopped turn is settled for the message. `approval`: a real CLI adapter's call waits for a person's approval.
  *  `capped`: the run has a cap, its requests held at their worst case. `onRelease(store, n)`: as that claim lets go of what
  *  it held. `shutDown`: that claim's runner shuts down before the run's session opens ("opening"), or as it lets go of a
- *  claim whose stop it could not read ("releasing"), and a third runner claims the run. As a browser's release does, its
+ *  claim whose stop it could not read ("releasing"), and a third runner claims the run. Either way that claim reads no stop. As a browser's release does, its
  *  release waits for pi's work, which sets the open turn going. */
 async function afterLoss(t, { lost = true, shutDown, lostSettling = false, asking = false, approval = false, capped = false, onRelease, stopTakes = 0, commandPollMs = STEADY.commandPollMs, harness = "CLI", child = false, between, want, later, reads = async (n, read) => (n === 0 && (await sleep(1_000)), read()) }) {
   const all = await stores({ runners: 3 });
@@ -163,13 +163,13 @@ async function afterLoss(t, { lost = true, shutDown, lostSettling = false, askin
     first.kill();
     gone.dead = true;
     seen.requests.length = seen.sent.length = 0;
-    if (shutDown !== "releasing") await between?.(all.server);
+    if (!shutDown) await between?.(all.server);
     all.clock.skewMs += STEADY.leaseMs + 1;
     const store = Object.assign(observed(all.runners[1], recorder()), { computerIntervals: all.runners[1].computerIntervals });
     let count = 0;
     const commands = store.commands;
     store.commands = (...args) => reads(count++, () => commands(...args));
-    if (shutDown === "releasing") {
+    if (shutDown) {
       // `between` is written right after the claim's own read of the run's rows; no later read answers.
       const claimed = store.commandsOf;
       store.commands = down;
@@ -357,13 +357,23 @@ for (const [failing, what] of [[3, "in time"], [9, "only in a later claim"]]) fo
 }
 
 // The runner that claims the run next shuts down before the run's session is open again: the open turn is the next
-// claim's, whole, never ended as failed by a release that finds no model yet.
-for (const [shutDown, when, kind] of [["opening", "before its session opens"], ...[undefined, "stop", "cancel"].map((kind) => ["releasing", "as it lets go of a claim whose stop it could not read", kind])]) {
-  test(`a runner that shuts down ${when}: ${kind ? `a ${kind} still counts in the next claim, and nothing of the open turn runs` : "the next claim goes on with the open turn"}`, async (t) => {
-    const { ran, seen, row, entries } = await afterLoss(t, { harness: "pi", asking: true, capped: true, shutDown, between: kind && stopping(kind), want: kind ? "stopped" : "ended" });
-    assert.deepEqual([ran, seen.requests.length, ends(entries)], kind ? [[], 0, ["stopped"]] : [[], 1, ["ended"]]);
-    if (kind) assert.equal(row.outcome, kind === "stop" ? "stopped" : "cancelled");
-    assert.deepEqual(booked(entries), kind ? [null] : [null, 0.125], "each request booked once, the lost runner's as cut");
+// claim's, whole, never ended as failed by a release that finds no model yet, and a stop no claim has read yet still counts.
+const [OPENING, RELEASING] = [["opening", "before its session opens"], ["releasing", "as it lets go of a claim whose stop it could not read"]];
+for (const [harness, [shutDown, when], kind] of [
+  ["pi", OPENING, undefined], ...[undefined, "stop", "cancel"].map((kind) => ["pi", RELEASING, kind]),
+  ...["CLI", "Codex"].flatMap((harness) => [OPENING, RELEASING].flatMap((at) => ["stop", "cancel"].map((kind) => [harness, at, kind]))),
+]) {
+  test(`${harness}: a runner that shuts down ${when}: ${kind ? `a ${kind} still counts in the next claim, and nothing of the open turn runs` : "the next claim goes on with the open turn"}`, async (t) => {
+    const pi = harness === "pi";
+    const { ran, seen, row, entries, commands } = await afterLoss(t, { harness, asking: pi, capped: true, shutDown, between: kind && stopping(kind), want: kind ? "stopped" : "ended" });
+    assert.deepEqual([ran, seen.requests.length, seen.sent.length, seen.recovered, ends(entries)], kind ? [[], 0, 0, 0, ["stopped"]] : [[], 1, 0, 0, ["ended"]]);
+    if (kind) {
+      assert.equal(row.outcome, kind === "stop" ? "stopped" : "cancelled");
+      assert.deepEqual(commands.map((command) => [command.kind, command.takenAt !== null, command.refused]), [[kind, true, null]], "its row is taken once, by that end");
+    }
+    // The lost runner's request: pi's still out, booked as cut; Codex's answered; the made-up CLI makes none.
+    assert.deepEqual(booked(entries), [...(pi ? [null] : harness === "Codex" ? [0.125] : []), ...(kind ? [] : [0.125])], "each request booked once");
+    if (harness !== "CLI") assert.ok(entries.some((entry) => entry.kind === "runner.request"), "held at its worst case");
     const settled = entries.filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data.turn);
     assert.deepEqual(entries.filter((entry) => entry.kind === "runner.request" && !settled.includes(entry.data.turn)), [], "no hold left open");
   });

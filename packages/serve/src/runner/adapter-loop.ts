@@ -978,8 +978,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** Whether the computers' settle is still owed: the run's end let the tool hosts go and left it for after the project
    *  capture (settleHost). A release that comes first (the end path cut, a shutdown, a lost claim) runs it then. */
   let settleOwed = false;
-  /** Whether pi has its models (set as its session opens). Before that a shutdown's release is not let through the seal: it
-   *  sets pi's tasks running, and with no model found pi would write the run's open turn failed. */
+  /** Whether pi has its models (set as its session opens). For pi before that, and for any harness before its spec, a
+   *  shutdown's release is not let through the seal: it sets pi's tasks running, and with no model found pi would write the
+   *  run's open turn failed. */
   let modelsSet = false;
   const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
     endWait();
