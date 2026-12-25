@@ -23,6 +23,7 @@ const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { refusedMessagesOf } = await import("../dist/store-view.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
@@ -55,7 +56,7 @@ const responses = (body, n, step) => {
   return [...open, ...(item.type === "message" ? [{ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Answered." }] : []), { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response: { ...response, status: "completed", usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 15 } } }];
 };
 
-/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "fail", else an answer), the first one once `go` is called.
+/** The model: `steps[n]` is what request n gets ("silent", "hold", "read", "fail", "break", else an answer), the first one once `go` is called.
  *  After `answerAll` every request is answered, so a step the Stop came before never holds the next turn. */
 async function model(t, steps) {
   const seen = [];
@@ -77,6 +78,7 @@ async function model(t, steps) {
     res.writeHead(200, { "content-type": "text/event-stream" });
     const events = frames((/responses/.test(req.url) ? responses : anthropic)(body, n, step));
     if (step === "hold") return void res.write(events);
+    if (step === "break") return void res.end(frames([...anthropic(body, n, "hold"), { type: "error", error: { type: "invalid_request_error", message: "refused by the test" } }]));
     res.end(events);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -390,9 +392,10 @@ test("codex: a message waiting in a turn that fails by itself is not sent past t
   assert.match(seen.summary, /this run's cap is \$0\.15/, "refused at the cap, for no other reason");
 });
 
-/** pi's request finds no fresh usage and the run pauses for it; a person's message wakes it, and with `lost` the runner
- *  that woke is lost as it places that message. */
-async function wokenPlay(t, lost) {
+/** pi's request finds no fresh usage and the run pauses for it; a person's message wakes it. `lost`: the runner that woke
+ *  is lost as it places that message ("place") or as it writes the run's end ("end"). `fails`: the turn of that message
+ *  fails so ("fail", "break") with another message waiting in it. */
+async function wokenPlay(t, { lost, fails }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
   const opened = await stores({ runners: 3 });
   const { server } = opened;
@@ -402,8 +405,8 @@ async function wokenPlay(t, lost) {
     await release(opened);
     rmSync(dir, { recursive: true, force: true });
   });
-  const llm = await model(t, []);
-  llm.go();
+  const llm = await model(t, [fails]);
+  if (!fails) llm.go();
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "pi", tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "pi", model: PROGRAMS.pi.model, max_cost_usd: 5 } });
   await server.flush?.();
@@ -427,8 +430,8 @@ async function wokenPlay(t, lost) {
       runners[n].kill();
       startOne(n + 1);
     };
-    const places = (writes) => armed && writes.some((one) => one.type === "submission" && String(one.value?.requestId ?? "").startsWith("agentrun:command:"));
-    const createLoop = (given) => loop(lost && n === 0 ? { ...given, journal: (claim) => lostAt(given.journal(claim), places, lose) } : given);
+    const cuts = (writes) => armed && (lost === "end" ? CUTS.end.cuts(writes) : writes.some((one) => one.type === "submission" && String(one.value?.requestId ?? "").startsWith("agentrun:command:")));
+    const createLoop = (given) => loop(lost && n === 0 ? { ...given, journal: (claim) => lostAt(given.journal(claim), cuts, lose) } : given);
     runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
   };
   startOne(0);
@@ -438,10 +441,22 @@ async function wokenPlay(t, lost) {
   armed = true;
   await server.command(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-waiting" } });
   await server.flush?.();
+  if (fails) {
+    await until(() => llm.seen.length >= 1, "the woken turn's request");
+    await server.command(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second", reopens: false } });
+    await server.flush?.();
+    // The runner has read the row, and pi has it queued.
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    llm.go();
+  }
   let last;
   const end = await until(async () => { last = await server.runs.get(RUN); return ["ended", "failed", "stopped"].includes(last.state) && last.runner === null && last; }, () => `the woken run rests: ${JSON.stringify([last.state, last.summary])}`, 60_000);
-  const seen = { end: end.state, summary: end.summary, bodies: llm.seen.map((body) => body.split(WORDS).length - 1), booked: end.metrics?.requests ?? 0, named: (await server.commands(RUN, 0)).filter((one) => one.refused !== null).map((one) => one.refused) };
-  t.diagnostic(`pi woken ${JSON.stringify({ lost, runners: runners.length, ...seen })}`);
+  // Each request the run's money was held for is booked: nothing is held after the end.
+  const { entries } = await journalRecords(server.readJournal(RUN), ctx);
+  const turns = (kind) => entries.filter((one) => one.kind === kind).map((one) => one.data.turn);
+  const booked = new Set(turns("runner.turn"));
+  const seen = { end: end.state, summary: end.summary, bodies: llm.seen.map((body) => body.split(WORDS).length - 1), second: llm.seen.map((body) => body.split(SECOND).length - 1), booked: end.metrics?.requests ?? 0, held: turns("runner.request").filter((turn) => !booked.has(turn)), named: (await server.commands(RUN, 0)).filter((one) => one.refused !== null).map((one) => one.body.message_id) };
+  t.diagnostic(`pi woken ${JSON.stringify({ lost, fails, runners: runners.length, ...seen })}`);
   if (lost) assert.equal(runners.length, 2, "the runner was lost");
   return seen;
 }
@@ -498,8 +513,15 @@ describe("pi: a runner lost before the end of a turn a message waited in", { con
   });
 
   test("a run paused for fresh usage is woken by a message, its runner lost as it places it: as with no runner lost", { timeout: 180_000 }, async (t) => {
-    const [seen, twin] = await Promise.all([wokenPlay(t, true), wokenPlay(t, false)]);
+    const [seen, twin] = await Promise.all([wokenPlay(t, { lost: "place" }), wokenPlay(t, {})]);
     assert.deepEqual(seen, twin);
+    assert.deepEqual([seen.bodies, seen.booked, seen.held, seen.named], [[1], 2, [], []]);
+  });
+
+  for (const fails of ["fail", "break"]) test(`a run paused for fresh usage is woken by a message, that turn ${fails === "fail" ? "is refused" : "breaks off"} with another message waiting, lost at the end: failed, no request more, the waiting one named`, { timeout: 180_000 }, async (t) => {
+    const [seen, twin] = await Promise.all([wokenPlay(t, { lost: "end", fails }), wokenPlay(t, { fails })]);
+    assert.deepEqual(seen, twin);
+    assert.deepEqual([seen.end, seen.bodies, seen.second, seen.booked, seen.held, seen.named], ["failed", [1], [0], 2, [], ["m-second"]]);
   });
 
   for (const cut of [["end"], ["end", "end"]]) test(`a cancel, lost at ${cut.join(" and ")}: nothing is asked, the message is named`, { timeout: 180_000 }, async (t) => {
