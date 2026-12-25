@@ -9,9 +9,8 @@
 // (MODEL_STALL_MS), which is one request.
 //
 // A step is told by its input, which each try repeats: an answered step starts from nothing, and so does each new message,
-// with STEP_TRIES_MOST tries of its own. An
-// answer that ended with nothing to go on with (no words and no call, or no call that could be run) is no answer: the
-// next step, whatever its input, goes on from its count. The
+// with STEP_TRIES_MOST tries of its own. An answer that ended with nothing to go on with (no words and no call, or no
+// call that could be run) is no answer: the next step, whatever its input, goes on from its count. The
 // count is kept in the turn's journal (StepTold.tries), so a turn another process goes on with keeps it (begin), and
 // neither a summary of the conversation nor what a message says changes it. A row's first try is counted once it ended:
 // one under way as its process is lost, or handed on, is asked again uncounted. A host that ends a turn lost three times
@@ -116,7 +115,8 @@ export interface FailingStep {
   refused(body: Record<string, unknown>): string | undefined;
   /** The proxy's fetch, each step's end counted; every answer goes on as it came. */
   fetch(base?: typeof fetch): typeof fetch;
-  /** The words of a turn whose last answer ended with nothing to go on with (StepApi.reads); undefined otherwise. */
+  /** The words of a turn its agent calls complete, whose last answer ended with nothing to go on with (StepApi.reads) or
+   *  never came whole; undefined otherwise. */
   nothing(): string | undefined;
   /** Why the last try of the step gave no whole answer, in our words; undefined when it did, or when a try ended for
    *  another reason (the run's cap, a stop). */
@@ -344,7 +344,7 @@ export function failingStep(options: FailingStepOptions): FailingStep {
       headers.delete("content-length");
       return new Response(text, { status: response.status, statusText: response.statusText, headers });
     },
-    nothing: () => (ended !== undefined && empty ? named(STEP_BROKE_OFF) : undefined),
+    nothing: () => (ended === undefined ? why : empty ? named(STEP_BROKE_OFF) : undefined),
     failed: () => why,
     close: quiet,
   };

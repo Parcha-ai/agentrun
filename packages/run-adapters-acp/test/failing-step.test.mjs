@@ -220,7 +220,7 @@ test('Antigravity: answers that give nothing count together whatever the step, i
       for (let k = 0; k < STEP_TRIES_MOST; k++) assert.equal(await ask(answer, k % 2 ? 'the same' : undefined), undefined);
       assert.equal(steps.nothing(), `${STEP_FAILED_CODE}: ${STEP_BROKE_OFF}`);
       assert.equal(await ask(something[0]), STEP_FAILED, JSON.stringify(answer));
-      assert.deepEqual([steps.nothing(), steps.failed()], [undefined, `${STEP_FAILED_CODE}: ${STEP_FAILED}`]);
+      assert.deepEqual([steps.nothing(), steps.failed()], Array(2).fill(`${STEP_FAILED_CODE}: ${STEP_FAILED}`));
     }
     // The same step asked again after an answer with nothing keeps the count too.
     steps.begin();

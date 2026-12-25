@@ -34,6 +34,7 @@ async function gemini(t, plan) {
     asked.push(JSON.stringify(body.contents));
     const said = plan(asked.length, asked.at(-1));
     if (typeof said === 'number') return void res.writeHead(said, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: said, message: 'down', status: 'UNAVAILABLE' } }));
+    if (said.raw !== undefined) return void res.writeHead(200, { 'content-type': 'text/event-stream' }).end(said.raw);
     const tool = body.tools.flatMap((x) => x.functionDeclarations ?? []).find((d) => /echo$/.test(d.name)).name;
     const parts = said.finish ? said.parts?.(tool) : said === 'call' ? [{ functionCall: { name: tool, args: { text: 'x', toolSummary: 'Echo' } } }] : [{ text: said.text ?? 'HALF' }];
     const event = `data: ${JSON.stringify({ candidates: [{ ...(parts ? { content: { role: 'model', parts } } : {}), ...(said.text || said.finish ? { finishReason: said.finish ?? 'STOP' } : {}) }], usageMetadata: { promptTokenCount: said.read ?? 5_000, candidatesTokenCount: 5, totalTokenCount: (said.read ?? 5_000) + 5 } })}\r\n\r\n`;
@@ -100,6 +101,18 @@ for (const mended of [true, false])
     assert.deepEqual([api.asked.length, end.status, end.error], mended ? [2, 'completed', undefined] : [STEP_TRIES_MOST, 'failed', ENDED]);
     assert.deepEqual(await answers(), mended ? ['ALL_OF_IT'] : []);
     assert.ok(!(contextNote(await stateOf(store)) ?? '').includes('Echo'), 'nor does a new session hear of the call');
+  });
+
+for (const [what, raw] of [['before any words', ''], ['after words', `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'HALF' }] } }] })}\r\n\r\n`]])
+  row(`an event agy cannot read, ${what}: its error is never the run's answer`, async (t) => {
+    const api = await gemini(t, () => ({ raw: `${raw}data: {"candidates": [\r\n\r\n` }));
+    const { seen, say, answers } = await talk(t, api);
+    const end = await say('FIRST');
+    t.diagnostic(`${api.asked.length} asked, ${seen.booked.length} booked, ${end.status} ${end.error ?? ''}`);
+    assert.ok(api.asked.length <= STEP_TRIES_MOST);
+    assert.deepEqual([end.status, seen.booked.length, seen.open], ['failed', api.asked.length, 0]);
+    assert.match(end.error, new RegExp(`^${STEP_FAILED_CODE}: `));
+    assert.deepEqual(await answers(), []);
   });
 
 row('refusals between broken answers are no paid tries', async (t) => {

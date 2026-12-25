@@ -1588,7 +1588,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       } else {
         const reason = answer?.stopReason;
         const nothing = reason === "end_turn" ? agent.nothing?.() : undefined;
-        // What the agent wrote after it is its own error, none of the model's answer.
+        // Neither what the agent wrote after it (its own error) nor words beside a cut call are an answer.
         if (nothing !== undefined) [turn.final, turn.kept] = ["", ""];
         if (nothing !== undefined) outcome = { status: "failed", error: nothing };
         else if (reason === "end_turn") outcome = { status: "completed" };
