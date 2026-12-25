@@ -8,6 +8,7 @@ import { basename, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { ACP_CODES, MUSE_SIDE_LOGGED, MUSE_TOOLS_SAID, museAdapter } from '@parcha/agentrun-harness-acp';
 import { modelPortFor } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { defaultStep, fakeResponses } from './fake-responses.mjs';
 import { openSession, scratch, until } from './helpers.mjs';
@@ -69,27 +70,88 @@ test('a result past what Muse hands its model reaches it cut to fit, our own not
   }
 });
 
-test('a conversation that fills its context is summed up by Muse and goes on: the summary asked once, booked, a call in it never run', async (t) => {
-  for (const plan of [{ text: 'THE_SUMMARY of the work so far' }, { call: 'bash', args: { command: 'id' } }]) {
-    let full = true;
-    const origin = await fakeResponses({
-      step: (body) => (body.stream === true ? defaultStep(body) : ((full = false), plan)),
-      usage: (body) => ({ input_tokens: body.stream === true && !full ? 6_000 : 45_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
-    });
-    t.after(() => origin.close());
+/** Four messages to Muse, its context full from the second answer on until `full()` says no more: the steps and summaries
+ *  the origin saw, each with which of the marks its input held, and how each turn ended. */
+async function fullConversation(t, { summary, full = () => true, models }) {
+  const MARKS = ['TASK', 'ANSWER_1', 'SECOND', 'ANSWER_2', 'THIRD', 'WHOLE_SUMMARY', 'HALF_SUMMARY'];
+  const holds = (body) => MARKS.filter((mark) => JSON.stringify(body.input).includes(mark));
+  const origin = await fakeResponses({
+    step: (body, n) => (body.stream === true ? { text: `ANSWER_${n}` } : summary(body)),
+    usage: (body) => ({ input_tokens: !full() ? 6_000 : holds(body).includes('SECOND') ? 45_000 : 20_000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }),
+  });
+  t.after(() => origin.close());
+  const ran = [];
+  const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (usage.input * 1.25 + usage.output * 10) / 1e6, sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
+  const { session } = await openSession(t, undefined, { adapter, ...(models ? { models } : {}), tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
+  const ends = [];
+  for (const say of ['TASK: build the red bridge', 'SECOND', 'THIRD', 'FOURTH']) {
+    await session.send(say);
+    const end = await session.turnEnd();
+    ends.push(end.status === 'completed' ? 'completed' : end.error);
+    if (end.status !== 'completed') break;
+  }
+  return { asked: origin.responses().map(({ body }) => [body.stream === true ? 'step' : 'summary', holds(body)]), ends, ran };
+}
+const HISTORY = ['TASK', 'ANSWER_1', 'SECOND', 'ANSWER_2', 'THIRD'];
+
+test('a conversation that fills its context is summed up by Muse and goes on from the summary', async (t) => {
+  let full = true;
+  const { asked, ends } = await fullConversation(t, { full: () => full, summary: () => ((full = false), { text: 'WHOLE_SUMMARY' }) });
+  assert.deepEqual(ends, Array(4).fill('completed'));
+  assert.deepEqual(asked.map(([kind]) => kind), ['step', 'step', 'summary', 'step', 'step'], 'one summary, before the third message');
+  assert.ok(asked.at(-1)[1].includes('WHOLE_SUMMARY'));
+});
+
+/** A summary's answer that did not finish, its text begun. */
+const half = (reason) => ({ events: [{ type: 'response.incomplete', response: { id: 'r1', object: 'response', status: 'incomplete', incomplete_details: { reason }, output: [{ id: 'm1', type: 'message', role: 'assistant', status: 'incomplete', content: [{ type: 'output_text', text: 'HALF_SUMMARY', annotations: [] }] }], usage: { input_tokens: 45_000, output_tokens: 900 } } }] });
+for (const [name, summary] of [
+  ['stopped by the content filter part way', () => half('content_filter')],
+  ['cut at its output limit', () => half('max_output_tokens')],
+  ['refused by the provider on safety', () => ({ refused: { status: 400, error: { message: 'refused by safety', type: 'invalid_request_error', code: 'content_policy_violation' } } })],
+  ['failed with a 500', () => ({ refused: { status: 500, error: { message: 'down' } } })],
+  ['empty', () => ({ text: '' })],
+  ['a call of our tool', (body) => ({ call: `${body.tools[0].name}.echo`, args: { text: 'x' } })],
+  ['a call of a tool not ours', () => ({ call: 'bash', args: { command: 'id' } })],
+]) test(`a summary that comes back ${name}: Muse goes on with its history whole, asks at most once a message, and runs nothing`, async (t) => {
+  const { asked, ends, ran } = await fullConversation(t, { summary });
+  assert.deepEqual(ends, Array(4).fill('completed'));
+  const kinds = asked.map(([kind]) => kind).join(' ');
+  t.diagnostic(kinds);
+  assert.match(kinds, /^step step summary step( summary)? step$/);
+  for (const [kind, held] of asked.slice(2)) assert.deepEqual(held, HISTORY, kind);
+  assert.deepEqual(ran, []);
+});
+
+test("a summary the cap has no room for is refused, unsent and unbooked, once a message: Muse goes on with its history whole while a step fits, else its turn ends in the cap's words", async (t) => {
+  // What the run may spend while a summary is asked for, and at any other request: two answers cost $0.083.
+  for (const { atSummary, else: atStep, fits } of [{ atSummary: 0.09, else: 1, fits: true }, { atSummary: 0.09, else: 0.09, fits: false }]) {
     const booked = [];
-    const ran = [];
-    const adapter = museAdapter({ binary: MUSE, model: 'muse-spark-1.3', contextLimit: 60_000, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price: (_model, usage) => (booked.push(usage.input), 0.001), sessionsDir: join(scratch(), 'sessions'), env: HOST_ENV });
-    const { session } = await openSession(t, undefined, { adapter, tools: [{ ...ECHO, call: async (args) => (ran.push(args), { text: 'ECHO' }) }], gate: async () => 'allow' });
-    for (const say of ['SAY one', 'SAY two', 'SAY three']) {
-      await session.send(say);
-      const end = await session.turnEnd();
-      assert.equal(end.status, 'completed', end.error);
+    const asks = [];
+    let cap = 1;
+    const writer = await memorySessionStore().open('s1');
+    const booking = await modelPortFor(writer, {
+      key: 's1',
+      beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: (id) => ({ id, api: 'openai-responses', price: { input: 1.25, output: 10, cacheRead: 0.125 }, outputCeiling: 128_000, reasoning: true }) }),
+      onEvent: (event) => { if (event.type === 'request_end') booked.push(event.usage.usd); },
+    });
+    const models = { ...booking.models, beforeRequest: (request) => {
+      const summary = request.unanswered === true;
+      cap = summary ? atSummary : asks.length < 2 ? 1 : atStep;
+      asks.push(summary ? 'summary' : 'step');
+      return booking.models.beforeRequest(request);
+    } };
+    const { asked, ends } = await fullConversation(t, { summary: () => ({ text: 'WHOLE_SUMMARY' }), models });
+    assert.ok(asked.every(([kind]) => kind === 'step'), 'no summary sent');
+    assert.equal(booked.length, asked.length, 'what was sent is booked, and nothing else');
+    t.diagnostic(`${asks.join(' ')}: ${ends.join(' | ').slice(0, 300)}`);
+    if (fits) {
+      assert.match(asks.join(' '), /^step step summary step( summary)? step$/);
+      assert.deepEqual(ends, Array(4).fill('completed'));
+      for (const [, held] of asked.slice(2)) assert.deepEqual(held, HISTORY);
+    } else {
+      assert.match(asks.join(' '), /^step step summary( step)?$/);
+      assert.match(ends.at(-1), /spend_cap_reached/);
     }
-    assert.deepEqual(origin.responses().map((request) => request.body.stream === true), [true, false, true, true], 'one summary, before the second message');
-    assert.deepEqual(booked, [45_000, 45_000, 6_000, 6_000], 'the summary booked as the steps are');
-    assert.deepEqual(ran, []);
-    if (plan.text) assert.match(JSON.stringify(origin.responses().at(-1).body.input), /THE_SUMMARY/, 'a later step carries the summary');
   }
 });
 

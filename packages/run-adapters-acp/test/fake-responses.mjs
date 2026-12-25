@@ -70,9 +70,11 @@ export async function fakeResponses({ step = defaultStep, usage: usageOf = { inp
       const id = String(++n).padStart(3, '0');
       const plan = await step(body, n);
       const usage = typeof usageOf === 'function' ? usageOf(body, n) : usageOf;
+      // A step may be refused by the provider (`refused`: its status and error).
+      if (plan.refused) { res.writeHead(plan.refused.status, { 'content-type': 'application/json' }); return void res.end(JSON.stringify({ error: plan.refused.error })); }
       if (body.stream !== true) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return void res.end(JSON.stringify(answerEvents(id, plan, { usage, status, model: body.model }).at(-1).response));
+        return void res.end(JSON.stringify((plan.events ?? answerEvents(id, plan, { usage, status, model: body.model })).at(-1).response));
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       // A step may hold its stream open after its events (`open`), until its client leaves.
