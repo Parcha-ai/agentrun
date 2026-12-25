@@ -127,6 +127,8 @@ export interface CodexAdapterOptions {
   idleClock?: SilenceClock;
   /** How long Codex may go quiet in an open turn with nothing out before the turn fails. Default CODEX_IDLE_MS (10 min). */
   idleMs?: number;
+  /** How long a sub-agent may take to begin work it was given, once the main thread rests. Default BEGIN_MS (30 s). */
+  beginMs?: number;
   /** The Codex binary to run, as the host installed it (its path, and its platform package's version): checked against
    *  the pins as one found here is. Default: found beside this package (findCodex). */
   binary?: { path: string; packageVersion?: string };
@@ -388,6 +390,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.idleClock ? { idleClock: options.idleClock } : {}),
         ...(options.idleMs ? { idleMs: options.idleMs } : {}),
+        ...(options.beginMs ? { beginMs: options.beginMs } : {}),
         ...(options.standIn ? { test: { command: options.standIn.command, args: options.standIn.args ?? [] } } : {}),
         machine: {
           ...(options.standIn?.env ? { env: options.standIn.env } : {}),

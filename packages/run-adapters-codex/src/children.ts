@@ -21,8 +21,12 @@ import { danglingCalls, itemLine, nextRolloutOrdinal, settleCall } from './trans
 
 /** The stream naming each sub-agent's thread: a `ChildRecord`, the last one of a thread wins. */
 export const CHILD_STREAM = 'codex.child';
-/** The turns of sub-agents the harness stopped (`stopped`), and those the main thread was told of (`told`). */
+/** The turns of sub-agents the harness stopped (`stopped`), those the main thread was told of (`told`), and the work given to
+ *  one, named by the call that gave it (`given`): it begins with a turn after `last`, the thread's last one then. */
 const TURN_STREAM = 'codex.child-turn';
+interface TurnMark { threadId: string; turn: string; stopped?: true; told?: true; given?: { path: string; last?: string } }
+/** How long a sub-agent may take to begin the work it was given, once nothing else holds the turn open. */
+export const BEGIN_MS = 30_000;
 /** How long a sub-agent's turn may take to end once interrupted. */
 const STOP_MS = 10_000;
 
@@ -84,6 +88,12 @@ export interface ChildrenDeps {
 /** What a sub-agent is called on the host's record: Codex's path for it, less the main thread's part. */
 const titleOf = (agentPath: string) => agentPath.replace(/^\/root\//, '');
 
+/** The call a rollout line records, when it leaves a sub-agent a message and gives it no work. */
+function messageCall(raw: string): string | undefined {
+  const line = raw.includes('"send_message"') ? parseLine(raw) : undefined;
+  return line?.type === 'response_item' && line.payload?.type === 'function_call' && line.payload.name === 'send_message' ? String(line.payload.call_id) : undefined;
+}
+
 /** The message from one agent to another a rollout line records as read, by their paths. */
 function messageIn(raw: string): { from: string; to: string; at: string } | undefined {
   const line = raw.includes('agent_message') ? parseLine(raw) : undefined;
@@ -112,6 +122,13 @@ export class Children {
   private readonly known = new Map<string, Child>();
   /** Each thread's turn that runs now. */
   private readonly turns = new Map<string, string>();
+  /** The work given to a thread that has not begun it: and by which call. Codex says so in the turn of the
+   *  thread that gave it, before the sub-agent's own turn starts. */
+  private readonly given = new Map<string, { call: string; path: string }>();
+  /** The calls that only leave a message: no turn starts for one. */
+  private readonly messages = new Set<string>();
+  /** The threads whose work was given up on before it began: a turn of theirs that starts after all is stopped. */
+  private readonly dropped = new Set<string>();
   /** The turns that were interrupted: a call of one still waiting to run is not run. */
   private readonly interrupted = new Set<string>();
   /** What Codex says a thread was started by, and on: said in the thread's events. */
@@ -126,14 +143,19 @@ export class Children {
 
   constructor(private readonly deps: ChildrenDeps) {}
 
-  /** Whether a sub-agent's turn runs now. */
+  /** Whether a sub-agent works now, or is about to: its turn runs, or it was given work it has not begun. */
   get running(): boolean {
-    return this.turns.size > 0;
+    return this.turns.size + this.given.size > 0;
+  }
+
+  /** The sub-agents given work they have not begun, while no turn of any runs. */
+  get unbegun(): string[] {
+    return this.turns.size > 0 ? [] : [...this.given.values()].map((one) => one.path);
   }
 
   /** Every sub-agent's thread, and whether its turn runs now. */
   threads(): Map<string, boolean> {
-    return new Map([...this.known.keys(), ...this.facts.keys(), ...this.turns.keys()].map((id) => [id, this.turns.has(id)]));
+    return new Map([...this.known.keys(), ...this.facts.keys(), ...this.turns.keys()].map((id) => [id, this.turns.has(id) || this.given.has(id)]));
   }
 
   /** Whether a sub-agent's answer still waits for its parent to read it, or the turn that reads it has not ended. */
@@ -144,6 +166,11 @@ export class Children {
   /** A line of the rollout of `thread`: a sub-agent's message it now has, or the end of its turn. */
   readLine(line: string, thread = this.root): void {
     if (this.reading.has(thread) && endsTurn(line)) this.reading.delete(thread);
+    const left = messageCall(line);
+    if (left !== undefined) {
+      this.messages.add(left);
+      for (const [id, { call }] of this.given) if (call === left) this.begun(id, true);
+    }
     if (this.unread.size === 0) return;
     const message = messageIn(line);
     for (const id of message ? this.unread : []) {
@@ -336,9 +363,36 @@ export class Children {
     await Promise.all(this.said.values());
   }
 
+  /** A thread was given work, as the call `item` says. One whose turn runs takes it in that turn. */
+  private give(item: Record<string, any>): void {
+    const id: string = item.agentThreadId;
+    const call = String(item.id);
+    if (this.turns.has(id) || this.messages.has(call) || this.given.get(id)?.call === call) return;
+    const path = String(item.agentPath ?? '');
+    const last = lastTurn(this.known.get(id)?.lines ?? [])?.id;
+    this.dropped.delete(id);
+    this.given.set(id, { call, path });
+    this.deps.journal.append(TURN_STREAM, { threadId: id, turn: call, given: { path, ...(last === undefined ? {} : { last }) } } satisfies TurnMark);
+    // Whether the call gives work or only leaves a message is in its own line: read now, so none is waited for.
+    if (item.kind === 'interacted') void this.saved().catch(() => {});
+  }
+
+  /** The work given to a thread waits no more. `nothing`: there was none to begin, and a restart tells of none. */
+  private begun(id: string, nothing = false): void {
+    const one = this.given.get(id);
+    if (!one) return;
+    this.given.delete(id);
+    if (nothing) this.deps.journal.append(TURN_STREAM, { threadId: id, turn: one.call, told: true } satisfies TurnMark);
+    this.deps.changed();
+  }
+
   /** What any thread's notification says of a sub-agent it started. */
   started(n: RpcNotification): void {
     const item = n.params?.item;
+    if (n.method === 'item/started' && item?.type === 'subAgentActivity' && typeof item.agentThreadId === 'string') {
+      if (item.kind === 'started' || item.kind === 'interacted') this.give(item);
+      else if (item.kind === 'interrupted') this.begun(item.agentThreadId, true);
+    }
     if (item?.type !== 'subAgentActivity' || item.kind !== 'started' || typeof item.agentThreadId !== 'string' || this.facts.get(item.agentThreadId)?.callId !== undefined) return;
     const id = item.agentThreadId;
     this.facts.set(id, { callId: String(item.id), ...(item.model ? { model: String(item.model) } : {}), ...(item.reasoningEffort ? { effort: String(item.reasoningEffort) } : {}) });
@@ -350,10 +404,13 @@ export class Children {
     const p = n.params ?? {};
     if (n.method === 'turn/started') {
       this.turns.set(id, String(p.turn?.id ?? ''));
+      this.given.delete(id);
+      if (this.dropped.delete(id)) void this.interrupt(id, String(p.turn?.id ?? '')).catch(() => {});
       this.sayState(id, 'running');
       this.deps.changed();
     } else if (n.method === 'turn/completed') {
       this.turns.delete(id);
+      this.given.delete(id);
       // An interrupted one has no answer, and wakes nothing.
       if (p.turn?.status === 'interrupted') {
         this.interrupted.add(String(p.turn.id));
@@ -434,20 +491,31 @@ export class Children {
     return [...this.known.keys()].map(rolloutStream);
   }
 
+  private async interrupt(threadId: string, turnId: string): Promise<void> {
+    const { deps } = this;
+    deps.journal.append(TURN_STREAM, { threadId, turn: turnId, stopped: true } satisfies TurnMark);
+    await deps.guard(deps.rpc().request('turn/interrupt', { threadId, turnId })).catch((err) => {
+      if (deps.ctx.signal.aborted || deps.machine.signal.aborted) throw err;
+      deps.log('codex: a sub-agent could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) });
+    });
+  }
+
   /** Interrupt every sub-agent's turn that runs and wait for its end: nothing of theirs runs, or asks the model, after. */
   async stop(): Promise<void> {
     const { deps } = this;
     const until = Date.now() + STOP_MS;
     const asked = new Set<string>();
-    while (this.running) {
+    // One that has not begun its work has no turn to interrupt yet: it is, should it start after all.
+    for (const id of this.given.keys()) {
+      this.dropped.add(id);
+      this.sayState(id, 'idle', true);
+    }
+    this.given.clear();
+    while (this.turns.size > 0) {
       for (const [threadId, turnId] of this.turns) {
         if (asked.has(turnId)) continue;
         asked.add(turnId);
-        deps.journal.append(TURN_STREAM, { threadId, turn: turnId, stopped: true });
-        await deps.guard(deps.rpc().request('turn/interrupt', { threadId, turnId })).catch((err) => {
-          if (deps.ctx.signal.aborted || deps.machine.signal.aborted) throw err;
-          deps.log('codex: a sub-agent could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) });
-        });
+        await this.interrupt(threadId, turnId);
       }
       if (Date.now() >= until) throw new Error('agentrun-harness-codex: a sub-agent went on past its turn and could not be stopped');
       await deps.guard(new Promise((resolve) => setTimeout(resolve, 50)));
@@ -456,8 +524,8 @@ export class Children {
 
   /** The sub-agents' last turns that ended with the session and not by themselves, and those whose answer the main thread
    *  has not read: what it is told once. */
-  private async owed(rootLines: readonly string[]): Promise<{ cut: Child[]; unread: Child[]; turns: Map<string, string> }> {
-    const marks = (await this.deps.journal.read<{ threadId: string; turn: string; stopped?: true; told?: true }>(TURN_STREAM)).map((r) => r.data);
+  private async owed(rootLines: readonly string[]): Promise<{ cut: Child[]; unread: Child[]; idle: string[]; lost: string[]; turns: Map<string, string> }> {
+    const marks = (await this.deps.journal.read<TurnMark>(TURN_STREAM)).map((r) => r.data);
     const marked = (kind: 'stopped' | 'told', threadId: string, turn: string) => marks.some((m) => m[kind] && m.threadId === threadId && m.turn === turn);
     // When the main thread last read a message of each.
     const heard = new Map<string, string>();
@@ -465,11 +533,19 @@ export class Children {
       const message = messageIn(raw);
       if (message) heard.set(message.from, message.at);
     }
-    const out = { cut: [] as Child[], unread: [] as Child[], turns: new Map<string, string>() };
+    const out = { cut: [] as Child[], unread: [] as Child[], idle: [] as string[], lost: [] as string[], turns: new Map<string, string>() };
+    // Work given last to each and never begun: the thread has no turn after the one it had then.
+    for (const { threadId, turn, given } of new Map(marks.filter((m) => m.given).map((m) => [m.threadId, m])).values()) {
+      const child = this.known.get(threadId);
+      if (marked('told', threadId, turn) || lastTurn(child?.lines ?? [])?.id !== given!.last) continue;
+      // Codex has no thread to go on with for one whose rollout never reached the log.
+      (child ? out.idle : out.lost).push(given!.path);
+      out.turns.set(threadId, turn);
+    }
     for (const child of this.known.values()) {
       const { threadId, parent, agentPath } = child.record;
       const turn = lastTurn(child.lines);
-      if (!turn || marked('told', threadId, turn.id)) continue;
+      if (!turn || out.turns.has(threadId) || marked('told', threadId, turn.id)) continue;
       if (!turn.ended || marked('stopped', threadId, turn.id)) out.cut.push(child);
       else if (turn.ended === 'completed' && parent === undefined && (heard.get(agentPath) ?? '') < turn.at) out.unread.push(child);
       else continue;
@@ -487,14 +563,16 @@ export class Children {
    *  by itself; the main thread goes on with one as it would with any that rests. */
   async tell(rootLines: readonly string[], synced: () => Promise<void>): Promise<void> {
     const { deps } = this;
-    const { cut, unread, turns } = await this.owed(rootLines);
+    const { cut, unread, idle, lost, turns } = await this.owed(rootLines);
     for (const child of cut) this.sayState(child.record.threadId, 'unknown');
     if (turns.size === 0) return;
     const names = (children: Child[]) => children.map((child) => child.record.agentPath).join(', ');
     const text = [
       ...(cut.length ? [`These sub-agents were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
       ...(unread.length ? [`These sub-agents finished, and their last answer did not reach you: ${names(unread)}.`] : []),
-      'To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.',
+      ...(idle.length ? [`These sub-agents did not begin the work you last gave them: ${idle.join(', ')}.`] : []),
+      ...(cut.length + unread.length + idle.length ? ['To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.'] : []),
+      ...(lost.length ? [`These sub-agents never began, and there is nothing of them to go on with: ${lost.join(', ')}. Spawn one again if its work is still needed.`] : []),
     ].join('\n');
     await deps.guard(deps.rpc().request('thread/inject_items', { threadId: this.root, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }] }));
     // In the log before it is recorded as told, so a crash between the two tells it again and never leaves it out.
