@@ -1,0 +1,214 @@
+// A person's message that meets a parked run which cannot use it yet: at an approval, at its cap, without fresh usage. The
+// run must not wake for it again and again, and the message must not keep an approval from being carried out. The same
+// rows for every program, through the real store, runner and loop, against a stand-in model on loopback.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
+import { release, stores } from "./runner-support.mjs";
+import { linkHarnesses } from "./support.mjs";
+
+const { startRunner } = await import("../dist/runner/runner.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { DATA_ENV } = await import("../dist/server-fs.js");
+const { openAsk } = await import("../dist/runner/loop/turn-messages.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+after(closeOpenSessions);
+
+/** The run parks (`rest`: a call that needs an approval, a question, its cap, no fresh usage) with a person's message its
+ *  program could not use yet, sent while the turn worked ("before"), as the run went to rest ("park") or once it rested ("after"). `lost`: the runner
+ *  the message woke is lost. `atOnce`: the answer comes right behind the message. `second`: another message waits behind it. Then what the rest waits
+ *  for comes: an `answer` (approve, deny), a cancel or a stop, a raise, the next message. */
+async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve" }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-approval-"));
+  const opened = await stores({ runners: 2, t });
+  const { server } = opened;
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await release(opened);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const program = PROGRAMS[harness];
+  const llm = await model(t, [rest === "question" ? "ask" : "read"]);
+  if (harness !== "pi") await linkHarnesses(dir);
+  await server.settings.put("approvers", { approvers: true });
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read", "ask_person"], toolSettings: { read: { permission: rest === "approval" ? "ask" : "allow" } } } });
+  await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: program.model, max_cost_usd: 5 } });
+  await server.flush?.();
+  let shut = rest === "stale" || rest === "cap";
+  let claims = 0;
+  const startOne = (n) => {
+    const store = opened.runners[n];
+    const deps = {
+      env: { ...program.env(llm.url), [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
+      routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
+      computerForClaim: async () => ({ release: async () => {} }),
+    };
+    const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? createAdapterLoop(async (claim, run) => {
+      const spec = await program.spec(given, run, deps, claim);
+      if (rest !== "stale" && rest !== "cap") return spec;
+      return { ...spec, runCap: { ...spec.runCap, async turnBudget() {
+        const none = shut && llm.seen.length >= 1;
+        if (none && rest === "stale") throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" });
+        return { spentUsd: none ? 5 : 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
+      } } };
+    }) : undefined) });
+    const createLoop = (given) => {
+      claims++;
+      if (lost && n === 0 && claims === 2) setImmediate(() => {
+        runners[0].kill();
+        startOne(1);
+      });
+      return loop(given);
+    };
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: lost ? 10_000 : 30_000, renewEveryMs: lost ? 1_000 : 5_000, stopMarginMs: lost ? 2_000 : 5_000, createLoop }));
+  };
+  startOne(0);
+  const send = async (text, id) => {
+    await server.command(RUN, { kind: "steer", body: { text, message_id: id } });
+    await server.flush?.();
+  };
+  const rests = (states, what) => {
+    let last;
+    let quiet = 0;
+    return until(async () => {
+      last = await server.runs.get(RUN);
+      const now = states.includes(last.state) && last.runner === null;
+      quiet = now ? quiet || Date.now() : 0;
+      return now && Date.now() - quiet >= 1_500 && last;
+    }, () => `${what}: ${JSON.stringify([last.state, last.summary, last.runner, claims, llm.seen.length])}`, 40_000);
+  };
+  const recordOf = async () => (await journalRecords(server.readJournal(RUN), ctx)).entries;
+  const decide = async () => {
+    if (answer === "cancel" || answer === "stop") return void (await sendCommand(server, RUN, { kind: answer, body: {} }));
+    const ask = (await recordOf()).find((one) => one.kind === "agentrun.ask");
+    await sendCommand(server, RUN, { kind: answer, body: { approval: ask.data.callId } });
+  };
+  const look = async () => {
+    const entries = await recordOf();
+    const turns = (kind) => entries.filter((one) => one.kind === kind).map((one) => one.data.turn);
+    const booked = new Set(turns("runner.turn"));
+    const has = (words) => llm.seen.map((body) => body.split(words).length - 1);
+    return {
+      sent: llm.seen.length, booked: booked.size, held: turns("runner.request").filter((turn) => !booked.has(turn)).length, words: has(WORDS).at(-1), second: has(SECOND).at(-1),
+      rows: (await server.commands(RUN, 0)).filter((one) => one.kind === "steer").map((one) => (one.takenAt === null ? "waiting" : one.refused === null ? "taken" : "named")),
+      order: has(WORDS).at(-1) && has(SECOND).at(-1) ? llm.seen.at(-1).indexOf(WORDS) < llm.seen.at(-1).indexOf(SECOND) : undefined,
+      // The file is not there: a call that ran says so, one declined or withdrawn does not.
+      ran: (await runTimeline(server, RUN, ctx)).filter((one) => one.kind === "tool_result" && /ENOENT|no such file/i.test(JSON.stringify(one))).length,
+    };
+  };
+  await until(() => llm.seen.length >= 1, "the first request");
+  if (when === "before") {
+    await send(WORDS, "m-waiting");
+    // The runner has read the row, and the program has it where it takes one mid-turn.
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
+  llm.go();
+  if (when === "park") {
+    await until(async () => (await recordOf()).some((one) => one.kind === "agentrun.ask"), "the call is asked about");
+    await send(WORDS, "m-waiting");
+  }
+  const parked = await rests(["parked", "ended", "failed"], "the run rests");
+  const first = claims;
+  if (when === "after") await send(WORDS, "m-waiting");
+  if (second) await send(SECOND, "m-second");
+  if (atOnce) await decide();
+  if (!atOnce) {
+    if (when === "after" || second) await until(() => claims > first + (lost ? 1 : 0), "the message wakes the run");
+    // A run that wakes again and again does so within a second.
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+  }
+  const still = atOnce ? undefined : { state: (await rests(["parked", "ended", "failed"], "the run rests again")).state, wakes: claims - first, ...(await look()) };
+  if (!atOnce && still.state !== "parked") return { still };
+  shut = false;
+  llm.answerAll();
+  if (rest === "approval" && !atOnce) await decide();
+  else if (rest === "cap") await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 50 } });
+  else if (!atOnce) await send(SECOND, "m-second");
+  await server.flush?.();
+  const end = await rests(["ended", "failed", "stopped"], "the run goes on");
+  const seen = { parked: parked.state, still, then: { end: end.state, ...(await look()) } };
+  t.diagnostic(`${harness} ${JSON.stringify({ rest, when, lost, atOnce, second, answer, ...seen })}`);
+  return seen;
+}
+
+// A parked run has a message it cannot use yet. It wakes for it once at most, rests again with nothing sent, held or run,
+// and goes on when what it waits for comes: the message is asked once, and each request is booked once. Codex reads a
+// message before the call it cuts, and one right behind its question: no rest there. pi takes a message at its approval
+// into its own queue.
+for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run with a message it cannot use yet`, { concurrency: 4 }, () => {
+  const none = { pi: ["approval", "question"], codex: ["approval", "question"] }[harness] ?? [];
+  for (const rest of ["approval", "cap", "stale"]) for (const when of ["before", "after"]) if (harness === "pi" ? rest !== "approval" : when === "after" || !none.includes(rest)) {
+    test(`${rest}, the message sent ${when} it: one wake at most, then asked once`, { timeout: 120_000 }, async (t) => {
+      const { still, then } = await restPlay(t, harness, { rest, when });
+      assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
+      assert.deepEqual([still.state, still.sent, still.booked, still.held, still.rows.includes("named")], ["parked", 1, 1, 0, false]);
+      if (rest === "approval") assert.deepEqual([still.ran, then.ran, still.rows], [0, 1, ["waiting"]], "the call runs once, and never before its approval");
+      assert.deepEqual([then.words, then.booked, then.held, new Set(then.rows)], [1, then.sent, 0, new Set(["taken"])]);
+      // pi's run woken from a stale pause says "failed" beside its answer, with or without a message there.
+      if (harness !== "pi" || rest !== "stale") assert.equal(then.end, "ended");
+    });
+  }
+  test("question, the message sent before it: the turn goes on with it, and it is asked once", { timeout: 120_000 }, async (t) => {
+    const { still } = await restPlay(t, harness, { rest: "question", when: "before" });
+    assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
+    assert.deepEqual([still.state, still.sent, still.booked, still.held, still.words, still.rows], ["ended", 2, 2, 0, 1, ["taken"]]);
+  });
+  // pi may have the message in its own queue already, or its row may still wait: asked once after the answer both ways.
+  if (harness === "pi") {
+    for (const when of ["park", "after"]) for (const answer of ["approve", "deny"]) test(`approval, the message sent ${when === "park" ? "as the run goes to rest" : "after it"}, then ${answer}: one wake at most, and the message is asked once`, { timeout: 120_000 }, async (t) => {
+      const { still, then } = await restPlay(t, harness, { rest: "approval", when, answer });
+      assert.ok(still.wakes <= 1, `woken once at most: ${JSON.stringify(still)}`);
+      assert.deepEqual([still.state, still.sent, still.booked, still.held, still.ran], ["parked", 1, 1, 0, 0]);
+      assert.deepEqual([then.end, then.sent, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 2, answer === "approve" ? 1 : 0, 1, 2, 0, ["taken"]]);
+    });
+    return;
+  }
+  const waits = ({ state, sent, booked, held, ran, rows }) => [state, sent, booked, held, ran, rows];
+  test("approval, the runner the message woke is lost and another message comes: the call waits, then runs once, each message asked once", { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true });
+    assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting", "waiting"]]);
+    assert.ok(still.wakes <= 3, `each message wakes once at most, and the lost claim once more: ${JSON.stringify(still)}`);
+    assert.deepEqual([then.end, then.ran, then.words, then.second, then.booked, then.held, then.rows], ["ended", 1, 1, 1, then.sent, 0, ["taken", "taken"]]);
+  });
+  test("approval, two messages wait: the call runs once, both are asked once, in order", { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", second: true });
+    assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting", "waiting"]]);
+    assert.ok(still.wakes <= 2, `each message wakes once at most: ${JSON.stringify(still)}`);
+    assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held], ["ended", 1, 1, 1, true, then.sent, 0]);
+  });
+  test("approval, given right behind a message: the call runs once and the message is asked once", { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce: true });
+    assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 1, 1, then.sent, 0, ["taken"]]);
+  });
+  for (const atOnce of [false, true]) test(`approval, declined ${atOnce ? "right behind the message" : "while a message waits"}: the call never runs and the message is asked once`, { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "deny" });
+    assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 0, 1, then.sent, 0, ["taken"]]);
+  });
+  for (const atOnce of [false, true]) test(`approval, a stop ${atOnce ? "right behind the message" : "while a message waits"}: the call never runs and the message is asked once`, { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "stop" });
+    assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 0, 1, then.sent, 0, ["taken"]]);
+  });
+  for (const atOnce of [false, true]) test(`approval, the run cancelled ${atOnce ? "right behind the message" : "while a message waits"}: nothing is sent and the message is named`, { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "cancel" });
+    assert.deepEqual([then.end, then.sent, then.ran, then.held, then.rows], ["stopped", 1, 0, 0, ["named"]]);
+  });
+});
+
+test("a call waits for its approval until it is answered or ended: one a failed run left with no answer holds no later turn", () => {
+  const ask = { kind: "agentrun.ask", data: { callId: "call-1" } };
+  const open = (entries, ended = []) => openAsk(entries, (callId) => ended.includes(callId));
+  assert.equal(open([]), false);
+  assert.equal(open([ask]), true);
+  assert.equal(open([ask, { kind: "agentrun.answer", data: { callId: "call-1", approved: false, decision: "withdrawn" } }]), false);
+  assert.equal(open([ask], ["call-1"]), false);
+  assert.equal(open([ask, { kind: "agentrun.ask", data: { callId: "call-2" } }], ["call-1"]), true);
+});
