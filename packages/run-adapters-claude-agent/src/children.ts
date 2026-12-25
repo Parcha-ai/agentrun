@@ -68,6 +68,8 @@ export interface ChildrenDeps<T> {
   /** What one sub-agent's calls run through (the harness's Talk). */
   open(id: string): T;
   waitMs: number;
+  /** The sub-agent `id` ended, or was stopped. */
+  ended?(id: string): void;
 }
 
 export class Children<T> {
@@ -229,6 +231,7 @@ export class Children<T> {
   private end(id: string, child: Child<T>, status: unknown): void {
     if (child.state !== 'running') return;
     child.state = 'idle';
+    this.deps.ended?.(id);
     // A stopped one has no answer.
     this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { unread: true as const } : {}) });
     this.say(id, status !== 'completed');

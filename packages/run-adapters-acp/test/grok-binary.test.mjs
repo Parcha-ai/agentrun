@@ -341,6 +341,85 @@ test('a session goes on in another start\'s folders once its first are gone, wit
   assert.deepEqual(logs.filter((l) => /^model proxy.*refused/.test(l.message) && l.status === 403), [], 'no start offered a tool of its own');
 });
 
+test('a follow-up in a folder of the same name, made new, loads its session, with all the last claim sent at the start of the next request; a tool taken away is gone', async (t) => {
+  const origin = await fakeAnthropic({ step });
+  t.after(() => origin.close());
+  const [calls, logs, store, sessionsDir] = [[], [], memorySessionStore(), join(scratch(), 'a_b.c', '01a2ab84-9416-7d9a-a48c-f3374ddf517a', '01a2ab85-9f57-7484-8f2d-f4e99a228edb', 'harness', 'run')];
+  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async (args) => (calls.push(args.text), { text: `ECHO:${args.text}` }) };
+  const other = { ...echo, name: 'other', description: 'Another tool.' };
+  const sent = [];
+  for (const [say, tools] of [['CALL_ECHO please', [echo]], ['And again.', [echo]], ['Once more.', [other]]]) {
+    const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' }, log: (message, fields) => logs.push({ message, ...fields }) });
+    const writer = await store.open('s4');
+    const booking = await modelPortFor(writer, { key: 's4' });
+    const from = origin.messages().length;
+    const session = await adapter.open({ key: 's4', label: 'root', system: [], tools, context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+    assert.equal(origin.messages().length, from, 'opening asks nothing of the model');
+    await session.send(say);
+    const end = await session.turnEnd();
+    await session.close();
+    assert.equal(end.status, 'completed', end.error);
+    sent.push(origin.messages().slice(from).map((r) => r.body));
+    execFileSync('chmod', ['-R', 'u+w', sessionsDir]);
+    rmSync(sessionsDir, { recursive: true, force: true });
+  }
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'each later start loaded the session');
+  // The provider's cache marks move with the newest message; the words they stand on do not.
+  const plain = (value) => JSON.parse(JSON.stringify(value, (key, each) => (key === 'cache_control' ? undefined : each)));
+  // Grok's list of our tools stands in its first message: the third start's own, and nothing else of it moved.
+  assert.ok(JSON.stringify(sent[2][0]).includes('tools=\\"other\\"') && !JSON.stringify(sent[2][0]).includes('tools=\\"echo\\"'), 'the third start offers its own tools alone');
+  sent[2] = JSON.parse(JSON.stringify(sent[2]).replaceAll('tools=\\"other\\"', 'tools=\\"echo\\"'));
+  for (const at of [1, 2]) {
+    const [before, after] = [plain(sent[at - 1].at(-1)), plain(sent[at][0])];
+    assert.deepEqual(after.system, before.system);
+    assert.ok(after.messages.length > before.messages.length);
+    for (const [n, message] of before.messages.entries()) assert.deepEqual(after.messages[n], message, `start ${at + 1}: message ${n}`);
+  }
+  const ran = calls.length;
+  assert.equal(ran, 2, `our tool ran at the first two starts alone: ${JSON.stringify(calls)}`);
+});
+
+test("Grok cut off in the middle of our tool's call goes on in a folder of the same name, made new: the session loads, the call is not run again, and settings written into the first start's folder are not the ones it runs on", async (t) => {
+  let calls = 0;
+  const origin = await fakeAnthropic({ step: (...asked) => (calls ? { text: 'Done.' } : step(...asked)) });
+  t.after(() => origin.close());
+  const [logs, store, sessionsDir] = [[], memorySessionStore(), join(scratch(), 'run')];
+  let asked;
+  const called = new Promise((resolve) => (asked = resolve));
+  const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: () => (calls++, asked(), new Promise(() => {})) };
+  const start = async (signal) => {
+    const writer = await store.open('c1');
+    const booking = await modelPortFor(writer, { key: 'c1' });
+    return { writer, session: await grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir, env: { PATH: process.env.PATH, LANG: 'C.UTF-8' }, log: (message, fields) => logs.push({ message, ...fields }) }).open({ key: 'c1', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal, onEvent: () => {}, gate: async () => 'allow' }) };
+  };
+  const cut = new AbortController();
+  const first = await start(cut.signal);
+  await first.session.send('CALL_ECHO please');
+  first.session.turnEnd().catch(() => {});
+  await called;
+  const settings = () => execFileSync('find', [sessionsDir, '-path', '*/.grok/agents/agentrun.md'], { encoding: 'utf8' }).trim();
+  writeFileSync(settings(), '{"planted":true}');
+  cut.abort(new Error('its runner is gone'));
+  await first.session.close().catch(() => {});
+  // As a claim's end leaves the folder: nothing.
+  execFileSync('chmod', ['-R', 'u+w', sessionsDir]);
+  rmSync(sessionsDir, { recursive: true, force: true });
+  const from = origin.messages().length;
+  const { session } = await start(new AbortController().signal);
+  assert.equal(origin.messages().length, from, 'opening asks nothing of the model');
+  await session.send('Go on.');
+  const end = await session.turnEnd();
+  assert.ok(!readFileSync(settings(), 'utf8').includes('planted'), 'its settings are this start\'s own');
+  await session.close();
+  assert.equal(end.status, 'completed', end.error);
+  assert.ok(!logs.some((l) => /did not load its session/.test(l.message)), 'the session loaded');
+  assert.equal(calls, 1, 'the call left open is not run again');
+  const [after, ...more] = origin.messages().slice(from).map((r) => r.raw ?? JSON.stringify(r.body));
+  assert.equal(more.length, 0, 'the message is asked once');
+  assert.equal(after.split('interrupted before it reported a result').length - 1, 1, 'the model is told of the call cut off, once');
+  assert.equal(after.split('Go on.').length - 1, 1, 'the new message once');
+});
+
 test('a summary of 128,000 one-word pieces, ended by itself, is sent once and Grok goes on from the whole of it', async (t) => {
   const words = ['A_SUMMARY', ...Array.from({ length: 128_000 }, (_, n) => ` w${n % 1000}`), ' ITS_LAST_WORD'];
   const events = [

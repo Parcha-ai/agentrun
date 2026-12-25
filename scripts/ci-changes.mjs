@@ -25,6 +25,7 @@ export const JOBS = {
   'deploy-compose': ['deploy/', 'compose.yaml', 'render.yaml', '.dockerignore', 'packages/serve/docker/', ...IMAGE_SCRIPTS],
   runas: ['packages/serve/runas/', 'packages/run-adapters-codex/test/trusted-layout-check.mjs',
     'packages/run-adapters-claude-agent/src/host/egress.ts', 'packages/run-adapters-claude-agent/test/login-egress.test.mjs',
+    /^packages\/serve\/scripts\/test-run/,
     /^packages\/serve\/test\/(?:script-jail|codemode-python|meta-tools|codemode-computer|codemode-computer-served|script-host-headroom|mcp-code|remote-script|pack-stage|baked-userns|login-egress|host-model-login)\.test\.mjs$/],
   'pane-jail': ['packages/serve/runas/', 'packages/serve/test/codex-pane-jail.test.mjs', 'packages/serve/test/codex-pane-leak.test.mjs'],
   'image-custody': ['packages/serve/docker/', '.dockerignore', ...IMAGE_SCRIPTS],

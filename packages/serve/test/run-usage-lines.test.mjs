@@ -290,7 +290,7 @@ test("not_booked: an imported run, an SDK run and a native run, whose figure is 
 const CLI_LAUNCH = { place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } };
 /** The model's answer in a CLI harness's record, with no request booked for it. */
 const pastProxy = () => [e(5, "agentrun.message", { role: "model", content: [{ type: "text", text: "Done." }] })];
-const unknownModel = { meter: "tokens", model: "claude-sonnet-5-5", provider: "anthropic", charged_by: "anthropic", quantity: null, unit: "token", basis: "unpriced", attempt: null, billable: true, usd: null, so_far_usd: 0, unpriced: 1, requests: 0 };
+const unknownModel = { meter: "tokens", model: "claude-sonnet-5-5", provider: "anthropic", charged_by: "anthropic", quantity: null, unit: "token", basis: "unpriced", attempt: null, billable: true, usd: null, so_far_usd: 0, unpriced: 1, held_usd: null, requests: 0 };
 
 test("an ended CLI run whose model went past its proxy, with no paid call and no computer: lines, its model's alone and unknown; no tools or computer time, so both are $0", async () => {
   const { runUsageOverStore } = await import("../dist/run-usage.js");

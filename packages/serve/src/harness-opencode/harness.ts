@@ -25,7 +25,7 @@ import { SessionHalt, type DriveContext, type HostTool, type SessionState } from
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
-import { danglingCalls, settleCall } from "./transcript.js";
+import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
@@ -376,6 +376,21 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // No paid request runs ahead of the log: what OpenCode recorded before it is mirrored first.
       beforeRequest: async (request) => {
         await barrier();
+        // The turn's last answer filled the window: OpenCode would sum up at once and have the model answer again, over the
+        // answer it gave. The turn ends on that answer, unpaid from here; the next message begins with the summary.
+        // A summary that came cut or empty ends the turn too, or the model would go on without what came before it; so do
+        // requests that go on being refused for length however often the conversation is summed up.
+        const turn = turns.current();
+        const stop = turn && stopAtSummary(mirrored, turn.messageID);
+        if (stop) {
+          const outcome: Outcome = "answered" in stop
+            ? { status: "completed", ...cutOf(stop.answered) }
+            : "refused" in stop
+              ? { status: "failed", error: `${turn.error.kind === "present" ? turn.error.value : "The provider refused the request as too long."} (refused for length again after the conversation was summed up ${stop.refused} times)` }
+              : { status: "failed", error: `The conversation outgrew the model's window and its summary came ${stop.unwritten === "cut" ? "cut at the model's output limit" : "back empty"}. The next message sums it up again.` };
+          void abort(turn, outcome);
+          throw new Error("the turn ends at its summary: nothing more is asked before the next message");
+        }
         return options.hooks.beforeRequest(request);
       },
     };
@@ -422,6 +437,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     const turns = turnRouting((delta) => ctx.live({ type: "text", delta }));
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
+    /** OpenCode's summaries of the conversation, by message id. */
+    const summaries = new Set<string>();
+    const answers = (messageID: unknown) => roles.get(String(messageID)) !== "user" && !summaries.has(String(messageID));
     let retiring = false;
     let closingChild: Promise<unknown> | undefined;
     const closeChild = (child: OpenCodeServer) => closingChild ??= (async () => {
@@ -481,23 +499,28 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       const p = event.properties ?? {};
       if (event.type === "message.updated" && isPlain(p.info) && typeof p.info.id === "string" && typeof p.info.role === "string") {
         roles.set(p.info.id, p.info.role);
+        // OpenCode's summary of a long conversation is written for the model: none of it is the turn's answer.
+        if (p.info.summary === true) {
+          summaries.add(p.info.id);
+          return;
+        }
         // An answer that finished: the newest decides whether the turn's answer was cut.
         if (turn && p.info.role === "assistant" && typeof p.info.finish === "string" && (p.sessionID === undefined || p.sessionID === sessionID)) {
-          turns.dispatch(turn.token, { kind: "finished-answer", cut: evidenceOf(cutOf(p.info)) });
+          turns.dispatch(turn.token, { kind: "finished-answer", cut: evidenceOf(cutOf(p.info)), ends: p.info.finish !== "tool-calls" && !p.info.error });
         }
         return;
       }
       if (p.sessionID !== undefined && p.sessionID !== sessionID) return;
       if (event.type === "message.part.updated" && isPlain(p.part) && typeof p.part.id === "string" && typeof p.part.type === "string") {
         partKinds.set(p.part.id, p.part.type);
-        if (turn && p.part.type === "text" && typeof p.part.text === "string" && roles.get(String(p.part.messageID)) !== "user") {
+        if (turn && p.part.type === "text" && typeof p.part.text === "string" && answers(p.part.messageID)) {
           turns.dispatch(turn.token, { kind: "text", part: { id: p.part.id, text: p.part.text } });
         }
         if (turn && p.part.type === "tool") turns.dispatch(turn.token, { kind: "tool" });
         return;
       }
       if (event.type === "message.part.delta" && turn && p.field === "text" && typeof p.delta === "string" && typeof p.partID === "string") {
-        if (partKinds.get(p.partID) !== "text" || roles.get(String(p.messageID)) === "user") return;
+        if (partKinds.get(p.partID) !== "text" || !answers(p.messageID)) return;
         turns.dispatch(turn.token, { kind: "delta", part: { id: p.partID, text: p.delta } });
         return;
       }
@@ -598,14 +621,22 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const asked = messages.findIndex((m) => isPlain(m.info) && m.info.id === messageID);
         if (asked < 0) return;
         const replies = [];
-        for (const m of messages.slice(asked + 1)) {
-          if (isPlain(m.info) && m.info.role === "user") break;
+        for (const [i, m] of messages.entries()) {
+          if (i <= asked) continue;
+          // OpenCode's own messages around a summary are no new question.
+          if (isPlain(m.info) && m.info.role === "user") {
+            if (ownMessage(messages, i)) continue;
+            break;
+          }
           if (isPlain(m.info) && m.info.role === "assistant") replies.push({ info: m.info, parts: m.parts });
         }
         const last = replies.at(-1)?.info;
+        // A summary is never the turn's end: OpenCode goes on after it.
+        if (last?.summary === true && !isPlain(last.error)) return;
         if (!last || last.finish === "tool-calls" || !(typeof last.finish === "string" || isPlain(last.error) || (isPlain(last.time) && typeof last.time.completed === "number"))) return;
         const recovered: ReadBack["parts"][number][] = [];
-        for (const { parts } of replies) {
+        for (const { info, parts } of replies) {
+          if (info.summary === true) continue;
           for (const part of Array.isArray(parts) ? parts.filter(isPlain) : []) {
             if (part.type === "tool") recovered.push({ kind: "tool" });
             else if (part.type === "text" && typeof part.id === "string" && typeof part.text === "string") {
@@ -755,10 +786,24 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       }
       sessionReady = true;
 
+      // A summary that failed or was cut short is taken out before the next message, so the model reads the whole
+      // conversation again and OpenCode sums it up anew.
+      const dropUnfinishedSummaries = async () => {
+        if (!askedForSummary(mirrored)) return;
+        const path = `/session/${encodeURIComponent(sessionID!)}/message`;
+        const listed = await live.request("GET", path, undefined, signal);
+        if (listed.status !== 200 || !Array.isArray(listed.body)) throw new Error(`opencode: OpenCode did not list its session's messages (${listed.status}): ${listed.text.slice(0, 300)}`);
+        for (const id of unfinishedSummaries(listed.body)) {
+          const removed = await live.request("DELETE", `${path}/${encodeURIComponent(id)}`, undefined, signal);
+          if (removed.status >= 300) throw new Error(`opencode: OpenCode did not remove an unfinished summary (${removed.status}): ${removed.text.slice(0, 300)}`);
+          log("opencode: an unfinished summary is removed", { message: id });
+        }
+      };
       const runTurn = async (text: string, submission: string, covers: readonly string[] = []): Promise<Outcome> => {
         const id = messageId(submission);
         // A stop that landed after the prompt was placed: it is never sent, and no mark says it was (the settle carries it).
         if (signal.aborted) throw signal.reason;
+        await dropUnfinishedSummaries();
         // The id it is sent under, in the log first: a recovery knows whether OpenCode recorded it, and a settle that it was
         // sent (its send mark, sentSubmissions): a crash between the two reads "marked, maybe sent", never sent twice.
         // A recovery's send carries placed prompts' words (`covers`): marked with it, so no settle, and no later recovery

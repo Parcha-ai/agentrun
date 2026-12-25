@@ -104,17 +104,17 @@ const openAt = ({ file, schema }, role, now, busyTimeoutMs) => (schema ? openPos
 /**
  * A store file of its own: the server's store (schema set up), and `runners` more opened on the same file as runners.
  * Every store's clock is `time()` plus `clock.skewMs` (real time by default), so a test can move its deadlines explicitly.
- * A fixed time source keeps an intermediate backoff observable however long its assertion is scheduled after it.
+ * `t`: the test it is for, where tests run side by side. A fixed time source keeps an intermediate backoff observable however long its assertion is scheduled after it.
  */
-export async function stores({ runners = 1, time = () => Date.now(), busyTimeoutMs } = {}) {
+export async function stores({ runners = 1, time = () => Date.now(), busyTimeoutMs, t } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-runner-"));
-  const schema = onPostgres ? await freshSchema() : undefined;
+  const schema = onPostgres ? await freshSchema(t) : undefined;
   const file = schema ? `pg:${schema}` : join(dir, "store.sqlite");
   const clock = { skewMs: 0 };
   const now = () => time() + clock.skewMs;
   const entry = { stores: [], dir, schema };
   opened.push(entry);
-  atTestEnd(() => closeEntry(entry));
+  atTestEnd(() => closeEntry(entry), t);
   const server = await openAt({ file, schema }, "server", now, busyTimeoutMs);
   entry.stores.push(server);
   const forRunners = [];
