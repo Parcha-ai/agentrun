@@ -655,3 +655,31 @@ test("a run whose read always takes longer than the follower stands at it is ans
   assert.equal(got, "read");
   assert.ok(asked > 1, "late at first");
 });
+
+test("at most four late reads go on by themselves, waits and ends together: at a fifth the follower stands until one of them ends", { timeout: 60_000 }, async (t) => {
+  const were = { ...lateReads };
+  t.after(() => Object.assign(lateReads, were));
+  assert.equal(lateReads.most, 4);
+  lateReads.ms = 10;
+  const [waits, ends] = [new LateReads(() => {}), new LateReads(() => {})];
+  const reads = new Map();
+  const ask = (of, id) => of.of(id, () => new Promise((resolve, reject) => reads.set(id, { resolve, reject })), "ended").then((value) => value, (error) => error.constructor.name);
+  const stands = (asked) => Promise.race([asked.then(() => false), new Promise((resolve) => setTimeout(() => resolve(true), 100))]);
+  t.after(() => { for (const { resolve } of reads.values()) resolve(); });
+  for (const [of, id] of [[waits, "a"], [ends, "b"], [waits, "c"], [ends, "d"]]) assert.equal(await ask(of, id), "ReadLater");
+  // A fifth is stood at; once one of the four ends, by a refusal here, it goes on by itself in that one's place.
+  const fifth = ask(ends, "e");
+  assert.equal(await stands(fifth), true);
+  reads.get("a").reject(new RowCutUnserved("a test's refusal"));
+  assert.equal(await fifth, "ReadLater");
+  // The four are full again: the next is stood at too, and is answered by its own read, no place taken.
+  const sixth = ask(waits, "f");
+  assert.equal(await stands(sixth), true);
+  reads.get("f").resolve("read");
+  assert.equal(await sixth, "read");
+  const seventh = ask(waits, "g");
+  assert.equal(await stands(seventh), true);
+  reads.get("b").resolve("late");
+  assert.equal(await seventh, "ReadLater");
+  assert.equal(await ask(ends, "b"), "late", "none is dropped");
+});

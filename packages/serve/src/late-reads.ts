@@ -1,12 +1,39 @@
 // The reads one follower makes of many runs, one after another (jobs/run-change-feed.ts): a run whose read is late, or was
 // refused, holds back no other. The follower stands at one read `lateReads.ms`; past it the read goes on by itself,
-// one at a time for a run, and the run is tried on a later round.
+// one at a time for a run, and the run is tried on a later round. Each holds its run's journal in memory, so at most
+// `lateReads.most` go on by themselves in the process, waits and ends together: past that the follower stands at its read.
 import { RowCutUnserved } from "./row-cut-pool.js";
 
 /** `ms`: how long a follower stands at one run's read; twice as long after each late one that must be read afresh, so a
  *  read that always takes longer is answered too. `againMs`: how long a run whose read was refused
- *  (RowCutUnserved) is left before it is read again. A test sets less. */
-export const lateReads = { ms: 5_000, againMs: 120_000 };
+ *  (RowCutUnserved) is left before it is read again. `most`: how many late reads may be under way. A test sets less. */
+export const lateReads = { ms: 5_000, againMs: 120_000, most: 4 };
+
+/** The late reads under way in this process, and the followers that stand until one of them ends. */
+let underWay = 0;
+const standing = new Set<() => void>();
+
+/** What `made` gives, or undefined once one more read may go on by itself: its place is then taken. */
+async function madeOrPlace<T>(made: Promise<T>): Promise<T | undefined> {
+  while (underWay >= lateReads.most) {
+    let wake = () => {};
+    const ended = new Promise<undefined>((resolve) => { wake = () => resolve(undefined); });
+    standing.add(wake);
+    try {
+      const got = await Promise.race([made, ended]);
+      if (got !== undefined) return got;
+    } finally {
+      standing.delete(wake);
+    }
+  }
+  underWay++;
+  return undefined;
+}
+
+function leavePlace(): void {
+  underWay--;
+  for (const wake of standing) wake();
+}
 
 /** A run not read this round: its read is still under way, or was refused a moment ago. */
 export class ReadLater extends Error {
@@ -45,7 +72,8 @@ export class LateReads {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const past = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); });
     try {
-      const got = await Promise.race([reading.then((value) => ({ value })), past]);
+      const made = reading.then((value) => ({ value }));
+      const got = (await Promise.race([made, past])) ?? (await madeOrPlace(made));
       if (got) return got.value;
     } catch (error) {
       refused(error);
@@ -56,10 +84,12 @@ export class LateReads {
     this.#late.set(runId, { mark: "", under: true, next: 0 });
     reading.then(
       (value) => {
+        leavePlace();
         if (mark === undefined) this.#late.set(runId, { mark: "", under: false, next: 0, ms: ms * 2 });
         else this.#late.set(runId, { mark, under: false, next: 0, made: { value } });
       },
       (error: Error) => {
+        leavePlace();
         refused(error);
         this.#failed(runId, error.message);
       },
