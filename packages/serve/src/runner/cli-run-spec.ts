@@ -724,9 +724,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ archil, keys: archil });
   // The run's Workspace at the claim, its uploaded files copied into work/inputs/ once and its opening message saved
   // there as inputs/message.md (uploads.ts placeRunInputs).
+  // What ends the wait for a disk that is out: the claim let go, or a stop of the run.
+  const letGo = run.stopped ?? run.signal;
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log })
-    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: run.redact, log });
+    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: run.redact, log, ...(letGo ? { firstWrite: { signal: letGo } } : {}) });
   holds.hold({ ws });
   // The run's MCP for this claim (mcp-run.ts mcpForClaim): its pin, the one its revision's save made, read, its
   // credentials opened under the runner's seal key (deps.sealKey) into this claim's memory, one gateway for the claim.
@@ -761,7 +763,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A computer held with no agent has none: nothing is written in its Workspace. Nor does a claim of a run whose
   // computer was kept: its inputs are placed (kept-folder.ts), and the computer's mount would refuse the write.
   const kept = await keptBefore(deps.store.settings, claim, runRow.startedAt);
-  if (!agentless && !kept && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
+  if (!agentless && !kept && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input), false, letGo ? { signal: letGo } : {});
   // A later claim's folder may still be mounted by a computer the last one kept: a lay (an eval case's file too) that
   // has to write lets that computer go first (kept-folder.ts), its mount credential with it, as a claim whose computer
   // was turned off does (turnedOff).

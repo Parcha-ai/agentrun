@@ -36,6 +36,7 @@ export const ENTRIES = {
   "learn/dry-run-worker": "serveFile",
   "mcp-listing-worker": "serveFile",
   "pattern-worker": "serveFile",
+  "row-cut-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/renew-keeper-worker": "serveFile",
   "runner/run-child": "serveFile",

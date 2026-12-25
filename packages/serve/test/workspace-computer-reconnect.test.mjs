@@ -24,7 +24,7 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const ok = (value) => ({ ok: true, value });
 const err = (code, more = {}) => ({ ok: false, error: { code, message: "SECRET vendor words", ...more } });
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
-const BOUNDS = { withinMs: 400, pausesMs: [10], sayMs: 40, pingMs: 40 };
+const BOUNDS = { withinMs: 400, pausesMs: [10], sayMs: 40, pingMs: 40, deleteAgainMs: 60_000 };
 const STAT = ["files.stat", { path: "/workspace" }];
 const RUN = ["exec.run", { argv: ["true"], timeoutMs: 1_000 }];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -52,7 +52,7 @@ function syncedComputer(root, epoch) {
 
 /** A claim of one Modal sandbox, or a Daytona one or desktop with the run's folder synced into it (`synced`), at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, deps = {} } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -122,18 +122,19 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       if (how === "stop") return ok();
       seen.released.push(id);
       assert.equal(how, "delete");
-      return machines.get(id).releaseFails ? err("vendor") : ok();
+      const machine = machines.get(id);
+      return machine.releasing ?? (machine.releaseFails ? err("vendor") : ok());
     },
   };
   /** The run's claim at `epoch`, by the same runner: a later one takes back what the one before kept or left. */
-  const claimAt = (epoch) => computerForClaim({ runId: "run-1", server: "0123456789ab", startedAt: T0, epoch, computer: { kind, provider: vendor }, holder: { runner: "runner", incarnation: "one" } }, store, {
+  const claimAt = (epoch, more = {}) => computerForClaim({ runId: "run-1", server: "0123456789ab", startedAt: T0, epoch, computer: { kind, provider: vendor }, holder: { runner: "runner", incarnation: "one" } }, store, {
     mode: 2, kinds: KINDS, startNow: true, now: () => clock.now, reconnect,
     keyOf: async (name) => (name === "DAYTONA_ARCHIL_EGRESS" ? undefined : "fixture"), providers: { [vendor]: () => provider },
     spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "open", cpus: 2, memoryMb: 4096 }),
     workspace: synced ? archilWorkspace(disk, SYNCED) : localWorkspace(dir), check: { readBackOf, epoch }, revokeMount: async () => {},
     compute: { env: { [`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_${vendor.toUpperCase()}`]: "0.001" }, ledger: { paid, pause: async (refusal) => void seen.paused.push(refusal) }, every: (tick) => (seen.ticks.push(tick), () => {}) },
     openComputerView: async (view) => (seen.views.push(view), { ok: true, view: { close() {} } }),
-    onComputerNote: (words) => void seen.notes.push(words), log: (line) => void seen.lines.push(line), ...(signal ? { signal } : {}),
+    onComputerNote: (words) => void seen.notes.push(words), log: (line) => void seen.lines.push(line), ...(signal ? { signal } : {}), ...deps, ...more,
   });
   const answer = await claimAt(held.epoch);
   const client = answer.computer.computer.client;
@@ -241,6 +242,102 @@ test("never back and its delete fails: charged up to its last answer only, and t
   assert.deepEqual(await booked(), { c1: 10_000, c2: 1_000 });
   await answer.release();
   assert.deepEqual(seen.released.slice(tried).sort(), ["c1", "c2"], "and once more as the claim ends");
+});
+
+const AGAIN = { ...BOUNDS, deleteAgainMs: 40 };
+/** The sandbox c1 given up with its delete failing, `tries` of them made and no call of the run's between them. */
+async function leftOn(t, tries, more = {}) {
+  const one = await claim(t, { reconnect: AGAIN, ...more });
+  one.pass(10_000);
+  await one.call(...STAT);
+  one.machine.releaseFails = true;
+  one.machine.cut();
+  await one.call(...STAT);
+  await until(() => one.seen.released.length >= tries);
+  return one;
+}
+
+test("given up and its delete fails: asked again while the run goes on, with no call of the run's, until its vendor took it, and never after; its time stays as it was", async (t) => {
+  const { seen, answer, call, pass, machine, booked, charges } = await leftOn(t, 3);
+  pass(600_000);
+  assert.deepEqual([seen.created, [...new Set(seen.released)]], [["c1"], ["c1"]], "the same one, and no new one made for it");
+  machine.releaseFails = false;
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  await pause(150);
+  assert.equal(seen.released.length, tried + 1, "deleted, so asked no more");
+  assert.deepEqual(await booked(), { c1: 10_000 }, "no wait for its delete is booked");
+  assert.equal((await call(...STAT)).ok, true);
+  pass(4_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 4_000 });
+  assert.equal((await charges()).length, 2);
+  await answer.release();
+  assert.deepEqual(seen.released.slice(tried), ["c1", "c2"], "each deleted once");
+});
+
+test("given up and its delete still failing beside the new one: asked again while the new one works, which nothing deletes", async (t) => {
+  const { seen, answer, call, pass, machine, booked } = await leftOn(t, 1);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  const beside = seen.released.length;
+  await until(() => seen.released.length >= beside + 2);
+  machine.releaseFails = false;
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  await pause(150);
+  assert.deepEqual([...new Set(seen.released)], ["c1"], "never the one in use");
+  assert.equal(seen.released.length, tried + 1);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  pass(2_000);
+  await answer.settle();
+  assert.deepEqual(await booked(), { c1: 10_000, c2: 2_000 });
+  await answer.release();
+  assert.deepEqual(seen.released.slice(tried), ["c1", "c2"]);
+});
+
+test("a delete that fails to the end is asked once more as the claim ends, and by this claim never again", async (t) => {
+  const { seen, answer } = await leftOn(t, 2);
+  const tried = seen.released.length;
+  await answer.release().catch(() => undefined);
+  const ended = seen.released.length;
+  assert.ok(ended > tried, "asked at the end");
+  await pause(200);
+  assert.equal(seen.released.length, ended);
+});
+
+test("the claim's end never waits for a delete asked again of an older computer that hangs: it sends its own, and ends", async (t) => {
+  const { seen, answer, call, machine, booked } = await leftOn(t, 1);
+  assert.equal((await call(...STAT)).ok, true);
+  let give;
+  machine.releasing = new Promise((resolve) => (give = resolve));
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  machine.releasing = undefined;
+  machine.releaseFails = false;
+  assert.equal(await Promise.race([answer.release().then(() => "ended"), pause(2_000)]), "ended");
+  assert.deepEqual(seen.released.slice(tried).sort(), ["c1", "c1", "c2"]);
+  assert.equal((await booked()).c1, 10_000);
+  give(err("vendor"));
+  await pause(150);
+  assert.equal(seen.released.length, tried + 3, "and the late answer starts no other");
+});
+
+test("the claim's end never waits for a delete of its last computer that hangs: it sends its own, and ends", async (t) => {
+  const { seen, answer, machine, booked } = await leftOn(t, 1);
+  let give;
+  machine.releasing = new Promise((resolve) => (give = resolve));
+  const tried = seen.released.length;
+  await until(() => seen.released.length === tried + 1);
+  machine.releasing = undefined;
+  machine.releaseFails = false;
+  await answer.release();
+  assert.equal(seen.released.length, tried + 2);
+  assert.deepEqual(await booked(), { c1: 10_000 });
+  give(err("vendor"));
+  await pause(150);
+  assert.equal(seen.released.length, tried + 2, "and the late answer starts no other");
 });
 
 test("a connection that comes after its time is closed and never used", async (t) => {
@@ -845,6 +942,110 @@ test("a release that makes the last copy itself, the connection dead: held for t
   await assert.rejects(answer.release(), /the final sync failed \(the connection to the computer did not come back in time\)/);
   assert.ok(performance.now() - from < FINAL_SYNC_MS + 5_000);
   assert.deepEqual(seen.released, ["c1"]);
+});
+
+/** What a release's own last copy is told to, and its limits (computer-for-claim.ts releaseCopy, onCopyLost). */
+function copyLimits(limits) {
+  const told = { lost: [], held: 0 };
+  return { told, deps: { releaseCopy: { ...limits, held: (ms) => void (told.held += ms) }, onCopyLost: (...lost) => void told.lost.push(lost) } };
+}
+const textOf = (bytes) => Buffer.from(bytes).toString();
+const syncFailed = (seen) => seen.lines.filter((line) => line.includes("event=final_sync_failed"));
+
+for (const [what, hangs, billed] of [
+  ["the rest of the computer answering: its time booked to there", (method) => /^(files|tar)\./.test(method), 10_000],
+  ["nothing of the computer answering: its time booked to its last answer, as for any silent one", () => true, 0],
+]) test(`a release's own last copy that never answers, the connection alive: given up once it stood still for its limit, the computer let go, the saved folder as it was, and said; ${what}`, async (t) => {
+  const { told, deps } = copyLimits({ stillMs: 300, maxMs: 5_000 });
+  const { seen, answer, machine, disk, pass, booked, store } = await desktop(t, { deps });
+  writeFileSync(join(machine.root, "a.txt"), "first");
+  assert.equal((await answer.finalSync.copy()).ok, true);
+  writeFileSync(join(machine.root, "a.txt"), "second, longer");
+  machine.hold = (method) => (hangs(method) ? new Promise(() => {}) : undefined);
+  pass(10_000);
+  const from = performance.now();
+  await assert.rejects(answer.release(), /the final sync failed \(it did not finish in time\)/);
+  const took = performance.now() - from;
+  assert.ok(took >= 290 && took < 3_000, `${took}`);
+  assert.deepEqual(seen.released, ["c1"]);
+  assert.equal(textOf(disk.files.get(`${SYNCED}/a.txt`)), "first", "the copy saved before stays whole");
+  assert.equal(syncFailed(seen).length, 1);
+  assert.match(syncFailed(seen)[0], /level=error code=timeout deadline_ms=\d+/);
+  assert.deepEqual(told.lost.map(([lost, provider, ms]) => [lost, provider, ms >= 290]), [[{ code: "timeout", late: true }, "daytona", true]]);
+  assert.equal(told.held < 100, true, "a copy that stands still takes no more of a stop's grace");
+  const [interval] = await store.computerIntervals.forRun("run-1");
+  assert.ok(interval.endedAt !== null, "its interval ended");
+  pass(60_000);
+  await pause(50);
+  assert.deepEqual(await booked(), { c1: billed }, "nothing is booked after it went");
+});
+
+test("a release's own last copy that is slow and still moves past the time it may stand still: waited for, every file lands, nothing is said, and a stop's grace is told what it took", async (t) => {
+  const { told, deps } = copyLimits({ stillMs: 250, maxMs: 20_000 });
+  const { seen, answer, machine, disk } = await desktop(t, { deps });
+  for (let n = 0; n < 60; n++) writeFileSync(join(machine.root, `f${n}.txt`), `${n}`);
+  machine.hold = () => pause(100);
+  const from = performance.now();
+  await answer.release();
+  const took = performance.now() - from;
+  assert.ok(took > 500, `slower than it may stand still: ${took}`);
+  assert.equal([...disk.files.keys()].filter((key) => /\/f\d+\.txt$/.test(key)).length, 60);
+  assert.deepEqual([seen.released, syncFailed(seen), told.lost], [["c1"], [], []]);
+  assert.ok(told.held > 0 && told.held <= took, `${told.held}`);
+});
+
+test("a release's own last copy still moving at the most it may take: given up there, the computer let go, every file saved is whole, and said", async (t) => {
+  const { told, deps } = copyLimits({ stillMs: 400, maxMs: 900 });
+  const { seen, answer, machine, disk } = await desktop(t, { deps });
+  const body = "x".repeat(2_000);
+  for (let n = 0; n < 2_000; n++) writeFileSync(join(machine.root, `f${n}.txt`), body);
+  machine.hold = () => pause(20);
+  const from = performance.now();
+  await assert.rejects(answer.release(), /it did not finish in time/);
+  const took = performance.now() - from;
+  assert.ok(took >= 890 && took < 4_000, `${took}`);
+  assert.deepEqual([seen.released, syncFailed(seen).length, told.lost.length], [["c1"], 1, 1]);
+  assert.ok(told.held <= 500 + 1, `never more than the most less the stand-still: ${told.held}`);
+  for (const [key, bytes] of disk.files) if (/\/f\d+\.txt$/.test(key)) assert.equal(textOf(bytes), body, `${key} is whole`);
+});
+
+test("a run told of a last copy that did not land, its write never answering: the computer is let go first and the release still ends", { timeout: 20_000 }, async (t) => {
+  const { deps } = copyLimits({ stillMs: 100, maxMs: 1_000, sayMs: 100 });
+  const { seen, answer, machine } = await desktop(t, { deps: { ...deps, onCopyLost: () => new Promise(() => {}) } });
+  machine.hold = () => new Promise(() => {});
+  const release = assert.rejects(answer.release(), /it did not finish in time/);
+  await until(() => seen.released.length === 1);
+  await release;
+});
+
+test("a runner lost while its release waits on a last copy: the next claim works on the last whole copy, on one computer, and nothing the old copy reads later is saved", async (t) => {
+  const { deps } = copyLimits({ stillMs: 10_000, maxMs: 10_000 });
+  const one = await desktop(t, { deps });
+  const { seen, answer, machine, machines, disk, store, epoch, claimAt } = one;
+  writeFileSync(join(machine.root, "a.txt"), "whole");
+  assert.equal((await answer.finalSync.copy()).ok, true);
+  writeFileSync(join(machine.root, "a.txt"), "written after it");
+  let answers;
+  const held = new Promise((resolve) => (answers = resolve));
+  machine.hold = () => held;
+  const old = answer.release().then(() => "ended", () => "ended");
+  await pause(50);
+  assert.deepEqual(seen.released, [], "the old release still waits");
+  // Its lease ran out: another runner claims the run.
+  one.pass(4_000_000);
+  const taken = await store.claim("run-1", "runner-2", { leaseMs: 3_600_000 });
+  assert.equal(taken.epoch, epoch + 1);
+  const next = await claimAt(taken.epoch, { compute: undefined });
+  const id = seen.created.at(-1);
+  assert.deepEqual(readdirSync(machines.get(id).root).includes("a.txt"), true);
+  assert.equal(textOf(disk.files.get(`${SYNCED}/a.txt`)), "whole");
+  answers();
+  await old;
+  assert.equal(textOf(disk.files.get(`${SYNCED}/a.txt`)), "whole", "a later claim holds the run, so the old copy's write is refused");
+  assert.deepEqual([seen.created.length, new Set(seen.released).has(id)], [id === "c1" ? 1 : 2, false], `${JSON.stringify([seen.created, seen.released])}`);
+  if (id !== "c1") assert.ok(seen.released.includes("c1"), "the old computer is gone");
+  await next.release();
+  assert.ok(seen.released.includes(id));
 });
 
 /** A claim that lets go of its computer and keeps it: `leave` for this runner's next claim, `park` for the run's resume. */

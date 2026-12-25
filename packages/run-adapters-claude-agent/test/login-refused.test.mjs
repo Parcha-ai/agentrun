@@ -64,6 +64,7 @@ async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attac
   const booked = [];
   const admitted = [];
   const events = [];
+  const lost = [];
   let ran = 0;
   const stop = new AbortController();
   const spec = { key: 'step:refused', label: 'refused', system: ['Answer.'], context: 'fresh', tools: [{ name: 'act', description: 'Acts once.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: `acted ${(ran += 1)}` }) }] };
@@ -80,12 +81,12 @@ async function session(t, { tokens = [A, B], answer, acts = 1, login = {}, attac
   });
   const store = memorySessionStore();
   const opened = await adapter.open(spec, {
-    store, writer: await store.open(spec.key), signal: stop.signal, onEvent: (event) => events.push(event),
+    store, writer: await store.open(spec.key), signal: stop.signal, onEvent: (event) => events.push(event), answerLost: (callId) => lost.push(callId),
     models: { beforeRequest: async () => { admitted.push(1); return admitted.length; }, afterRequest: async (usage, _ticket, ended) => void booked.push({ ...usage, end: ended.end }) },
   });
   t.after(() => opened.close().catch(() => {}));
   const answered = () => model.messages().filter((request) => request.status === 200);
-  return { opened, stop, refused, handed, booked, admitted, events, asked, answered, model, ran: () => ran, said: () => events.filter((e) => e.type === 'text').map((e) => e.delta).join('') };
+  return { opened, stop, refused, handed, booked, admitted, events, lost, asked, answered, model, ran: () => ran, said: () => events.filter((e) => e.type === 'text').map((e) => e.delta).join('') };
 }
 
 /** Every answer the model gave is booked once, at its own tokens, and every admission is closed. */
@@ -114,6 +115,7 @@ test('a token refused after a tool call: the call is not run again, its result a
   assert.deepEqual(await s.opened.turnEnd(), { status: 'completed' });
   assert.deepEqual([s.refused, s.handed], [[A], [A, B]]);
   assert.equal(s.ran(), 2, 'each call ran once');
+  assert.deepEqual(s.lost, [undefined], 'the host is told the answers so far may be lost');
   assert.equal(s.said(), 'Step 1.Step 2.all done');
   const resumed = s.answered()[1];
   assert.match(JSON.stringify(resumed.messages), /Step 1\..*acted 1/, 'the new CLI has the turn so far');

@@ -778,15 +778,15 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
     attach: standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {} });
 }
 
-/** Why an API-only server runs no OpenCode: each session's OpenCode installs its plugin package from npm when it starts,
- *  and that install's dependencies are not locked, so it would fetch code at run time that no pin holds. */
-export const OPENCODE_FETCHES = "OpenCode is off on an API-only server (AGENTRUN_API_ONLY): it installs its plugin package from npm each time it starts, with no lock for that package's dependencies, and this server fetches nothing at run time. Choose another harness for this agent.";
+/** What an API-only server says of OpenCode, which it does not offer. OpenCode tries to install its plugin package from npm
+ *  at each start; harness-opencode keeps that install offline, which alone does not open it here. */
+export const OPENCODE_OFF = "OpenCode is off on an API-only server (AGENTRUN_API_ONLY): it is not among the harnesses such a server offers. Choose another harness for this agent.";
 
 /** opencode's adapter, from `load` (this server's own, src/harness-opencode; a test gives its own). Its model goes where
  *  its wire's do (providerFor): serve's gateway (AGENT_MODEL_BASE_URL), OpenAI or OpenRouter, on the Responses API,
  *  through the adapter's proxy. */
 export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("./harness-opencode/index.js")> = () => import("./harness-opencode/index.js"), npx = startedByNpx()): Promise<AgentAdapter> {
-  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new Error(OPENCODE_FETCHES);
+  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new Error(OPENCODE_OFF);
   const opencode = await load();
   const standIn = env[OPENCODE_STANDIN_ENV] ? (JSON.parse(env[OPENCODE_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
   if (!standIn) {

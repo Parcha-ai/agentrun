@@ -18,7 +18,7 @@ import { abortedOutcome, createSessionController, openDrive, Restart, SessionHal
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
-import { markParked } from "./scripts.js";
+import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
@@ -127,6 +127,8 @@ export interface CodexAdapterOptions {
   idleClock?: SilenceClock;
   /** How long Codex may go quiet in an open turn with nothing out before the turn fails. Default CODEX_IDLE_MS (10 min). */
   idleMs?: number;
+  /** How long a sub-agent may take to begin work it was given, once the main thread rests. Default BEGIN_MS (30 s). */
+  beginMs?: number;
   /** The Codex binary to run, as the host installed it (its path, and its platform package's version): checked against
    *  the pins as one found here is. Default: found beside this package (findCodex). */
   binary?: { path: string; packageVersion?: string };
@@ -289,6 +291,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     // Codex runs a session's scripts in its own code mode only on a model its catalog marks code-mode only (catalog.ts
     // codexRunsCodeMode): on any other its model has no code mode, and the host offers its codemode instead.
     ownCodemode: (spec) => codexRunsCodeMode(modelFor(spec)),
+    answersScript: (callId) => NESTED_CALL.test(callId),
     check(spec) {
       const problems: string[] = [];
       if (spec.context === "fork") problems.push("Codex sessions cannot fork another session's transcript; declare context: \"fresh\"");
@@ -387,6 +390,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.idleClock ? { idleClock: options.idleClock } : {}),
         ...(options.idleMs ? { idleMs: options.idleMs } : {}),
+        ...(options.beginMs ? { beginMs: options.beginMs } : {}),
         ...(options.standIn ? { test: { command: options.standIn.command, args: options.standIn.args ?? [] } } : {}),
         machine: {
           ...(options.standIn?.env ? { env: options.standIn.env } : {}),
@@ -469,6 +473,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               // the dead drive) halts the new one before it runs, and a rebuild that fails fails the turn.
               else if (error instanceof Restart && attempt < APP_SERVER_RESTARTS) {
                 const seen = session.haltEpoch;
+                io.answerLost?.();
                 try {
                   drive = await open(attempt + 1);
                 } catch (rebuild) {

@@ -42,6 +42,89 @@ function lastParts(events: readonly SyncEvent[]): Map<string, { readonly part: T
 
 const ended = (part: ToolPart) => part.state.status === "completed" || part.state.status === "error";
 
+/** One of the session's messages, as OpenCode lists it: its info and its parts. */
+type Message = { readonly id: string; readonly info: Record<string, unknown>; readonly parts: readonly Record<string, unknown>[] };
+
+const messagesOf = (listed: readonly unknown[]): Message[] =>
+  listed.filter(isPlain).flatMap((m) => (isPlain(m.info) && typeof m.info.id === "string" ? [{ id: m.info.id, info: m.info, parts: Array.isArray(m.parts) ? m.parts.filter(isPlain) : [] }] : []));
+
+/** The session's messages as its events tell them, in the order they were first seen. */
+function toldBy(events: readonly SyncEvent[]): Message[] {
+  const infos = new Map<string, Record<string, unknown>>();
+  const parts = new Map<string, Map<unknown, Record<string, unknown>>>();
+  for (const event of events) {
+    const { info, part } = event.data;
+    if (event.type === MESSAGE && isPlain(info) && typeof info.id === "string") infos.set(info.id, info);
+    if (event.type === PART && isPlain(part) && typeof part.messageID === "string") {
+      if (!parts.has(part.messageID)) parts.set(part.messageID, new Map());
+      parts.get(part.messageID)!.set(part.id, part);
+    }
+  }
+  return [...infos].map(([id, info]) => ({ id, info, parts: [...(parts.get(id)?.values() ?? [])] }));
+}
+
+const asksForSummary = ({ info, parts }: Message) => info.role === "user" && parts.some((part) => part.type === "compaction");
+
+/** Whether the user message at `at` is OpenCode's own, around a summary: its request for one, its word to go on after it,
+ *  or its copy of the person's question when that question was what outgrew the window (it follows the summary directly). */
+export function ownMessage(messages: readonly { readonly info?: unknown; readonly parts?: unknown }[], at: number): boolean {
+  const parts = messages[at]?.parts;
+  const before = messages[at - 1]?.info;
+  return (isPlain(before) && before.summary === true)
+    || (Array.isArray(parts) && parts.length > 0 && parts.every((part) => isPlain(part) && (part.type === "compaction" || part.synthetic === true)));
+}
+
+/** Whether a summary came whole: it finished, with text, before the model's output limit and without an error. */
+const whole = ({ info, parts }: Message): boolean =>
+  typeof info.finish === "string" && info.finish !== "length" && !info.error && parts.some((part) => part.type === "text" && typeof part.text === "string" && part.text.trim() !== "");
+
+/** Whether OpenCode was ever asked to summarise this conversation. */
+export const askedForSummary = (events: readonly SyncEvent[]): boolean =>
+  events.some((event) => event.type === PART && isPlain(event.data.part) && event.data.part.type === "compaction");
+
+/** The most summaries of a turn paid for because a request was refused for length. Past them the provider takes less than
+ *  the window the session runs at, or one result does not fit, and OpenCode would sum up again and again. */
+const SUMMARIES_FOR_LENGTH = 2;
+
+/** Why the turn of the prompt `promptID` ends before OpenCode's next request: `answered`, the info of the answer that ended
+ *  it, which a summary is now asked for over; `unwritten`, a summary that finished cut or empty, which OpenCode would go on
+ *  from as if it held the conversation; or `refused`, how many summaries this turn has already had because a request was
+ *  refused for length. Undefined while the model may go on. */
+export function stopAtSummary(events: readonly SyncEvent[], promptID: string): { answered: Record<string, unknown> } | { unwritten: "cut" | "empty" } | { refused: number } | undefined {
+  if (!askedForSummary(events)) return undefined;
+  const messages = toldBy(events);
+  const prompt = messages.findIndex(({ id }) => id === promptID);
+  const requests = prompt < 0 ? [] : messages.flatMap((message, at) => (at > prompt && asksForSummary(message) ? [at] : []));
+  const at = requests.at(-1);
+  if (at === undefined) return undefined;
+  const written = messages.slice(at + 1).find(({ info }) => info.summary === true && typeof info.finish === "string");
+  if (written) return whole(written) || written.info.error ? undefined : { unwritten: written.info.finish === "length" ? "cut" : "empty" };
+  const last = messages[at - 1]!.info;
+  if (last.role === "assistant" && last.summary !== true && !last.error && typeof last.finish === "string" && last.finish !== "tool-calls") return { answered: last };
+  const forLength = (request: number) => messages[request]!.parts.some((part) => part.type === "compaction" && part.overflow === true);
+  const refused = requests.filter(forLength).length - 1;
+  return forLength(at) && refused >= SUMMARIES_FOR_LENGTH ? { refused } : undefined;
+}
+
+/** The messages of each summary that was asked for and never came whole (it failed, was stopped, came cut or empty, or its
+ *  process ended), OpenCode's word to go on after it included, newest first. OpenCode starts the conversation at the
+ *  newest request for a summary, whether or not one was written, so with these left in place the model loses everything
+ *  before them. */
+export function unfinishedSummaries(listed: readonly unknown[]): string[] {
+  const messages = messagesOf(listed);
+  return messages
+    .flatMap((request, at) => {
+      if (!asksForSummary(request)) return [];
+      const written = messages.filter(({ info }) => info.role === "assistant" && info.summary === true && info.parentID === request.id);
+      if (written.some(whole)) return [];
+      const after = messages.findIndex(({ info }, i) => i > at && info.role === "user");
+      const next = after > 0 && !asksForSummary(messages[after]!) && ownMessage(messages, after) ? messages[after] : undefined;
+      const goOn = next ? messages.filter(({ id, info }) => id === next.id || info.parentID === next.id) : [];
+      return [request, ...written, ...goOn].map(({ id }) => id);
+    })
+    .reverse();
+}
+
 /** The calls OpenCode started and never ended, in the order it started them. */
 export function danglingCalls(events: readonly SyncEvent[]): DanglingCall[] {
   return [...lastParts(events).values()]

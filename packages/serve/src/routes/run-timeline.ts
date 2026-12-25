@@ -17,6 +17,10 @@ import type { ReadSources } from "./run-read.js";
 
 export const MAX_WAIT_MS = 25_000;
 export const PAGE_ROWS = 500;
+/** How long the event stream waits for its first page before it opens without it. A client or a proxy gives up on a
+ *  stream whose head does not come (30 s and more), so one still being made is waited for with keepalives instead. In an
+ *  object, so a test sets less. */
+export const streamOpens = { ms: 10_000 };
 
 function integerParam(value: string | null, name: string, max: number): number {
   if (value === null) return 0;
@@ -82,9 +86,20 @@ export function runTimelineRoute({
     const last = req.headers["last-event-id"];
     if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");
     let cursor = last !== undefined ? Number(last) : after;
-    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
-    const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+    let beat: NodeJS.Timeout | undefined;
     const controller = abortOnClose(res);
+    const open = () => {
+      if (beat || controller.signal.aborted) return;
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
+      beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+    };
+    // The stream opens with its first page made, so a run that can't be read now is answered its refusal (503) and not an
+    // empty stream; or, that page slow, before it (streamOpens). A page refused after that ends the stream, and the client
+    // reads on from its last event.
+    const slow = setTimeout(() => {
+      open();
+      if (beat) res.write(": keepalive\n\n");
+    }, streamOpens.ms);
     const { signal } = controller;
     const wake = timelineWake(store, runId, signal);
     try {
@@ -92,6 +107,7 @@ export function runTimelineRoute({
       for (let first = true; !signal.aborted; first = false) {
         const page = await timelines.page(store, runId, cursor, 0, limit, calls);
         if (signal.aborted) break;
+        open();
         if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
         cursor = page.next_after;
         if (page.final && !page.has_more) {
@@ -102,9 +118,12 @@ export function runTimelineRoute({
         if (!page.final) seen = await wake.wait(seen);
       }
     } finally {
+      const gone = signal.aborted;
+      clearTimeout(slow);
       clearInterval(beat);
       controller.abort();
-      res.end();
+      // Never opened: its refusal is answered by the caller.
+      if (beat || gone) res.end();
     }
   }
 

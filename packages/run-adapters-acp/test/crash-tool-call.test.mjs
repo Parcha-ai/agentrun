@@ -5,14 +5,15 @@
 import assert from 'node:assert/strict';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { STATE_BUDGET } from '../dist/state.js';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, toolEffects, until } from './helpers.mjs';
 
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
 
-for (const load of [true, false]) {
-  test(`a crash between tool_call and its tool_call_update reports the call once (${load ? 'with' : 'without'} session/load)`, async (t) => {
+for (const [how, load, grown] of [['with session/load', true], ['without session/load', false], ['its state given up at the turn before, by an agent that answers any load', true, { grow: { bytes: STATE_BUDGET }, loadUnknown: true }]]) {
+  test(`a crash between tool_call and its tool_call_update reports the call once (${how})`, async (t) => {
     const store = memorySessionStore();
-    const recipe = fakeRecipe(scratch(), { script: [{ call: 'effect' }, { sayLastResult: true }], load, http: load });
+    const recipe = fakeRecipe(scratch(), { script: [...(grown ? [{ say: 'one' }] : []), { call: 'effect' }, { sayLastResult: true }], load, http: load, ...grown });
     let ran = 0;
     let started = false;
     // The effect starts, and the runner dies before it answers: its process holds the turn, then is gone.
@@ -22,6 +23,10 @@ for (const load of [true, false]) {
       return new Promise(() => {});
     });
     const first = await openSession(t, recipe, { store, tools: [hung] });
+    if (grown) {
+      await first.session.send('first');
+      assert.equal((await first.session.turnEnd()).status, 'completed');
+    }
     await first.session.send('go');
     await until(() => started, 'the effect to start');
     const announced = fakeEvents(recipe).filter((e) => e.type === 'mcp');
@@ -37,12 +42,12 @@ for (const load of [true, false]) {
     assert.equal(end.status, 'completed', end.error);
     assert.equal(ran, 1, 'the effect ran once, never again after the crash');
     const starts = [...first.events, ...second.events].filter((e) => e.type === 'tool_start');
-    assert.deepEqual(starts.map((e) => e.callId), ['call_0'], 'the call is reported once, under its own id');
+    assert.deepEqual(starts.map((e) => e.callId), [grown ? 'call_1' : 'call_0'], 'the call is reported once, under its own id');
     assert.equal(second.events.some((e) => e.type === 'tool_end'), false, 'no result is made up for it');
     assert.equal((await toolEffects(store, 'effect')).length, 1, 'one intent');
     const said = second.events.filter((e) => e.type === 'text').map((e) => e.delta).join('');
     assert.match(said, /interrupted|may have taken effect/i, `the agent read that the call was cut: ${said}`);
     const prompts = fakeEvents(recipe).filter((e) => e.type === 'prompt');
-    assert.match(prompts.at(-1).text.join('\n'), /\[Recovery\][\s\S]*call call_0:/, 'the recovery note names the call');
+    assert.match(prompts.at(-1).text.join('\n'), /\[Recovery\][\s\S]*call call_[01]:/, 'the recovery note names the call');
   });
 }

@@ -27,6 +27,7 @@ import { HOSTED_SEARCH_ALLOWANCE_TOKENS } from "../../hosted-search.js";
 import { sessionProvider, sessionRequestOutcome, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
 import { type CallStatus, KINDS } from "../journal-kinds.js";
 import { CALL_REFUSED } from "../../timeline/index.js";
+import { ENDS_READ, withoutEndsRead } from "../loop/background-ended.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
 import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
@@ -874,7 +875,7 @@ export async function boundPiResult<R extends { readonly output?: readonly { rea
   const { text, truncated } = boundTo(whole, await maxOf(contextWindow, claim), { error: Boolean(result.isError) });
   claim?.turn.settle(claim.callId, text.length);
   if (!truncated) return undefined;
-  return { ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] } as unknown as R;
+  return withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) as unknown as R;
 }
 
 /** The most characters a result reaches a model of `contextWindow` with: the window's share (resultMaxChars), and, for a
@@ -974,7 +975,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
       // A nesting tool that ended at a refused nested call (a script stopped there) carries the refusal mark, as the
       // nested call's result does (refusalWords): its rows read refused, never as a call that ran and failed.
-      const details = { ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
+      const details = { ...(answer.endsRead && !truncated && !api.callId.includes("/") ? { [ENDS_READ]: answer.endsRead } : {}), ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
       return { output: [{ type: "text" as const, text }, ...images], ...(answer.isError ? { isError: true } : {}), ...(Object.keys(details).length ? { details } : {}) } as never;
     },
   });

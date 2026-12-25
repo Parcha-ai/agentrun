@@ -9,7 +9,7 @@
 // servedTriggerRow): its name read by its id from the store at each read, never one the run's launch froze, cut as the
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
-import { CALL_RESULT_CHARS, scrubUrls, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { originOf } from "./timeline/origin.js";
 import { bookingEntries, type TimelineBookings } from "./in-flight.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
@@ -18,7 +18,7 @@ import { currentLearning, holdsForOk, type ItemStatus, type Learning, secretsSho
 import { withDroppedWork, withLearning } from "./learning-run.js";
 import { droppedWorkOf, learningChildrenOf } from "./learning-work.js";
 import { runLearningEnd } from "./store-reads/learning.js";
-import { redactedCall } from "./key-refusal.js";
+import { RowCutUnserved } from "./row-cut-pool.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
@@ -27,7 +27,7 @@ import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
-import { rowCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
+import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
 import { FINAL_STATES, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
@@ -44,10 +44,33 @@ export type ServedTimelineDeps = {
   readonly costWords?: boolean;
 };
 
+/** The last read of each run's rows asked of a store's readers and not over yet, by run (inTurn). */
+const reading = new WeakMap<Store, Map<string, { readonly read: Promise<unknown>; readonly calls: boolean }>>();
+/** `read` made once the read of run `runId`'s rows asked before it is over, so one read of a run at a time holds its
+ *  journal and its render, however many are asked. It begins after the one before it ended, so its rows are as new as its
+ *  own call. One the worker refused (RowCutUnserved) refuses those waiting too: each would wait as long for the same cut. But a
+ *  read of the rows alone is made after a refused one of each call whole (`calls`): it cuts less, and may need none of
+ *  what was refused. */
+function inTurn<T>(store: Store, runId: string, calls: boolean, read: () => Promise<T>): Promise<T> {
+  const of = store.origin ?? store;
+  let runs = reading.get(of);
+  if (!runs) reading.set(of, (runs = new Map()));
+  const before = runs.get(runId);
+  const mine = before ? before.read.then(read, (error: unknown) => { if (error instanceof RowCutUnserved && (calls || !before.calls)) throw error; return read(); }) : read();
+  runs.set(runId, { read: mine, calls });
+  const over = () => void (runs.get(runId)?.read === mine && runs.delete(runId));
+  mine.then(over, over);
+  return mine;
+}
+
 /** Run `runId`'s Timeline rows as served: cut by its one cut set, its decision rows among them, its error rows in the
  *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
  *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
-export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
+export function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
+  return inTurn(store, runId, calls, () => timelineRowsNow(deps, store, runId, context, calls, bookings));
+}
+
+async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls: boolean, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // The snapshot makes the reads alone (timelineReadsAhead) and commits; the rows render after it, over the reads it kept
@@ -60,8 +83,8 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
   const read = await underCut(() => runCutValues(deps, store, runId), async (cut) => {
     if (cut === "unreadable") return undefined;
     const { values } = cut;
-    // Each text cut once per held value set (rowCutsOnce): a reader that follows the run cuts only what an earlier read had not.
-    const { redact, holds, held } = rowCutsOnce(store, runId, cut, since);
+    // Each text cut once per held value set (callCutsOnce): a reader that follows the run cuts only what an earlier read had not.
+    const { redact, holds, held, calls: wholeCalls } = callCutsOnce(store, runId, cut, since);
     return { values, redact, ...(await outsideSnapshot(store, (snapshot) => timelineReadsAhead(snapshot, runId, context, !!bookings), async (snapshot) => {
       // The rows a person reads: each call that waited for approval in order (held, your approval, what came of it), its
       // arguments and the person's notes through the cut (run-view.ts withApprovalRows), as main's served Timeline read them.
@@ -86,7 +109,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
-      const options = { redact, holds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: { result: CALL_RESULT_CHARS, redact: (text: string) => redactedCall(text, values, CALL_RESULT_CHARS, scrubUrls), input: (text: string, shown: number) => redactedCall(text, values, shown), held } } : {}) };
+      const options = { redact, holds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).

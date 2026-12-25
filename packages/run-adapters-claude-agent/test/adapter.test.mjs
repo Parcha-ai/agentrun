@@ -1038,3 +1038,42 @@ for (const [name, covers, more] of [
   assert.ok(['Write five files.', more ?? ''].every((words) => seen[0]?.includes(words)), 'setup: recovery 2 carried what was unread');
   assert.equal(seen.at(-1), 'and now?', `the next message is its own: ${JSON.stringify(seen)}`);
 });
+
+/** A first-process session of `script` over a `lookup` tool: its events, with each `answerLost` the adapter says in them. */
+async function lostAnswers(t, script, call = async () => ({ text: 'found' })) {
+  const { adapter } = await claude(t, { script });
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call };
+  const spec = { key: 'step:lost', label: 'task', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const events = [];
+  const session = await adapter.open(spec, {
+    store, writer: await store.open(spec.key), signal: new AbortController().signal, models: { beforeRequest: async () => {}, afterRequest: async () => {} },
+    onEvent: (event) => events.push(event), answerLost: (callId) => events.push({ type: 'answer_lost', callId }),
+  });
+  t.after(() => session.close());
+  await session.send('Look it up.');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  return events.filter((e) => e.type === 'answer_lost' || e.type === 'tool_start' || e.type === 'tool_end');
+}
+
+test('a CLI that dies mid-turn: the host is told every answer so far may be lost, before the resumed turn calls anything', async (t) => {
+  let n = 0;
+  const events = await lostAnswers(t, ['exit-during lookup {}', 'call lookup {}'], async () => ({ text: `found ${(n += 1)}` }));
+  const lost = events.findIndex((e) => e.type === 'answer_lost');
+  assert.equal(events.filter((e) => e.type === 'answer_lost').length, 1, JSON.stringify(events));
+  assert.equal(events[lost].callId, undefined);
+  assert.ok(events.slice(lost + 1).some((e) => e.type === 'tool_start'), `the resumed turn's call comes after: ${JSON.stringify(events)}`);
+});
+
+test('a call the CLI cancels runs on and ends as it would, and the host is told its answer did not reach the model', async (t) => {
+  let aborted;
+  const events = await lostAnswers(t, ['cancel-during lookup {}'], async (_args, { signal }) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    aborted = signal.aborted;
+    return { text: 'found' };
+  });
+  assert.equal(aborted, false, 'the cancel does not abort the tool');
+  const end = events.find((e) => e.type === 'tool_end');
+  assert.deepEqual([end.isError, end.result], [false, 'found']);
+  assert.deepEqual(events.filter((e) => e.type === 'answer_lost').map((e) => e.callId), [end.callId]);
+});

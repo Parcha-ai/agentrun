@@ -51,7 +51,6 @@ if (process.env.AGENTRUN_SECRETS_FD !== undefined) {
 }
 const forms = ["not-a-secret-canary", ...CANARY_FORMS];
 const environ = Object.keys(process.env).filter((name) => forms.some((form) => process.env[name].includes(form)));
-appendFileSync(process.env.STUB_LOG, JSON.stringify({ role, args, pipe, secrets, argv: process.argv, environ }) + "\n");
 if (process.env.STUB_STAY && role === "server") {
   const port = Number(args[args.indexOf("--port") + 1]);
   const server = createServer((req, res) => res.writeHead(req.url === "/v2/health" ? 200 : 404).end()).listen(port, "127.0.0.1");
@@ -60,6 +59,8 @@ if (process.env.STUB_STAY && role === "server") {
   const keep = setInterval(() => {}, 1000);
   process.on("SIGTERM", () => (clearInterval(keep), process.exit(0)));
 }
+// Last: the test sends SIGTERM once it reads this line, and a stand-in with no handler yet would die of it.
+appendFileSync(process.env.STUB_LOG, JSON.stringify({ role, args, pipe, secrets, argv: process.argv, environ }) + "\n");
 `;
 
 /** A stand-in for `real`: writes NAME, each descriptor from 3 to 9 it holds and each pipe or FIFO on its stdio

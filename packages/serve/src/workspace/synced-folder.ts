@@ -26,6 +26,7 @@
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
 import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
@@ -520,6 +521,41 @@ export const FINAL_SYNC_MS = 15_000;
  *  and a stop's grace, grow by what is used past FINAL_SYNC_MS and by no more; a runner's close cuts it at its own window
  *  as before. */
 export const FINAL_SYNC_MAX_MS = 45_000;
+/** How often a last copy waited on is read for having moved. */
+export const MOVED_EVERY_MS = 1_000;
+
+/** How long a release waits for the last copy it makes itself: `stillMs` standing still, `maxMs` in all. `held` is told
+ *  what it takes past `stillMs` while it still moves, as it takes it (LoopDeps.releaseHeld: a stop's grace grows by it).
+ *  `sayMs`: how long the release then waits, its computer gone, for CopyLost to be told (default COPY_SAY_MS). */
+export type ReleaseCopyBounds = { readonly stillMs?: number; readonly maxMs?: number; readonly sayMs?: number; readonly held?: (ms: number) => void };
+export const COPY_SAY_MS = 5_000;
+
+/** `copy`, the last one, waited for by the release that made it (no hook made one before the run's end or park), on the
+ *  hook's own bounds: given up once it stood still for FINAL_SYNC_MS, and at FINAL_SYNC_MAX_MS whatever it does, so a
+ *  computer is never held without a limit. `moves` reads another number each time the copy got further (HeldFolder.moves);
+ *  `cut`: whether the computer's connection is cut now, for the words alone. A copy given up is left: the computer goes,
+ *  so its reads fail, and a file on its way in pieces is never put (archil.ts putStream). `lateMs`: how long one given up
+ *  had. */
+export async function releaseCopy(copy: Promise<Result<void>>, moves: () => number, cut?: () => boolean, { stillMs = FINAL_SYNC_MS, maxMs = FINAL_SYNC_MAX_MS, held }: ReleaseCopyBounds = {}): Promise<{ readonly synced: Result<void>; readonly lateMs?: number }> {
+  const began = performance.now();
+  let seen = moves();
+  let movedAt = 0;
+  let told = 0;
+  for (;;) {
+    const waited = performance.now() - began;
+    const now = moves();
+    const past = Math.min(waited, maxMs) - stillMs - told;
+    if (past > 0) {
+      told += past;
+      held?.(past);
+    }
+    if (now !== seen) [seen, movedAt] = [now, waited];
+    const left = Math.min(movedAt + stillMs, maxMs) - waited;
+    if (left <= 0) return { synced: fail("timeout", cut?.() ? "the connection to the computer did not come back in time" : "it did not finish in time"), lateMs: Math.round(waited) };
+    const synced = await within(copy, [], Math.max(1, Math.ceil(Math.min(MOVED_EVERY_MS, left))));
+    if (synced !== undefined) return { synced };
+  }
+}
 
 /** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words. */
 export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
@@ -528,6 +564,10 @@ export const finalSyncFailedLine = (lost: { readonly run: string; readonly provi
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
  *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. */
 export type LostCopy = { readonly code: string; readonly late?: true };
+
+/** Told of a last copy a release made itself that did not land, with its computer's provider and how long it had: a caller
+ *  that makes no last copy of its own and still holds the claim says it on the run. */
+export type CopyLost = (lost: LostCopy, provider: string, deadlineMs: number) => void | Promise<void>;
 
 /** A copy that had not answered in time. */
 export const LATE: LostCopy = { code: "timeout", late: true };

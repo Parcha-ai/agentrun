@@ -7,12 +7,14 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
-import { heldNumber, redacted, redactedAnswer, redactionWindow, withheldWhole } from "../key-refusal.js";
+import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
+import { rowCut, type RowCutAsk } from "../row-cut.js";
+import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
@@ -335,8 +337,8 @@ export async function runTimeline(store: Store, runId: string, context: Context,
       // Read here, once a render, so the rows kept carry them: what they're read from (the journal, its meters and its end)
       // and the cut their model goes through are the memo's key, and a read that takes kept rows reads no job again.
       const jobs = mediaJobsOf(shown);
-      const made = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
-      return withMediaJobs(made, shown, jobs, asked.redact);
+      const said = withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs)))));
+      return cutsSettled(asked, async (cut) => withMediaJobs(feedbackMarked(await timelineOfYielding(said, cut), entries), shown, jobs, cut.redact));
     };
     if (!slot || at === undefined) return make();
     // Join only work eligible for the same memo entry, including the purge generation. Later passes
@@ -576,11 +578,19 @@ async function datedRows(store: Store, runId: string, rows: TimelineEvent[]): Pr
 }
 
 /** How a reader serves an answer whole: its redactor over the whole text (key-refusal.ts redactedAnswer with the run's
- *  values), and a key for those values (their digest), so an answer is read once per held value set. */
-export type WholeAnswer = { readonly serve: (text: string) => string; readonly key: string };
-/** The WholeAnswer of a run whose served words are cut of `values` (run-cut.ts runCutValues). */
-export const wholeAnswerFor = (values: readonly string[]): WholeAnswer => ({
+ *  values), the same made off the event loop when the answer is long, and a key for those values (their digest), so an
+ *  answer is read once per held value set. */
+export type WholeAnswer = { readonly serve: (text: string) => string; readonly serveLong?: (text: string) => Promise<string>; readonly key: string };
+/** The WholeAnswer of a run whose served words are cut of `values` (run-cut.ts runCutValues); made on this thread alone
+ *  when the run is `withheld`, whose view is served whatever the worker does. */
+export const wholeAnswerFor = (values: readonly string[], withheld = false): WholeAnswer => ({
   serve: (text) => redactedAnswer(text, values),
+  ...(withheld ? {} : { serveLong: async (text: string) => {
+    if (text.length <= ROW_CUT_INLINE_CHARS) return redactedAnswer(text, values);
+    let served = "[redacted]";
+    await cutRowsOffLoop([{ how: "answer", text }], values, (_, cut) => { served = cut as string; });
+    return served;
+  } }),
   key: createHash("sha256").update(JSON.stringify([...values].sort())).digest("hex"),
 });
 
@@ -687,75 +697,195 @@ export type RowCut = { readonly values: readonly string[]; readonly censusDigest
  *  under its `cut` (run-cut.ts runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
  *  census mode (cutsKept), what was cut kept only while no run's text was forgotten since `since` (servedSince, taken
  *  before the read began). */
-export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean; held: (value: number | bigint) => boolean } {
-  const origin = store.origin;
-  const values = cut === "unreadable" ? [] : cut.values;
-  const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
-  const set = `${runId}\0${createHash("sha256").update(JSON.stringify([mode, values])).digest("hex")}`;
-  const once = <T extends string | boolean>(how: string, text: string, cut: () => T): T => {
-    const slot = `${how}\0${createHash("sha256").update(text, "utf16le").digest("base64")}`;
-    const held = cutsKept.get(origin);
-    const heldSet = held?.sets.get(set);
-    const kept = heldSet?.texts.get(slot);
-    if (kept !== undefined) {
-      // Read again: the most recently used, its set and itself.
-      held!.sets.delete(set);
-      held!.sets.set(set, heldSet!);
-      heldSet!.texts.delete(slot);
-      heldSet!.texts.set(slot, kept);
-      return kept as T;
-    }
-    const made = cut();
-    const cost = cutCost(slot, made);
-    // A set not kept yet costs its own entry too (setCost).
-    const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set);
-    if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return made;
-    const keep = cutCopy(made);
-    let cuts = cutsKept.get(origin);
-    if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
-    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: opened };
-    cuts.sets.delete(set);
-    cuts.sets.set(set, texts);
-    texts.texts.set(slot, keep);
-    texts.bytes += cost;
-    cuts.bytes += cost + opened;
-    // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
-    // and a set left empty with them, its own entry's cost given back.
-    for (const [oldSet, old] of cuts.sets) {
-      if (cuts.bytes <= cutBudget.bytes) break;
-      for (const [oldSlot, oldMade] of old.texts) {
-        if (cuts.bytes <= cutBudget.bytes) break;
-        const freed = cutCost(oldSlot, oldMade);
-        old.texts.delete(oldSlot);
-        old.bytes -= freed;
-        cuts.bytes -= freed;
-      }
-      if (old.texts.size === 0) {
-        cuts.sets.delete(oldSet);
-        cuts.bytes -= old.bytes;
-      }
-    }
-    return made;
-  };
+export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): Pick<Cutters, "redact" | "holds" | "held"> {
+  const { redact, holds, held } = cuttersOnce(store, runId, cut, since);
+  return { redact, holds, held };
+}
+
+/** rowCutsOnce, with `calls` beside them for a read that shows each call whole (TimelineOptions.calls): its output and
+ *  each string of its arguments, to CALL_RESULT_CHARS, cut once per cut and length left too, so a reader that follows a
+ *  run's calls cuts only what an earlier read had not. */
+export function callCutsOnce(store: Store, runId: string, cut: RowCut, since: number): Cutters {
+  return cuttersOnce(store, runId, cut, since);
+}
+
+/** A run's redactors as TimelineOptions takes them. */
+type Cutters = Required<Pick<TimelineOptions, "redact" | "holds" | "held" | "calls">>;
+
+/** The cutters whose every text is answered by `cutOf`. */
+function cuttersOf(values: readonly string[], cutOf: (ask: RowCutAsk) => string | boolean): Cutters {
   // One extra unit distinguishes a complete text from a longer one that redacted clips at the same window.
   // Only the preview has this bound. A held value anywhere in the text can change holds.
   const preview = redactionWindow(values) + 1;
-  const cutters = {
-    redact: (text: string) => once("redact", text.slice(0, preview), () => redacted(text, values)),
-    holds: (text: string) => once("holds", text, () => withheldWhole(text, values)),
-    held: (value: number | bigint) => heldNumber(value, values),
+  const held = (value: number | bigint) => heldNumber(value, values);
+  return {
+    redact: (text) => cutOf({ how: "redact", text: text.slice(0, preview) }) as string,
+    holds: (text) => cutOf({ how: "holds", text }) as boolean,
+    held,
+    calls: {
+      result: CALL_RESULT_CHARS,
+      redact: (text) => cutOf({ how: "call", text, shown: CALL_RESULT_CHARS }) as string,
+      input: (text, shown) => cutOf({ how: "input", text, shown }) as string,
+      held,
+    },
   };
-  // Each names the set it cuts by (cutOfRedactor), so a render by these three alone is kept under that set (rendersKept).
-  const named = { set, since };
-  cutOfRedactor.set(cutters.redact, named);
-  cutOfRedactor.set(cutters.holds, named);
-  cutOfRedactor.set(cutters.held, named);
+}
+
+function cuttersOnce(store: Store, runId: string, cut: RowCut, since: number): Cutters {
+  const values = cut === "unreadable" ? [] : cut.values;
+  const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
+  const set = `${runId}\0${createHash("sha256").update(JSON.stringify([mode, values])).digest("hex")}`;
+  const cutters = cuttersOf(values, (ask) => {
+    const slot = slotOf(ask);
+    const kept = cutKept(store.origin, set, slot);
+    if (kept !== undefined) return kept;
+    const made = rowCut(ask, values);
+    keepCut(store, set, since, slot, made);
+    return made;
+  });
+  // Each names the set it cuts by (cutOfRedactor), so a render by these alone is kept under that set (rendersKept) and
+  // sends its long texts to the worker (cutsSettled). A withheld run's are cut here, under no values: nothing of them is
+  // shown, and its view is served whatever the worker does.
+  const named = { store, set, since, values, here: cut === "unreadable" };
+  for (const cutter of [cutters.redact, cutters.holds, cutters.held, cutters.calls.redact!]) cutOfRedactor.set(cutter, named);
   return cutters;
+}
+
+/** A kept cut's slot: which cut it is, and the digest of the text it read. */
+const slotOf = (ask: RowCutAsk): string => `${ask.how}${"shown" in ask ? ` ${ask.shown}` : ""}\0${createHash("sha256").update(ask.text, "utf16le").digest("base64")}`;
+
+/** What is kept for `slot` of `set`, now the most recently used, its set and itself. */
+function cutKept(origin: Store, set: string, slot: string): string | boolean | undefined {
+  const held = cutsKept.get(origin);
+  const heldSet = held?.sets.get(set);
+  const kept = heldSet?.texts.get(slot);
+  if (kept === undefined) return undefined;
+  held!.sets.delete(set);
+  held!.sets.set(set, heldSet!);
+  heldSet!.texts.delete(slot);
+  heldSet!.texts.set(slot, kept);
+  return kept;
+}
+
+/** `made` kept for `slot` of `set`, unless a run's text was forgotten since `since` or it alone costs more than the bound. */
+function keepCut(store: Store, set: string, since: number, slot: string, made: string | boolean): void {
+  const origin = store.origin;
+  const cost = cutCost(slot, made);
+  // A set not kept yet costs its own entry too (setCost).
+  const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set);
+  if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return;
+  const keep = cutCopy(made);
+  let cuts = cutsKept.get(origin);
+  if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
+  const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: opened };
+  cuts.sets.delete(set);
+  cuts.sets.set(set, texts);
+  // Two reads that cut one text at once keep it once.
+  const before = texts.texts.get(slot);
+  const freedBefore = before === undefined ? 0 : cutCost(slot, before);
+  texts.texts.delete(slot);
+  texts.texts.set(slot, keep);
+  texts.bytes += cost - freedBefore;
+  cuts.bytes += cost - freedBefore + opened;
+  // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
+  // and a set left empty with them, its own entry's cost given back.
+  for (const [oldSet, old] of cuts.sets) {
+    if (cuts.bytes <= cutBudget.bytes) break;
+    for (const [oldSlot, oldMade] of old.texts) {
+      if (cuts.bytes <= cutBudget.bytes) break;
+      const freed = cutCost(oldSlot, oldMade);
+      old.texts.delete(oldSlot);
+      old.bytes -= freed;
+      cuts.bytes -= freed;
+    }
+    if (old.texts.size === 0) {
+      cuts.sets.delete(oldSet);
+      cuts.bytes -= old.bytes;
+    }
+  }
+}
+
+/** The texts being cut in the worker for each store's readers, by set and slot: a second read of a text waits for the
+ *  first's cut, never asks for its own. */
+const cutting = new WeakMap<Store, Map<string, Promise<string | boolean>>>();
+
+/** `make(options)`'s rows, its long texts cut off the event loop when `options`' redactors are one set's of cuttersOnce;
+ *  any other options' as `make` gives them. A text not kept is cut here while there is room in this turn of the loop
+ *  (row-cut-pool.ts inlineRoom); past it, it is noted, and answered for this pass alone by a stand-in that holds none of
+ *  it (standIn). A pass that used a stand-in is dropped whole. The noted texts are cut in the worker and `make` runs
+ *  again with them, until a pass used none: only that pass's rows are given. A cut the worker refuses is thrown
+ *  (RowCutUnserved), so nothing uncut is ever in a row. `make` must be pure; each pass answers at least one more of the
+ *  texts the rows are made of, so the passes end. */
+async function cutsSettled<T>(options: TimelineOptions, make: (options: TimelineOptions) => Promise<T>): Promise<T> {
+  const named = options.redact && cutOfRedactor.get(options.redact);
+  const ours = (cutter: object | undefined) => cutter !== undefined && cutOfRedactor.get(cutter) === named;
+  if (!named || named.here || !ours(options.holds) || !ours(options.held) || (options.calls && !ours(options.calls.redact))) return make(options);
+  const { store, set, since, values } = named;
+  // What the worker made for these rows, whether or not it could be kept for the next read too.
+  const answers = new Map<string, string | boolean>();
+  for (;;) {
+    const missing = new Map<string, RowCutAsk>();
+    const { redact, holds, held, calls } = cuttersOf(values, (ask) => {
+      const slot = slotOf(ask);
+      const known = answers.get(slot) ?? cutKept(store.origin, set, slot);
+      if (known !== undefined) return known;
+      if (inlineRoom(ask.text.length)) {
+        const made = rowCut(ask, values);
+        keepCut(store, set, since, slot, made);
+        return made;
+      }
+      missing.set(slot, ask);
+      return standIn(ask);
+    });
+    const made = await make({ ...options, redact, holds, held, ...(options.calls ? { calls } : {}) });
+    if (!missing.size) return made;
+    await cutMissing(named, missing, answers);
+  }
+}
+
+/** What a text not cut yet reads as in a pass that is dropped: nothing of the text, as long as its cut most often is, so
+ *  the pass asks for the texts after it at the lengths the last pass will (timeline.ts inputShown shares its room in
+ *  order). */
+const standIn = (ask: RowCutAsk): string | boolean =>
+  ask.how === "holds" ? false : "x".repeat(Math.min(ask.text.length, "shown" in ask ? ask.shown + 1 : ask.text.length));
+
+/** Each of `missing` cut in the worker, or taken from the read already waiting for it, into `answers` and kept. */
+async function cutMissing({ store, set, since, values }: NamedCut, missing: ReadonlyMap<string, RowCutAsk>, answers: Map<string, string | boolean>): Promise<void> {
+  let under = cutting.get(store.origin);
+  if (!under) cutting.set(store.origin, (under = new Map()));
+  const theirs: Promise<unknown>[] = [];
+  const mine = new Map<RowCutAsk, { slot: string; resolve: (cut: string | boolean) => void; reject: (error: unknown) => void }>();
+  for (const [slot, ask] of missing) {
+    const key = `${since}\0${set}\0${slot}`;
+    const other = under.get(key);
+    if (other) {
+      theirs.push(other.then((cut) => answers.set(slot, cut)));
+      continue;
+    }
+    const waited = new Promise<string | boolean>((resolve, reject) => mine.set(ask, { slot, resolve, reject }));
+    const over = () => void (under.get(key) === waited && under.delete(key));
+    waited.then(over, over);
+    under.set(key, waited);
+  }
+  const own = cutRowsOffLoop([...mine.keys()], values, (ask, made) => {
+    const { slot, resolve } = mine.get(ask)!;
+    keepCut(store, set, since, slot, made);
+    // As kept: a copy that holds no reference to the text it was cut from.
+    const copy = cutCopy(made);
+    answers.set(slot, copy);
+    resolve(copy);
+  }).catch((error: unknown) => {
+    // The reads waiting for one of these are refused with it; one already told stays told.
+    for (const { reject } of mine.values()) reject(error);
+    throw error;
+  });
+  await Promise.all([own, ...theirs]);
 }
 
 /** The value set (rowCutsOnce's `set`: the run and its whole cut's digest) and the `since` each of rowCutsOnce's redactors
  *  was made for, by the function: a render's options name the set they cut by only through these, never a caller's own. */
-const cutOfRedactor = new WeakMap<object, { readonly set: string; readonly since: number }>();
+type NamedCut = { readonly store: Store; readonly set: string; readonly since: number; readonly values: readonly string[]; readonly here: boolean };
+const cutOfRedactor = new WeakMap<object, NamedCut>();
 
 /** What each store's readers last rendered of a run's rows (runTimeline's render, its rows before the passes after it),
  *  one slot per run, cut and options: the journal revision it was rendered at (journalRevisionOf) and its rows. A read
@@ -892,6 +1022,17 @@ export function wholeOfRecords(store: Store, runId: string, context: Context, re
   };
 }
 
+/** The answers being cut for each store's readers, by run, row, held value set and `since`: a second view of an answer
+ *  waits for the first's cut, never asks for its own. */
+const answering = new WeakMap<Store, Map<string, Promise<string>>>();
+function answerOnce(origin: Store, key: string, cut: () => Promise<string>): Promise<string> {
+  let under = answering.get(origin);
+  if (!under) answering.set(origin, (under = new Map()));
+  let made = under.get(key);
+  if (!made) under.set(key, (made = cut().finally(() => under.delete(key))));
+  return made;
+}
+
 /** `rows` (runTimeline's, rendered with `options`) with each final answer whole, as main served a run's answer: the renderer
  *  cuts a row's text at CAPS.text, and its redactor (`options.redact`, key-refusal.ts redacted) reads only the head a row
  *  shows and cuts the rest, ending what it cut in "..." (short of the cap when it replaced a held value there), or giving
@@ -925,7 +1066,7 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
         out.push(row);
         continue;
       }
-      served = whole.serve(text);
+      served = whole.serveLong ? await answerOnce(store.origin, `${since}\0${key}`, () => whole.serveLong!(text)) : whole.serve(text);
       if (servedSince(store) === since) kept.set(key, served);
     }
     out.push({ ...row, text: served });

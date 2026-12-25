@@ -28,6 +28,7 @@ const { readRun } = await import("../dist/store-reads/runs.js");
 const { metersOverStore, spentOverStore } = await import("../dist/store-reads/cap.js");
 const { costWordsOfView } = await import("../dist/run-view.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
+const { knownLinesOverStore } = await import("../dist/store-view.js");
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -39,6 +40,7 @@ const eight = (usd) => Math.round(usd * 1e8) / 1e8;
 const HARNESSES = {
   "claude-agent": { env: (url) => ({ ANTHROPIC_API_KEY: fake("anthropic"), ANTHROPIC_BASE_URL: url }), model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } },
   codex: { env: (url) => ({ AGENT_MODEL_BASE_URL: `${url}/v1`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5" }), model: { provider: "openai", modelId: "gpt-test" } },
+  muse: { env: (url) => ({ AGENT_MODEL_BASE_URL: `${url}/v1`, AGENT_MODEL: "muse-spark-1.3", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5" }), model: { provider: "agent-model", modelId: "muse-spark-1.3" } },
 };
 
 const until = async (done, what, ms = 40_000) => {
@@ -148,17 +150,44 @@ for (const harness of Object.keys(HARNESSES)) {
     // paid call and no computer. Never `not_booked` with none, which leaves a host waiting on a figure that never comes.
     const read = await runUsageOverStore(server, RUN);
     assert.equal(read.reason, null, `its usage has lines: ${JSON.stringify(read)}`);
-    assert.deepEqual(read.lines.map((line) => [line.meter, line.usd, line.so_far_usd, line.unpriced, line.requests]), [["tokens", null, 0, 1, 0]], "its model's line alone, unknown");
+    assert.deepEqual(read.lines.map((line) => [line.meter, line.usd, line.so_far_usd, line.unpriced, line.requests, line.held_usd]), [["tokens", null, 0, 1, 0, null]], "its model's line alone, unknown, and held at none");
     assert.deepEqual(read.total, { usd: null, so_far_usd: 0, unpriced: 1 }, "unknown, as its usage row says");
+  });
+
+  test(`a capped ${harness} run that answered with no model request booked says its cap held nothing for it, never $0`, { timeout: 90_000 }, async (t) => {
+    const { row, server } = await cliRun(t, harness, "Answer past the proxy.", { capUsd: 5 });
+    assert.equal(row.state, "ended", `the run ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+    const line = (await runUsageOverStore(server, RUN)).lines.find((one) => one.meter === "tokens");
+    assert.ok("held_usd" in line, "a line with no cost always says it");
+    assert.deepEqual([line.usd, line.unpriced, line.held_usd], [null, 1, null], JSON.stringify(line));
   });
 
   test(`a ${harness} run with a request whose price is unknown reads its cost unknown, with the known part, never $0`, { timeout: 90_000 }, async (t) => {
     // One answer booked with no figure (usd null), then a closing answer at $0.002.
-    const { row, usage, view } = await cliRun(t, harness, "Write unpriced on a slow store.");
+    const { row, usage, view, server } = await cliRun(t, harness, "Write unpriced on a slow store.");
     assert.equal(row.state, "ended", `the run ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
     assert.equal(row.costUsd, null, `the row's cost is unknown: ${row.costUsd}`);
     assert.deepEqual(usage?.usage, { usd: null, requests: 2, so_far_usd: 0.002, unpriced: 1 }, `its usage row: unknown, $0.002 known, one not priced: ${JSON.stringify(usage)}`);
     assert.equal(view?.cost?.usd, null, `its view's cost is unknown: ${JSON.stringify(view?.cost)}`);
     assert.deepEqual([view.cost.so_far_usd, view.cost.unpriced], [0.002, 1], `with the known part: ${JSON.stringify(view.cost)}`);
+    const [line] = (await runUsageOverStore(server, RUN)).lines;
+    assert.deepEqual([line.usd, line.so_far_usd, line.unpriced, line.held_usd], [null, 0.002, 1, null], `no cap held it: null, never $0: ${JSON.stringify(line)}`);
+  });
+
+  test(`a capped ${harness} run with a request whose price is unknown says what its cap counts for it on its usage line, and no cost changes`, { timeout: 90_000 }, async (t) => {
+    const { row, usage, view, turns, server } = await cliRun(t, harness, "Write unpriced on a slow store.", { capUsd: 5 });
+    assert.equal(row.state, "ended", `the run ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+    const booked = turns.filter((turn) => turn.usd === null);
+    assert.equal(booked.length, 1, JSON.stringify(turns));
+    assert.ok(booked[0].bookedUsd > 0, `booked at a figure of the cap's: ${JSON.stringify(booked[0])}`);
+    const read = await runUsageOverStore(server, RUN);
+    const line = read.lines.find((one) => one.meter === "tokens");
+    assert.deepEqual([line.usd, line.so_far_usd, line.unpriced, line.billable], [null, 0.002, 1, true], JSON.stringify(line));
+    assert.equal(eight(line.held_usd), eight(booked[0].bookedUsd), `the figure it was booked at: ${JSON.stringify(line)}`);
+    assert.equal(eight(line.so_far_usd + line.held_usd), eight(await spentOverStore(server, RUN, ctx)), "known and held are the spend as the cap reads it");
+    assert.deepEqual(read.total, { usd: null, so_far_usd: 0.002, unpriced: 1 }, "in no total");
+    assert.deepEqual(usage?.usage, { usd: null, requests: 2, so_far_usd: 0.002, unpriced: 1 }, "nor its usage row");
+    assert.deepEqual([row.costUsd, view.cost.usd, view.cost.so_far_usd], [null, null, 0.002], "nor its cost");
+    assert.equal(await knownLinesOverStore(server, RUN), undefined, "and it has no billable figure, as before");
   });
 }

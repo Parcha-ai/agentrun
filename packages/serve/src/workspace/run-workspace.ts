@@ -4,7 +4,8 @@
 //
 // Mode 2: the run's folder on the claim's Archil disk (archil-claim.ts), at runKey, in the image the server's Archil
 // settings name. The folder is made at the claim when it is not there yet; a folder that can't be made fails the claim
-// in Archil's words, as everything the run does is in it. Its exec spill folder is swept when the run starts (what a
+// in Archil's words, as everything the run does is in it. A disk that is out for a moment is tried again first
+// (archil-again.ts firstWriteAgain). Its exec spill folder is swept when the run starts (what a
 // killed exec, a crash, a failed cleanup or a lost earlier claim left) and again at its end. A cleanup that leaves spill
 // files (onCleanupFailed), or a sweep that fails, goes to the run's log in words and never fails the run: the spill
 // folder is beside the run's folder, each exec's files are its own, and the next sweep takes what is left.
@@ -17,6 +18,7 @@
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
+import { type FirstWrite, firstWriteAgain } from "./archil-again.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace } from "./local.js";
@@ -67,6 +69,8 @@ export type RunWorkspaceOptions = {
      *  write, so a value the claim opens later is cut from then on (held-files.ts). Required: a Mode 2 Workspace opened
      *  without one is refused. */
     readonly redact: Redact;
+    /** How the folder's making is tried again on a disk that is out (default FIRST_WRITE), and the claim's signal. */
+    readonly firstWrite?: FirstWrite;
   }
 );
 
@@ -157,7 +161,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   const swept = sweep("start");
   // The run's folder on the disk (its run key), ensured at the claim as Mode 1's is: a fresh run has none yet. One already
   // there (a later claim's, its kept computer perhaps holding it) is left as it is.
-  const made = await workspace.ensureRoot().catch(async (error: WorkspaceError) => {
+  const made = await firstWriteAgain(() => workspace.ensureRoot(), options.firstWrite).catch(async (error: WorkspaceError) => {
     await swept;
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });

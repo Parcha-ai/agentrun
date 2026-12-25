@@ -8,7 +8,8 @@ import { armBackground, backgroundWatched, createRegistry } from "@parcha/agentr
 import { closeOpenSessions, MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
-const { piAdapter } = await import("../dist/runner/adapters/pi.js");
+const { boundTools } = await import("./background-tools-support.mjs");
+const { boundPiResult, piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { backgroundRequest, TOLD_AT_END } = await import("../dist/runner/loop/background-ended.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -88,7 +89,7 @@ function model(script = []) {
 /** A pi run over the loop, a terminal attached until `state.release()`. `nobody`: none is, and only a command still
  *  running holds the run; in a `later` claim, only one whose end was promised. `input`: "" for a run started blank. `cap`: the run's cap as it is read. `wrap`:
  *  the session as the loop has it. */
-async function scenario(t, { box, input = "Job", origin = model(), on, nobody = false, later = false, cap, redact = (text) => text, wrap = (session) => session }) {
+async function scenario(t, { box, input = "Job", origin = model(), on, nobody = false, later = false, cap, redact = (text) => text, wrap = (session) => session, tools = toolsOn(box) }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -104,7 +105,7 @@ async function scenario(t, { box, input = "Job", origin = model(), on, nobody = 
       gate: () => "allow",
       input,
       agentId: "agent-1",
-      session: { key: "root", label: "root", system: [], tools: toolsOn(box), context: "fresh" },
+      session: { key: "root", label: "root", system: [], tools, context: "fresh" },
       runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? { id: MODEL, api: "anthropic-messages", price: { input: 1, output: 1 }, outputCeiling: 4_096 } : undefined) },
       attached: { held: () => (nobody ? state.held && (!later || state.promised === true) && backgroundWatched(box.hands) : state.held), used: () => {}, promised: () => (state.promised = true) },
       hands: box.hands,
@@ -228,6 +229,57 @@ test("a pi run's end the model already read (bash_output) is not told", { timeou
   await until(() => origin.sent.length === 3, "the other end's turn");
   assert.deepEqual((await run.told()).map((entry) => entry.data.requestId), [backgroundRequest([box.keys()[1]])]);
   await run.release();
+});
+
+for (const [tool, args] of [["bash_output", { id: "1" }], ["bash_signal", { id: "1", signal: "TERM" }]]) {
+  test(`a pi run's end the model read with ${tool} is not told by a later claim`, { timeout: 30_000 }, async (t) => {
+    const box = computer();
+    box.hands.processes.signal = async () => (box.end("1", 143), {});
+    if (tool === "bash_output") box.beforeCall = (name) => name === tool && box.end("1", 1, "failed\n");
+    const origin = model([{ call: "bash_background", args: { command: "bash suite.sh" } }, { call: tool, args }, { say: "Read it." }, { say: "Told again." }]);
+    const first = await scenario(t, { box, origin, tools: boundTools(box) });
+    await first.held1();
+    await quiet();
+    assert.equal(origin.sent.length, 3, "two calls and the answer");
+    first.lost.abort();
+    await first.ended.catch(() => undefined);
+    first.clock.now += 120_000;
+    let looked = false;
+    const later = { ...box, hands: { ...box.hands, processes: { ...box.hands.processes, list: () => ((looked = true), box.hands.processes.list()) } } };
+    const second = await scenario(t, { box: later, on: first, origin, tools: boundTools(later) });
+    await until(() => looked, "the later claim's look");
+    await quiet(600);
+    assert.equal(origin.sent.length, 3, "no request for an end the model already had");
+    assert.deepEqual(await second.told(), []);
+    await second.release();
+  });
+}
+
+test("a pi runner lost after the model's read is on the record, before the model was sent it: the later claim's request carries it, and no notice", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.beforeCall = (name) => name === "bash_output" && box.end("1", 1, "failed\n");
+  const origin = model([{ call: "bash_background", args: { command: "bash suite.sh" } }, { call: "bash_output", args: { id: "1" } }, { say: "Read it." }, { say: "Told again." }]);
+  origin.hold(3);
+  const first = await scenario(t, { box, origin, tools: boundTools(box) });
+  await until(() => origin.sent.length === 3, "the request after the read, held");
+  first.lost.abort();
+  await Promise.race([first.ended.catch(() => undefined), quiet()]);
+  first.clock.now += 120_000;
+  const later = { ...box, hands: { ...box.hands, processes: { ...box.hands.processes } } };
+  const second = await scenario(t, { box: later, on: first, origin, tools: boundTools(later) });
+  await until(() => origin.sent.length === 4, "the later claim's request");
+  await quiet(600);
+  assert.match(JSON.stringify(origin.sent[3].messages), /Background process 1 exited with code 1/);
+  assert.equal(origin.sent.length, 4);
+  assert.deepEqual(await second.told(), []);
+  await second.release();
+});
+
+test("a pi result cut for the model's window keeps no record of the ends it read", async () => {
+  const result = { output: [{ type: "text", text: "Background process 1 exited with code 1. ".repeat(100) }], details: { backgroundEndsRead: ["1@5"], other: 1 } };
+  const cut = await boundPiResult(result, 2_000);
+  assert.deepEqual(cut.details, { other: 1 });
+  assert.equal(await boundPiResult(result, undefined), undefined, "a whole result stands as it is, with its record");
 });
 
 test("a pi run at its cap starts no turn for it", { timeout: 30_000 }, async (t) => {
