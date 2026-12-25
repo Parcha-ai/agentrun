@@ -25,7 +25,6 @@ for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENA
 
 const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { computerForClaim, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { childLoop, childLoops } = await import("../dist/runner/run-child-host.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -110,7 +109,7 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
     makeArchilDisk: (options) => (disks += 1, made.push(options), disk),
   };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log, tracing });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
@@ -222,7 +221,7 @@ test("a runner that closes while a Mode 2 run's first disk is still being made h
     makeArchilDisk: (options) => Object.assign(new FakeArchilDisk(), { id: options.disk }),
   };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), subreaper: false, argv: [process.execPath, "-e", ""] });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 2_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 2_000, createLoop });
   await polled.promise;
   // The runner's close (its SIGTERM's drain) lands while the disk is still being made.
   const closing = runner.close();
@@ -313,7 +312,7 @@ for (const [model, placement] of [
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, makeArchilDisk: () => disk,
   };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log });
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;

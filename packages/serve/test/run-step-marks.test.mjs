@@ -24,7 +24,6 @@ for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENA
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
@@ -125,7 +124,7 @@ async function bashRun(t) {
     const line = metricLine("runner-a", event);
     if (line) log(line);
   };
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;

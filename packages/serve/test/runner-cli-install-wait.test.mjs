@@ -24,7 +24,6 @@ const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const spec = await import("../dist/runner/cli-run-spec.js");
@@ -342,7 +341,6 @@ async function claimedMidInstall(t, harness, { fails, stop = false, whileWaiting
   runner = startRunner({
     store,
     name: "runner-a",
-    ...CONFORMANCE_TIMING,
     leaseMs: 30_000,
     stopMarginMs: 5_000,
     createLoop: createDispatchLoop({

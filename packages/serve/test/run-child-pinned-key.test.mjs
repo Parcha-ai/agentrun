@@ -27,7 +27,6 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
 // Dummy key values, built so the source scan reads no literal credential.
@@ -184,7 +183,7 @@ for (const where of ["runner", "process"]) {
     const createLoop = where === "process"
       ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: deps.log })
       : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) });
-    runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+    runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
     const row = await until(async () => {
       const now = await server.runs.get("run-1");
       return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;

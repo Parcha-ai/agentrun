@@ -21,7 +21,6 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer, computerSpecOf } = await import("../dist/workspace/index.js");
@@ -107,7 +106,7 @@ async function sandboxRun(t, { script, boxAllow, spec, body = { tools: ["read", 
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
   const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: spec ?? computerSpecOf({}), check: { readBackOf } };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
-  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
   return { server, requests, docker };
 }
 

@@ -28,7 +28,6 @@ const { openSqliteStore, RUNNER_STALE_MS } = await import("../dist/store/index.j
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
@@ -44,7 +43,7 @@ const FAUX = fauxComputers();
 const PINNED_KINDS = { ...FAUX.kinds, PROVIDERS: FAUX.kinds.PROVIDERS.map((one) => (one.id === "faux-desktop" ? { ...one, connect: "dial" } : one)) };
 /** Each runner's poll: short, so B polls many times while A's polls are held. */
 const POLL_MS = 20;
-const TIMING = { ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, pollMs: POLL_MS };
+const TIMING = { leaseMs: 30_000, stopMarginMs: 5_000, pollMs: POLL_MS };
 after(closeOpenSessions);
 
 const SAME = "It's the same desktop, as the wait left it.";
