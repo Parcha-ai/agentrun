@@ -505,6 +505,24 @@ test("exec stays offered while a script that yielded still runs, and the tools r
   assert.deepEqual(await ask(yielded(...ended, { type: 'custom_tool_call', name: 'exec', call_id: 'call_n', input: 'await tools.slow({})' }, { type: 'custom_tool_call_output', call_id: 'call_n', output: 'Script running with cell ID 2\nWall time 0.1 seconds' })), both, 'another runs: counted anew');
 });
 
+test("a script that still runs when its output is cut out of a summary's request counts as running, there and after the summary", () => {
+  const policy = codexPolicy({ model: 'session-model', tools: ['lookup'], resultRoom: () => 0 });
+  const ask = (input, kind = 'turn') => {
+    const context = { headers: { 'thread-id': 'tid' } };
+    const sent = policy.apply({ ...RECORDED_REQUEST, client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: kind }) }, input: [...input, CODE_MODE_CARRIER] }, undefined, context);
+    return { sent, runs: policy.rewrite(context) !== undefined };
+  };
+  const printed = `Script running with cell ID 1\nWall time 5 seconds\nOutput:\n${'word '.repeat(1_000)}`;
+  const waiting = yielded(waitOn('call_w', '1'), { type: 'function_call_output', call_id: 'call_w', output: printed });
+  assert.equal(ask(RECORDED_REQUEST.input).runs, false);
+  const turn = ask(waiting);
+  assert.deepEqual([turn.runs, turn.sent.input.find((item) => item.call_id === 'call_w' && item.output)?.output], [true, printed], 'no summary: as it is');
+  const summary = ask(waiting, 'compaction');
+  assert.match(summary.sent.input.find((item) => item.call_id === 'call_w' && item.output).output, /^\[not shown: /);
+  assert.equal(summary.runs, true);
+  assert.equal(ask(RECORDED_REQUEST.input).runs, true, 'after the summary');
+});
+
 const SECOND_SCRIPT = 'await tools.charge({ amount: 5 })';
 const SECOND_ITEM = { type: 'custom_tool_call', name: 'exec', call_id: 'call_x', id: 'ctc_1', input: SECOND_SCRIPT };
 const SECOND_EVENTS = [
