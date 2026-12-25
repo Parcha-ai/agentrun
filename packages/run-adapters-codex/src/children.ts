@@ -134,9 +134,9 @@ export class Children {
   private readonly known = new Map<string, Child>();
   /** Each thread's turn that runs now. */
   private readonly turns = new Map<string, string>();
-  /** The work given to a thread that has not begun it: and by which call. Codex says so in the turn of the
+  /** The work given to a thread that has not begun it: and by which calls. Codex says so in the turn of the
    *  thread that gave it, before the sub-agent's own turn starts. */
-  private readonly given = new Map<string, { call: string; path: string }>();
+  private readonly given = new Map<string, { calls: Set<string>; path: string }>();
   /** The calls that only leave a message: no turn starts for one. */
   private readonly messages = new Set<string>();
   /** The threads whose work was given up on before it began: a turn of theirs that starts after all is stopped. */
@@ -186,7 +186,7 @@ export class Children {
     const left = messageCall(line);
     if (left !== undefined) {
       this.messages.add(left);
-      for (const [id, { call }] of this.given) if (call === left) this.begun(id, true);
+      for (const id of this.given.keys()) this.nothing(id, left);
     }
     if (this.unread.size === 0) return;
     const message = messageIn(line);
@@ -388,22 +388,28 @@ export class Children {
   private give(item: Record<string, any>): void {
     const id: string = item.agentThreadId;
     const call = String(item.id);
-    if (this.turns.has(id) || this.messages.has(call) || this.given.get(id)?.call === call) return;
+    if (this.turns.has(id) || this.messages.has(call) || this.given.get(id)?.calls.has(call)) return;
     const path = String(item.agentPath ?? '');
     const last = lastTurn(this.known.get(id)?.lines ?? [])?.id;
     this.dropped.delete(id);
-    this.given.set(id, { call, path });
+    // More said to one that has not begun adds to what it was given: a message then takes none of its work away.
+    const one = this.given.get(id) ?? { calls: new Set<string>(), path };
+    this.given.set(id, { calls: one.calls.add(call), path });
     this.deps.journal.append(TURN_STREAM, { threadId: id, turn: call, given: { path, ...(last === undefined ? {} : { last }) } } satisfies TurnMark);
     // Whether the call gives work or only leaves a message is in its own line: read now, so none is waited for.
     if (item.kind === 'interacted') void this.saved().catch(() => {});
   }
 
-  /** The work given to a thread waits no more. `nothing`: there was none to begin, and a restart tells of none. */
-  private begun(id: string, nothing = false): void {
-    const one = this.given.get(id);
-    if (!one) return;
+  /** Nothing is to begin of what a thread was given, by `call` or by any: a restart tells of none of it. */
+  private nothing(id: string, call?: string): void {
+    const calls = this.given.get(id)?.calls;
+    if (!calls || (call !== undefined && !calls.has(call))) return;
+    for (const one of call === undefined ? calls : [call]) {
+      calls.delete(one);
+      this.deps.journal.append(TURN_STREAM, { threadId: id, turn: one, told: true } satisfies TurnMark);
+    }
+    if (calls.size > 0) return;
     this.given.delete(id);
-    if (nothing) this.deps.journal.append(TURN_STREAM, { threadId: id, turn: one.call, told: true } satisfies TurnMark);
     this.deps.changed();
   }
 
@@ -412,7 +418,7 @@ export class Children {
     const item = n.params?.item;
     if (n.method === 'item/started' && item?.type === 'subAgentActivity' && typeof item.agentThreadId === 'string') {
       if (item.kind === 'started' || item.kind === 'interacted') this.give(item);
-      else if (item.kind === 'interrupted') this.begun(item.agentThreadId, true);
+      else if (item.kind === 'interrupted') this.nothing(item.agentThreadId);
     }
     if (item?.type !== 'subAgentActivity' || item.kind !== 'started' || typeof item.agentThreadId !== 'string' || this.facts.get(item.agentThreadId)?.callId !== undefined) return;
     const id = item.agentThreadId;
@@ -563,11 +569,11 @@ export class Children {
     // The calls that only left a message, whether or not that was marked before the session was lost.
     const messages = new Set([rootLines, ...[...this.known.values()].map((child) => child.lines)].flatMap((lines) => lines.flatMap((raw) => messageCall(raw) ?? [])));
     // Work given last to each and never begun: the thread has no turn of its own after the one it had then.
-    for (const { threadId, turn, given } of new Map(marks.filter((m) => m.given).map((m) => [m.threadId, m])).values()) {
+    for (const { threadId, turn, given } of new Map(marks.filter((m) => m.given && !messages.has(m.turn)).map((m) => [m.threadId, m])).values()) {
       const child = this.known.get(threadId);
       const theirs = child ? inherited(child) : ofRoot;
       const last = given!.last !== undefined && theirs.has(given!.last) ? undefined : given!.last;
-      if (messages.has(turn) || marked('told', threadId, turn) || lastTurn(child?.lines ?? [], theirs)?.id !== last) continue;
+      if (marked('told', threadId, turn) || lastTurn(child?.lines ?? [], theirs)?.id !== last) continue;
       // Codex has no thread to go on with for one whose rollout never reached the log.
       (child ? out.idle : out.lost).push(given!.path);
       out.turns.set(threadId, turn);

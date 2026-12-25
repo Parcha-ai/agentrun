@@ -33,15 +33,16 @@ const release = () => {
 const children = (w) => w.bodies.filter((one) => one.who !== ROOT);
 const mainRests = () => until(() => late.order.at(-1) === 'main completed');
 
-for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting']) test(`${model}: a turn waits for the work it gave a ${what} sub-agent, heard of only after the main thread rests`, { skip, timeout: 60_000 }, async (t) => {
+for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting', 'new and written to']) test(`${model}: a turn waits for the work it gave a ${what} sub-agent, heard of only after the main thread rests`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => {
     if (who !== ROOT) return [words(`answer ${k}`)];
     if (k === 0) return [spawn('child_a')];
+    if (what === 'new and written to' && k === 1) return [agent('send_message', { target: 'child_a', message: 'by the way' })];
     if (what === 'resting' && k === 1) return [agent('wait_agent', { timeout_ms: 20_000 })];
     if (what === 'resting' && k === 2) return hold(t), [agent('followup_task', { target: 'child_a', message: 'go on' })];
     return [words(`main ${k}`)];
   });
-  if (what === 'new') hold(t);
+  if (what !== 'resting') hold(t);
   const a = await w.open_();
   await a.send('go');
   await until(() => late.on);
@@ -52,7 +53,7 @@ for (const model of [CODE, CLASSIC]) for (const what of ['new', 'resting']) test
   assert.equal(ended, false, 'the turn is open while the work has not begun');
   release();
   assert.equal((await end).status, 'completed');
-  const runs = what === 'new' ? 1 : 2;
+  const runs = what === 'resting' ? 2 : 1;
   assert.equal(children(w).length, runs);
   const child = w.children().get('child_a');
   assert.equal(w.asked.filter((id) => id === child.id).length, runs, 'its requests are admitted and booked under it, in this turn');
@@ -250,12 +251,12 @@ const cutLog = async (w, id, whole) => {
   w.store = memorySessionStore();
   await (await w.store.open('s1')).append(records);
 };
-for (const model of [CODE, CLASSIC]) for (const [whole, fork] of [[false], [true], [false, 'all']]) test(`${model}: a sub-agent${fork ? ' with its parent\'s history' : ''} a crash came before the start of${whole ? ', with nothing of it in the log,' : ''} is named to the main thread, and its work is given once more`, { skip, timeout: 60_000 }, async (t) => {
+for (const model of [CODE, CLASSIC]) for (const [whole, fork, written] of [[false], [true], [false, 'all'], [false, 'none', 'written to']]) test(`${model}: a sub-agent${fork === 'all' ? ' with its parent\'s history' : ''}${written ? ' written to meanwhile' : ''} a crash came before the start of${whole ? ', with nothing of it in the log,' : ''} is named to the main thread, and its work is given once more`, { skip, timeout: 60_000 }, async (t) => {
   let crashed = false;
   const said = (body) => JSON.stringify(body.input).includes(whole ? 'never began, and there is nothing of them to go on with: /root/child_a.' : 'did not begin the work you last gave them: /root/child_a.');
   const w = world(t, model, async (who, k, body) => {
     if (who !== ROOT) return crashed ? [words('done at last')] : new Promise(() => {});
-    if (!crashed) return k === 0 ? [spawn('child_a', fork)] : [words('main')];
+    if (!crashed) return k === 0 ? [spawn('child_a', fork)] : written && k === 1 ? [agent('send_message', { target: 'child_a', message: 'by the way' })] : [words('main')];
     if (said(body) && !w.again) return (w.again = true), [whole ? spawn('child_a') : agent('followup_task', { target: '/root/child_a', message: 'do it now' })];
     return [words('all done')];
   });
