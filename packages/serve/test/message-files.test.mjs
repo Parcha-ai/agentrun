@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { chmod, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,9 +16,12 @@ import { agent, client, FAUX, follow, runDir, serve, startInProcessRunner, start
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { ApiError } = await import("../dist/errors.js");
 const { MAX_FILES_PER_RUN } = await import("../dist/uploads.js");
 const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("../dist/runner/message-files.js");
 const { workspaceAt } = await import("../dist/workspace/index.js");
+
+const quiet = () => {};
 
 /** POST /v2/files?path=<path> with `bytes` as the body: the answer's file. */
 async function upload({ baseUrl, token }, path, bytes) {
@@ -142,12 +145,53 @@ test("a file deleted before its message is delivered refuses the message in word
   const command = await store.command(runs[0], { kind: "steer", body: { text: "Read it.", message_id: "m1", file_ids: [file.file_id] } });
   assert.deepEqual(messageFileIds(command), [file.file_id]);
   const workspace = workspaceAt(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-work-")));
-  const from = () => runnerMessageFiles({ store, data }, runs[0]);
-  for (let i = 0; i < 2; i++) assert.match((await placeMessageFiles(from(), workspace, command, true)).body.text, /^Read it\.\n\n.*inputs\/m1\/a\.txt/s);
+  const from = () => runnerMessageFiles({ store, data }, runs[0], quiet);
+  for (let i = 0; i < 2; i++) assert.match((await placeMessageFiles(from(), workspace, command, true, quiet)).body.text, /^Read it\.\n\n.*inputs\/m1\/a\.txt/s);
   assert.deepEqual((await workspace.list("inputs/m1")).map((entry) => entry.name), ["a.txt"]);
-  assert.deepEqual(await runnerMessageFiles({ store, data }, runs[1]).list(command.id), [], "another run's row");
+  assert.deepEqual(await runnerMessageFiles({ store, data }, runs[1], quiet).list(command.id), { value: [] }, "another run's row");
   assert.equal((await api("DELETE", `/files/${file.file_id}`)).status, 204);
-  await assert.rejects(placeMessageFiles(from(), workspace, command, true), /^Error: The message was not delivered: .*a?.*file/s);
+  await assert.rejects(placeMessageFiles(from(), workspace, command, true, quiet), /^Error: The message was not delivered: .*: There is no file /);
+});
+
+test("a system error at a message's files is the server's log's alone: the refusal, which any reader of the run sees, names no path of the server", { timeout: 60_000 }, async (t) => {
+  const server = await serve(t, { runner: false });
+  const { api, store, data } = server;
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("message-files-words", { tools: ["read"] })))).status, 201);
+  const runId = (await api("POST", "/agents/message-files-words/runs", { input: { content: "Q" } })).body.run_id;
+  const file = await upload(server, "a.txt", Buffer.from("a"));
+  const command = await store.command(runId, { kind: "steer", body: { text: "Read it.", message_id: "m1", file_ids: [file.file_id] } });
+  const work = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-work-"));
+  const lines = [];
+  const log = (line) => lines.push(line);
+  const refusal = async (workspace) => {
+    lines.length = 0;
+    const error = await placeMessageFiles(runnerMessageFiles({ store, data }, runId, log), workspace, command, true, log).then(() => assert.fail("placed"), (thrown) => thrown);
+    assert.equal(error.message, "The message was not delivered: its files could not be copied into the run's workspace: the server could not read or write them");
+    assert.equal(error.cause, undefined);
+    return lines.join("\n");
+  };
+  // Writing: a system error, and one an ApiError carries on.
+  const failing = (error) => Object.assign(Object.create(workspaceAt(work)), { remove: async () => { throw error; } });
+  assert.match(await refusal(failing(new Error("ENOSPC: no space left on device, write '/srv/x'"))), /ENOSPC.*\/srv\/x/);
+  assert.match(await refusal(failing(new ApiError("upstream_failed", "disk uploads-1 can't be read: EIO /srv/x"))), /EIO \/srv\/x/);
+  // Reading, by the runner: the upload's bytes it may not open.
+  const bytes = join(data, "files", file.file_id, "bytes");
+  await chmod(bytes, 0);
+  assert.ok((await refusal(workspaceAt(work))).includes(bytes));
+});
+
+test("a message's files never leave the run's folder: inputs, or the message's own folder in it, made a link to elsewhere refuses the message, and nothing there is removed or written", { timeout: 60_000 }, async () => {
+  const command = { id: 1, kind: "steer", body: { text: "Read it.", message_id: "m1", file_ids: ["f1"] } };
+  const from = { list: async () => ({ value: [{ file_id: "f1", path: "a.txt", size_bytes: 1 }] }), read: async () => ({ value: Buffer.from("a") }) };
+  for (const link of ["inputs", "inputs/m1"]) {
+    const [work, outside] = ["work", "outside"].map((name) => mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `message-files-${name}-`)));
+    mkdirSync(join(outside, "m1"));
+    await Promise.all([writeFile(join(outside, "kept.txt"), "kept"), writeFile(join(outside, "m1", "kept.txt"), "kept")]);
+    if (link !== "inputs") mkdirSync(join(work, "inputs"));
+    await symlink(outside, join(work, link));
+    await assert.rejects(placeMessageFiles(from, workspaceAt(work), command, true, quiet), /^Error: The message was not delivered: /, link);
+    assert.deepEqual((await readdir(outside, { recursive: true })).sort(), ["kept.txt", "m1", "m1/kept.txt"], link);
+  }
 });
 
 /** Run `runId`'s view once it lists a refused message. */

@@ -321,7 +321,7 @@ export interface AdapterRunSpec {
   readonly harnessReady?: (commit: Harness["commit"]) => void;
   /** Puts the files a person's message names (its row's `file_ids`) into the run's inputs/ and answers the row with its
    *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. */
-  readonly messageFiles?: (command: Command) => Promise<Command>;
+  readonly messageFiles: (command: Command) => Promise<Command>;
   /** The run's computer when it speaks the protocol (a sandbox, a desktop or a phone): the loop answers the computer call
    *  channel's rows on it (runner/computer-channel.ts). On a desktop or a phone, with the person's hold on it
    *  (workspace/computer-hold.ts): the loop commits the hold's changes to the run's journal, which the server reads
@@ -1276,7 +1276,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const withFiles = async (command: Command): Promise<{ command: Command } | CommandOutcome> => {
     const ending = () => !gate || !session || gate.sealed;
     try {
-      const placed = await specNow!.messageFiles!(command);
+      const placed = await specNow!.messageFiles(command);
       return ending() ? { later: "the run is parking: the message waits for its resume" } : { command: placed };
     } catch (error) {
       if (ending()) return { later: "the run is parking: the message waits for its resume" };
