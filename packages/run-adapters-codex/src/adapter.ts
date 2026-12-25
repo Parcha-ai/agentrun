@@ -409,7 +409,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(options.webSearch ? { webSearch: options.webSearch, ...(searchAllowed ? { searchAllowed } : {}) } : {}),
             proxy: {
               hooks: io.models,
-              ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
+              ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn, resultRoom: () => budget.resultBudget?.turn?.room(window) } : {}),
               tools: tools.map((t) => codexToolName(t.name)),
               ...(options.log ? { log: options.log } : {}),
               ...(options.price ? { price: options.price } : {}),

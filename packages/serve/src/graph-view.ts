@@ -6,6 +6,7 @@
 //
 // Where the frame and the receipts come from: the run's journal in the one store, while it goes and once it ended: the
 // driver document's pin as the runner last saved it, and each decision's receipt as it landed.
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import type { Context } from "@earendil-works/chord/context";
 import { PartCache } from "./graph-served.js";
 import { llmAnswers, type NodeLine } from "./pause.js";
@@ -61,7 +62,7 @@ const labelOf = (item: unknown): string | undefined => {
 /** The run's pin frame: its driver document's `state.pin`, as readWorkflowRun reads it over the journal; empty before
  *  the runner saved one. A live run's page reads it too, for where each decision in flight is asked (in-flight.ts). */
 export async function driverPin(store: Store, id: string, context: Context): Promise<Frame> {
-  const reads = store.readJournal(id);
+  const reads = store.readJournal(id, SERVED_JOURNAL);
   try {
     const driver = await reads.findDocument({ kind: "agentrun.driver", scope: { kind: "session" }, key: id } as never, "current", context);
     const value = driver ? ((await reads.document(driver.id, "current", context))?.value as { state?: { pin?: Frame } } | undefined) : undefined;

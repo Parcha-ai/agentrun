@@ -1,4 +1,5 @@
 // Factory metadata is an observation of an existing run, never a second lifecycle or a GitHub authorization grant.
+import { SERVED_JOURNAL } from "./store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
 import type { RunLaunch } from "./run-launch.js";
@@ -113,7 +114,7 @@ function callOf(input: Record<string, unknown>, entries: ReadonlyMap<number, Jou
 export async function factoryChildren(store: Store, runId: string, records: JournalRecords, redact: (text: string) => string): Promise<FactoryChild[]> {
   // Read as `records` were (light, a run's view's: journalRecords' `keep`), so a read-ahead that read them keeps this
   // read too.
-  const journal = records.keep !== undefined ? store.readJournal(runId, { light: true, keep: records.keep }) : store.readJournal(runId);
+  const journal = store.readJournal(runId, records.keep !== undefined ? { light: true, keep: records.keep, ...SERVED_JOURNAL } : SERVED_JOURNAL);
   const conversations: ConversationRecord[] = [];
   let cursor: unknown;
   do {

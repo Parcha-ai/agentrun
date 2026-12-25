@@ -88,6 +88,8 @@ export interface LocalMachineOptions {
     hooks: ModelProxyHooks;
     /** The session's turn budget (ResultBudget.turn), which the proxy opens with each answer's facts. */
     turn?: ModelProxyOptions["turn"];
+    /** What the window has left for the results since the last answer (CodexPolicyOptions.resultRoom). */
+    resultRoom?: () => number | undefined;
     tools: readonly string[];
     price?: ModelProxyOptions["price"];
     maxOutputTokens?: number;
@@ -515,6 +517,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           tools: options.proxy.tools,
           ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
           ...(options.proxy.plan ? { plan: true } : {}),
+          ...(options.proxy.resultRoom ? { resultRoom: options.proxy.resultRoom } : {}),
           ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
           announce: main.announce,
           ...(options.subagents ? { subagents: true, announceIn: (id: string) => threadOf(id).announce } : {}),
