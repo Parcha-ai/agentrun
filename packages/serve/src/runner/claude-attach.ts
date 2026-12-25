@@ -62,11 +62,6 @@ export const CLAUDE_PANE_BETA = "redact-thinking-2026-02-12";
  *  `output_config.format`, which the policy already takes), recorded behind the run's proxy: admitted for this session
  *  alone, beside CLAUDE_PANE_BETA. */
 export const CLAUDE_PANE_STRUCTURED_BETA = "structured-outputs-2025-12-15";
-/** The beta the pinned CLI (2.1.355) adds when it asks again after a model's refusal (`stop_reason: "refusal"`, which it
- *  shows as "safeguards stopped the response above · continuing once with that noted"), recorded behind the run's proxy:
- *  admitted for this session alone. Refused, the CLI reads its retry's 403 as "Please run /login". Its fallback to
- *  another model (`server-side-fallback-*`) stays refused. */
-export const CLAUDE_PANE_REFUSAL_BETA = "fallback-credit-2026-06-01";
 
 /** The name Claude Code gives an MCP server's tool: `mcp__<server>__<tool>`. */
 export const claudeMcpToolName = (server: string, tool: string) => `mcp__${server}__${tool}`;
@@ -163,7 +158,10 @@ export function claudeMcpServers(mcp: ClaudeMcp | undefined): { readonly name: s
 /** The run's proxy policy for a Claude pane: claude-agent's, on the run's model, offering `offered` (claudeOffered), with
  *  the betas the pinned CLI's terminal UI adds beside its headless set. */
 export async function claudePanePolicy(route: Pick<ClaudeAttachOptions["route"], "model" | "provider">, offered: readonly string[]): Promise<ProviderPolicy> {
-  return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: route.model, tools: [], builtins: [...offered], ...(route.provider.auth ? { auth: route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA, CLAUDE_PANE_REFUSAL_BETA] });
+  // CLAUDE_REFUSAL_CREDIT_BETA: refused, the CLI reads the 403 to its retry after a model's refusal as "Please run
+  // /login". Its fallback to another model (`server-side-fallback-*`) stays refused.
+  const { anthropicPolicy, CLAUDE_REFUSAL_CREDIT_BETA } = await import("@parcha/agentrun-harness-claude");
+  return anthropicPolicy({ model: route.model, tools: [], builtins: [...offered], ...(route.provider.auth ? { auth: route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA, CLAUDE_REFUSAL_CREDIT_BETA] });
 }
 
 /** What claude-agent's policy offers a pane's model: the built-ins it keeps, the sandbox tools, and every tool of each

@@ -16,7 +16,7 @@ import { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL } from '@parcha/agentrun-harnes
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
 import { childEnv, confined, launchCommand, localMachine } from '../dist/host/machine.js';
 import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from '@parcha/agentrun-kernel/host';
-import { CLAUDE_BETAS, withWebSearches } from '../dist/host/policy.js';
+import { CLAUDE_BETAS, CLAUDE_REFUSAL_CREDIT_BETA, withWebSearches } from '../dist/host/policy.js';
 import { gatewayHandler, isBrandedMachine } from '../dist/host/process.js';
 import { isResumeDir, spawnProblem } from '../dist/spawn.js';
 
@@ -176,6 +176,19 @@ test("anthropic-beta: the pinned CLI's values pass; any other refuses the reques
   for (const other of ['context-1m-2025-08-07', 'prompt-caching-2024-07-31', 'fine-grained-tool-streaming-2025-05-14']) refused(() => policy.header('anthropic-beta', other), 403, /not one the pinned CLI sends/);
   assert.equal(policy.header('anthropic-version', '2023-06-01'), '2023-06-01');
   refused(() => policy.header('anthropic-beta', 'claude-code-20250219, files-api-2025-04-14'), 403, /not one the pinned CLI sends/);
+});
+
+test("the beta of the request that summarises on Opus passes only where a session admits it: not on the common list, and with it neither the fallback to another model nor the credit's body key does", () => {
+  const session = anthropicPolicy({ model: 'claude-main', tools: [], betas: [CLAUDE_REFUSAL_CREDIT_BETA] });
+  const sent = `claude-code-20250219,${CLAUDE_REFUSAL_CREDIT_BETA}`;
+  assert.equal(session.header('anthropic-beta', sent), sent);
+  assert.ok(!CLAUDE_BETAS.has(CLAUDE_REFUSAL_CREDIT_BETA));
+  refused(() => policy.header('anthropic-beta', sent), 403, /not one the pinned CLI sends/);
+  for (const other of ['server-side-fallback-2026-06-01', 'fallback-credit-2026-07-01', 'files-api-2025-04-14']) refused(() => session.header('anthropic-beta', `${sent},${other}`), 403, /not one the pinned CLI sends/);
+  const ask = { model: 'claude-main', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] };
+  session.apply(structuredClone(ask), MESSAGES);
+  refused(() => session.apply({ ...ask, fallback_credit_token: 't' }, MESSAGES), 403, /a key outside/);
+  refused(() => session.apply({ ...ask, model: 'claude-opus-4-8' }, MESSAGES), 400, /model is pinned to claude-main/);
 });
 
 // A beta can turn on a capability on the provider's side (its files, code execution, the web, an MCP client, computer

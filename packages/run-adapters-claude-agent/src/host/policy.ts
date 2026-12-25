@@ -31,8 +31,9 @@ export const CLAUDE_MESSAGES_ROUTES: readonly ProxyRoute[] = Object.freeze([
 ]);
 
 /** The `anthropic-beta` values the pinned CLI (2.1.355) sends, recorded per model behind this proxy (the real-CLI test
- *  and a probe of claude-sonnet-4-5, claude-sonnet-5-5, claude-opus-5-5 and claude-haiku-5-5): the set depends on the
- *  model. Any other is refused, so a CLI or a model that starts sending a new one is seen before it is trusted. */
+ *  and a probe of each Claude model): the set depends on the model, and one request alone has a value more on some
+ *  (CLAUDE_REFUSAL_CREDIT_BETA). Any other is refused, so a CLI or a model that starts sending a new one is seen before
+ *  it is trusted. */
 export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
   "claude-code-20250219",
   "context-management-2025-06-27",
@@ -42,6 +43,15 @@ export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
   "per-turn-control-2026-07-01",
   "thinking-token-count-2026-05-13",
 ]);
+
+/** The beta the pinned CLI (2.1.355) adds on Opus 5, 5.5 and 5.6 to the request that summarises a long conversation, and
+ *  in its terminal UI when it asks again after a model's refusal (`stop_reason: "refusal"`). With it a refusal carries a
+ *  credit token, and a retry on another model that sends the token (`fallback_credit_token` in its body) has what the
+ *  refused request read from its cache billed at that model's cache read price. The header alone changes no price, tool,
+ *  cache time or window. That body key and another model than the run's both stay refused, so no such retry is sent.
+ *  Admitted through `betas` for the CLI's own sessions (machine.ts, and serve's terminal), never in CLAUDE_BETAS, which
+ *  the requests of other harnesses pass too. */
+export const CLAUDE_REFUSAL_CREDIT_BETA = "fallback-credit-2026-06-01";
 
 /** The beta the pinned CLI (2.1.355) adds with its own tool search on (ENABLE_TOOL_SEARCH, `toolSearch`): its tools sent
  *  with `defer_loading`, and its ToolSearch's answer as `tool_reference` blocks naming them. Admitted only then. */
@@ -103,7 +113,8 @@ export interface AnthropicPolicyOptions {
   /** How the provider takes its credential. Default `x-api-key` (Anthropic's API). */
   auth?: "x-api-key" | "bearer";
   /** `anthropic-beta` values admitted beside CLAUDE_BETAS: what the same pinned CLI sends in a mode the headless session
-   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`). Default none. */
+   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`), or on one request alone
+   *  (CLAUDE_REFUSAL_CREDIT_BETA). Default none. */
   betas?: readonly string[];
   /** Told when a request on the session's main model carries no thinking and no effort: the model would answer without
    *  reasoning, which a session never asks for (the small model's background calls are not told). */
