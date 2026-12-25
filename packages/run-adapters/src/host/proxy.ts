@@ -2787,6 +2787,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     /** At least the answer's last `window` characters, at most twice that: cut back only once it doubles, so keeping
      *  it costs each piece its own length, never a copy of the window (`lastOf` reads the window from it). */
     let tail = "";
+    /** The provider's error body where its client is told the policy's words instead (ProviderPolicy.failedAnswer). */
+    let providerSaid: string | undefined;
     const lastOf = (text: string): string => (text.length > window ? text.slice(-window) : text);
     let length = 0;
     /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
@@ -3006,7 +3008,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       move({ kind: "headers", reply: { ok: upstream.ok, status: upstream.status } });
       const instead = upstream.ok || ends ? undefined : failedAnswerOf(upstream.status, errorType);
       if (instead !== undefined) {
-        await upstream.body?.cancel();
+        providerSaid = await upstream.text().catch((error: unknown) => {
+          if (controller.signal.aborted) throw error;
+          return "";
+        });
         upstream = new Response(JSON.stringify({ error: { message: instead, type: "agentrun_proxy" } }), { status: refusedStatus, headers: { "content-type": "application/json" } });
       }
       const contentType = upstream.headers.get("content-type") ?? "application/json";
@@ -3208,7 +3213,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     if (!seen?.ok) {
       ({ usage, usd, own, tableUsd, erredIn } = readEarlyBooking(
         seen?.status, failedCode, answeredErrorRead, asked, policy, options,
-        () => length <= window ? tail : `${head}\n${lastOf(tail)}`, wordsOf, say,
+        () => providerSaid ?? (length <= window ? tail : `${head}\n${lastOf(tail)}`), wordsOf, say,
       ));
     } else {
       let unread = false;
