@@ -877,6 +877,20 @@ export const AGY_STEPS: StepApi = {
   },
 };
 
+/** agy's summaries, counted beside its steps: a turn whose summary never came whole has no answer, though agy calls it
+ *  complete and says a line of its own. */
+const AGY_SUMMARIES: StepApi = {
+  isStep: (body) => answersTurn(body) && asksSummary(body),
+  inputOf: AGY_STEPS.inputOf,
+  ends: AGY_STEPS.ends,
+  refusal: AGY_STEPS.refusal!,
+  // Its words are the summary: one that ends without any is none.
+  reads: () => {
+    let words = false;
+    return (event) => (words ||= eventParts(event).some((part) => part.thought !== true && typeof part.text === "string" && part.text.trim() !== ""));
+  },
+};
+
 /** The names of the tools a Gemini body gives its model. */
 const toolsGiven = (body: Record<string, unknown>): unknown[] =>
   (Array.isArray(body.tools) ? body.tools : []).flatMap((tool) => (isPlain(tool) && Array.isArray(tool.functionDeclarations) ? tool.functionDeclarations : [])).map((each) => (isPlain(each) ? each.name : undefined));
@@ -1224,12 +1238,15 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
     const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.contextWindow ? { contextWindow: session.contextWindow } : {}), ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     // A try that cost nothing is bounded by its count alone (agyGivesUp).
     const steps = failingStep({ api: AGY_STEPS, ...(options.log ? { log: options.log } : {}), ...(session.step ? { told: session.step } : {}), failingMs: Infinity });
+    const summaries = failingStep({ api: AGY_SUMMARIES, ...(options.log ? { log: options.log } : {}), failingMs: Infinity });
     const proxy = await startModelProxy({
       policy: {
         ...policy,
         apply: async (body, route, context) => {
           const applied = await policy.apply(body, route, context);
-          const words = steps.refused(applied);
+          // A step after a summary that failed: agy went on without it.
+          if (AGY_STEPS.isStep(applied)) summaries.begin();
+          const words = steps.refused(applied) ?? summaries.refused(applied);
           return words === undefined ? applied : refuse(402, words);
         },
       },
@@ -1244,12 +1261,12 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).
-      fetch: steps.fetch(withoutComments(replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)))),
+      fetch: summaries.fetch(steps.fetch(withoutComments(replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch))))),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
       onRefused: (refusal) => {
-        const words = STEP_ENDS.has(refusal.message) ? steps.failed() : turnRefusedWords(refusal);
+        const words = STEP_ENDS.has(refusal.message) ? (summaries.failed() ?? steps.failed()) : turnRefusedWords(refusal);
         if (words) session.halt(new Error(words));
       },
       // Nor does the proxy write one of its own (withoutComments).
@@ -1258,6 +1275,6 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
-    return { env: { GOOGLE_GEMINI_BASE_URL: proxy.url, GEMINI_API_KEY: proxy.key }, close: () => (steps.close(), proxy.close()), begin: steps.begin, nothing: steps.nothing, admit: (pid) => proxy.admitProcess(pid) };
+    return { env: { GOOGLE_GEMINI_BASE_URL: proxy.url, GEMINI_API_KEY: proxy.key }, close: () => (steps.close(), summaries.close(), proxy.close()), begin: (kept) => (summaries.begin(), steps.begin(kept)), nothing: () => summaries.nothing() ?? steps.nothing(), admit: (pid) => proxy.admitProcess(pid) };
   };
 }

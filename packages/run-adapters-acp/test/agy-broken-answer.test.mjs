@@ -35,7 +35,7 @@ async function gemini(t, plan) {
     const said = plan(asked.length, asked.at(-1));
     if (typeof said === 'number') return void res.writeHead(said, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: said, message: 'down', status: 'UNAVAILABLE' } }));
     if (said.raw !== undefined) return void res.writeHead(200, { 'content-type': 'text/event-stream' }).end(said.raw);
-    const tool = body.tools.flatMap((x) => x.functionDeclarations ?? []).find((d) => /echo$/.test(d.name)).name;
+    const tool = (body.tools ?? []).flatMap((x) => x.functionDeclarations ?? []).find((d) => /echo$/.test(d.name))?.name;
     const parts = said.finish ? said.parts?.(tool) : said === 'call' ? [{ functionCall: { name: tool, args: { text: 'x', toolSummary: 'Echo' } } }] : [{ text: said.text ?? 'HALF' }];
     const event = `data: ${JSON.stringify({ candidates: [{ ...(parts ? { content: { role: 'model', parts } } : {}), ...(said.text || said.finish ? { finishReason: said.finish ?? 'STOP' } : {}) }], usageMetadata: { promptTokenCount: said.read ?? 5_000, candidatesTokenCount: 5, totalTokenCount: (said.read ?? 5_000) + 5 } })}\r\n\r\n`;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -265,18 +265,66 @@ row("the cap reached while answers end with nothing ends the turn in the cap's w
   assert.ok(booked.reduce((sum, entry) => sum + (entry.bookedUsd ?? entry.usd), 0) <= capUsd);
 });
 
-row('a process lost between two answers with nothing: the next one goes on with the count', async (t) => {
-  const api = await gemini(t, () => NOTHING);
-  const lost = await talk(t, api);
-  await lost.session.send('FIRST');
-  await until(() => lost.seen.booked.length === 3, 'three tries', 60_000);
-  lost.stop(new Error('the runner is gone'));
-  await lost.session.close().catch(() => {});
-  const before = api.asked.length;
-  const next = await talk(t, api, { store: lost.store });
-  await next.session.recover();
-  const end = await next.session.turnEnd();
-  t.diagnostic(`${before} asked before, ${api.asked.length} in all, ${end.status} ${end.error ?? ''}`);
-  assert.deepEqual([end.status, end.error], ['failed', ENDED]);
-  assert.equal(api.asked.length, STEP_TRIES_MOST);
-});
+/** `inner` as a process leaves it that ended before it kept the count of its `tries`th try. */
+const uncounted = (inner, tries) => {
+  const read = async (...asked) => (await inner.read(...asked)).map((record) => {
+    if (!record.data?.input?.streams?.['acp.tries']?.entries.some(({ data }) => data?.tries === tries)) return record;
+    const without = structuredClone(record);
+    delete without.data.input.streams['acp.tries'];
+    return without;
+  });
+  return { ...inner, read, open: async (...asked) => ({ ...(await inner.open(...asked)), read: () => read(asked[0]) }) };
+};
+for (const [losses, counted, title] of [[1, true, 'the next one goes on with the count'], [1, false, 'its try sent and not yet counted, one more is asked'], [2, false, 'twice, its try sent and not yet counted, one more is asked for each']])
+  row(`a process lost while answers end with nothing: ${title}`, async (t) => {
+    const api = await gemini(t, (n) => (n > 3 && n <= 3 + losses ? 'silent' : NOTHING));
+    let store = memorySessionStore();
+    for (let loss = 0; loss < losses; loss++) {
+      const lost = await talk(t, api, { store });
+      await (loss ? lost.session.recover() : lost.session.send('FIRST'));
+      await until(() => api.asked.length === 4 + loss, 'the fourth try', 60_000);
+      await later(1_000);
+      lost.stop(new Error('the runner is gone'));
+      await lost.session.close().catch(() => {});
+      if (!counted) store = uncounted(store, 4);
+    }
+    const next = await talk(t, api, { store });
+    await next.session.recover();
+    const end = await next.session.turnEnd();
+    const booked = await bookedIn(store);
+    t.diagnostic(`${api.asked.length} asked, ${booked.length} booked, ${end.status} ${end.error ?? ''}`);
+    assert.deepEqual([end.status, end.error], ['failed', ENDED]);
+    assert.deepEqual([api.asked.length, booked.length], Array(2).fill(STEP_TRIES_MOST + (counted ? 0 : losses)));
+  });
+
+// A conversation that fills its model's context: after an answer that read so much, agy asks for a summary before it goes on.
+const FULL = { finish: 'STOP', parts: (tool) => [CALL(tool)], read: 90_000 };
+const SUMMARY = 'Write a continuation summary';
+const EMPTY = { finish: 'STOP' };
+const THOUGHT = { finish: 'STOP', parts: () => [{ text: 'thinking', thought: true }] };
+for (const [what, plan, end, summaries] of [
+  ['breaks off once and then comes whole', (n) => (n === 1 ? 'half' : { text: 'THE_SUMMARY' }), ['completed', undefined], 2],
+  ['breaks off each time until the turn is over', (n) => (n <= STEP_TRIES_MOST ? 'half' : { text: 'THE_SUMMARY' }), ['failed', `${STEP_FAILED_CODE}: ${STEP_BROKE_OFF}`], STEP_TRIES_MOST],
+  ['ends without a word once and then comes whole', (n) => (n === 1 ? EMPTY : { text: 'THE_SUMMARY' }), ['completed', undefined], 2],
+  // agy goes on without one after so many, and answers.
+  ['ends without a word five times', (n) => (n <= STEP_TRIES_MOST ? EMPTY : { text: 'THE_SUMMARY' }), ['completed', undefined], STEP_TRIES_MOST],
+  ['ends with thoughts alone five times', (n) => (n <= STEP_TRIES_MOST ? THOUGHT : { text: 'THE_SUMMARY' }), ['completed', undefined], STEP_TRIES_MOST],
+  ['ends without a word four times and then breaks off', (n) => (n < STEP_TRIES_MOST ? EMPTY : n === STEP_TRIES_MOST ? 'half' : { text: 'THE_SUMMARY' }), ['failed', ENDED], STEP_TRIES_MOST],
+])
+  row(`a summary that ${what}: the turn ends ${end[0]}, each try booked once, and the next message is answered`, async (t) => {
+    let asks = 0;
+    const api = await gemini(t, (_, text) => (text.includes(SUMMARY) ? plan(++asks) : text.includes('NEXT') ? { text: 'BACK' } : text.includes('ECHOED') || asks > 0 ? { text: 'ALL_OF_IT' } : FULL));
+    const { seen, say, shown, answers } = await talk(t, api);
+    const first = await say('FIRST');
+    await later(3_000);
+    t.diagnostic(`${api.asked.length} asked, ${asks} summaries, ${seen.booked.length} booked, ${first.status} ${first.error ?? ''}, shown ${JSON.stringify(shown())}, kept ${JSON.stringify(await answers())}`);
+    assert.equal(asks, summaries);
+    assert.deepEqual([first.status, first.error], end);
+    assert.deepEqual([seen.booked.length, seen.open], [api.asked.length, 0]);
+    assert.deepEqual(await answers(), end[0] === 'completed' ? ['ALL_OF_IT'] : [], "agy's own words are no answer");
+    const next = await say('NEXT');
+    t.diagnostic(`next: ${next.status} ${next.error ?? ''}, ${api.asked.length} asked, ${asks} summaries`);
+    assert.equal(next.status, 'completed', next.error);
+    assert.equal(asks, end[0] === 'completed' ? summaries : summaries + 1, 'a summary still owed is asked again');
+    assert.deepEqual([seen.booked.length, seen.open], [api.asked.length, 0]);
+  });
