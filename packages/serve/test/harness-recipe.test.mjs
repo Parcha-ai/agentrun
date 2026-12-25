@@ -533,12 +533,12 @@ test("a link out of the install folder is refused: the tree digest holds a link,
 
 /** The stand-in agent installed from `recipe` (or `recipe(origin)`) into a fresh data directory, and a scripted origin
  *  for its model (`step`'s answers, checkStep's by default). */
-async function installed(t, recipe, step = checkStep) {
+async function installed(t, recipe, step = checkStep, extra = "") {
   const origin = await fakeAnthropic({ step });
   t.after(() => origin.close());
   if (typeof recipe === "function") recipe = recipe(origin);
   const data = join(await scratch(t), "agents");
-  const built = await release(t);
+  const built = await release(t, extra);
   const file = await recipeFile(t, { ...recipe, release: { ...recipe.release, archives: { [PLATFORM]: { ...recipe.release.archives[PLATFORM], sha256: built.archiveSha } } } });
   await installRecipe(loadRecipe(file).recipe, file, data, { fetch: servedFetch(built.bytes) });
   return { data, file, origin, env: cliEnv({ ANTHROPIC_BASE_URL: origin.url, ANTHROPIC_API_KEY: "fake-test-key" }) };
@@ -2214,4 +2214,41 @@ test("an ACP agent on a spent key leaves the run waiting, and the next message's
   const next = posts()[asked];
   assert.equal(next.headers.authorization ?? `Bearer ${next.headers["x-api-key"]}`, `Bearer ${key(2)}`);
   assert.match(next.raw, /heron/, "the conversation is kept");
+});
+
+// The same folder's name only where every process of the last claim was seen to end: not in the runner's own process, nor
+// where no subreaper holds a program that left its parent and its group, which here lives on past the first claim's end.
+for (const [where, childRuns, folder] of [["a process of its own", {}, "run"], ["the runner's own process", undefined, "3"], ["a process of its own with no subreaper, a program left alive", { subreaper: false }, "3"]]) test(`a follow-up's agent, each run in ${where}, is started on a HOME made new, in the folder "${folder}", and its conversation is kept`, { skip: linux, timeout: 240_000 }, async (t) => {
+  const { startFauxGateway } = await import("./fixtures/faux-gateway.mjs");
+  const gateway = await startFauxGateway({ text: "Answered." });
+  t.after(() => gateway.close());
+  const seen = join(await scratch(t), "homes.txt");
+  const lives = childRuns?.subreaper === false;
+  const pids = join(await scratch(t), "left.pid");
+  const left = () => Number(readFileSync(pids, "utf8"));
+  // Each start says its HOME and whether a file the start before it left there is still in it, then leaves one.
+  const { data, file } = await installed(t, recipeOf(), checkStep, `[ -e "$HOME/left" ] && old=kept || old=new\necho "$HOME $old" >> '${seen}'\ntouch "$HOME/left"\n${lives ? `[ -e '${pids}' ] || (setsid sh -c 'echo $$ > "${pids}"; exec sleep 600' > /dev/null 2>&1 < /dev/null &)\n` : ""}`);
+  await noteChecked(data, file);
+  writeFileSync(seen, "");
+  if (lives) {
+    // The check's own start left one too.
+    try { process.kill(left(), "SIGKILL"); } catch {}
+    rmSync(pids, { force: true });
+    t.after(() => { try { process.kill(left(), "SIGKILL"); } catch {} });
+  }
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_API_KEY: "fake-test-key" }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]);
+  const server = await serve(t, { data, faux: undefined, harnessRecipes: [file], ...(childRuns ? { childRuns } : {}) });
+  const { run_id: runId } = await startRun(server.api, "same-home", "Remember the word heron.", { harness: "model-agent", model: MODEL });
+  assert.equal((await follow(server.api, runId, ["completed", "failed"], { deadlineMs: 150_000 })).last.status, "completed");
+  assert.equal((await server.api("POST", `/runs/${runId}/messages`, { content: "Go on." })).status, 202);
+  if (lives) process.kill(left(), 0);
+  for (const by = Date.now() + 150_000; ; await new Promise((resolve) => setTimeout(resolve, 200))) {
+    if (readFileSync(seen, "utf8").trim().split("\n").length === 2 && (await server.api("GET", `/runs/${runId}`)).body.status === "completed") break;
+    assert.ok(Date.now() < by, "the follow-up did not complete");
+  }
+  const [first, second] = readFileSync(seen, "utf8").trim().split("\n").map((line) => line.split(" "));
+  assert.match(first[0], /\/harness\/run\/([0-9a-f]{32}\/)?home$/);
+  assert.equal(second[0], first[0].replace("/harness/run/", `/harness/${folder}/`));
+  assert.deepEqual([first[1], second[1]], ["new", "new"], "made new for each claim");
+  assert.match(gateway.requests.filter((request) => request.method === "POST").at(-1).raw, /heron/, "the conversation is kept");
 });
