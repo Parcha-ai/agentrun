@@ -129,6 +129,28 @@ test("AGENTRUN_TEST_RESULTS keeps each node --test suite's results by name, and 
   assert.doesNotMatch(text, /planted/);
 });
 
+test("a failed test's error, a hook's too, is in the log of a shard its own file then holds to the limit, and not in its kept results", { timeout: 90_000 }, async (t) => {
+  const root = repo('held', {
+    'test/held.test.mjs': "import test from 'node:test'; test('fails', () => { throw new Error('planted-error'); }); test('green body', (t) => { const program = setInterval(() => {}, 1000); t.after(() => { throw new Error('planted-hook'); }); t.after(() => clearInterval(program)); });",
+    'test/later.test.mjs': "import test from 'node:test'; test('fails in a later file', () => { throw new Error('planted-later'); });",
+  });
+  const kept = join(scratch, 'held-results');
+  const { status, output } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '9000', AGENTRUN_TEST_RESULTS: kept });
+  assert.equal(status, 1, output);
+  assert.match(output, /was killed at the shard's/, output);
+  assert.match(output, /^test-run: ERROR fails \(.*held\.test\.mjs:1\)\n {4}Error: planted-error$/m, output);
+  assert.match(output, /^test-run: ERROR green body \(.*held\.test\.mjs:1\)\n {4}Error: planted-hook$/m, output);
+  assert.match(output, /^test-run: FAILED fails /m, output);
+  assert.match(output, /^test-run: FAILED green body /m, output);
+  assert.match(output, /^test-run: INCOMPLETE .*held\.test\.mjs has no end: \d+ results$/m, output);
+  assert.match(output, /^ {4}Error: planted-later$/m, 'node hands on a later file\'s results only once the run is stopped');
+  assert.match(output, /^ℹ tests \d+$/m, 'and the totals with them');
+  assert.match(output, /^failed: npm exec -w stall -c /m, output);
+  const text = readFileSync(join(kept, 'any-1.stall.ndjson'), 'utf8');
+  for (const name of ['fails', 'green body', 'fails in a later file']) assert.ok(text.includes(`"type":"fail","name":"${name}"`), name);
+  assert.doesNotMatch(text, /planted/);
+});
+
 // A suite ended by a signal before it printed anything (a SIGKILL to its whole process group, as a test that signals pid 0
 // sends) left an empty group in the log and a bare `failed:` line. The suite's group is its own (ci-shard starts it
 // detached), so the kill below reaches the suite alone, never ci-shard or this file.

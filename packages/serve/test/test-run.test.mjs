@@ -12,7 +12,7 @@ import { readResults } from "../scripts/test-run-results.mjs";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runner = new URL("../scripts/test-run.mjs", import.meta.url).href;
 
-/** Runs `sources` (name to text) as test files, reading the log `pause` ms after each piece: the exit code, the log, the results kept. */
+/** Runs `sources` (name to text) as test files, reading the log `pause` ms after each piece: the exit code, the log, its stderr, the results kept. */
 async function run(t, sources, { pause = 0, flags = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "test-run-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -26,15 +26,17 @@ async function run(t, sources, { pause = 0, flags = [] } = {}) {
   delete env.NODE_TEST_CONTEXT;
   const folder = join(dir, "kept");
   const script = `const { runTests } = await import(${JSON.stringify(runner)}); process.exitCode = await runTests(${JSON.stringify({ root, files, flags, folder })});`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
   const code = new Promise((resolve) => child.on("close", resolve));
   let log = "";
+  let errors = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { errors += chunk; });
   child.stdout.setEncoding("utf8");
   for await (const chunk of child.stdout) {
     log += chunk;
     if (pause) await new Promise((resolve) => setTimeout(resolve, pause));
   }
-  return { code: await code, log, kept: readFileSync(join(folder, "results.ndjson"), "utf8") };
+  return { code: await code, log, errors, kept: readFileSync(join(folder, "results.ndjson"), "utf8") };
 }
 
 const last = (log) => log.trimEnd().split("\n").at(-1);
@@ -76,6 +78,25 @@ test("the exit of a module a test file imports counts as the file's", { timeout:
   const { code, log } = await run(t, { imports: 'test("ran", () => {});\nawait import("data:text/javascript,process.exit(0)");\ntest("never ran", () => {});' });
   assert.equal(code, 1);
   assert.match(log, /^test-run: INCOMPLETE .*imports\.test\.mjs has no end/m);
+});
+
+test("a failed test's error is printed as it fails, in the lines the runner prints at its end and no other, and counts once", { timeout: 60_000 }, async (t) => {
+  const { code, log, errors, kept } = await run(t, {
+    fails: `import assert from "node:assert/strict";
+test("throws", () => { throw Object.assign(new Error("planted-top\\nplanted-second", { cause: new Error("planted-cause") }), { a: { b: { c: { d: "planted-deep" } } }, long: "x".repeat(20000), list: Array.from({ length: 300 }, (_, i) => i) }); });
+test("differs", () => assert.deepEqual({ a: 1, s: "x".repeat(3000) }, { a: 2 }));
+test("green body", (t) => { t.after(() => { throw new Error("planted-hook"); }); });
+test("parent", async (t) => { await t.test("child", () => { throw new Error("planted-child"); }); });
+test("known open", { todo: true }, () => { throw new Error("planted-todo"); });
+test("passes", () => {});`,
+  });
+  assert.equal(code, 1);
+  assert.deepEqual(errors.match(/^test-run: ERROR .*(?= \()/gm), ["throws", "differs", "green body", "child"].map((name) => `test-run: ERROR ${name}`));
+  for (const text of ["top", "second", "cause", "hook", "child"]) assert.match(errors, new RegExp(`planted-${text}`));
+  const printed = new Set(log.split("\n").map((line) => line.trim()));
+  assert.deepEqual(errors.split("\n").filter((line) => !line.startsWith("test-run: ERROR ") && !printed.has(line.trim())), []);
+  assert.match(last(log), /^test-run: 1 of 1 files ended; 7 tests, 1 passed, 5 failed, 0 cancelled, 0 skipped, 1 todo$/);
+  assert.doesNotMatch(kept, /planted/);
 });
 
 test("the kept file holds names, results and times: no error, no skip's reason and nothing a test printed, all of which the log has", { timeout: 60_000 }, async (t) => {

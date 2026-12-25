@@ -1,7 +1,7 @@
 // Runs test files with node --test, for scripts/test-pg.mjs and, as a command, for the test steps of CI that are no shard
 // (scripts/ci-shard.mjs at the root reads a shard's results the same way):
 //   node test-run.mjs [node flags] <files or globs, from this folder>
-// node's runner writes to two files, never to this process's stdout: with --test-force-exit it waits for a file to be
+// node's runner writes its text to a file, never to this process's stdout: with --test-force-exit it waits for a file to be
 // written out and not for a pipe, so a log that is read slowly lost the end of its output, the totals and failed tests
 // with it. The text is copied to stdout as it grows; the results (scripts/test-run-reporter.mjs) are read once the run
 // ended. AGENTRUN_TEST_RESULTS names a folder to keep the results in: names, results and times, never the text.
@@ -14,9 +14,9 @@ import { describeResults, readResults } from "./test-run-results.mjs";
 
 const beside = (name) => new URL(name, import.meta.url).href;
 
-/** node's flags for a run that prints its text to `output` and writes its results to the file `results`. */
-export const reporterFlags = (output, results) => ["--test-reporter=spec", `--test-reporter-destination=${output}`,
-  `--test-reporter=${beside("./test-run-reporter.mjs")}`, `--test-reporter-destination=${results}`];
+/** node's flags for a run that prints its text to `output` and writes its results to the file `results`; each error goes to
+ *  stderr as its test fails. */
+export const reporterFlags = (output, results) => [`--test-reporter=${beside("./test-run-reporter.mjs")}?results=${encodeURIComponent(results)}`, `--test-reporter-destination=${output}`];
 
 /**
  * Runs `files` (paths from `root`, the package's folder) with node's `flags`. `folder` keeps the run's results.ndjson. The runner's own exit code, or 1 for a run that says it passed and

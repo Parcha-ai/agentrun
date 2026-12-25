@@ -32,7 +32,7 @@ export function readResults(text, files, { filtered = false } = {}) {
   return { failed, missing, totals, ended: files.filter((file) => ends.has(file)).length };
 }
 
-/** The end of the log: each failed test (its error is above, in the runner's text), what is missing, and the totals last. */
+/** The end of the log: each failed test (its error is above, as it failed), what is missing, and the totals last. */
 export function describeResults({ failed, missing, totals, ended }, files) {
   const lines = [];
   for (const { name, file, line } of failed) lines.push(`test-run: FAILED ${name} (${file}:${line})`);
