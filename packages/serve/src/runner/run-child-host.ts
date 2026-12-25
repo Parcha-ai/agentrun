@@ -1315,7 +1315,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const began = stepNow();
         const ws = await (made === undefined
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log }));
+          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, ...(reads.signal ? { firstWrite: { signal: reads.signal } } : {}) }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         return ws;
@@ -1960,7 +1960,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const workspace = await runWorkspace();
       // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
       // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
-      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade, reads.signal ? { signal: reads.signal } : {});
       return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
