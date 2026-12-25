@@ -35,7 +35,7 @@ export async function runTests({ root, files, flags = [], env = process.env, fol
   copy();
   closeSync(fd);
   const paths = files.map((file) => resolve(root, file));
-  const read = readResults(readFileSync(results, "utf8"), paths);
+  const read = readResults(readFileSync(results, "utf8"), paths, { filtered: flags.some((flag) => flag.startsWith("--test-name-pattern=")) });
   process.stdout.write(describeResults(read, paths));
   if (!folder) rmSync(kept, { recursive: true, force: true });
   return status || (status === null || read.missing.length ? 1 : 0);

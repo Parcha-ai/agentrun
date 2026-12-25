@@ -7,12 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readResults } from "../scripts/test-run-results.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const runner = new URL("../scripts/test-run.mjs", import.meta.url).href;
 
 /** Runs `sources` (name to text) as test files, reading the log `pause` ms after each piece: the exit code, the log, the results kept. */
-async function run(t, sources, { pause = 0 } = {}) {
+async function run(t, sources, { pause = 0, flags = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "test-run-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const files = Object.entries(sources).map(([name, text]) => {
@@ -24,7 +25,7 @@ async function run(t, sources, { pause = 0 } = {}) {
   // A nested `node --test` under a test runner (NODE_TEST_CONTEXT set) reports to its parent and runs nothing here.
   delete env.NODE_TEST_CONTEXT;
   const folder = join(dir, "kept");
-  const script = `const { runTests } = await import(${JSON.stringify(runner)}); process.exitCode = await runTests(${JSON.stringify({ root, files, folder })});`;
+  const script = `const { runTests } = await import(${JSON.stringify(runner)}); process.exitCode = await runTests(${JSON.stringify({ root, files, flags, folder })});`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "inherit"] });
   const code = new Promise((resolve) => child.on("close", resolve));
   let log = "";
@@ -92,6 +93,29 @@ test("a test a shared helper defines counts for the file that ran it, and is nam
   assert.doesNotMatch(log, /INCOMPLETE/);
   assert.match(log, /^test-run: FAILED fails there \(/m);
   assert.equal(last(log), "test-run: 2 of 2 files ended; 3 tests, 2 passed, 1 failed, 0 cancelled, 0 skipped, 0 todo");
+});
+
+test("a run filtered by name passes when a file has no test of that name, and still fails when one ends early", { timeout: 60_000 }, async (t) => {
+  const flags = ["--test-name-pattern=wanted"];
+  const filtered = await run(t, { one: 'test("wanted", () => {}); test("other", () => {});', two: 'test("other", () => {});' }, { flags });
+  assert.equal(filtered.code, 0, filtered.log);
+  assert.match(last(filtered.log), /^test-run: 2 of 2 files ended; /);
+  const early = await run(t, { one: 'test("wanted", () => {});', two: 'process.exit(0);' }, { flags });
+  assert.equal(early.code, 1);
+  assert.match(early.log, /^test-run: INCOMPLETE .*two\.test\.mjs has no end: /m);
+});
+
+test("a file that ended with no test fails a run without a name filter, and is named", { timeout: 60_000 }, async (t) => {
+  const { code, log } = await run(t, { one: 'test("runs", () => {});', two: 'describe("empty", () => {});' });
+  assert.equal(code, 1);
+  assert.match(log, /^test-run: INCOMPLETE .*two\.test\.mjs counted 0 tests and gave 0 results$/m);
+  // A file whose tests a filter leaves out, as node reports it: its end counts 0, and the file itself is the one result.
+  const row = JSON.stringify({ type: "pass", name: "a", of: "/a" });
+  const text = (rows, counts) => [JSON.stringify({ type: "end", file: "/a", counts }), ...rows, JSON.stringify({ type: "end", counts: { tests: 1 } })].join("\n");
+  assert.deepEqual(readResults(text([row], { tests: 0 }), ["/a"]).missing, ["/a counted 0 tests and gave 1 results"]);
+  assert.deepEqual(readResults(text([row], { tests: 0 }), ["/a"], { filtered: true }).missing, []);
+  assert.deepEqual(readResults(text([row, row], { tests: 0 }), ["/a"], { filtered: true }).missing, ["/a counted 0 tests and gave 2 results"]);
+  assert.equal(readResults(text([row], {}), ["/a"], { filtered: true }).missing.length, 1);
 });
 
 test("a failed subtest is named once, not its parent too", { timeout: 60_000 }, async (t) => {
